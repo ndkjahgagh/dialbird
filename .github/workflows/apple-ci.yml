@@ -215,6 +215,7 @@ jobs:
           PY
 
       - name: Build Dialbird-iOS once for Simulator Testing
+        id: build_ios
         working-directory: apple
         run: |
           xcodebuild build-for-testing \
@@ -230,6 +231,7 @@ jobs:
             DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
 
       - name: Test Dialbird-iOS on iPhone Simulator
+        if: ${{ !cancelled() && steps.sims.outcome == 'success' && steps.build_ios.outcome == 'success' }}
         working-directory: apple
         run: |
           xcodebuild test-without-building \
@@ -246,7 +248,7 @@ jobs:
             DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
 
       - name: Test Dialbird-iOS on iPad Simulator
-        if: ${{ !cancelled() && steps.sims.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.sims.outcome == 'success' && steps.build_ios.outcome == 'success' }}
         working-directory: apple
         run: |
           xcodebuild test-without-building \

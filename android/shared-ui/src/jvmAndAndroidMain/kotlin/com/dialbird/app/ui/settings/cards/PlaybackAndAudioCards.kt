@@ -52,6 +52,7 @@ import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.supportsDisplayAfr
 import com.dialbird.app.ui.settings.LocalSettingRequesters
 import com.dialbird.app.ui.settings.OptionChipGroup
 import com.dialbird.app.ui.settings.SettingTarget
@@ -96,6 +97,7 @@ internal fun PlaybackSettingsCard(
     onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
     onOpenRemoteKeys: () -> Unit,
     onOpenCaptionStyle: () -> Unit,
+    showAutoFrameRateControls: Boolean = supportsDisplayAfr(),
 ) {
     SettingsCard(
         title = stringResource(Res.string.settings_playback_title),
@@ -121,7 +123,7 @@ internal fun PlaybackSettingsCard(
                 }
             }
         }
-        if (com.dialbird.app.ui.supportsDisplayAfr()) {
+        if (showAutoFrameRateControls) {
             OptionChipGroup(
                 focusRequester = LocalSettingRequesters.current[SettingTarget.Refresh],
                 modifier = Modifier.settingTargetAnchor(SettingTarget.Refresh),

@@ -919,41 +919,103 @@ enum ApplePinnedHttpFetcher {
         (port == 80 || port == 443) ? 0 : port
     }
 
-    private final class PooledFetchSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    fileprivate final class PooledFetchSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private final class CancelBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var task: URLSessionDataTask?
+
+            func attach(_ task: URLSessionDataTask) -> Bool {
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    return false
+                }
+                self.task = task
+                lock.unlock()
+                return true
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let activeTask = task
+                task = nil
+                lock.unlock()
+                activeTask?.cancel()
+            }
+        }
+
         private final class TaskState {
             let maxBytes: Int
+            let task: URLSessionDataTask
             var response: HTTPURLResponse?
             var buffer = Data()
             var overflowed = false
             var continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>?
 
-            init(maxBytes: Int, continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>) {
+            init(
+                maxBytes: Int,
+                task: URLSessionDataTask,
+                continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>
+            ) {
                 self.maxBytes = maxBytes
+                self.task = task
                 self.continuation = continuation
             }
         }
 
         private let lock = NSLock()
         private var states: [Int: TaskState] = [:]
+        private var invalidated = false
+
+        var isInvalidated: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return invalidated
+        }
 
         func run(
             session: URLSession,
             request: URLRequest,
             maxBytes: Int
         ) async -> (Data?, HTTPURLResponse?) {
-            let task = session.dataTask(with: request)
-            let taskId = task.taskIdentifier
-            let taskBox = UncheckedSendable(value: task)
+            if Task.isCancelled {
+                return (nil, nil)
+            }
+            let cancelBox = CancelBox()
             return await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
+                await withCheckedContinuation { (continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>) in
                     lock.lock()
-                    states[taskId] = TaskState(maxBytes: maxBytes, continuation: continuation)
+                    if invalidated || Task.isCancelled {
+                        lock.unlock()
+                        continuation.resume(returning: (nil, nil))
+                        return
+                    }
+                    let task = session.dataTask(with: request)
+                    let taskId = task.taskIdentifier
+                    states[taskId] = TaskState(maxBytes: maxBytes, task: task, continuation: continuation)
+                    guard cancelBox.attach(task) else {
+                        states.removeValue(forKey: taskId)
+                        lock.unlock()
+                        task.cancel()
+                        continuation.resume(returning: (nil, nil))
+                        return
+                    }
                     lock.unlock()
                     task.resume()
                 }
             } onCancel: {
-                taskBox.value.cancel()
+                cancelBox.cancel()
             }
+        }
+
+        func cancelAllTasks() {
+            lock.lock()
+            invalidated = true
+            let activeTasks = states.values.map(\.task)
+            lock.unlock()
+            activeTasks.forEach { $0.cancel() }
         }
 
         func urlSession(
@@ -999,7 +1061,7 @@ enum ApplePinnedHttpFetcher {
                 return
             }
             if http.expectedContentLength > 0 {
-                state.buffer.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
+                state.buffer.reserveCapacity(Int(min(http.expectedContentLength, 262_144)))
             }
             lock.unlock()
             completionHandler(.allow)
@@ -1026,34 +1088,111 @@ enum ApplePinnedHttpFetcher {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             lock.lock()
             let state = states.removeValue(forKey: task.taskIdentifier)
+            let cont = state?.continuation
+            state?.continuation = nil
+            let overflowed = state?.overflowed ?? true
+            let response = state?.response ?? (task.response as? HTTPURLResponse)
+            let data = state?.buffer
             lock.unlock()
-            guard let state, let cont = state.continuation else { return }
-            state.continuation = nil
-            if error != nil || state.overflowed || state.buffer.isEmpty {
-                cont.resume(returning: (nil, state.response))
+            guard let cont else { return }
+            if error != nil || overflowed || (data?.isEmpty ?? true) {
+                cont.resume(returning: (nil, response))
             } else {
-                cont.resume(returning: (state.buffer, state.response))
+                cont.resume(returning: (data, response))
+            }
+        }
+
+        func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+            _ = error
+            lock.lock()
+            invalidated = true
+            let orphaned = states.values.compactMap { state -> (CheckedContinuation<(Data?, HTTPURLResponse?), Never>, HTTPURLResponse?)? in
+                guard let cont = state.continuation else { return nil }
+                state.continuation = nil
+                return (cont, state.response)
+            }
+            states.removeAll()
+            lock.unlock()
+            for (cont, response) in orphaned {
+                cont.resume(returning: (nil, response))
             }
         }
     }
 
-    private final class PinnedFetchSessionPool: @unchecked Sendable {
+    fileprivate final class PinnedFetchSessionPool: @unchecked Sendable {
         static let shared = PinnedFetchSessionPool()
 
-        private struct Key: Hashable {
+        fileprivate struct Key: Hashable {
             let providerId: ObjectIdentifier
             let host: String
             let port: Int32
             let ips: [String]
-            let timeoutSec: Int
+            let timeoutDeciSec: Int
         }
 
-        private struct Entry {
-            let route: ApplePinnedHttpRouteHandle
+        fileprivate final class Entry: @unchecked Sendable {
+            let key: Key
+            let route: ApplePinnedHttpRoute
             let session: URLSession
             let delegate: PooledFetchSessionDelegate
+            var activeLeases: Int = 0
             var lastUsedUptime: TimeInterval
             var lastUsedSeq: UInt64
+            var retired: Bool
+            var cancelOnRetire: Bool = false
+
+            init(
+                key: Key,
+                route: ApplePinnedHttpRoute,
+                session: URLSession,
+                delegate: PooledFetchSessionDelegate,
+                lastUsedUptime: TimeInterval,
+                lastUsedSeq: UInt64,
+                retired: Bool
+            ) {
+                self.key = key
+                self.route = route
+                self.session = session
+                self.delegate = delegate
+                self.lastUsedUptime = lastUsedUptime
+                self.lastUsedSeq = lastUsedSeq
+                self.retired = retired
+            }
+        }
+
+        fileprivate final class Lease: @unchecked Sendable {
+            private let pool: PinnedFetchSessionPool?
+            private let entry: Entry
+            private let lock = NSLock()
+            private var released = false
+
+            var session: URLSession { entry.session }
+            var delegate: PooledFetchSessionDelegate { entry.delegate }
+
+            init(pool: PinnedFetchSessionPool?, entry: Entry) {
+                self.pool = pool
+                self.entry = entry
+            }
+
+            deinit {
+                release()
+            }
+
+            func release() {
+                lock.lock()
+                guard !released else {
+                    lock.unlock()
+                    return
+                }
+                released = true
+                lock.unlock()
+                if let pool {
+                    pool.releaseLease(entry)
+                } else {
+                    entry.session.invalidateAndCancel()
+                    entry.route.close()
+                }
+            }
         }
 
         private static let maxEntries = 16
@@ -1061,6 +1200,7 @@ enum ApplePinnedHttpFetcher {
 
         private let lock = NSLock()
         private var entries: [Key: Entry] = [:]
+        private var generation: UInt64 = 0
         private var nextSeq: UInt64 = 0
         private var pathObserverToken: UUID?
 
@@ -1070,43 +1210,51 @@ enum ApplePinnedHttpFetcher {
             }
         }
 
+        deinit {
+            if let pathObserverToken {
+                AppleNetworkPathObserver.shared.removeObserver(pathObserverToken)
+            }
+            invalidateAll()
+        }
+
         func acquire(
             provider: ApplePinnedHttpProvider,
             host: String,
             port: Int32,
             approvedIps: [String],
             timeoutInterval: TimeInterval
-        ) -> (session: URLSession, delegate: PooledFetchSessionDelegate, ephemeralRoute: ApplePinnedHttpRouteHandle?)? {
+        ) -> Lease? {
             let now = ProcessInfo.processInfo.systemUptime
             let isDefaultProvider = (provider === ApplePinnedHttpProvider.shared)
+            let effectiveTimeout = (timeoutInterval.isFinite && timeoutInterval > 0)
+                ? min(timeoutInterval, 3600.0)
+                : 12.0
             let key = Key(
                 providerId: ObjectIdentifier(provider),
                 host: host.lowercased(),
                 port: port,
                 ips: approvedIps,
-                timeoutSec: Int(timeoutInterval.rounded())
+                timeoutDeciSec: Int((effectiveTimeout * 10.0).rounded())
             )
 
             var evicted: [Entry] = []
+            var expectedGen: UInt64 = 0
             if isDefaultProvider {
                 lock.lock()
-                for (k, v) in entries where (now - v.lastUsedUptime) > Self.idleTtlSeconds {
-                    if let removed = entries.removeValue(forKey: k) {
-                        evicted.append(removed)
-                    }
-                }
-                if var hit = entries[key] {
+                pruneIdleLocked(nowUptime: now, into: &evicted)
+                if let hit = entries[key], !hit.retired, !hit.delegate.isInvalidated {
+                    hit.activeLeases += 1
                     nextSeq &+= 1
                     hit.lastUsedUptime = now
                     hit.lastUsedSeq = nextSeq
-                    entries[key] = hit
                     lock.unlock()
                     evicted.forEach {
                         $0.session.finishTasksAndInvalidate()
                         $0.route.close()
                     }
-                    return (hit.session, hit.delegate, nil)
+                    return Lease(pool: self, entry: hit)
                 }
+                expectedGen = generation
                 lock.unlock()
             }
             evicted.forEach {
@@ -1127,8 +1275,8 @@ enum ApplePinnedHttpFetcher {
             cfg.httpShouldSetCookies = false
             cfg.urlCredentialStorage = nil
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.timeoutIntervalForRequest = timeoutInterval
-            cfg.timeoutIntervalForResource = max(timeoutInterval, 24)
+            cfg.timeoutIntervalForRequest = effectiveTimeout
+            cfg.timeoutIntervalForResource = max(effectiveTimeout, 24)
             cfg.httpMaximumConnectionsPerHost = 6
             guard route.configure(configuration: cfg) else {
                 route.close()
@@ -1136,51 +1284,143 @@ enum ApplePinnedHttpFetcher {
             }
             let delegate = PooledFetchSessionDelegate()
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            let createdNow = ProcessInfo.processInfo.systemUptime
+            let newEntry = Entry(
+                key: key,
+                route: route,
+                session: session,
+                delegate: delegate,
+                lastUsedUptime: createdNow,
+                lastUsedSeq: 0,
+                retired: !isDefaultProvider
+            )
 
             guard isDefaultProvider else {
-                return (session, delegate, route)
+                return Lease(pool: nil, entry: newEntry)
             }
 
             var toRelease: [Entry] = []
             lock.lock()
-            if let existing = entries[key] {
+            if generation != expectedGen {
+                newEntry.retired = true
+                newEntry.cancelOnRetire = true
+                newEntry.activeLeases = 1
+                lock.unlock()
+                return Lease(pool: self, entry: newEntry)
+            }
+            if let existing = entries[key], !existing.retired, !existing.delegate.isInvalidated {
+                existing.activeLeases += 1
+                nextSeq &+= 1
+                existing.lastUsedUptime = createdNow
+                existing.lastUsedSeq = nextSeq
                 lock.unlock()
                 session.invalidateAndCancel()
                 route.close()
-                return (existing.session, existing.delegate, nil)
+                return Lease(pool: self, entry: existing)
             }
-            nextSeq &+= 1
-            entries[key] = Entry(
-                route: route,
-                session: session,
-                delegate: delegate,
-                lastUsedUptime: now,
-                lastUsedSeq: nextSeq
-            )
-            while entries.count > Self.maxEntries {
-                if let eldestKey = entries.min(by: { $0.value.lastUsedSeq < $1.value.lastUsedSeq })?.key,
-                   let removed = entries.removeValue(forKey: eldestKey) {
-                    toRelease.append(removed)
+            if let displaced = entries.removeValue(forKey: key) {
+                displaced.retired = true
+                if displaced.activeLeases == 0 {
+                    toRelease.append(displaced)
+                }
+            }
+            pruneIdleLocked(nowUptime: createdNow, into: &toRelease)
+            while entries.count >= Self.maxEntries {
+                if let victimKey = entries.min(by: { lhs, rhs in
+                    let lhsIdle = (lhs.value.activeLeases == 0)
+                    let rhsIdle = (rhs.value.activeLeases == 0)
+                    if lhsIdle != rhsIdle { return lhsIdle }
+                    return lhs.value.lastUsedSeq < rhs.value.lastUsedSeq
+                })?.key, let removed = entries.removeValue(forKey: victimKey) {
+                    removed.retired = true
+                    if removed.activeLeases == 0 {
+                        toRelease.append(removed)
+                    }
                 } else {
                     break
                 }
             }
+            nextSeq &+= 1
+            newEntry.activeLeases = 1
+            newEntry.lastUsedUptime = createdNow
+            newEntry.lastUsedSeq = nextSeq
+            entries[key] = newEntry
             lock.unlock()
             toRelease.forEach {
                 $0.session.finishTasksAndInvalidate()
                 $0.route.close()
             }
-            return (session, delegate, nil)
+            return Lease(pool: self, entry: newEntry)
+        }
+
+        fileprivate func releaseLease(_ entry: Entry) {
+            let now = ProcessInfo.processInfo.systemUptime
+            var toFinish: [Entry] = []
+            var toCancel: [Entry] = []
+            lock.lock()
+            entry.activeLeases = max(0, entry.activeLeases - 1)
+            nextSeq &+= 1
+            entry.lastUsedUptime = now
+            entry.lastUsedSeq = nextSeq
+            if entry.activeLeases == 0 && (entry.retired || entry.delegate.isInvalidated) {
+                if entries[entry.key] === entry {
+                    entries.removeValue(forKey: entry.key)
+                }
+                if entry.cancelOnRetire {
+                    toCancel.append(entry)
+                } else {
+                    toFinish.append(entry)
+                }
+            }
+            pruneIdleLocked(nowUptime: now, into: &toFinish)
+            lock.unlock()
+            toFinish.forEach {
+                $0.session.finishTasksAndInvalidate()
+                $0.route.close()
+            }
+            toCancel.forEach {
+                $0.session.invalidateAndCancel()
+                $0.route.close()
+            }
         }
 
         func invalidateAll() {
+            var toCloseNow: [Entry] = []
+            var activeDelegates: [PooledFetchSessionDelegate] = []
             lock.lock()
-            let drained = Array(entries.values)
+            generation &+= 1
+            for entry in entries.values {
+                entry.retired = true
+                entry.cancelOnRetire = true
+                if entry.activeLeases == 0 {
+                    toCloseNow.append(entry)
+                } else {
+                    activeDelegates.append(entry.delegate)
+                }
+            }
             entries.removeAll()
             lock.unlock()
-            drained.forEach {
+            activeDelegates.forEach { $0.cancelAllTasks() }
+            toCloseNow.forEach {
                 $0.session.invalidateAndCancel()
                 $0.route.close()
+            }
+        }
+
+        /// Caller must hold `lock`.
+        private func pruneIdleLocked(nowUptime: TimeInterval, into toClose: inout [Entry]) {
+            guard !entries.isEmpty else { return }
+            var expiredKeys: [Key] = []
+            for (k, v) in entries where v.activeLeases == 0 {
+                if v.retired || v.delegate.isInvalidated || (nowUptime - v.lastUsedUptime) > Self.idleTtlSeconds {
+                    expiredKeys.append(k)
+                }
+            }
+            for k in expiredKeys {
+                if let removed = entries.removeValue(forKey: k) {
+                    removed.retired = true
+                    toClose.append(removed)
+                }
             }
         }
     }
@@ -1273,7 +1513,7 @@ enum ApplePinnedHttpFetcher {
             }
 
             let routeHost = AppleNetworkAddressPolicy.stripBrackets(hopOrigin.host)
-            guard let handle = PinnedFetchSessionPool.shared.acquire(
+            guard let lease = PinnedFetchSessionPool.shared.acquire(
                 provider: provider,
                 host: routeHost,
                 port: Int32(hopOrigin.port),
@@ -1283,15 +1523,12 @@ enum ApplePinnedHttpFetcher {
                 return nil
             }
 
-            let (dataOpt, respOpt) = await handle.delegate.run(
-                session: handle.session,
+            let (dataOpt, respOpt) = await lease.delegate.run(
+                session: lease.session,
                 request: currentRequest,
                 maxBytes: maxBytes
             )
-            if let ephemeralRoute = handle.ephemeralRoute {
-                handle.session.invalidateAndCancel()
-                ephemeralRoute.close()
-            }
+            lease.release()
 
             guard !Task.isCancelled, let http = respOpt else {
                 return nil

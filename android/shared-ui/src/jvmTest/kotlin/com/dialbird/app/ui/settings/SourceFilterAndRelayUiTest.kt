@@ -144,10 +144,31 @@ class SourceFilterAndRelayUiTest {
                     onMarkFocus = { _, _ -> },
                     onOpenRemoteKeys = {},
                     onOpenCaptionStyle = {},
+                    showAutoFrameRateControls = true,
                 )
             }
             val threeSeconds = hasText(runBlocking { getString(Res.string.common_seconds_short, 3) })
             onNode(hasText(label(Res.string.common_auto)) and hasAnySibling(threeSeconds)).assertExists()
+        }
+    }
+
+    @Test
+    fun autoFrameRateControlsAreHiddenWhenUnsupported() = runComposeUiTest {
+        withTestDialbirdStore(channels = emptyList()) { store, _ ->
+            show {
+                PlaybackSettingsCard(
+                    state = store.uiState.value,
+                    viewModel = store,
+                    focusRestore = rememberTvFocusRestoreScope(),
+                    onMarkFocus = { _, _ -> },
+                    onOpenRemoteKeys = {},
+                    onOpenCaptionStyle = {},
+                    showAutoFrameRateControls = false,
+                )
+            }
+            onNodeWithText(label(Res.string.settings_live_buffer_title)).assertExists()
+            onNodeWithText(label(Res.string.settings_afr_title)).assertDoesNotExist()
+            onNodeWithText(label(Res.string.settings_afr_delay_title)).assertDoesNotExist()
         }
     }
 
