@@ -48,13 +48,25 @@ class A8ChannelMatchingTest {
 
     @Test
     fun countryTagsLeadingCountryWordLetterDigitGapAndSportsFoldUnifyKeys() {
-        assertEquals("lin:W9@FR", key("FR: W9"))
-        assertEquals(key("FR: W9"), key("FR| W9"))
-        assertEquals(key("VIP: W9"), key("W9"))
-        assertEquals(key("UK-Gold"), key("UK| Gold"))
-        assertEquals(key("TV 8"), key("TV8"))
-        assertEquals(key("UK| Sky Sports Main Event"), key("UK: Sky Sport Main Event"))
-        assertEquals(key("NO V SPORT 1", group = "Norway"), key("NO| V Sport 1", group = "Norway"))
+        val frColon = key("FR: W9")
+        val frPipe = key("FR| W9")
+        val vip = key("VIP: W9")
+        val bare = key("W9")
+        val ukDash = key("UK-Gold")
+        val ukPipe = key("UK| Gold")
+        val tvSp = key("TV 8")
+        val tvNo = key("TV8")
+        val skyPl = key("UK| Sky Sports Main Event")
+        val skySg = key("UK: Sky Sport Main Event")
+        val noWord = key("NO V SPORT 1", group = "Norway")
+        val noPipe = key("NO| V Sport 1", group = "Norway")
+        assertEquals("lin:W9@FR", frColon, "FR: W9 -> $frColon")
+        assertEquals(frColon, frPipe, "FR: W9 ($frColon) vs FR| W9 ($frPipe)")
+        assertEquals(vip, bare, "VIP: W9 ($vip) vs W9 ($bare)")
+        assertEquals(ukDash, ukPipe, "UK-Gold ($ukDash) vs UK| Gold ($ukPipe)")
+        assertEquals(tvSp, tvNo, "TV 8 ($tvSp) vs TV8 ($tvNo)")
+        assertEquals(skyPl, skySg, "Sky Sports ($skyPl) vs Sky Sport ($skySg)")
+        assertEquals(noWord, noPipe, "NO V SPORT 1 ($noWord) vs NO| V Sport 1 ($noPipe)")
     }
 
     @Test

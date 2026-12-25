@@ -267,6 +267,7 @@ jobs:
             apple/build/Dialbird-iOS.xcresult
             apple/build/Dialbird-iPad.xcresult
             apple/build/Dialbird-tvOS.xcresult
+            android/*/build/test-results/
           if-no-files-found: ignore
 
   testflight-release:
