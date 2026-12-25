@@ -538,6 +538,7 @@ private struct SideGuideHost: View {
     let position: SideGuidePosition
     @Environment(\.dialbirdTheme) private var theme
     @State private var showSideGuide = true
+    @State private var sideGuideClose = PlayerSideGuideCloseAction()
 
     var body: some View {
         let _ = (position.hostEvaluations += 1)
@@ -547,10 +548,16 @@ private struct SideGuideHost: View {
             if showSideGuide {
                 HStack {
                     Spacer()
-                    PlayerSideGuide(isPresented: $showSideGuide)
+                    PlayerSideGuide(onClose: sideGuideClose)
                         .equatable()
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
+                        .onAppear {
+                            sideGuideClose.close = { withAnimation { showSideGuide = false } }
+                        }
+                        .onDisappear {
+                            sideGuideClose.close = {}
+                        }
                 }
             }
         }

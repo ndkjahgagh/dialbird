@@ -58,6 +58,7 @@ struct PlayerOverlayView: View {
 
     @State private var showControls = true
     @State private var showSideGuide = false
+    @State private var sideGuideClose = PlayerSideGuideCloseAction()
     @State private var showTracksSheet = false
     @State private var showUserAgentPicker = false
     @State private var pendingDefaultAgent: String?
@@ -291,10 +292,16 @@ struct PlayerOverlayView: View {
             if showSideGuide {
                 HStack {
                     Spacer()
-                    PlayerSideGuide(isPresented: $showSideGuide)
+                    PlayerSideGuide(onClose: sideGuideClose)
                         .equatable()
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
+                        .onAppear {
+                            sideGuideClose.close = { withAnimation { showSideGuide = false } }
+                        }
+                        .onDisappear {
+                            sideGuideClose.close = {}
+                        }
                 }
                 .transition(.move(edge: .trailing))
             }
@@ -2438,24 +2445,34 @@ struct PlayerOverlayView: View {
     }
 }
 
-/// Its own view, so the player's position updates do not rebuild the channel list. It reads the
-/// state itself because passing channels or guide data in would bridge them on every update.
+/// Stable reference handle so SwiftUI can compare `PlayerSideGuide` by object pointer
+/// instead of diffing `@Binding` / `@Environment` wrappers on every player position tick.
+final class PlayerSideGuideCloseAction {
+    @MainActor var close: () -> Void
+
+    init(_ close: @escaping @MainActor () -> Void = {}) {
+        self.close = close
+    }
+
+    @MainActor func callAsFunction() {
+        close()
+    }
+}
+
+/// Its own view, so the player's position updates do not rebuild the channel list. Holds only
+/// a stable reference handle (no `@Binding` or `@Environment` wrappers) so SwiftUI's pointer
+/// equality short-circuits before inspecting dynamic properties.
 struct PlayerSideGuide: View, Equatable {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dialbirdTheme) private var theme
-    @Binding var isPresented: Bool
-    #if os(tvOS)
-    @FocusState private var tvFocus: String?
-    #endif
+    let onClose: PlayerSideGuideCloseAction
 
     static func == (lhs: PlayerSideGuide, rhs: PlayerSideGuide) -> Bool {
-        lhs.isPresented == rhs.isPresented
+        lhs.onClose === rhs.onClose
     }
 
     /// Counts body evaluations in debug builds, so a test can show that position updates do not cause any.
     @MainActor static var bodyEvaluations = 0
 
-    @MainActor private static func noteBodyEvaluation() {
+    @MainActor fileprivate static func noteBodyEvaluation() {
         #if DEBUG
         bodyEvaluations += 1
         #endif
@@ -2466,7 +2483,20 @@ struct PlayerSideGuide: View, Equatable {
     }
 
     var body: some View {
-        let _ = Self.noteBodyEvaluation()
+        PlayerSideGuideContent(onClose: onClose)
+    }
+}
+
+private struct PlayerSideGuideContent: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    let onClose: PlayerSideGuideCloseAction
+    #if os(tvOS)
+    @FocusState private var tvFocus: String?
+    #endif
+
+    var body: some View {
+        let _ = PlayerSideGuide.noteBodyEvaluation()
         let st = model.uiState
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -2475,7 +2505,7 @@ struct PlayerSideGuide: View, Equatable {
                     .foregroundStyle(theme.overlayText)
                 Spacer()
                 Button(model.loc("common_close")) {
-                    withAnimation { isPresented = false }
+                    onClose()
                 }
                 .buttonStyle(.bordered)
                 #if os(tvOS)
@@ -2508,7 +2538,7 @@ struct PlayerSideGuide: View, Equatable {
     @ViewBuilder
     private func channelRow(_ ch: ChannelEntity, state st: MainUiState, nowSec: Int64) -> some View {
         // Bridges only this row's programmes, never the whole guide map.
-        let cur = Self.currentProgram(
+        let cur = PlayerSideGuide.currentProgram(
             AppleModelBuilders.shared.programsForChannels(state: st, ids: [ch.channelId])[ch.channelId],
             nowSec: nowSec
         )
