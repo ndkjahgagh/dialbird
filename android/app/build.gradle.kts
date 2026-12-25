@@ -317,6 +317,8 @@ android {
 }
 
 composeCompiler {
+    includeSourceInformation = false
+    includeTraceMarkers = false
     // State slicing (A2): treat read-only collections and a few immutable third-party value types
     // as stable so screens taking UI-state sub-objects can skip. See compose_stability.conf for
     // the immutability contract.
@@ -349,7 +351,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
-    implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.exoplayer.dash)
@@ -369,7 +370,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.coil3.compose)
-    implementation(libs.coil3.network.okhttp)
     implementation(libs.smbj)
     implementation(libs.slf4j.nop)
     testImplementation(libs.tukaani.xz)
@@ -378,12 +378,11 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.junit)
+    androidTestImplementation(libs.androidx.lifecycle.viewmodel.compose)
     androidTestImplementation(libs.androidx.room.testing)
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation(libs.junit)
-    testImplementation(libs.androidx.room.testing)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.androidx.arch.core.testing)
 }
 
 val ensureLgplLibmpvAar = tasks.register("ensureLgplLibmpvAar") {

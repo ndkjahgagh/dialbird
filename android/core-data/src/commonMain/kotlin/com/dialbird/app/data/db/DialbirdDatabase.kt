@@ -54,7 +54,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 19,
+    version = 20,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -448,6 +448,21 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("DROP INDEX IF EXISTS `index_epg_programs_tvgIdLower_startEpochSec_endEpochSec`")
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId` " +
+                        "ON `epg_programs` (`tvgIdLower`, `endEpochSec`, `startEpochSec`, `sourceId`)",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_epg_programs_sourceId_endEpochSec_tvgIdLower` " +
+                        "ON `epg_programs` (`sourceId`, `endEpochSec`, `tvgIdLower`)",
+                )
+                connection.execSQL("ALTER TABLE `playlist_sources` ADD COLUMN `rawLineupDigest` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -467,6 +482,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_16_17,
             MIGRATION_17_18,
             MIGRATION_18_19,
+            MIGRATION_19_20,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(
@@ -759,9 +775,9 @@ private fun SQLiteStatement.readProgram() = EpgProgramEntity(
 
 /**
  * Single streamed pass per 900-tvg chunk for EPG LIKE fallback (`M195`), pinned to
- * `index_epg_programs_tvgIdLower_startEpochSec_endEpochSec` with unary `+e.sourceId = ?`
- * and no `ORDER BY`/`LIMIT`/`afterId` paging so SQLite walks each winning channel's
- * index slice once with periodic cancellation checks.
+ * `index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId` so SQLite seeks
+ * directly to active (`endEpochSec >= ?`) rows and filters `sourceId` in the covering
+ * index before touching the heap, with periodic cancellation checks.
  */
 suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
     query: String,
@@ -791,8 +807,8 @@ suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
         currentCoroutineContext().ensureActive()
         val placeholders = List(chunk.size) { "?" }.joinToString(",")
         val sql =
-            "SELECT $PROGRAM_COLUMNS FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
-                "WHERE e.tvgIdLower IN ($placeholders) AND e.endEpochSec >= ? AND +e.sourceId = ? " +
+            "SELECT $PROGRAM_COLUMNS FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId " +
+                "WHERE e.tvgIdLower IN ($placeholders) AND e.endEpochSec >= ? AND e.sourceId = ? " +
                 "AND (e.title LIKE ? ESCAPE '\\' OR e.subtitle LIKE ? ESCAPE '\\' OR e.description LIKE ? ESCAPE '\\')"
         useReaderConnection { transactor ->
             transactor.usePrepared(sql) { stmt ->
@@ -887,13 +903,19 @@ suspend fun DialbirdDatabase.stageAgainstLive(
     rows: List<EpgProgramEntity>,
     unchanged: UnchangedRows,
     feedKey: Long = 0L,
+    liveEmpty: Boolean = false,
 ) {
-    // Three variables a row, below the 999 that older Android releases allow.
-    for (chunk in rows.chunked(300)) {
+    if (rows.isEmpty()) return
+    if (liveEmpty) {
+        epgProgramDao().insertStagingBatch(rows.map { it.toStaging(stagingSourceId, feedKey) })
+        return
+    }
+    // Three variables a row (250 * 3 = 750 <= 999 on Android 9/10) and divides 500-row batches evenly for stmt cache reuse.
+    for (chunk in rows.chunked(250)) {
         // A join, because SQLite before Android 11 cannot look up several rows of values in an index with IN.
         val sql = "SELECT $PROGRAM_COLUMNS FROM (VALUES " + List(chunk.size) { "(?,?,?)" }.joinToString(",") + ") CROSS JOIN epg_programs " +
-            "INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
-            "ON tvgIdLower = column1 AND startEpochSec = column2 AND endEpochSec = column3 WHERE sourceId = ?"
+            "INDEXED BY index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId " +
+            "ON tvgIdLower = column1 AND endEpochSec = column3 AND startEpochSec = column2 WHERE sourceId = ?"
         val liveIds = HashMap<EpgProgramEntity, Long>()
         useReaderConnection { connection ->
             connection.usePrepared(sql) { statement ->

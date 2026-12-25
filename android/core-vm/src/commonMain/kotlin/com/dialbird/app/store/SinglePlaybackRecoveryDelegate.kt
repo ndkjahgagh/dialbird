@@ -71,7 +71,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 ),
             )
         }
-        store.circuitBreakerInternal.resetChannelFailures(store.slotState0Internal()?.currentStreamUrl)
+        store.circuitBreaker.resetChannelFailures(store.slotState0Internal()?.currentStreamUrl)
         if (store.playbackEngine.hasSlot(0)) {
             store.slot0HandleInternal().resetRetryFlags()
         }
@@ -91,7 +91,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 overrideStartPositionMs = currentPos,
                 preserveDecoderOverride = mode,
             )
-            store.showToast(store.str(VmStringKey.ERR_VIDEO_DECODER_SET, store.stringsInternal.decoderLabel(mode)))
+            store.showToast(store.str(VmStringKey.ERR_VIDEO_DECODER_SET, store.strings.decoderLabel(mode)))
             return
         }
         when (target!!) {
@@ -138,7 +138,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 resumePlayback = !store.uiStateHolder.value.singlePlayer.isPaused,
             )
         }
-        store.showToast(store.str(VmStringKey.ERR_VIDEO_DECODER_SET, store.stringsInternal.decoderLabel(mode)))
+        store.showToast(store.str(VmStringKey.ERR_VIDEO_DECODER_SET, store.strings.decoderLabel(mode)))
     }
 
     fun retryCurrentStream(forceSoftwareDecoder: Boolean = false, resumePlayback: Boolean = true) {
@@ -172,7 +172,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 ),
             )
         }
-        store.circuitBreakerInternal.resetChannelFailures(store.slotState0Internal()?.currentStreamUrl)
+        store.circuitBreaker.resetChannelFailures(store.slotState0Internal()?.currentStreamUrl)
         if (store.playbackEngine.hasSlot(0)) {
             store.slot0HandleInternal().resetRetryFlags()
         }
@@ -390,8 +390,8 @@ internal class SinglePlaybackRecoveryDelegate(
     /** An account that is out of connections ([refused]) says nothing about the health of [ch]. */
     private fun attemptLivePeerFailover(ch: ChannelEntity, refused: Boolean = false, onNoPeer: () -> Unit) {
         if (!refused) {
-            store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, nowMs = store.storePlatform.currentTimeMs())
-            store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+            store.feedHealthStore.recordFailure(ch.channelId, ch.title, nowMs = store.storePlatform.currentTimeMs())
+            store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStore.unhealthyChannelIds()) }
         }
         playback.singleSessionTriedChannelIds.add(ch.channelId)
         selectAllowedPeer(ch) { peer -> if (peer == null) onNoPeer() else failOverToPeer(peer) }
@@ -797,7 +797,7 @@ internal class SinglePlaybackRecoveryDelegate(
     fun handleSlotStreamEnded(slotIndex: Int) {
         if (slotIndex == 0) playback.cancelSustainedPlay()
         val state = store.playbackEngine.slots.value[slotIndex]
-        val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
+        val tileSlot = store.resolvedTilePlayback.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
         if (state == null && tileSlot == null) return
         val hasSlot0 = slotIndex == 0 && store.playbackEngine.hasSlot(0)
         if (!mayRecover(slotIndex, state, hasSlot0)) return
@@ -815,7 +815,7 @@ internal class SinglePlaybackRecoveryDelegate(
         val expectedGen = state?.prepGen ?: tileSlot?.prepGen ?: 0L
         val expectedChId = state?.channelId ?: tileSlot?.currentChannelId.orEmpty()
         val nowMs = store.storePlatform.elapsedRealtimeMs()
-        val (disp, delayMs) = store.circuitBreakerInternal.classifyPlaybackEndingOrError(
+        val (disp, delayMs) = store.circuitBreaker.classifyPlaybackEndingOrError(
             streamUrl = streamUrl,
             isLiveStream = isLive,
             isStreamEnded = true,
@@ -865,8 +865,8 @@ internal class SinglePlaybackRecoveryDelegate(
                 fun showEnded() {
                     if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().stop(clearItems = false)
                     if (ch != null) {
-                        store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
-                        store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+                        store.feedHealthStore.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
+                        store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStore.unhealthyChannelIds()) }
                     }
                     store.uiStateHolder.update {
                         it.copy(
@@ -1038,14 +1038,14 @@ internal class SinglePlaybackRecoveryDelegate(
         if (slotIndex == 0) playback.cancelSustainedPlay()
         if (event.isEngineLibraryUnavailable) store.setPlayerEngineUnavailable(true)
         val state = store.playbackEngine.slots.value[slotIndex]
-        val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
+        val tileSlot = store.resolvedTilePlayback.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
         if (state == null && tileSlot == null) return
         val hasSlot0 = slotIndex == 0 && store.playbackEngine.hasSlot(0)
         if (!mayRecover(slotIndex, state, hasSlot0)) return
         val isBgLiveAudio = !store.hostLifecycle.isHostForeground
         if (event.isDrmUnsupported || event.isEngineUnavailable) {
             if (tileSlot != null) {
-                store.resolvedTilePlaybackInternal.stopStream(tileSlot)
+                store.resolvedTilePlayback.stopStream(tileSlot)
             } else if (store.playbackEngine.hasSlot(slotIndex)) {
                 store.playbackEngine.acquireSlot(slotIndex).stop()
             }
@@ -1063,7 +1063,7 @@ internal class SinglePlaybackRecoveryDelegate(
         val expectedChannelId = state?.channelId ?: tileSlot?.currentChannelId.orEmpty()
         val classifiedCode = if (event.errorCode == PlaybackErrorCode.NONE) PlaybackErrorCode.UNAVAILABLE else event.errorCode
         if (event.transportErrorMessage != null) {
-            if (tileSlot != null) store.resolvedTilePlaybackInternal.stopStream(tileSlot)
+            if (tileSlot != null) store.resolvedTilePlayback.stopStream(tileSlot)
             else if (store.playbackEngine.hasSlot(slotIndex)) store.playbackEngine.acquireSlot(slotIndex).stop()
             playback.handleStreamUnavailable(
                 slotIndex,
@@ -1170,7 +1170,7 @@ internal class SinglePlaybackRecoveryDelegate(
         // With one connection, an early 403 is often the provider still counting the previous stream.
         val retryRefusal = slotIndex == 0 && !isMultiView && hasMirrors && quota.account !in playback.accountRefusals &&
             (refused || (httpCode == 403 && quota.limit == 1 && state?.firstFrameRendered != true))
-        val (disp, delayMs) = store.circuitBreakerInternal.classifyPlaybackEndingOrError(
+        val (disp, delayMs) = store.circuitBreaker.classifyPlaybackEndingOrError(
             streamUrl = streamUrl,
             isLiveStream = isLive,
             isStreamEnded = false,
@@ -1538,8 +1538,8 @@ internal class SinglePlaybackRecoveryDelegate(
                 slot0.stop(clearItems = false)
                 val ch = (curTarget as? ActivePlaybackTarget.LiveChannel)?.channel
                 if (ch != null && httpCode != 429 && !refused) {
-                    store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
-                    store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+                    store.feedHealthStore.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
+                    store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStore.unhealthyChannelIds()) }
                 }
                 failSinglePlayer(failure)
             }
@@ -1565,9 +1565,9 @@ internal class SinglePlaybackRecoveryDelegate(
             .filter { it.channelId !in playback.singleSessionTriedChannelIds }
             .sortedWith(
                 compareBy<GameFeedOption>(
-                    { store.feedHealthStoreInternal.healthTier(it.channelId).first },
+                    { store.feedHealthStore.healthTier(it.channelId).first },
                     { sp.gameId == null && store.catalogProjection.enabledChannelsById[it.channelId]?.canonicalKey != projected.canonicalKey },
-                    { store.catalogProjection.enabledChannelsById[it.channelId]?.let { ch -> store.reliabilityInternal.penalty(ch.sourceId) } ?: 0 },
+                    { store.catalogProjection.enabledChannelsById[it.channelId]?.let { ch -> store.reliability.penalty(ch.sourceId) } ?: 0 },
                 ),
             )
         for (opt in sortedOpts) {
@@ -1583,7 +1583,7 @@ internal class SinglePlaybackRecoveryDelegate(
             ch = projected,
             triedIds = playback.singleSessionTriedChannelIds,
             providerPenalties = store.providerHealth.value.mapValues { it.value.penalty },
-            healthTiers = store.feedHealthStoreInternal.healthSnapshot(),
+            healthTiers = store.feedHealthStore.healthSnapshot(),
             verifiedStats = state.verifiedStreamStats,
         ).mapNotNull { store.catalogProjection.enabledChannelsById[it.channelId] }.firstOrNull {
             !isRefused(it) && ChannelGrouping.allowsAutomaticPeer(projected, it) &&

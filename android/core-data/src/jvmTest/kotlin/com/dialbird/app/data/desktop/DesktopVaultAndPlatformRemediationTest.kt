@@ -36,7 +36,7 @@ import kotlin.test.assertTrue
 /**
  * Remediation regressions covering P0-12, P1-49, P1-51, P1-53, P2-19, P2-36, and P2-38
  * across IptvHttpClient, BoundedBufferedSource, DesktopCredentialStore, DesktopPlatformPaths,
- * WindowsPlatformPaths, PairingTls, FileLocalDocumentOpener, and DispatcharrUrlsCompat.
+ * WindowsPlatformPaths, PairingTls, FileLocalDocumentOpener, and DispatcharrUrls.
  */
 class DesktopVaultAndPlatformRemediationTest {
     private val tempDirs = mutableListOf<File>()
@@ -300,8 +300,8 @@ class DesktopVaultAndPlatformRemediationTest {
     @Test
     fun dispatcharrIsSameOriginEnforcesSchemeMatch() {
         val cfg = DispatcharrConfig(baseUrl = "https://192.168.1.10:9191")
-        assertTrue(DispatcharrUrls.isSameOrigin(cfg, "https://192.168.1.10:9191/api/channels".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isSameOrigin(cfg, "http://192.168.1.10:9191/api/channels".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isSameOrigin(cfg, "https://192.168.1.10:8080/api/channels".toHttpUrl()))
+        assertTrue(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "https://192.168.1.10:9191/api/channels"))
+        assertFalse(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "http://192.168.1.10:9191/api/channels"))
+        assertFalse(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "https://192.168.1.10:8080/api/channels"))
     }
 }

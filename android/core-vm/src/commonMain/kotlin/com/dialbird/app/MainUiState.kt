@@ -980,7 +980,10 @@ data class MainUiState(
         } else {
             buildSet {
                 for (ch in allEnabledChannels) {
-                    if (ch.hasCatchup && ch.sourceId in eligibleSourceIds) add(ch.sourceId)
+                    if (ch.hasCatchup && ch.sourceId in eligibleSourceIds) {
+                        add(ch.sourceId)
+                        if (size == eligibleSourceIds.size) break
+                    }
                 }
             }
         }

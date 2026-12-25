@@ -222,7 +222,7 @@ object DialbirdStoreKeys {
     const val KEY_PLAYER_CHANNEL_ID = "player_channel_id"
     const val KEY_MV_TILE_IDS = "mv_tile_ids"
     const val PREF_EXTERNAL_PLAYER_DISCLOSURE_ACK = "external_player_warning_ack"
-    const val PLEX_SMB_FALLBACK_URL_HEADER = "X-Dialbird-Smb-Fallback-Url"
+    const val PLEX_SMB_FALLBACK_URL_HEADER = com.dialbird.app.player.PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER
 }
 
 enum class CustomSeedBootstrapState {
@@ -306,16 +306,7 @@ class DialbirdStore(
     )
     val providerHealth = reliability.snapshots
 
-    internal val circuitBreakerInternal: FailoverCircuitBreaker get() = circuitBreaker
-    internal val feedHealthStoreInternal: FeedHealthStore get() = feedHealthStore
-    internal val reliabilityInternal: ProviderReliability get() = reliability
-    internal val stringsInternal: Strings get() = strings
-    internal val smbSecretStoreInternal: SmbDvrSecretStore get() = smbSecretStore
-    internal val tmdbSecretStoreInternal: TmdbSecretStore get() = tmdbSecretStore
-    internal val userSyncSecretStoreInternal: UserSyncSecretStore get() = userSyncSecretStore
-
-    private val shortEpgXtreamClient by lazy { XtreamClient(httpClient) }
-    internal val shortEpgXtreamClientInternal: XtreamClient get() = shortEpgXtreamClient
+    internal val shortEpgXtreamClient by lazy { XtreamClient(httpClient) }
 
     internal val sportsConfigLoader = storePlatform.createSportsConfigLoader(prefs)
     internal val syncRepository: SyncRepository by lazy {
@@ -539,12 +530,10 @@ class DialbirdStore(
     internal val resolvedSyncPrefs: SyncPrefs = syncPrefs ?: PreferencesSyncPrefs(prefs)
     internal val resolvedTilePlayback: TilePlayback = tilePlayback
         ?: PlaybackEngineTilePlayback(playbackEngine, parentScope, mainImmediate)
-    internal val resolvedTilePlaybackInternal: TilePlayback get() = resolvedTilePlayback
     internal val resolvedMultiViewPlatform: MultiViewPlatform = multiViewPlatform
         ?: JvmMultiViewPlatform(prefs, storePlatform, playbackEngine)
     internal val resolvedMultiViewStore: MultiViewStore = multiViewStore ?: RoomMultiViewStore(dbProvider)
     internal val resolvedJellyfinPlatform: JellyfinPlatform = jellyfinPlatform ?: JvmJellyfinPlatform(storePlatform)
-    internal val resolvedJellyfinPlatformInternal: JellyfinPlatform get() = resolvedJellyfinPlatform
     internal val resolvedPlexPlatform: PlexPlatform = plexPlatform ?: JvmPlexPlatform(storePlatform)
     internal val resolvedReminderAlarms: ReminderAlarms = reminderAlarms ?: JvmReminderAlarms(parental)
     internal val resolvedReminderStore: ReminderStore = reminderStore ?: LazyRoomReminderStore(dbProvider)

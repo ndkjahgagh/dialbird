@@ -359,7 +359,7 @@ class V340CoreDataPlexTest {
 
         // 1. LAN HTTP + SMB probe succeeds -> upgrades to LAN_SMB while keeping HTTP baseUrl
         val smbUpgradedRacer = PlexEndpointRacer(
-            identityProbe = { baseUrl, _, _ ->
+            identityProbe = { baseUrl, _ ->
                 PlexEndpointProbeResult(baseUrl = baseUrl, tier = PlexRouteTier.LAN_HTTP, machineIdentifier = "mach-1")
             },
             smbProbe = { host, share, relPath ->
@@ -374,7 +374,7 @@ class V340CoreDataPlexTest {
 
         // 2. LAN HTTP + SMB probe times out (>500ms) -> stays LAN_HTTP
         val smbTimeoutRacer = PlexEndpointRacer(
-            identityProbe = { baseUrl, _, _ ->
+            identityProbe = { baseUrl, _ ->
                 PlexEndpointProbeResult(baseUrl = baseUrl, tier = PlexRouteTier.LAN_HTTP, machineIdentifier = "mach-1")
             },
             smbProbe = { _, _, _ ->
@@ -389,7 +389,7 @@ class V340CoreDataPlexTest {
 
         // 3. LAN fails/times out -> Tailscale wins
         val tailscaleRacer = PlexEndpointRacer(
-            identityProbe = { baseUrl, _, _ ->
+            identityProbe = { baseUrl, _ ->
                 if (baseUrl.startsWith("http://192.168.")) null
                 else PlexEndpointProbeResult(baseUrl = baseUrl, tier = PlexRouteTier.TAILSCALE, machineIdentifier = "mach-1")
             },
@@ -401,7 +401,7 @@ class V340CoreDataPlexTest {
 
         // 4. LAN & Tailscale fail -> WAN wins
         val wanRacer = PlexEndpointRacer(
-            identityProbe = { baseUrl, _, _ ->
+            identityProbe = { baseUrl, _ ->
                 if ("203-0-113-5" in baseUrl) {
                     PlexEndpointProbeResult(baseUrl = baseUrl, tier = PlexRouteTier.WAN, machineIdentifier = "mach-1")
                 } else {

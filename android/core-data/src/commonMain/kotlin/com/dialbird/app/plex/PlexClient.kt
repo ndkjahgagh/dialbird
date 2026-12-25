@@ -6,6 +6,12 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.jsonFlexibleBoolOrNull
+import com.dialbird.app.data.config.jsonFloatOrNull
+import com.dialbird.app.data.config.jsonInt
+import com.dialbird.app.data.config.jsonIntOrNull
+import com.dialbird.app.data.config.jsonLong
+import com.dialbird.app.data.config.jsonTrimmedString
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
@@ -148,7 +154,7 @@ class PlexClient(
                 tailscaleBaseUrls = server.tailscaleBaseUrls,
                 wanBaseUrls = server.wanBaseUrls,
             )
-            racer.raceBestEndpoint(routes, token = "") != null
+            racer.raceBestEndpoint(routes) != null
         }
         if (discovery.servers.isEmpty() && recovered.isEmpty()) {
             throw IOException("Plex found your server but could not verify its identity. Check your connection and try again.")
@@ -1763,29 +1769,11 @@ class PlexClient(
             else -> "Plex HTTP $code"
         }
 
-        private fun JsonObject.str(key: String): String =
-            (this[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-
-        private fun JsonObject.int(key: String): Int =
-            (this[key] as? JsonPrimitive)?.intOrNull ?: 0
-
-        private fun JsonObject.intOrNull(key: String): Int? =
-            (this[key] as? JsonPrimitive)?.intOrNull
-
-        private fun JsonObject.long(key: String): Long =
-            (this[key] as? JsonPrimitive)?.longOrNull ?: 0L
-
-        private fun JsonObject.floatOrNull(key: String): Float? =
-            (this[key] as? JsonPrimitive)?.floatOrNull
-
-        private fun JsonObject.bool(key: String): Boolean? {
-            val prim = this[key] as? JsonPrimitive ?: return null
-            prim.booleanOrNull?.let { return it }
-            return when (prim.contentOrNull?.trim()) {
-                "1", "true", "TRUE" -> true
-                "0", "false", "FALSE" -> false
-                else -> null
-            }
-        }
+        private fun JsonObject.str(key: String): String = jsonTrimmedString(key)
+        private fun JsonObject.int(key: String): Int = jsonInt(key)
+        private fun JsonObject.intOrNull(key: String): Int? = jsonIntOrNull(key)
+        private fun JsonObject.long(key: String): Long = jsonLong(key)
+        private fun JsonObject.floatOrNull(key: String): Float? = jsonFloatOrNull(key)
+        private fun JsonObject.bool(key: String): Boolean? = jsonFlexibleBoolOrNull(key)
     }
 }

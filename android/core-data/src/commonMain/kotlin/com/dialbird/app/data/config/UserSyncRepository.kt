@@ -2064,6 +2064,13 @@ class UserSyncRepository(
                 enabledAppModulesUpdatedAtEpochMs = if (mergedModules != null) mergedModulesUpdatedAt else 0L,
                 sourceKeys = aligned.sourceKeys + local.sourceKeys,
                 channelKeys = aligned.channelKeys + local.channelKeys,
+                legacySourceKeys = buildMap {
+                    for ((k, v) in aligned.legacySourceKeys) put(k, v)
+                    for ((k, v) in local.legacySourceKeys) {
+                        val existing = this[k]
+                        put(k, if (existing == null) v else (existing + v).distinct())
+                    }
+                },
             )
             // Dropping a deletion here brings the row back from any device that still has it, so the
             // small local bookkeeping caps must not apply. The TTL bounds how long they accumulate.

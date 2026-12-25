@@ -1278,7 +1278,7 @@ class PlexJellyfinRemediationTest {
 
         // Waking LAN at 480ms beats fast WAN at 450ms (400ms stagger + 50ms probe)
         val wakingLanRacer = PlexEndpointRacer(
-            identityProbe = { url, _, _ ->
+            identityProbe = { url, _ ->
                 if (url.startsWith("http://192.168.")) {
                     delay(480L)
                     PlexEndpointProbeResult(url, PlexRouteTier.LAN_HTTP, "m1")

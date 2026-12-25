@@ -26,8 +26,6 @@ import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.OfflineSidecarFetcher
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.vod.VodDownloadManager
-import kotlinx.atomicfu.locks.SynchronizedObject
-import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
@@ -83,11 +81,7 @@ class PlexTranscodeDownloader(
     private val freeSpaceReserveBytes: Long = platformFreeSpaceReserveBytes(),
     private val maxSegmentRetries: Int = DEFAULT_MAX_SEGMENT_RETRIES,
 ) {
-    private val lock = SynchronizedObject()
-    private val activeJobs = HashMap<String, Job>()
-    private val activeResponses = HashMap<String, HttpBufferedResponse>()
-    private val pauseRequestedIds = HashSet<String>()
-    private val cancelRequestedIds = HashSet<String>()
+    private fun transferKey(cleanId: String): String = "${downloadsDir.normalized()}|$cleanId"
 
     data class ParsedMediaPlaylist(
         val initSegmentUri: String?,
@@ -245,7 +239,7 @@ class PlexTranscodeDownloader(
         tokenOverride: String? = null,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
-    ): VodDownloadEntity = withContext(ioDispatcher) {
+    ): VodDownloadEntity {
         require(mode != PlexDownloadMode.ORIGINAL) {
             "PlexTranscodeDownloader requires a transcoded PlexDownloadMode"
         }
@@ -256,33 +250,43 @@ class PlexTranscodeDownloader(
             "dialbird-dl-$cleanId-${PlatformCrypto.generateUuid().replace("-", "").take(12)}"
         }
         val normalizedDir = downloadsDir.normalized()
-        return@withContext ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
-            downloadTranscodedClaimed(
-                cleanId = cleanId,
-                effectiveSessionIdentifier = effectiveSessionIdentifier,
-                normalizedDir = normalizedDir,
-                item = item,
-                mode = mode,
-                config = config,
-                baseUrl = baseUrl,
-                routeTier = routeTier,
-                userUuid = userUuid,
-                wifiOnly = wifiOnly,
-                maxStorageBytes = maxStorageBytes,
-                selectedAudioStreamId = selectedAudioStreamId,
-                platform = platform,
-                platformVersion = platformVersion,
-                device = device,
-                deviceName = deviceName,
-                tokenOverride = tokenOverride,
-                deviceCapabilities = deviceCapabilities,
-                ffmpegAudioAvailable = ffmpegAudioAvailable,
-            )
+        val key = "${normalizedDir}|${cleanId}"
+        // PC-7: Snapshot control epoch before dispatching/claiming so a concurrent pause/cancel
+        // during startup preempts registration instead of being wiped out.
+        val startEpoch = ConcurrentDownloadCoordinator.currentControlEpoch(key)
+        return withContext(ioDispatcher) {
+            ConcurrentDownloadCoordinator.withClaim(key) {
+                downloadTranscodedClaimed(
+                    cleanId = cleanId,
+                    transferKey = key,
+                    startEpoch = startEpoch,
+                    effectiveSessionIdentifier = effectiveSessionIdentifier,
+                    normalizedDir = normalizedDir,
+                    item = item,
+                    mode = mode,
+                    config = config,
+                    baseUrl = baseUrl,
+                    routeTier = routeTier,
+                    userUuid = userUuid,
+                    wifiOnly = wifiOnly,
+                    maxStorageBytes = maxStorageBytes,
+                    selectedAudioStreamId = selectedAudioStreamId,
+                    platform = platform,
+                    platformVersion = platformVersion,
+                    device = device,
+                    deviceName = deviceName,
+                    tokenOverride = tokenOverride,
+                    deviceCapabilities = deviceCapabilities,
+                    ffmpegAudioAvailable = ffmpegAudioAvailable,
+                )
+            }
         }
     }
 
     private suspend fun downloadTranscodedClaimed(
         cleanId: String,
+        transferKey: String,
+        startEpoch: Long,
         effectiveSessionIdentifier: String,
         normalizedDir: Path,
         item: PlexMediaItem,
@@ -327,24 +331,41 @@ class PlexTranscodeDownloader(
 
         val job = currentCoroutineContext()[Job]
         while (true) {
-            val existing = synchronized(lock) {
-                val cur = activeJobs[cleanId]
-                when {
-                    cur == null || cur === job || cur.isCompleted -> {
-                        pauseRequestedIds.remove(cleanId)
-                        cancelRequestedIds.remove(cleanId)
-                        if (job != null) activeJobs[cleanId] = job
-                        null
-                    }
-                    cur.isActive -> cur to true
-                    else -> cur to false
+            when (val reg = ConcurrentDownloadCoordinator.tryRegisterActiveTransfer(transferKey, job, startEpoch)) {
+                is ConcurrentDownloadCoordinator.TransferRegistration.Registered -> break
+                is ConcurrentDownloadCoordinator.TransferRegistration.AlreadyActive -> {
+                    reg.existingJob.join()
+                    return dao.getById(cleanId) ?: entry
                 }
-            } ?: break
-            existing.first.join()
-            return if (existing.second) {
-                dao.getById(cleanId) ?: entry
-            } else {
-                continue
+                is ConcurrentDownloadCoordinator.TransferRegistration.Preempted -> {
+                    if (reg.cancelled) {
+                        runCatching { fileSystem.delete(partPath, mustExist = false) }
+                        runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                        runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                        val cancelled = entry.copy(
+                            bytesDownloaded = 0L,
+                            totalBytes = entry.totalBytes,
+                            status = VodDownloadEntity.STATUS_CANCELLED,
+                            errorDetail = "",
+                            updatedAtEpochMs = nowMs(),
+                        )
+                        withContext(NonCancellable) { dao.upsert(cancelled) }
+                        return cancelled
+                    }
+                    if (entry.status == VodDownloadEntity.STATUS_PAUSED) {
+                        return entry
+                    }
+                    val partSize = fileSystem.metadataOrNull(partPath)?.size?.coerceAtLeast(0L) ?: 0L
+                    val paused = entry.copy(
+                        bytesDownloaded = partSize,
+                        totalBytes = entry.totalBytes,
+                        status = VodDownloadEntity.STATUS_PAUSED,
+                        errorDetail = "",
+                        updatedAtEpochMs = nowMs(),
+                    )
+                    withContext(NonCancellable) { dao.upsert(paused) }
+                    return paused
+                }
             }
         }
 
@@ -442,7 +463,6 @@ class PlexTranscodeDownloader(
         }
 
         val dirKey = normalizedDir.toString()
-        val transferKey = "${normalizedDir}|${cleanId}"
         val ownPaths = setOf(targetPath, partPath, ckptPath)
         var cachedQuotaGen = -1L
         var cachedInactiveDiskBytes = 0L
@@ -619,6 +639,31 @@ class PlexTranscodeDownloader(
             val startUrl = PlexClient.buildTranscodeStartUrl(request, token = "")
 
             // Pre-flight /decision registration required by PMS 1.29+/1.40+ before start.m3u8.
+            if (isCancelRequested(transferKey)) {
+                runCatching { fileSystem.delete(partPath, mustExist = false) }
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                val cancelled = entry.copy(
+                    bytesDownloaded = 0L,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_CANCELLED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) { dao.upsert(cancelled) }
+                return cancelled
+            }
+            if (isPauseRequested(transferKey)) {
+                val paused = entry.copy(
+                    bytesDownloaded = currentDownloaded,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) { dao.upsert(paused) }
+                return paused
+            }
             startRequestDispatched = true
             if (preflightTranscodeDecision(decisionUrl, cleanBase, headers, allowPrivateLan)) {
                 transcodeStarted = true
@@ -666,13 +711,13 @@ class PlexTranscodeDownloader(
                 var attempt = 0
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    if (isPauseOrCancelRequested(cleanId)) {
+                    if (isPauseOrCancelRequested(transferKey)) {
                         throw CancellationException("Transcode download paused or cancelled")
                     }
                     val sink = openOrReusePartSink(append = if (attempt == 0) appendOnFirstAttempt else startOffset > 0L)
                     try {
                         val after = appendSegmentToPart(
-                            downloadId = cleanId,
+                            transferKey = transferKey,
                             segmentUrl = segmentUrl,
                             serverBaseUrl = cleanBase,
                             sink = sink,
@@ -689,7 +734,7 @@ class PlexTranscodeDownloader(
                         return after
                     } catch (err: IOException) {
                         val canRetry = attempt + 1 < maxAttempts &&
-                            !isPauseOrCancelRequested(cleanId) &&
+                            !isPauseOrCancelRequested(transferKey) &&
                             !isSecurityBlockError(err) &&
                             err !is QuotaExceededException &&
                             !HttpRangeTransferEngine.isOutOfSpaceError(err)
@@ -712,7 +757,7 @@ class PlexTranscodeDownloader(
 
             while (true) {
                 currentCoroutineContext().ensureActive()
-                if (isPauseOrCancelRequested(cleanId)) break
+                if (isPauseOrCancelRequested(transferKey)) break
                 if (wifiOnly && !isWifiConnected()) {
                     pausedForWifi = true
                     break
@@ -747,7 +792,7 @@ class PlexTranscodeDownloader(
                 var downloadedInPass = 0
                 while (completedCount < totalSegments) {
                     currentCoroutineContext().ensureActive()
-                    if (isPauseOrCancelRequested(cleanId)) break
+                    if (isPauseOrCancelRequested(transferKey)) break
                     if (wifiOnly && !isWifiConnected()) {
                         pausedForWifi = true
                         break
@@ -790,7 +835,7 @@ class PlexTranscodeDownloader(
                     }
                 }
 
-                if (pausedForWifi || pausedForStorage || isPauseOrCancelRequested(cleanId)) break
+                if (pausedForWifi || pausedForStorage || isPauseOrCancelRequested(transferKey)) break
                 if (parsedPlaylist.hasEndList) break
 
                 if (downloadedInPass > 0) {
@@ -813,7 +858,7 @@ class PlexTranscodeDownloader(
                     sleeper(pollDelayMs)
                 }
                 currentCoroutineContext().ensureActive()
-                if (isPauseOrCancelRequested(cleanId)) break
+                if (isPauseOrCancelRequested(transferKey)) break
                 if (wifiOnly && !isWifiConnected()) {
                     pausedForWifi = true
                     break
@@ -852,11 +897,11 @@ class PlexTranscodeDownloader(
                 }
             }
 
-            if (parsedPlaylist.segmentUris.isEmpty() && !pausedForWifi && !isPauseOrCancelRequested(cleanId)) {
+            if (parsedPlaylist.segmentUris.isEmpty() && !pausedForWifi && !isPauseOrCancelRequested(transferKey)) {
                 throw IOException("Plex transcode HLS playlist contained no media segments")
             }
 
-            if (isCancelRequested(cleanId)) {
+            if (isCancelRequested(transferKey)) {
                 closePartSink()
                 runCatching { fileSystem.delete(partPath, mustExist = false) }
                 runCatching { fileSystem.delete(ckptPath, mustExist = false) }
@@ -872,7 +917,7 @@ class PlexTranscodeDownloader(
                 return cancelled
             }
 
-            if (pausedForWifi || pausedForStorage || isPauseRequested(cleanId) || !parsedPlaylist.hasEndList || completedCount < parsedPlaylist.segmentUris.size) {
+            if (pausedForWifi || pausedForStorage || isPauseRequested(transferKey) || !parsedPlaylist.hasEndList || completedCount < parsedPlaylist.segmentUris.size) {
                 closePartSink()
                 discardStoppedSession()
                 val paused = entry.copy(
@@ -968,7 +1013,7 @@ class PlexTranscodeDownloader(
                 // Request was in-flight on PMS when cancelled; guarantee server session teardown.
                 transcodeStarted = true
             }
-            if (isCancelRequested(cleanId)) {
+            if (isCancelRequested(transferKey)) {
                 runCatching { fileSystem.delete(partPath, mustExist = false) }
                 runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                 runCatching { fileSystem.delete(targetPath, mustExist = false) }
@@ -988,7 +1033,7 @@ class PlexTranscodeDownloader(
                 for (path in createdSidecars) runCatching { fileSystem.delete(path, mustExist = false) }
                 return checkNotNull(completedMedia)
             }
-            if (isCancelRequested(cleanId)) {
+            if (isCancelRequested(transferKey)) {
                 runCatching { fileSystem.delete(partPath, mustExist = false) }
                 runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                 runCatching { fileSystem.delete(targetPath, mustExist = false) }
@@ -1004,7 +1049,7 @@ class PlexTranscodeDownloader(
                 }
                 return cancelled
             }
-            if (isPauseRequested(cleanId)) {
+            if (isPauseRequested(transferKey)) {
                 discardStoppedSession()
                 val paused = entry.copy(
                     bytesDownloaded = currentDownloaded,
@@ -1073,44 +1118,42 @@ class PlexTranscodeDownloader(
                 }
             } finally {
                 ConcurrentDownloadCoordinator.unregisterActiveQuota(dirKey, transferKey)
-                synchronized(lock) {
-                    if (activeJobs[cleanId] === job) {
-                        activeJobs.remove(cleanId)
-                        activeResponses.remove(cleanId)
-                        pauseRequestedIds.remove(cleanId)
-                        cancelRequestedIds.remove(cleanId)
-                    }
-                }
+                ConcurrentDownloadCoordinator.unregisterActiveTransfer(transferKey, job)
             }
         }
     }
 
     suspend fun pause(downloadId: String, userInitiated: Boolean = false) {
         val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
-        val (jobToCancel, responseToClose) = synchronized(lock) {
-            pauseRequestedIds.add(cleanId)
-            activeJobs[cleanId] to activeResponses.remove(cleanId)
-        }
-        runCatching { responseToClose?.close() }
-        if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
-            jobToCancel.cancelAndJoin()
-        } else {
-            jobToCancel?.cancel()
-        }
-        val entry = dao.getById(cleanId)
-        if (entry != null &&
-            entry.status != VodDownloadEntity.STATUS_COMPLETED &&
-            entry.status != VodDownloadEntity.STATUS_CANCELLED &&
-            !isCancelRequested(cleanId)
-        ) {
-            dao.updateProgress(
-                downloadId = cleanId,
-                bytesDownloaded = entry.bytesDownloaded,
-                totalBytes = entry.totalBytes,
-                status = VodDownloadEntity.STATUS_PAUSED,
-                errorDetail = if (userInitiated) VodDownloadManager.ERR_USER_PAUSED else "",
-                updatedAtEpochMs = nowMs(),
-            )
+        val key = transferKey(cleanId)
+        val signal = ConcurrentDownloadCoordinator.requestPause(key)
+        try {
+            runCatching { signal.responseToClose?.close() }
+            val jobToCancel = signal.jobToCancel
+            if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
+                jobToCancel.cancelAndJoin()
+            } else {
+                jobToCancel?.cancel()
+            }
+            ConcurrentDownloadCoordinator.withClaim(key) {
+                if (ConcurrentDownloadCoordinator.isCancelRequested(key)) return@withClaim
+                val entry = dao.getById(cleanId)
+                if (entry != null &&
+                    entry.status != VodDownloadEntity.STATUS_COMPLETED &&
+                    entry.status != VodDownloadEntity.STATUS_CANCELLED
+                ) {
+                    dao.updateProgress(
+                        downloadId = cleanId,
+                        bytesDownloaded = entry.bytesDownloaded,
+                        totalBytes = entry.totalBytes,
+                        status = VodDownloadEntity.STATUS_PAUSED,
+                        errorDetail = if (userInitiated) VodDownloadManager.ERR_USER_PAUSED else "",
+                        updatedAtEpochMs = nowMs(),
+                    )
+                }
+            }
+        } finally {
+            ConcurrentDownloadCoordinator.finishPauseRequest(key)
         }
     }
 
@@ -1129,14 +1172,11 @@ class PlexTranscodeDownloader(
             if (row.sourceId != "plex" || row.downloadMode == PlexDownloadMode.ORIGINAL.name) continue
             val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(row.downloadId) }.getOrNull() ?: continue
             val key = "${normalizedDir}|${cleanId}"
-            val isLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||
-                ConcurrentDownloadCoordinator.hasActiveTransfer(key) ||
-                ConcurrentDownloadCoordinator.isClaimed(key)
-            if (isLive) continue
+            if (ConcurrentDownloadCoordinator.hasActiveTransfer(key) || ConcurrentDownloadCoordinator.isClaimed(key)) {
+                continue
+            }
             ConcurrentDownloadCoordinator.withClaim(key) {
-                val stillLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||
-                    ConcurrentDownloadCoordinator.hasActiveTransfer(key)
-                if (stillLive) return@withClaim
+                if (ConcurrentDownloadCoordinator.hasActiveTransfer(key)) return@withClaim
                 val fresh = dao.getById(cleanId) ?: return@withClaim
                 if (fresh.status != VodDownloadEntity.STATUS_DOWNLOADING &&
                     fresh.status != VodDownloadEntity.STATUS_QUEUED
@@ -1170,19 +1210,18 @@ class PlexTranscodeDownloader(
 
     suspend fun cancel(downloadId: String, deleteRecord: Boolean = false): Boolean {
         val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
-        val (jobToCancel, responseToClose) = synchronized(lock) {
-            cancelRequestedIds.add(cleanId)
-            activeJobs[cleanId] to activeResponses.remove(cleanId)
-        }
-        runCatching { responseToClose?.close() }
-        if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
-            jobToCancel.cancelAndJoin()
-        } else {
-            jobToCancel?.cancel()
-        }
         val normalizedDir = downloadsDir.normalized()
+        val key = "${normalizedDir}|${cleanId}"
+        val signal = ConcurrentDownloadCoordinator.requestCancel(key)
         try {
-            return ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
+            runCatching { signal.responseToClose?.close() }
+            val jobToCancel = signal.jobToCancel
+            if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
+                jobToCancel.cancelAndJoin()
+            } else {
+                jobToCancel?.cancel()
+            }
+            return ConcurrentDownloadCoordinator.withClaim(key) {
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
                     if (!VodDownloadManager.deleteMediaFiles(entry, normalizedDir, fileSystem)) return@withClaim false
@@ -1203,11 +1242,7 @@ class PlexTranscodeDownloader(
                 true
             }
         } finally {
-            synchronized(lock) {
-                if (activeJobs[cleanId] == null) {
-                    cancelRequestedIds.remove(cleanId)
-                }
-            }
+            ConcurrentDownloadCoordinator.finishCancelRequest(key)
         }
     }
 
@@ -1373,7 +1408,7 @@ class PlexTranscodeDownloader(
     }
 
     private suspend fun appendSegmentToPart(
-        downloadId: String,
+        transferKey: String,
         segmentUrl: String,
         serverBaseUrl: String,
         sink: BufferedSink,
@@ -1393,15 +1428,7 @@ class PlexTranscodeDownloader(
             serverBaseUrl = serverBaseUrl,
             enforceSameOrigin = true,
         ).useCancellableResponse use@{ resp ->
-            val alreadyStopped = synchronized(lock) {
-                if (downloadId in pauseRequestedIds || downloadId in cancelRequestedIds) {
-                    true
-                } else {
-                    activeResponses[downloadId] = resp
-                    false
-                }
-            }
-            if (alreadyStopped) {
+            if (!ConcurrentDownloadCoordinator.attachActiveResponse(transferKey, resp)) {
                 runCatching { resp.close() }
                 throw CancellationException("Transcode download paused or cancelled")
             }
@@ -1416,11 +1443,11 @@ class PlexTranscodeDownloader(
                 val scratch = Buffer()
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    if (isPauseOrCancelRequested(downloadId)) {
+                    if (isPauseOrCancelRequested(transferKey)) {
                         throw CancellationException("Transcode download paused or cancelled")
                     }
                     val read = resp.source.read(scratch, CHUNK_BYTES)
-                    if (isPauseOrCancelRequested(downloadId)) {
+                    if (isPauseOrCancelRequested(transferKey)) {
                         throw CancellationException("Transcode download paused or cancelled")
                     }
                     if (read < 0L) break
@@ -1439,11 +1466,7 @@ class PlexTranscodeDownloader(
                     throw IOException("Empty or incomplete Plex media segment")
                 }
             } finally {
-                synchronized(lock) {
-                    if (activeResponses[downloadId] === resp) {
-                        activeResponses.remove(downloadId)
-                    }
-                }
+                ConcurrentDownloadCoordinator.detachActiveResponseIfSame(transferKey, resp)
             }
         }
         return totalWritten
@@ -1497,8 +1520,9 @@ class PlexTranscodeDownloader(
         }
     }
 
-    private fun resolveAllowPrivateLan(baseUrl: String, routeTier: PlexRouteTier): Boolean {
-        if (routeTier != PlexRouteTier.WAN) return true
+    internal fun resolveAllowPrivateLan(baseUrl: String, routeTier: PlexRouteTier): Boolean {
+        if (routeTier == PlexRouteTier.RELAY) return false
+        if (!routeTier.isRemote) return true
         val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return false
         return StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
             LanArtworkOriginPolicy.pinnedLanOriginFor(
@@ -1534,10 +1558,12 @@ class PlexTranscodeDownloader(
         return 0 to 0
     }
 
-    private fun isPauseRequested(id: String): Boolean = synchronized(lock) { id in pauseRequestedIds }
-    private fun isCancelRequested(id: String): Boolean = synchronized(lock) { id in cancelRequestedIds }
-    private fun isPauseOrCancelRequested(id: String): Boolean =
-        synchronized(lock) { id in pauseRequestedIds || id in cancelRequestedIds }
+    private fun isPauseRequested(transferKey: String): Boolean =
+        ConcurrentDownloadCoordinator.isPauseRequested(transferKey)
+    private fun isCancelRequested(transferKey: String): Boolean =
+        ConcurrentDownloadCoordinator.isCancelRequested(transferKey)
+    private fun isPauseOrCancelRequested(transferKey: String): Boolean =
+        ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)
 
     private fun isSecurityBlockError(err: Throwable): Boolean =
         err.message?.startsWith("Blocked ", ignoreCase = true) == true

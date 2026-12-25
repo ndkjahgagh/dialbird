@@ -409,11 +409,18 @@ object ApplePinnedHttpBridge {
         provider.value?.createRoute(host, port, addresses)
 }
 
-internal class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
+internal class GuardedTaskContext(
+    private val route: ApplePinnedHttpRoute,
+    private val ownsSessionAndRoute: Boolean = true,
+    private val onRelease: ((poisoned: Boolean) -> Unit)? = null,
+) {
     // Preserve response, data and completion order per hop without serializing unrelated streams.
-    val delegateQueue = NSOperationQueue().apply {
-        maxConcurrentOperationCount = 1
-        name = "com.dialbird.apple.http.transport"
+    // Lazy so pooled requests reuse the pooled session's serial queue without allocating an unused queue.
+    val delegateQueue: NSOperationQueue by lazy {
+        NSOperationQueue().apply {
+            maxConcurrentOperationCount = 1
+            name = "com.dialbird.apple.http.transport"
+        }
     }
     val headersDeferred = CompletableDeferred<HeaderOutcome>()
     // The channel's close cause is the terminal result. A reader must never wait for
@@ -422,15 +429,23 @@ internal class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
 
     private val lock = SynchronizedObject()
     private val routeClosed = atomic(false)
+    private val released = atomic(false)
     private var sessionRef: NSURLSession? = null
     private var taskRef: NSURLSessionDataTask? = null
     private var bufferedBytes: Long = 0L
     private var suspendedForBackpressure: Boolean = false
     private var closedByCaller: Boolean = false
+    private var completedNaturally: Boolean = false
 
     private fun closeRouteOnce() {
-        if (routeClosed.compareAndSet(false, true)) {
+        if (ownsSessionAndRoute && routeClosed.compareAndSet(false, true)) {
             runCatching { route.close() }
+        }
+    }
+
+    private fun releaseOnce(poisoned: Boolean) {
+        if (released.compareAndSet(false, true)) {
+            onRelease?.invoke(poisoned)
         }
     }
 
@@ -479,34 +494,48 @@ internal class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
     }
 
     fun complete(transportError: IOException?) {
-        synchronized(lock) {
-            if (closedByCaller) return
-            sessionRef = null
-            taskRef = null
+        val shouldComplete = synchronized(lock) {
+            if (closedByCaller) {
+                false
+            } else {
+                completedNaturally = true
+                sessionRef = null
+                taskRef = null
+                true
+            }
+        }
+        if (!shouldComplete) {
+            releaseOnce(poisoned = false)
+            return
         }
         if (!headersDeferred.isCompleted) {
             failHeaders(transportError ?: IOException("Connection closed before HTTP headers"))
         }
         dataQueue.close(transportError)
         closeRouteOnce()
+        releaseOnce(poisoned = transportError != null)
     }
 
-    fun cancelFromCaller() {
-        val (sessionToCancel, taskToCancel) = synchronized(lock) {
+    fun cancelFromCaller(poisonSession: Boolean = false) {
+        val (sessionToCancel, taskToCancel, wasNatural) = synchronized(lock) {
             if (closedByCaller) return
             closedByCaller = true
             val s = sessionRef
             val t = taskRef
             sessionRef = null
             taskRef = null
-            s to t
+            Triple(s, t, completedNaturally)
         }
         val cancellation = CancellationException("HTTP request cancelled")
         dataQueue.cancel(cancellation)
         headersDeferred.cancel(cancellation)
         taskToCancel?.cancel()
-        sessionToCancel?.invalidateAndCancel()
-        closeRouteOnce()
+        if (ownsSessionAndRoute) {
+            sessionToCancel?.invalidateAndCancel()
+            closeRouteOnce()
+        } else {
+            releaseOnce(poisoned = poisonSession && !wasNatural)
+        }
     }
 
     companion object {
@@ -515,7 +544,361 @@ internal class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
     }
 }
 
+private data class SessionPoolKey(
+    val hostLower: String,
+    val port: Int,
+    val approvedAddressKey: String,
+    val readTimeoutMs: Long,
+    val callTimeoutMs: Long,
+)
+
+private class PooledPinnedSession(
+    val key: SessionPoolKey,
+    val route: ApplePinnedHttpRoute,
+) {
+    private val tasksLock = SynchronizedObject()
+    private val tasks = HashMap<NSURLSessionTask, GuardedTaskContext>()
+    private val routeClosed = atomic(false)
+
+    // Guarded by ApplePinnedSessionPool.poolLock.
+    var session: NSURLSession? = null
+    var activeTasks: Int = 0
+    var lastUsedAtMs: Long = platformElapsedRealtimeMs()
+    var retired: Boolean = false
+
+    val delegateQueue = NSOperationQueue().apply {
+        maxConcurrentOperationCount = 1
+        name = "com.dialbird.apple.http.pool"
+    }
+
+    fun registerTask(task: NSURLSessionTask, ctx: GuardedTaskContext) {
+        synchronized(tasksLock) {
+            tasks[task] = ctx
+        }
+    }
+
+    fun lookupTask(task: NSURLSessionTask): GuardedTaskContext? = synchronized(tasksLock) {
+        tasks[task]
+    }
+
+    fun removeTask(task: NSURLSessionTask): GuardedTaskContext? = synchronized(tasksLock) {
+        tasks.remove(task)
+    }
+
+    fun drainTasks(): List<GuardedTaskContext> = synchronized(tasksLock) {
+        tasks.values.toList().also { tasks.clear() }
+    }
+
+    fun closeRouteOnce() {
+        if (routeClosed.compareAndSet(false, true)) {
+            runCatching { route.close() }
+        }
+    }
+}
+
+/**
+ * R8: Pools pinned [NSURLSession] instances per `(host, port, approvedAddressKey, timeouts)` strictly
+ * inside an active [SyncRequests] scope so sequential/parallel sync requests (Xtream API calls,
+ * Stalker portal pages, XMLTV/M3U fetches) reuse TLS/TCP connections without weakening DNS pinning.
+ */
+private object ApplePinnedSessionPool {
+    private const val MAX_SESSIONS_PER_SCOPE = 8
+    private const val IDLE_EVICT_MS = 45_000L
+
+    private class ScopePool {
+        val entries = LinkedHashMap<SessionPoolKey, PooledPinnedSession>()
+    }
+
+    private class AcquireStep(
+        val scope: ScopePool,
+        val needRegisterHook: Boolean,
+        val hit: Pair<PooledPinnedSession, NSURLSession>?,
+        val startGen: Long,
+    )
+
+    private class CommitStep(
+        val chosen: Pair<PooledPinnedSession, NSURLSession>?,
+        val scopeClosed: Boolean,
+    )
+
+    private val poolLock = SynchronizedObject()
+    private val scopes = HashMap<SyncRequests, ScopePool>()
+    private var clearGeneration: Long = 0L
+
+    private fun finishDetached(entries: List<Pair<PooledPinnedSession, NSURLSession?>>) {
+        for ((entry, sess) in entries) {
+            sess?.finishTasksAndInvalidate()
+            entry.closeRouteOnce()
+        }
+    }
+
+    private fun evictIdleLocked(
+        scope: ScopePool,
+        nowMs: Long,
+        outDetached: MutableList<Pair<PooledPinnedSession, NSURLSession?>>,
+    ) {
+        val expiredKeys = ArrayList<SessionPoolKey>()
+        for ((k, entry) in scope.entries) {
+            if (entry.activeTasks == 0 && (nowMs - entry.lastUsedAtMs) >= IDLE_EVICT_MS) {
+                expiredKeys.add(k)
+            }
+        }
+        for (k in expiredKeys) {
+            val entry = scope.entries.remove(k) ?: continue
+            entry.retired = true
+            val sess = entry.session
+            entry.session = null
+            outDetached.add(entry to sess)
+        }
+    }
+
+    private fun evictLruIdleIfFullLocked(
+        scope: ScopePool,
+        outDetached: MutableList<Pair<PooledPinnedSession, NSURLSession?>>,
+    ) {
+        while (scope.entries.size >= MAX_SESSIONS_PER_SCOPE) {
+            var oldestKey: SessionPoolKey? = null
+            var oldestTs = Long.MAX_VALUE
+            for ((k, entry) in scope.entries) {
+                if (entry.activeTasks == 0 && entry.lastUsedAtMs < oldestTs) {
+                    oldestTs = entry.lastUsedAtMs
+                    oldestKey = k
+                }
+            }
+            val keyToDrop = oldestKey ?: break
+            val dropped = scope.entries.remove(keyToDrop) ?: break
+            dropped.retired = true
+            val sess = dropped.session
+            dropped.session = null
+            outDetached.add(dropped to sess)
+        }
+    }
+
+    fun acquire(
+        syncReqs: SyncRequests,
+        key: SessionPoolKey,
+        createEntry: () -> Pair<PooledPinnedSession, NSURLSession>,
+    ): Pair<PooledPinnedSession, NSURLSession> {
+        val nowMs = platformElapsedRealtimeMs()
+        val detached = ArrayList<Pair<PooledPinnedSession, NSURLSession?>>()
+
+        val step = synchronized(poolLock) {
+            val gen = clearGeneration
+            val existingScope = scopes[syncReqs]
+            if (existingScope == null) {
+                val createdScope = ScopePool()
+                scopes[syncReqs] = createdScope
+                AcquireStep(scope = createdScope, needRegisterHook = true, hit = null, startGen = gen)
+            } else {
+                evictIdleLocked(existingScope, nowMs, detached)
+                val existing = existingScope.entries[key]
+                val sess = existing?.session
+                val found = if (existing != null && !existing.retired && sess != null) {
+                    existing.activeTasks++
+                    existing.lastUsedAtMs = nowMs
+                    existing to sess
+                } else {
+                    null
+                }
+                AcquireStep(scope = existingScope, needRegisterHook = false, hit = found, startGen = gen)
+            }
+        }
+
+        if (step.needRegisterHook) {
+            try {
+                syncReqs.registerCancel(SyncCancelHandle { closeScope(syncReqs) })
+            } catch (t: Throwable) {
+                closeScope(syncReqs)
+                throw t
+            }
+        }
+
+        if (detached.isNotEmpty()) {
+            finishDetached(detached)
+            detached.clear()
+        }
+
+        step.hit?.let { return it }
+
+        val (created, createdSession) = createEntry()
+
+        val commit = synchronized(poolLock) {
+            val curScope = scopes[syncReqs]
+            if (curScope !== step.scope) {
+                created.retired = true
+                created.session = null
+                created.activeTasks = 0
+                CommitStep(chosen = null, scopeClosed = true)
+            } else if (clearGeneration != step.startGen) {
+                // DNS cache was flushed while creating this route: allow this request to complete,
+                // but mark retired so release() immediately tears it down instead of caching it.
+                created.retired = true
+                created.session = createdSession
+                created.activeTasks = 1
+                created.lastUsedAtMs = platformElapsedRealtimeMs()
+                CommitStep(chosen = created to createdSession, scopeClosed = false)
+            } else {
+                val raceWinner = curScope.entries[key]
+                val raceSess = raceWinner?.session
+                if (raceWinner != null && !raceWinner.retired && raceSess != null) {
+                    raceWinner.activeTasks++
+                    raceWinner.lastUsedAtMs = platformElapsedRealtimeMs()
+                    created.retired = true
+                    created.session = null
+                    created.activeTasks = 0
+                    detached.add(created to createdSession)
+                    CommitStep(chosen = raceWinner to raceSess, scopeClosed = false)
+                } else {
+                    evictLruIdleIfFullLocked(curScope, detached)
+                    created.session = createdSession
+                    created.activeTasks = 1
+                    created.lastUsedAtMs = platformElapsedRealtimeMs()
+                    curScope.entries[key] = created
+                    CommitStep(chosen = created to createdSession, scopeClosed = false)
+                }
+            }
+        }
+
+        if (detached.isNotEmpty()) {
+            finishDetached(detached)
+        }
+
+        if (commit.scopeClosed) {
+            createdSession.invalidateAndCancel()
+            created.closeRouteOnce()
+            syncReqs.checkActive()
+            throw CancellationException("Sync cancelled")
+        }
+
+        return commit.chosen ?: throw CancellationException("Sync cancelled")
+    }
+
+    fun release(
+        syncReqs: SyncRequests,
+        entry: PooledPinnedSession,
+        task: NSURLSessionTask?,
+        poisoned: Boolean,
+    ) {
+        if (task != null) entry.removeTask(task)
+        val sessToFinish: NSURLSession? = synchronized(poolLock) {
+            if (entry.activeTasks > 0) entry.activeTasks--
+            entry.lastUsedAtMs = platformElapsedRealtimeMs()
+            if (poisoned) {
+                entry.retired = true
+                val scope = scopes[syncReqs]
+                if (scope != null && scope.entries[entry.key] === entry) {
+                    scope.entries.remove(entry.key)
+                }
+            }
+            if (entry.retired && entry.activeTasks == 0) {
+                val s = entry.session
+                entry.session = null
+                s
+            } else {
+                null
+            }
+        }
+        if (sessToFinish != null) {
+            sessToFinish.finishTasksAndInvalidate()
+            entry.closeRouteOnce()
+        }
+    }
+
+    fun closeScope(syncReqs: SyncRequests) {
+        val toClose = ArrayList<Pair<PooledPinnedSession, NSURLSession?>>()
+        synchronized(poolLock) {
+            val scope = scopes.remove(syncReqs) ?: return
+            for (entry in scope.entries.values) {
+                entry.retired = true
+                val sess = entry.session
+                entry.session = null
+                entry.activeTasks = 0
+                toClose.add(entry to sess)
+            }
+            scope.entries.clear()
+        }
+        for ((entry, sess) in toClose) {
+            for (ctx in entry.drainTasks()) {
+                ctx.cancelFromCaller()
+            }
+            sess?.invalidateAndCancel()
+            entry.closeRouteOnce()
+        }
+    }
+
+    fun clearAll() {
+        val detachedIdle = ArrayList<Pair<PooledPinnedSession, NSURLSession?>>()
+        synchronized(poolLock) {
+            clearGeneration++
+            for (scope in scopes.values) {
+                for (entry in scope.entries.values) {
+                    entry.retired = true
+                    if (entry.activeTasks == 0) {
+                        val sess = entry.session
+                        entry.session = null
+                        detachedIdle.add(entry to sess)
+                    }
+                }
+                scope.entries.clear()
+            }
+        }
+        finishDetached(detachedIdle)
+    }
+}
+
 private object GuardedAppleHttpTransport {
+    private fun buildResponseMeta(httpResp: NSHTTPURLResponse): GuardedResponseMeta {
+        val headerMap = LinkedHashMap<String, MutableList<String>>()
+        for ((rawKey, rawVal) in httpResp.allHeaderFields) {
+            val key = (rawKey as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val value = (rawVal as? String) ?: rawVal?.toString() ?: continue
+            headerMap.getOrPut(key) { ArrayList(1) }.add(value)
+        }
+        val contentLength = httpResp.expectedContentLength.let { len ->
+            if (len >= 0L) len else {
+                findHeaderIgnoreCase(headerMap, "Content-Length")?.toLongOrNull() ?: -1L
+            }
+        }
+        return GuardedResponseMeta(
+            statusCode = httpResp.statusCode.toInt(),
+            headers = headerMap,
+            contentLength = contentLength,
+        )
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
+    private fun copyNsData(data: NSData): ByteArray? {
+        val byteLen = data.length.toInt()
+        if (byteLen <= 0) return null
+        val srcPtr = data.bytes ?: return null
+        val bytes = ByteArray(byteLen)
+        bytes.usePinned { pinned ->
+            platform.posix.memcpy(pinned.addressOf(0), srcPtr, data.length.convert<size_t>())
+        }
+        return bytes
+    }
+
+    private fun buildSessionConfiguration(
+        readTimeoutMs: Long,
+        callTimeoutMs: Long,
+    ): NSURLSessionConfiguration = NSURLSessionConfiguration.ephemeralSessionConfiguration().apply {
+        URLCache = null
+        HTTPCookieStorage = null
+        HTTPShouldSetCookies = false
+        requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData
+        waitsForConnectivity = false
+        timeoutIntervalForRequest = if (readTimeoutMs <= 0L) {
+            UNBOUNDED_STREAM_TIMEOUT_SEC
+        } else {
+            maxOf(1.0, readTimeoutMs.toDouble() / 1000.0)
+        }
+        timeoutIntervalForResource = if (callTimeoutMs <= 0L) {
+            UNBOUNDED_STREAM_TIMEOUT_SEC
+        } else {
+            maxOf(5.0, callTimeoutMs.toDouble() / 1000.0)
+        }
+    }
+
     @OptIn(ExperimentalForeignApi::class)
     private fun delegate(ctx: GuardedTaskContext) = object : NSObject(), NSURLSessionDataDelegateProtocol {
         override fun URLSession(
@@ -541,23 +924,7 @@ private object GuardedAppleHttpTransport {
                 completionHandler(NSURLSessionResponseCancel)
                 return
             }
-            val headerMap = LinkedHashMap<String, MutableList<String>>()
-            for ((rawKey, rawVal) in httpResp.allHeaderFields) {
-                val key = (rawKey as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                val value = (rawVal as? String) ?: rawVal?.toString() ?: continue
-                headerMap.getOrPut(key) { ArrayList(1) }.add(value)
-            }
-            val contentLength = httpResp.expectedContentLength.let { len ->
-                if (len >= 0L) len else {
-                    findHeaderIgnoreCase(headerMap, "Content-Length")?.toLongOrNull() ?: -1L
-                }
-            }
-            val meta = GuardedResponseMeta(
-                statusCode = httpResp.statusCode.toInt(),
-                headers = headerMap,
-                contentLength = contentLength,
-            )
-            val allow = ctx.deliverHeaders(meta)
+            val allow = ctx.deliverHeaders(buildResponseMeta(httpResp))
             completionHandler(if (allow) NSURLSessionResponseAllow else NSURLSessionResponseCancel)
         }
 
@@ -566,13 +933,7 @@ private object GuardedAppleHttpTransport {
             dataTask: NSURLSessionDataTask,
             didReceiveData: NSData,
         ) {
-            val byteLen = didReceiveData.length.toInt()
-            if (byteLen <= 0) return
-            val srcPtr = didReceiveData.bytes ?: return
-            val bytes = ByteArray(byteLen)
-            bytes.usePinned { pinned ->
-                platform.posix.memcpy(pinned.addressOf(0), srcPtr, didReceiveData.length.convert<size_t>())
-            }
+            val bytes = copyNsData(didReceiveData) ?: return
             if (!ctx.enqueueChunk(bytes)) {
                 dataTask.cancel()
             }
@@ -590,6 +951,67 @@ private object GuardedAppleHttpTransport {
     }
 
     @OptIn(ExperimentalForeignApi::class)
+    private fun pooledDelegate(entry: PooledPinnedSession) = object : NSObject(), NSURLSessionDataDelegateProtocol {
+        override fun URLSession(
+            session: NSURLSession,
+            task: NSURLSessionTask,
+            willPerformHTTPRedirection: NSHTTPURLResponse,
+            newRequest: NSURLRequest,
+            completionHandler: (NSURLRequest?) -> Unit,
+        ) {
+            // Suppress URLSession automatic redirects so executeWithGuardedRedirects validates every hop.
+            completionHandler(null)
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            dataTask: NSURLSessionDataTask,
+            didReceiveResponse: NSURLResponse,
+            completionHandler: (NSURLSessionResponseDisposition) -> Unit,
+        ) {
+            val ctx = entry.lookupTask(dataTask)
+            if (ctx == null) {
+                completionHandler(NSURLSessionResponseCancel)
+                return
+            }
+            val httpResp = didReceiveResponse as? NSHTTPURLResponse
+            if (httpResp == null) {
+                ctx.failHeaders(IOException("Non-HTTP response"))
+                completionHandler(NSURLSessionResponseCancel)
+                return
+            }
+            val allow = ctx.deliverHeaders(buildResponseMeta(httpResp))
+            completionHandler(if (allow) NSURLSessionResponseAllow else NSURLSessionResponseCancel)
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            dataTask: NSURLSessionDataTask,
+            didReceiveData: NSData,
+        ) {
+            val ctx = entry.lookupTask(dataTask)
+            if (ctx == null) {
+                dataTask.cancel()
+                return
+            }
+            val bytes = copyNsData(didReceiveData) ?: return
+            if (!ctx.enqueueChunk(bytes)) {
+                dataTask.cancel()
+            }
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            task: NSURLSessionTask,
+            didCompleteWithError: NSError?,
+        ) {
+            val ctx = entry.removeTask(task) ?: return
+            val ioErr = didCompleteWithError?.let(::formatDarwinNetworkError)
+            ctx.complete(ioErr)
+        }
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
     suspend fun openHop(
         originUrl: ParsedHttpUrl,
         approvedAddresses: List<ByteArray>,
@@ -603,6 +1025,7 @@ private object GuardedAppleHttpTransport {
     ): Pair<GuardedTaskContext, GuardedResponseMeta> {
         val nsUrl = NSURL.URLWithString(originUrl.toString())
             ?: throw IOException("Invalid guarded HTTP URL")
+        var forceClose = false
         val req = NSMutableURLRequest.requestWithURL(nsUrl).apply {
             setHTTPMethod(method)
             setTimeoutInterval(
@@ -614,6 +1037,9 @@ private object GuardedAppleHttpTransport {
             for ((k, v) in headers) {
                 if (k.equals("host", ignoreCase = true)) continue
                 if (k.equals("content-type", ignoreCase = true)) hasContentType = true
+                if (k.equals("connection", ignoreCase = true) && v.equals("close", ignoreCase = true)) {
+                    forceClose = true
+                }
                 setValue(v, forHTTPHeaderField = k)
             }
             if (bodyBytes != null) {
@@ -631,38 +1057,81 @@ private object GuardedAppleHttpTransport {
             }
         }
 
-        val route = ApplePinnedHttpBridge.createRoute(
-            originUrl.host,
-            originUrl.port,
-            approvedAddresses.take(3).map(::formatIpLiteralForConnectUrl),
-        ) ?: throw IOException("Unable to establish guarded HTTP route")
-        val cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration().apply {
-            URLCache = null
-            HTTPCookieStorage = null
-            HTTPShouldSetCookies = false
-            requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData
-            waitsForConnectivity = false
-            timeoutIntervalForRequest = if (readTimeoutMs <= 0L) {
-                UNBOUNDED_STREAM_TIMEOUT_SEC
-            } else {
-                maxOf(1.0, readTimeoutMs.toDouble() / 1000.0)
-            }
-            timeoutIntervalForResource = if (callTimeoutMs <= 0L) {
-                UNBOUNDED_STREAM_TIMEOUT_SEC
-            } else {
-                maxOf(5.0, callTimeoutMs.toDouble() / 1000.0)
-            }
-        }
-        if (!route.configure(cfg)) {
-            route.close()
-            throw IOException("Unable to configure guarded HTTP route")
-        }
+        val addressLiterals = approvedAddresses.take(3).map(::formatIpLiteralForConnectUrl)
+        val canPool = syncReqs != null &&
+            !forceClose &&
+            readTimeoutMs > 0L &&
+            callTimeoutMs > 0L &&
+            callTimeoutMs < (7L * 24L * 3600L * 1000L)
+
         // Keep the origin URL for platform TLS verification, SNI and Host. Each
         // connection in this session is made by the route to a vetted address.
-        val ctx = GuardedTaskContext(route)
-        val session = NSURLSession.sessionWithConfiguration(cfg, delegate = delegate(ctx), delegateQueue = ctx.delegateQueue)
-        val task = session.dataTaskWithRequest(req)
-        ctx.attachSessionAndTask(session, task)
+        val ctx: GuardedTaskContext = if (canPool && syncReqs != null) {
+            val poolKey = SessionPoolKey(
+                hostLower = originUrl.host.lowercase(),
+                port = originUrl.port,
+                approvedAddressKey = addressLiterals.joinToString(","),
+                readTimeoutMs = readTimeoutMs,
+                callTimeoutMs = callTimeoutMs,
+            )
+            val (pooledEntry, pooledSession) = ApplePinnedSessionPool.acquire(syncReqs, poolKey) {
+                val route = ApplePinnedHttpBridge.createRoute(
+                    originUrl.host,
+                    originUrl.port,
+                    addressLiterals,
+                ) ?: throw IOException("Unable to establish guarded HTTP route")
+                val cfg = buildSessionConfiguration(readTimeoutMs, callTimeoutMs)
+                if (!route.configure(cfg)) {
+                    route.close()
+                    throw IOException("Unable to configure guarded HTTP route")
+                }
+                val entry = PooledPinnedSession(poolKey, route)
+                val sess = NSURLSession.sessionWithConfiguration(
+                    cfg,
+                    delegate = pooledDelegate(entry),
+                    delegateQueue = entry.delegateQueue,
+                )
+                entry to sess
+            }
+            try {
+                syncReqs.checkActive()
+                val task = pooledSession.dataTaskWithRequest(req)
+                val taskCtx = GuardedTaskContext(
+                    route = pooledEntry.route,
+                    ownsSessionAndRoute = false,
+                    onRelease = { poisoned ->
+                        ApplePinnedSessionPool.release(syncReqs, pooledEntry, task, poisoned)
+                    },
+                )
+                pooledEntry.registerTask(task, taskCtx)
+                taskCtx.attachSessionAndTask(pooledSession, task)
+                taskCtx
+            } catch (t: Throwable) {
+                ApplePinnedSessionPool.release(syncReqs, pooledEntry, task = null, poisoned = true)
+                throw t
+            }
+        } else {
+            val route = ApplePinnedHttpBridge.createRoute(
+                originUrl.host,
+                originUrl.port,
+                addressLiterals,
+            ) ?: throw IOException("Unable to establish guarded HTTP route")
+            val cfg = buildSessionConfiguration(readTimeoutMs, callTimeoutMs)
+            if (!route.configure(cfg)) {
+                route.close()
+                throw IOException("Unable to configure guarded HTTP route")
+            }
+            val oneShotCtx = GuardedTaskContext(route)
+            val session = NSURLSession.sessionWithConfiguration(
+                cfg,
+                delegate = delegate(oneShotCtx),
+                delegateQueue = oneShotCtx.delegateQueue,
+            )
+            val task = session.dataTaskWithRequest(req)
+            oneShotCtx.attachSessionAndTask(session, task)
+            oneShotCtx
+        }
+
         val cancelHook = SyncCancelHandle { ctx.cancelFromCaller() }
         try {
             syncReqs?.registerCancel(cancelHook)
@@ -681,7 +1150,7 @@ private object GuardedAppleHttpTransport {
             withTimeoutOrNull(headerWaitTimeoutMs) {
                 ctx.headersDeferred.await()
             } ?: run {
-                ctx.cancelFromCaller()
+                ctx.cancelFromCaller(poisonSession = true)
                 throw IOException("HTTP request timed out waiting for headers (${callTimeoutMs}ms)")
             }
         } catch (t: Throwable) {
@@ -693,7 +1162,7 @@ private object GuardedAppleHttpTransport {
         return when (outcome) {
             is HeaderOutcome.Ok -> ctx to outcome.meta
             is HeaderOutcome.Err -> {
-                ctx.cancelFromCaller()
+                ctx.cancelFromCaller(poisonSession = true)
                 throw outcome.error
             }
         }
@@ -726,9 +1195,9 @@ private class OpenedStream(
     val cancelHook: SyncCancelHandle,
     val readTimeoutMs: Long,
 ) {
-    fun close() {
+    fun close(poisonSession: Boolean = false) {
         syncReqs?.unregisterCancel(cancelHook)
-        ctx.cancelFromCaller()
+        ctx.cancelFromCaller(poisonSession = poisonSession)
     }
 }
 
@@ -778,7 +1247,7 @@ private class GuardedChannelOkioSource(
                 throw t
             } ?: run {
                 val effectiveReadTimeout = maxOf(1_000L, opened.readTimeoutMs)
-                opened.close()
+                opened.close(poisonSession = true)
                 throw IOException("HTTP stream read timed out (${effectiveReadTimeout}ms)")
             }
             if (awaited.isSuccess) {
@@ -1068,7 +1537,7 @@ actual class IptvHttpClient actual constructor() {
             val received = withTimeoutOrNull(effectiveReadTimeout) {
                 opened.ctx.dataQueue.receiveCatching()
             } ?: run {
-                opened.close()
+                opened.close(poisonSession = true)
                 throw IOException("HTTP response read timed out (${effectiveReadTimeout}ms)")
             }
             if (received.isSuccess) {
@@ -1454,6 +1923,7 @@ actual class IptvHttpClient actual constructor() {
         }
 
         actual fun clearDnsCaches() {
+            ApplePinnedSessionPool.clearAll()
             sharedDns.clearPositiveCache()
             clearNegativeDnsCache()
         }

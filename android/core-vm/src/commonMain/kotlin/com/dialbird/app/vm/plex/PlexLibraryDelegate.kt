@@ -4,6 +4,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.SyncRequests
@@ -387,11 +388,14 @@ internal class PlexLibraryDelegate(
                             ),
                         )
                     }
-                    val nowMs = ctx.clock()
-                    val lastSmartSync = ctx.lastHomeSmartDownloadSyncAtMs.get()
-                    if (forceRefresh || lastSmartSync == 0L || (nowMs - lastSmartSync) >= PlexControllerContext.HOME_SMART_DOWNLOAD_THROTTLE_MS) {
-                        ctx.lastHomeSmartDownloadSyncAtMs.set(nowMs)
-                        ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
+                    // PU-R5: Do not stamp smart-download throttle timestamp while on Relay, where smart downloads are skipped.
+                    if (usedEp.tier != PlexRouteTier.RELAY) {
+                        val nowMs = ctx.clock()
+                        val lastSmartSync = ctx.lastHomeSmartDownloadSyncAtMs.get()
+                        if (forceRefresh || lastSmartSync == 0L || (nowMs - lastSmartSync) >= PlexControllerContext.HOME_SMART_DOWNLOAD_THROTTLE_MS) {
+                            ctx.lastHomeSmartDownloadSyncAtMs.set(nowMs)
+                            ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
+                        }
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err

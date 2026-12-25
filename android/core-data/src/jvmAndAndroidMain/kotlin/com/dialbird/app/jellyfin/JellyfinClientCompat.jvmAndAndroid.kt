@@ -2,14 +2,11 @@ package com.dialbird.app.jellyfin
 
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanUdpDiscovery
 import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -69,42 +66,14 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
 ): List<JellyfinDiscoveredServer> = withContext(Dispatchers.IO) {
     val boundedTimeoutMs = timeoutMs.coerceIn(100L, 10_000L)
     val probeBytes = JellyfinClient.DISCOVERY_MESSAGE.toByteArray(Charsets.UTF_8)
-    val targets = LinkedHashSet<InetAddress>()
-    if (targetAddresses.isNotEmpty()) {
-        for (addr in targetAddresses) {
-            val clean = addr.trim()
-            if (clean.isNotEmpty()) {
-                runCatching { InetAddress.getAllByName(clean) }.getOrNull()?.forEach { resolved ->
-                    if (isAllowedLanUdpTargetBytes(resolved.address)) {
-                        targets.add(resolved)
-                    }
-                }
-            }
-        }
-    } else {
-        runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()?.let { targets.add(it) }
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                for (ifaceAddr in iface.interfaceAddresses) {
-                    val bcast = ifaceAddr.broadcast ?: continue
-                    if (isAllowedLanUdpTargetBytes(bcast.address)) {
-                        targets.add(bcast)
-                    }
-                }
-            }
-        }
-    }
+    val targets = LanUdpDiscovery.collectBroadcastTargets(
+        explicitAddresses = targetAddresses,
+        allowExplicitTarget = { isAllowedLanUdpTargetBytes(it.address) },
+        allowInterfaceBroadcast = { _, bcast -> isAllowedLanUdpTargetBytes(bcast.address) },
+    )
     if (targets.isEmpty()) return@withContext emptyList()
 
-    val socket = runCatching { DatagramSocket() }.getOrNull() ?: return@withContext emptyList()
-    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
-        runCatching { socket.close() }
-    }
-    try {
-        socket.broadcast = true
+    LanUdpDiscovery.withCancellableSocket(closeOnNormalCompletion = true) { socket ->
         for (dst in targets) {
             currentCoroutineContext().ensureActive()
             runCatching {
@@ -143,8 +112,5 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
         ).also {
             currentCoroutineContext().ensureActive()
         }
-    } finally {
-        cancelHandle?.dispose()
-        runCatching { socket.close() }
-    }
+    } ?: emptyList()
 }

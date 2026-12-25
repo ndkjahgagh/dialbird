@@ -418,7 +418,7 @@ internal class PlexAuthAndHomeDelegate(
                         )
                         val verified = withContext(ctx.ioDispatcher) {
                             runSuspendCatching {
-                                PlexEndpointRacer(plexClient).raceBestEndpoint(routes, token = "")
+                                PlexEndpointRacer(plexClient).raceBestEndpoint(routes)
                             }.getOrNull()
                         }
                         if (verified == null || !verified.machineIdentifier.equals(primaryServer.clientIdentifier, true)) {

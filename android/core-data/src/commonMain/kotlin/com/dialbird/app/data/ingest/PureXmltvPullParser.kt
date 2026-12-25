@@ -184,11 +184,69 @@ internal class StreamingXmlCharReader(
             pushLen--
         }
         atStart = false
-        while (bufPos < bufLen || refill()) {
+        while (bufPos < bufLen) {
+            if (charBuf[bufPos] == stop) return true
+            bufPos++
+        }
+        if (encoding === XmlDecodedEncoding.Utf8 && stop.code < 0x80) {
+            val stopByte = stop.code.toByte()
+            while (rawPos < rawLen || ensureRawBytes(1)) {
+                while (rawPos < rawLen) {
+                    if (rawBuf[rawPos] == stopByte) return true
+                    rawPos++
+                }
+            }
+            return false
+        }
+        while (refill()) {
             while (bufPos < bufLen) {
                 if (charBuf[bufPos] == stop) return true
                 bufPos++
             }
+        }
+        return false
+    }
+
+    /**
+     * Advances past the remainder of a start tag (starting with already-read [initialChar]) through
+     * its closing unquoted `'>'`. Returns `false` on EOF before `'>'`.
+     */
+    fun skipTagRemainder(initialChar: Int): Boolean {
+        var cur = initialChar
+        var quote = 0
+        while (cur >= 0) {
+            if (quote != 0) {
+                if (cur == quote) quote = 0
+            } else {
+                if (cur == '>'.code) return true
+                if (cur == '"'.code || cur == '\''.code) quote = cur
+            }
+            if (pushLen == 0) {
+                while (bufPos < bufLen) {
+                    val c = charBuf[bufPos++].code
+                    if (quote != 0) {
+                        if (c == quote) quote = 0
+                    } else {
+                        if (c == '>'.code) return true
+                        if (c == '"'.code || c == '\''.code) quote = c
+                    }
+                }
+                if (encoding === XmlDecodedEncoding.Utf8) {
+                    while (rawPos < rawLen || ensureRawBytes(1)) {
+                        while (rawPos < rawLen) {
+                            val b = rawBuf[rawPos++].toInt()
+                            if (quote != 0) {
+                                if (b == quote) quote = 0
+                            } else {
+                                if (b == '>'.code) return true
+                                if (b == '"'.code || b == '\''.code) quote = b
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            cur = nextChar()
         }
         return false
     }
@@ -419,6 +477,9 @@ internal class StreamingXmlCharReader(
 internal interface XmltvPullCallbacks {
     fun wantsText(): Boolean = true
 
+    /** Return `true` immediately after `onStartElement` to skip the element's entire subtree raw-byte fast. */
+    fun shouldSkipElement(tagLower: String): Boolean = false
+
     fun onStartElement(
         tagLower: String,
         attrId: String?,
@@ -456,6 +517,73 @@ internal class PureXmltvPullParser(
         internal const val MAX_NAME_CHARS = 256
         internal const val MAX_ATTR_VALUE_CHARS = 8_192
         private const val ATTR_SB_SHRINK_THRESHOLD = 1_024
+
+        private const val TAG_TV = "tv"
+        private const val TAG_NEW = "new"
+        private const val TAG_DESC = "desc"
+        private const val TAG_ICON = "icon"
+        private const val TAG_LIVE = "live"
+        private const val TAG_DATE = "date"
+        private const val TAG_TITLE = "title"
+        private const val TAG_VALUE = "value"
+        private const val TAG_RATING = "rating"
+        private const val TAG_CHANNEL = "channel"
+        private const val TAG_CATEGORY = "category"
+        private const val TAG_PREMIERE = "premiere"
+        private const val TAG_PROGRAMME = "programme"
+        private const val TAG_SUB_TITLE = "sub-title"
+        private const val TAG_EPISODE_NUM = "episode-num"
+        private const val TAG_STAR_RATING = "star-rating"
+        private const val TAG_DISPLAY_NAME = "display-name"
+        private const val TAG_PREVIOUSLY_SHOWN = "previously-shown"
+
+        private const val ATTR_ID = "id"
+        private const val ATTR_SRC = "src"
+        private const val ATTR_STOP = "stop"
+        private const val ATTR_START = "start"
+        private const val ATTR_SYSTEM = "system"
+        private const val ATTR_CHANNEL = "channel"
+        private const val ATTR_CATCHUP_ID = "catchup-id"
+
+        internal fun internTagName(sb: StringBuilder): String = when (sb.length) {
+            2 -> if (TAG_TV.contentEquals(sb)) TAG_TV else sb.toString()
+            3 -> if (TAG_NEW.contentEquals(sb)) TAG_NEW else sb.toString()
+            4 -> when (sb[0]) {
+                'd' -> when {
+                    TAG_DESC.contentEquals(sb) -> TAG_DESC
+                    TAG_DATE.contentEquals(sb) -> TAG_DATE
+                    else -> sb.toString()
+                }
+                'i' -> if (TAG_ICON.contentEquals(sb)) TAG_ICON else sb.toString()
+                'l' -> if (TAG_LIVE.contentEquals(sb)) TAG_LIVE else sb.toString()
+                else -> sb.toString()
+            }
+            5 -> when (sb[0]) {
+                't' -> if (TAG_TITLE.contentEquals(sb)) TAG_TITLE else sb.toString()
+                'v' -> if (TAG_VALUE.contentEquals(sb)) TAG_VALUE else sb.toString()
+                else -> sb.toString()
+            }
+            6 -> if (TAG_RATING.contentEquals(sb)) TAG_RATING else sb.toString()
+            7 -> if (TAG_CHANNEL.contentEquals(sb)) TAG_CHANNEL else sb.toString()
+            8 -> when (sb[0]) {
+                'c' -> if (TAG_CATEGORY.contentEquals(sb)) TAG_CATEGORY else sb.toString()
+                'p' -> if (TAG_PREMIERE.contentEquals(sb)) TAG_PREMIERE else sb.toString()
+                else -> sb.toString()
+            }
+            9 -> when (sb[0]) {
+                'p' -> if (TAG_PROGRAMME.contentEquals(sb)) TAG_PROGRAMME else sb.toString()
+                's' -> if (TAG_SUB_TITLE.contentEquals(sb)) TAG_SUB_TITLE else sb.toString()
+                else -> sb.toString()
+            }
+            11 -> when (sb[0]) {
+                'e' -> if (TAG_EPISODE_NUM.contentEquals(sb)) TAG_EPISODE_NUM else sb.toString()
+                's' -> if (TAG_STAR_RATING.contentEquals(sb)) TAG_STAR_RATING else sb.toString()
+                else -> sb.toString()
+            }
+            12 -> if (TAG_DISPLAY_NAME.contentEquals(sb)) TAG_DISPLAY_NAME else sb.toString()
+            16 -> if (TAG_PREVIOUSLY_SHOWN.contentEquals(sb)) TAG_PREVIOUSLY_SHOWN else sb.toString()
+            else -> sb.toString()
+        }
     }
 
     fun parse(callbacks: XmltvPullCallbacks) {
@@ -569,7 +697,7 @@ internal class PureXmltvPullParser(
             callbacks.onEndElement(open)
         } else {
             // A stray end tag closes nothing. One that matches further out also closes what was left open inside it.
-            val match = elementStack.lastIndexOf(nameSb.toString())
+            val match = elementStack.lastIndexOf(internTagName(nameSb))
             if (match == 0) throw okio.IOException("Truncated XMLTV: </tv> inside <$open>")
             discardDamaged(callbacks, if (match < 0) elementStack.size else match)
         }
@@ -597,154 +725,309 @@ internal class PureXmltvPullParser(
             nameSb.append(asciiLowerChar(c.toChar()))
             c = reader.nextChar()
         }
-        val tagLower = nameSb.toString()
-        if (tagLower.isEmpty() || c < 0) {
-            throw okio.IOException("Malformed or truncated XMLTV start tag <$tagLower>")
+        if (nameSb.isEmpty() || c < 0) {
+            throw okio.IOException("Malformed or truncated XMLTV start tag <$nameSb>")
         }
+        finishStartTagLoop(internTagName(nameSb), c, callbacks)
+    }
 
-        val trackAttrs = tagLower == "channel" || tagLower == "programme" || tagLower == "icon" ||
-            tagLower == "episode-num" || tagLower == "rating"
-        var attrId: String? = null
-        var attrChannel: String? = null
-        var attrStart: String? = null
-        var attrStop: String? = null
-        var attrSrc: String? = null
-        var attrCatchupId: String? = null
-        var attrSystem: String? = null
-        var selfClosing = false
+    private fun finishStartTagLoop(
+        initialTagLower: String,
+        initialChar: Int,
+        callbacks: XmltvPullCallbacks,
+    ) {
+        var tagLower = initialTagLower
+        var c = initialChar
+        while (true) {
+            val trackAttrs = tagLower == TAG_CHANNEL || tagLower == TAG_PROGRAMME || tagLower == TAG_ICON ||
+                tagLower == TAG_EPISODE_NUM || tagLower == TAG_RATING
+            var attrId: String? = null
+            var attrChannel: String? = null
+            var attrStart: String? = null
+            var attrStop: String? = null
+            var attrSrc: String? = null
+            var attrCatchupId: String? = null
+            var attrSystem: String? = null
+            var selfClosing = false
 
-        while (c >= 0) {
-            while (c >= 0 && isXmlWhitespace(c)) {
-                c = reader.nextChar()
-            }
-            if (c < 0) break
-            if (c == '>'.code) break
-            if (c == '/'.code) {
-                val next = reader.nextChar()
-                if (next < 0) {
-                    throw okio.IOException("Truncated XMLTV self-closing tag <$tagLower/>")
-                }
-                if (next == '>'.code) {
-                    selfClosing = true
-                    break
-                }
-                c = next
-                continue
-            }
-
-            // Attribute name
-            attrNameSb.setLength(0)
-            while (c >= 0 && !isXmlWhitespace(c) && c != '='.code && c != '>'.code && c != '/'.code) {
-                if (attrNameSb.length >= MAX_NAME_CHARS) {
-                    throw okio.IOException("Malformed XMLTV: attribute name exceeds $MAX_NAME_CHARS characters")
-                }
-                attrNameSb.append(asciiLowerChar(c.toChar()))
-                c = reader.nextChar()
-            }
-            while (c >= 0 && isXmlWhitespace(c)) {
-                c = reader.nextChar()
-            }
-            if (c == '='.code) {
-                c = reader.nextChar()
+            while (c >= 0) {
                 while (c >= 0 && isXmlWhitespace(c)) {
                     c = reader.nextChar()
                 }
-                val attrName = if (trackAttrs) attrNameSb.toString() else ""
-                val wantThisAttr = trackAttrs && when (tagLower) {
-                    "channel" -> attrName == "id"
-                    "programme" -> attrName == "channel" || attrName == "start" || attrName == "stop" || attrName == "catchup-id"
-                    "icon" -> attrName == "src"
-                    "episode-num", "rating" -> attrName == "system"
-                    else -> false
+                if (c < 0) break
+                if (c == '>'.code) break
+                if (c == '/'.code) {
+                    val next = reader.nextChar()
+                    if (next < 0) {
+                        throw okio.IOException("Truncated XMLTV self-closing tag <$tagLower/>")
+                    }
+                    if (next == '>'.code) {
+                        selfClosing = true
+                        break
+                    }
+                    c = next
+                    continue
                 }
-                if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
-                    attrValSb = StringBuilder(128)
-                } else {
-                    attrValSb.setLength(0)
-                }
-                if (c == '"'.code || c == '\''.code) {
-                    val quote = c
+
+                // Attribute name
+                attrNameSb.setLength(0)
+                while (c >= 0 && !isXmlWhitespace(c) && c != '='.code && c != '>'.code && c != '/'.code) {
+                    if (attrNameSb.length >= MAX_NAME_CHARS) {
+                        throw okio.IOException("Malformed XMLTV: attribute name exceeds $MAX_NAME_CHARS characters")
+                    }
+                    attrNameSb.append(asciiLowerChar(c.toChar()))
                     c = reader.nextChar()
-                    while (c >= 0 && c != quote) {
-                        if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
-                            if (c == '&'.code) {
-                                appendResolvedEntityOrLiteralAmp(attrValSb)
-                                if (attrValSb.length > MAX_ATTR_VALUE_CHARS) {
-                                    attrValSb.setLength(MAX_ATTR_VALUE_CHARS)
+                }
+                while (c >= 0 && isXmlWhitespace(c)) {
+                    c = reader.nextChar()
+                }
+                if (c == '='.code) {
+                    c = reader.nextChar()
+                    while (c >= 0 && isXmlWhitespace(c)) {
+                        c = reader.nextChar()
+                    }
+                    val matchedAttr: String? = if (!trackAttrs) null else when (tagLower) {
+                        TAG_CHANNEL -> if (ATTR_ID.contentEquals(attrNameSb)) ATTR_ID else null
+                        TAG_PROGRAMME -> when (attrNameSb.length) {
+                            4 -> if (ATTR_STOP.contentEquals(attrNameSb)) ATTR_STOP else null
+                            5 -> if (ATTR_START.contentEquals(attrNameSb)) ATTR_START else null
+                            7 -> if (ATTR_CHANNEL.contentEquals(attrNameSb)) ATTR_CHANNEL else null
+                            10 -> if (ATTR_CATCHUP_ID.contentEquals(attrNameSb)) ATTR_CATCHUP_ID else null
+                            else -> null
+                        }
+                        TAG_ICON -> if (ATTR_SRC.contentEquals(attrNameSb)) ATTR_SRC else null
+                        TAG_EPISODE_NUM, TAG_RATING -> if (ATTR_SYSTEM.contentEquals(attrNameSb)) ATTR_SYSTEM else null
+                        else -> null
+                    }
+                    val wantThisAttr = matchedAttr != null
+                    if (wantThisAttr) {
+                        if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
+                            attrValSb = StringBuilder(128)
+                        } else {
+                            attrValSb.setLength(0)
+                        }
+                    }
+                    if (c == '"'.code || c == '\''.code) {
+                        val quote = c
+                        c = reader.nextChar()
+                        while (c >= 0 && c != quote) {
+                            if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
+                                if (c == '&'.code) {
+                                    appendResolvedEntityOrLiteralAmp(attrValSb)
+                                    if (attrValSb.length > MAX_ATTR_VALUE_CHARS) {
+                                        attrValSb.setLength(MAX_ATTR_VALUE_CHARS)
+                                    }
+                                } else {
+                                    attrValSb.append(c.toChar())
                                 }
-                            } else {
+                            }
+                            c = reader.nextChar()
+                        }
+                        if (c != quote) {
+                            throw okio.IOException("Truncated XMLTV: unterminated attribute value in <$tagLower>")
+                        }
+                        c = reader.nextChar()
+                    } else {
+                        while (c >= 0 && !isXmlWhitespace(c) && c != '>'.code && c != '/'.code) {
+                            if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
                                 attrValSb.append(c.toChar())
                             }
+                            c = reader.nextChar()
                         }
-                        c = reader.nextChar()
                     }
-                    if (c != quote) {
-                        throw okio.IOException("Truncated XMLTV: unterminated attribute value in <$tagLower>")
-                    }
-                    c = reader.nextChar()
-                } else {
-                    while (c >= 0 && !isXmlWhitespace(c) && c != '>'.code && c != '/'.code) {
-                        if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
-                            attrValSb.append(c.toChar())
+                    if (matchedAttr != null) {
+                        val v = attrValSb.toString()
+                        if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
+                            attrValSb = StringBuilder(128)
+                        } else {
+                            attrValSb.setLength(0)
                         }
-                        c = reader.nextChar()
-                    }
-                }
-                if (wantThisAttr) {
-                    val v = attrValSb.toString()
-                    if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
-                        attrValSb = StringBuilder(128)
-                    } else {
-                        attrValSb.setLength(0)
-                    }
-                    when (attrName) {
-                        "id" -> if (attrId == null) attrId = v
-                        "channel" -> if (attrChannel == null) attrChannel = v
-                        "start" -> if (attrStart == null) attrStart = v
-                        "stop" -> if (attrStop == null) attrStop = v
-                        "src" -> if (attrSrc == null) attrSrc = v
-                        "catchup-id" -> if (attrCatchupId == null) attrCatchupId = v
-                        "system" -> if (attrSystem == null) attrSystem = v
+                        when (matchedAttr) {
+                            ATTR_ID -> if (attrId == null) attrId = v
+                            ATTR_CHANNEL -> if (attrChannel == null) attrChannel = v
+                            ATTR_START -> if (attrStart == null) attrStart = v
+                            ATTR_STOP -> if (attrStop == null) attrStop = v
+                            ATTR_SRC -> if (attrSrc == null) attrSrc = v
+                            ATTR_CATCHUP_ID -> if (attrCatchupId == null) attrCatchupId = v
+                            ATTR_SYSTEM -> if (attrSystem == null) attrSystem = v
+                        }
                     }
                 }
             }
-        }
-        if (!selfClosing && c != '>'.code) {
-            throw okio.IOException("Truncated XMLTV start tag <$tagLower>")
-        }
-
-        if (elementStack.isEmpty()) {
-            if (sawRootTv) {
-                throw okio.IOException("Malformed XMLTV: unexpected root element <$tagLower> after </tv>")
+            if (!selfClosing && c != '>'.code) {
+                throw okio.IOException("Truncated XMLTV start tag <$tagLower>")
             }
-            if (tagLower != "tv") {
-                throw okio.IOException("Invalid XMLTV root element <$tagLower>: expected <tv>")
-            }
-            sawRootTv = true
-        }
-        if (tagLower == "programme" || tagLower == "channel") {
-            val unclosed = elementStack.indexOfFirst { it == "programme" || it == "channel" }
-            if (unclosed >= 0) discardDamaged(callbacks, unclosed)
-        }
-        if (elementStack.size >= MAX_ELEMENT_DEPTH) {
-            throw okio.IOException("Malformed XMLTV: element nesting exceeds $MAX_ELEMENT_DEPTH")
-        }
-        elementStack.add(tagLower)
 
-        callbacks.onStartElement(
-            tagLower = tagLower,
-            attrId = attrId,
-            attrChannel = attrChannel,
-            attrStart = attrStart,
-            attrStop = attrStop,
-            attrSrc = attrSrc,
-            attrCatchupId = attrCatchupId,
-            attrSystem = attrSystem,
-        )
-        if (selfClosing) {
-            elementStack.removeAt(elementStack.size - 1)
-            callbacks.onEndElement(tagLower)
+            if (elementStack.isEmpty()) {
+                if (sawRootTv) {
+                    throw okio.IOException("Malformed XMLTV: unexpected root element <$tagLower> after </tv>")
+                }
+                if (tagLower != TAG_TV) {
+                    throw okio.IOException("Invalid XMLTV root element <$tagLower>: expected <tv>")
+                }
+                sawRootTv = true
+            }
+            if (tagLower == TAG_PROGRAMME || tagLower == TAG_CHANNEL) {
+                val unclosed = elementStack.indexOfFirst { it == TAG_PROGRAMME || it == TAG_CHANNEL }
+                if (unclosed >= 0) discardDamaged(callbacks, unclosed)
+            }
+            if (elementStack.size >= MAX_ELEMENT_DEPTH) {
+                throw okio.IOException("Malformed XMLTV: element nesting exceeds $MAX_ELEMENT_DEPTH")
+            }
+            elementStack.add(tagLower)
+
+            callbacks.onStartElement(
+                tagLower = tagLower,
+                attrId = attrId,
+                attrChannel = attrChannel,
+                attrStart = attrStart,
+                attrStop = attrStop,
+                attrSrc = attrSrc,
+                attrCatchupId = attrCatchupId,
+                attrSystem = attrSystem,
+            )
+            if (selfClosing) {
+                elementStack.removeAt(elementStack.size - 1)
+                callbacks.onEndElement(tagLower)
+                return
+            }
+            if (!callbacks.shouldSkipElement(tagLower)) {
+                return
+            }
+            // Fast raw-byte skip over rejected <programme> / <channel> subtree without child tag allocations or entity decoding.
+            val recoveredChar = skipElement(tagLower, callbacks)
+            if (recoveredChar < 0) return
+            // Unclosed rejected element ran into the next <programme> or <channel>; parse it iteratively.
+            tagLower = internTagName(nameSb)
+            c = recoveredChar
         }
+    }
+
+    /**
+     * Raw-byte skips the body of the currently open [targetTag] (`programme` or `channel`) until its
+     * matching closing tag. Returns `-1` when closed normally, or the first character after the tag name
+     * in `nameSb` when an unclosed damaged element ran directly into a sibling `<programme>`/`<channel>`.
+     */
+    private fun skipElement(targetTag: String, callbacks: XmltvPullCallbacks): Int {
+        while (true) {
+            if (!reader.skipUntil('<')) {
+                throw okio.IOException("Truncated XMLTV: unclosed <$targetTag> at EOF")
+            }
+            reader.nextChar() // consume '<'
+            val first = reader.nextChar()
+            if (first < 0) throw okio.IOException("Truncated XMLTV: unexpected EOF after '<'")
+            when (first) {
+                '?'.code -> skipProcessingInstruction()
+                '!'.code -> skipBangConstruct()
+                '/'.code -> {
+                    nameSb.setLength(0)
+                    var closed = false
+                    while (true) {
+                        val ch = reader.nextChar()
+                        if (ch < 0) break
+                        if (ch == '>'.code) {
+                            closed = true
+                            break
+                        }
+                        if (!isXmlWhitespace(ch)) {
+                            if (nameSb.length >= MAX_NAME_CHARS) {
+                                throw okio.IOException("Malformed XMLTV: end tag name exceeds $MAX_NAME_CHARS characters")
+                            }
+                            nameSb.append(asciiLowerChar(ch.toChar()))
+                        }
+                    }
+                    if (!closed) {
+                        throw okio.IOException("Truncated XMLTV: unterminated end tag </$nameSb>")
+                    }
+                    if (targetTag.contentEquals(nameSb)) {
+                        elementStack.removeAt(elementStack.size - 1)
+                        callbacks.onEndElement(targetTag)
+                        return -1
+                    }
+                    if (TAG_TV.contentEquals(nameSb)) {
+                        throw okio.IOException("Truncated XMLTV: </tv> inside <$targetTag>")
+                    }
+                }
+                else -> {
+                    nameSb.setLength(0)
+                    var ch = first
+                    while (ch >= 0 && isXmlWhitespace(ch)) {
+                        ch = reader.nextChar()
+                    }
+                    while (ch >= 0 && !isXmlWhitespace(ch) && ch != '>'.code && ch != '/'.code) {
+                        if (nameSb.length >= MAX_NAME_CHARS) {
+                            throw okio.IOException("Malformed XMLTV: start tag name exceeds $MAX_NAME_CHARS characters")
+                        }
+                        nameSb.append(asciiLowerChar(ch.toChar()))
+                        ch = reader.nextChar()
+                    }
+                    if (nameSb.isEmpty() || ch < 0) {
+                        throw okio.IOException("Malformed or truncated XMLTV start tag <$nameSb>")
+                    }
+                    if (TAG_PROGRAMME.contentEquals(nameSb) || TAG_CHANNEL.contentEquals(nameSb)) {
+                        val unclosed = elementStack.indexOfFirst { it == TAG_PROGRAMME || it == TAG_CHANNEL }
+                        if (unclosed >= 0) discardDamaged(callbacks, unclosed)
+                        return ch
+                    }
+                    if (!reader.skipTagRemainder(ch)) {
+                        throw okio.IOException("Truncated XMLTV start tag <$nameSb>")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun skipBangConstruct() {
+        val c1 = reader.nextChar()
+        if (c1 < 0) throw okio.IOException("Truncated XMLTV: unexpected EOF after '<!'")
+        if (c1 == '-'.code) {
+            val c2 = reader.nextChar()
+            if (c2 < 0) throw okio.IOException("Truncated XMLTV: unterminated comment")
+            if (c2 == '-'.code) {
+                skipComment()
+                return
+            }
+            if (c2 != '>'.code) skipUntilGt()
+            return
+        }
+        if (c1 == '['.code) {
+            val prefix = "CDATA["
+            var matched = 0
+            while (matched < prefix.length) {
+                val ch = reader.nextChar()
+                if (ch < 0) throw okio.IOException("Truncated XMLTV: unterminated <![ construct")
+                if (ch != prefix[matched].code) {
+                    if (ch != '>'.code) skipUntilGt()
+                    return
+                }
+                matched++
+            }
+            while (reader.skipUntil(']')) {
+                reader.nextChar()
+                var c = reader.nextChar()
+                if (c != ']'.code) continue
+                while (c == ']'.code) c = reader.nextChar()
+                if (c == '>'.code) return
+            }
+            throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
+        }
+        var bracketDepth = 0
+        var quote = 0
+        var cur = c1
+        while (cur >= 0) {
+            if (quote != 0) {
+                if (cur == quote) quote = 0
+            } else {
+                when (cur) {
+                    '"'.code, '\''.code -> quote = cur
+                    '['.code -> bracketDepth++
+                    ']'.code -> if (bracketDepth > 0) bracketDepth--
+                    '>'.code -> if (bracketDepth == 0) return
+                }
+            }
+            cur = reader.nextChar()
+        }
+        throw okio.IOException("Truncated XMLTV: unterminated <!...> declaration")
     }
 
     private fun parseBangConstruct(callbacks: XmltvPullCallbacks) {

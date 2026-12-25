@@ -3,6 +3,10 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.jsonBoolOrNull
+import com.dialbird.app.data.config.jsonIntOrNull
+import com.dialbird.app.data.config.jsonLongOrNull
+import com.dialbird.app.data.config.jsonNonBlankStringOrNull
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -183,11 +187,27 @@ object DispatcharrChannelMatcher {
     private class CachedIndex(
         val sourceId: String,
         val snapshot: List<DispatcharrServerChannel>,
+        val isImmutable: Boolean,
+        val size: Int,
+        val first: DispatcharrServerChannel?,
+        val last: DispatcharrServerChannel?,
         val index: Index,
     )
 
     @Volatile
     private var lastCachedIndex: CachedIndex? = null
+
+    private fun matchesCachedSnapshot(
+        cached: CachedIndex,
+        srcId: String,
+        serverChannels: List<DispatcharrServerChannel>,
+    ): Boolean {
+        if (cached.sourceId != srcId || cached.snapshot !== serverChannels) return false
+        if (cached.isImmutable) return true
+        return cached.size == serverChannels.size &&
+            cached.first === serverChannels.firstOrNull() &&
+            cached.last === serverChannels.lastOrNull()
+    }
 
     fun resolveServerChannelId(
         channel: ChannelEntity,
@@ -196,15 +216,31 @@ object DispatcharrChannelMatcher {
         if (serverChannels.isEmpty()) return null
         val srcId = channel.sourceId
         val cached = lastCachedIndex
-        val index = if (cached != null && cached.sourceId == srcId && cached.snapshot == serverChannels) {
+        val index = if (cached != null && matchesCachedSnapshot(cached, srcId, serverChannels)) {
             cached.index
         } else {
             val built = Index(srcId, serverChannels)
-            lastCachedIndex = CachedIndex(srcId, serverChannels.toList(), built)
+            lastCachedIndex = CachedIndex(
+                sourceId = srcId,
+                snapshot = serverChannels,
+                isImmutable = serverChannels is ImmutableServerChannelList,
+                size = serverChannels.size,
+                first = serverChannels.firstOrNull(),
+                last = serverChannels.lastOrNull(),
+                index = built,
+            )
             built
         }
         return index.resolve(channel)
     }
+}
+
+/** Read-only snapshot wrapper guaranteeing O(1) reference-identity cache hits in [DispatcharrChannelMatcher]. */
+private class ImmutableServerChannelList(
+    private val items: List<DispatcharrServerChannel>,
+) : AbstractList<DispatcharrServerChannel>(), RandomAccess {
+    override val size: Int get() = items.size
+    override fun get(index: Int): DispatcharrServerChannel = items[index]
 }
 
 /**
@@ -400,7 +436,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         ) { body ->
             out.addAll(parseChannels(body))
         }
-        val snapshot = out.toList()
+        val snapshot: List<DispatcharrServerChannel> = ImmutableServerChannelList(out.toList())
         kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
             if (serverChannelCache.size >= 8 && cacheKey !in serverChannelCache) {
                 serverChannelCache.remove(serverChannelCache.keys.first())
@@ -916,16 +952,10 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         }
 }
 
-private fun JsonObject.stringOrNull(key: String): String? {
-    val prim = this[key] as? JsonPrimitive ?: return null
-    return if (prim.isString) prim.content.takeIf { it.isNotBlank() } else null
-}
+private fun JsonObject.stringOrNull(key: String): String? = jsonNonBlankStringOrNull(key)
 
-private fun JsonObject.intOrNull(key: String): Int? =
-    (this[key] as? JsonPrimitive)?.intOrNull
+private fun JsonObject.intOrNull(key: String): Int? = jsonIntOrNull(key)
 
-private fun JsonObject.longOrNull(key: String): Long? =
-    (this[key] as? JsonPrimitive)?.longOrNull
+private fun JsonObject.longOrNull(key: String): Long? = jsonLongOrNull(key)
 
-private fun JsonObject.booleanOrNull(key: String): Boolean? =
-    (this[key] as? JsonPrimitive)?.booleanOrNull
+private fun JsonObject.booleanOrNull(key: String): Boolean? = jsonBoolOrNull(key)

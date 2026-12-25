@@ -13,6 +13,7 @@ import kotlinx.datetime.toLocalDateTime
 import okio.BufferedSource
 import okio.buffer
 import okio.use
+import kotlin.concurrent.Volatile
 import kotlin.time.Instant
 
 data class XmltvParseStats(
@@ -52,6 +53,7 @@ object XmltvStreamParser {
         "EDT" to -240, "EST" to -300, "CDT" to -300, "CST" to -360, "MDT" to -360, "MST" to -420, "PDT" to -420, "PST" to -480,
     )
     private val ZONE_NAME_RE = Regex("[A-Za-z][A-Za-z0-9_/+-]*")
+    @Volatile
     private var lastNamedZone: Pair<String, TimeZone> = "" to TimeZone.UTC
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
@@ -199,14 +201,20 @@ object XmltvStreamParser {
             var starts = LongArray(8)
             var ends = LongArray(8)
             var count = 0
+            var minStart = Long.MAX_VALUE
+            var maxStart = Long.MIN_VALUE
+            var maxEnd = Long.MIN_VALUE
             var heldRow: EpgProgramEntity? = null
 
             fun hasStart(start: Long): Boolean {
-                for (i in 0 until count) if (starts[i] == start) return true
+                if (count == 0 || start > maxStart || start < minStart) return false
+                if (starts[count - 1] == start) return true
+                for (i in 0 until count - 1) if (starts[i] == start) return true
                 return false
             }
 
             fun overlapsAny(start: Long, end: Long): Boolean {
+                if (count == 0 || start >= maxEnd || end <= minStart) return false
                 for (i in 0 until count) {
                     if (starts[i] < end && ends[i] > start) return true
                 }
@@ -216,6 +224,7 @@ object XmltvStreamParser {
             fun isMostlyCovered(start: Long, end: Long): Boolean {
                 val dur = end - start
                 if (dur <= 0L) return true
+                if (count == 0 || start >= maxEnd || end <= minStart) return false
                 var covered = 0L
                 for (i in 0 until count) {
                     val os = maxOf(starts[i], start)
@@ -233,8 +242,13 @@ object XmltvStreamParser {
                 starts[count] = start
                 ends[count] = end
                 count++
+                if (start < minStart) minStart = start
+                if (start > maxStart) maxStart = start
+                if (end > maxEnd) maxEnd = end
             }
         }
+
+        private class OpenRow(val row: EpgProgramEntity, val rawSpelling: String)
 
         private val maxTrackedSlots = if (lowMemory) 100_000 else 350_000
         private var trackedSlots = 0
@@ -246,7 +260,7 @@ object XmltvStreamParser {
         private var kept = 0
         private var invalidStarts = 0
         private var validStarts = 0
-        private val openRows = LinkedHashMap<String, EpgProgramEntity>()
+        private val openRows = LinkedHashMap<String, OpenRow>()
         private var skipped = 0
         private var parsedRaw = 0
         private var unmatchedChannel = 0
@@ -346,7 +360,9 @@ object XmltvStreamParser {
                 emitRow(row)
                 return true
             }
-            val sameSpelling = rawSpelling == tracker.firstRawSpelling
+            val sameSpelling = rawSpelling == tracker.firstRawSpelling ||
+                aliasIndex.isDeclaredDisplayNameOf(tracker.firstRawSpelling.lowercase(), rawSpelling) ||
+                aliasIndex.isDeclaredDisplayNameOf(rawSpelling.lowercase(), tracker.firstRawSpelling)
             val held = tracker.heldRow
             if (sameSpelling) {
                 if (tracker.hasStart(row.startEpochSec) || (held != null && row.startEpochSec == held.startEpochSec)) {
@@ -428,22 +444,29 @@ object XmltvStreamParser {
                         continue
                     }
                 }
-                val row = template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId)
+                val row = if (targets.size == 1 && cleanCatchupId == template.catchupId && targetTvg == template.tvgIdLower) {
+                    template
+                } else {
+                    template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId)
+                }
                 val previous = openRows[targetTvg]
                 var stored = false
-                if (previous != null && row.startEpochSec > previous.startEpochSec) {
+                if (previous != null && row.startEpochSec > previous.row.startEpochSec) {
                     openRows.remove(targetTvg)
-                    emitDeduplicatedRow(
-                        previous.copy(endEpochSec = minOf(row.startEpochSec, previous.startEpochSec + 86_400)),
-                        rawSpelling,
-                    )
+                    if (!emitDeduplicatedRow(
+                            previous.row.copy(endEpochSec = minOf(row.startEpochSec, previous.row.startEpochSec + 86_400)),
+                            previous.rawSpelling,
+                        )
+                    ) {
+                        kept--
+                    }
                 }
                 if (row.endEpochSec > row.startEpochSec) {
                     stored = emitDeduplicatedRow(row, rawSpelling)
                 } else if (targetTvg in openRows || openRows.size >= 8192) {
                     stored = emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), rawSpelling)
                 } else {
-                    openRows[targetTvg] = row
+                    openRows[targetTvg] = OpenRow(row, rawSpelling)
                     stored = true
                 }
                 if (!stored) continue
@@ -464,6 +487,10 @@ object XmltvStreamParser {
 
         private fun buildCallbacks(): XmltvPullCallbacks = object : XmltvPullCallbacks {
             override fun wantsText(): Boolean = readingDisplayName || (inWantedProgram && activeField != null)
+
+            override fun shouldSkipElement(tagLower: String): Boolean =
+                (tagLower == "programme" && !inWantedProgram) ||
+                    (tagLower == "channel" && !inChannelTag)
 
             override fun onStartElement(
                 tagLower: String,
@@ -797,7 +824,11 @@ object XmltvStreamParser {
 
         private fun finishAndStats(): XmltvParseStats {
             if (invalidStarts > 0 && validStarts == 0) throw okio.IOException("Invalid XMLTV programme timestamps")
-            for (row in openRows.values) emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), row.tvgIdLower)
+            for (open in openRows.values) {
+                if (!emitDeduplicatedRow(open.row.copy(endEpochSec = open.row.startEpochSec + 3600), open.rawSpelling)) {
+                    kept--
+                }
+            }
             openRows.clear()
             for (tracker in targetSlotsById.values) {
                 tracker.heldRow?.let { emitRow(it) }
@@ -827,6 +858,8 @@ object XmltvStreamParser {
             val innerCallbacks = buildCallbacks()
             val streamingCallbacks = object : XmltvPullCallbacks {
                 override fun wantsText(): Boolean = innerCallbacks.wantsText()
+
+                override fun shouldSkipElement(tagLower: String): Boolean = innerCallbacks.shouldSkipElement(tagLower)
 
                 override fun onStartElement(
                     tagLower: String,
@@ -985,6 +1018,7 @@ class XmltvChannelAliasIndex(
     private val xmltvCountryByClaimantKey = HashMap<Pair<String, String>, String?>()
     private val xmltvDeclaredCountryById = HashMap<String, String?>()
     private val tier2GrantByTarget = HashMap<String, String>()
+    private val pendingFallbackTargets = HashSet<String>()
     private val negativeProgrammeCache = HashSet<String>()
     private val positiveProgrammeCache = HashMap<String, List<String>>()
 
@@ -1088,10 +1122,14 @@ class XmltvChannelAliasIndex(
             val idNorm = SmartChannelMapper.normalizeEpgIdentity(idLower)
             xmltvDeclaredCountryById[idLower] = idNorm?.countryCode
             if (idNorm != null) {
-                val affected = LinkedHashSet<String>()
-                recordXmltvFallbackIdentity(idLower, idNorm, affected)
-                if (isFinalized && affected.isNotEmpty()) {
-                    for (t in affected) reconcileFallbackTarget(t)
+                if (isFinalized) {
+                    val affected = LinkedHashSet<String>()
+                    recordXmltvFallbackIdentity(idLower, idNorm, affected)
+                    if (affected.isNotEmpty()) {
+                        for (t in affected) reconcileFallbackTarget(t)
+                    }
+                } else {
+                    recordXmltvFallbackIdentity(idLower, idNorm, pendingFallbackTargets)
                 }
             }
         }
@@ -1100,19 +1138,28 @@ class XmltvChannelAliasIndex(
     /** Records one `<display-name>` of channel [channelIdLower]; resolves it immediately once finalized. */
     private val declaredDisplayNamesByChannelId = HashMap<String, MutableSet<String>>()
 
+    fun isDeclaredDisplayNameOf(channelIdLower: String, rawSpelling: String): Boolean {
+        val names = declaredDisplayNamesByChannelId[channelIdLower] ?: return false
+        val rawLower = rawSpelling.trim().lowercase()
+        return rawLower.isNotEmpty() && rawLower in names
+    }
+
     fun addDisplayName(channelIdLower: String, displayName: String) {
         if (channelIdLower.isEmpty()) return
-        if (channelIdLower in activeTvgIdsLower) {
+        val isActiveId = channelIdLower in activeTvgIdsLower
+        val normDisp = if (isActiveId || displayNameToTvgIdLower.isNotEmpty()) {
+            SmartChannelMapper.normalizeSearchBlob(displayName)
+        } else {
+            ""
+        }
+        if (isActiveId) {
             val rawLower = displayName.trim().lowercase()
-            val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
             val set = declaredDisplayNamesByChannelId.getOrPut(channelIdLower) { HashSet(4) }
             if (rawLower.isNotEmpty()) set.add(rawLower)
             if (normDisp.isNotEmpty()) set.add(normDisp)
-        }
-        if (displayNameToTvgIdLower.isNotEmpty()) {
-            val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
+        } else if (displayNameToTvgIdLower.isNotEmpty()) {
             val mappedId = displayNameToTvgIdLower[normDisp]
-            if (mappedId != null && mappedId != channelIdLower && channelIdLower !in activeTvgIdsLower) {
+            if (mappedId != null && mappedId != channelIdLower) {
                 clearProgrammeCaches()
                 candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
                 val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
@@ -1135,11 +1182,17 @@ class XmltvChannelAliasIndex(
             val xmlIdCountry = xmltvDeclaredCountryById[channelIdLower]
             val dispNorm = SmartChannelMapper.normalizeEpgIdentity(displayName, fallbackCountry = xmlIdCountry)
             if (dispNorm != null) {
-                val affected = LinkedHashSet<String>()
-                recordXmltvFallbackIdentity(channelIdLower, dispNorm, affected)
-                if (affected.isNotEmpty()) clearProgrammeCaches()
-                if (isFinalized && affected.isNotEmpty()) {
-                    for (t in affected) reconcileFallbackTarget(t)
+                if (isFinalized) {
+                    val affected = LinkedHashSet<String>()
+                    recordXmltvFallbackIdentity(channelIdLower, dispNorm, affected)
+                    if (affected.isNotEmpty()) {
+                        clearProgrammeCaches()
+                        for (t in affected) reconcileFallbackTarget(t)
+                    }
+                } else {
+                    val beforeSize = pendingFallbackTargets.size
+                    recordXmltvFallbackIdentity(channelIdLower, dispNorm, pendingFallbackTargets)
+                    if (pendingFallbackTargets.size != beforeSize) clearProgrammeCaches()
                 }
             }
         }
@@ -1181,10 +1234,11 @@ class XmltvChannelAliasIndex(
                 }
             }
         }
-        if (bindingsByTarget.isNotEmpty()) {
-            for (target in bindingsByTarget.keys) {
+        if (pendingFallbackTargets.isNotEmpty()) {
+            for (target in pendingFallbackTargets) {
                 reconcileFallbackTarget(target)
             }
+            pendingFallbackTargets.clear()
         }
     }
 

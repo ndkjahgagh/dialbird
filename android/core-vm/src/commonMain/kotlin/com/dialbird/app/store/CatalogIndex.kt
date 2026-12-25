@@ -9,8 +9,8 @@ import com.dialbird.app.data.db.ChannelEntity
  */
 class CatalogIndex(val channels: List<ChannelEntity>) {
     val byId: Map<String, ChannelEntity> = channels.associateBy { it.channelId }
-    val byFeedKey: Map<String, List<ChannelEntity>> = channels.groupedBy { it.canonicalKey.trim() }
-    val byTvgIdLower: Map<String, List<ChannelEntity>> = channels.groupedBy { it.tvgIdLower }
+    val byFeedKey: Map<String, List<ChannelEntity>> by lazy { channels.groupedBy { it.canonicalKey.trim() } }
+    val byTvgIdLower: Map<String, List<ChannelEntity>> by lazy { channels.groupedBy { it.tvgIdLower } }
 
     /** Built once on first use, because normalizing every title of a large catalogue is slow. */
     val byNormTitle: Map<String, List<ChannelEntity>> by lazy {

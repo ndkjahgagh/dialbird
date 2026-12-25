@@ -1058,24 +1058,31 @@ class XtreamClient(
             }
         }
 
-        fun parseVodStreams(
+        private fun parseVodOrSeriesList(
             source: BufferedSource,
             sourceId: String,
             categoryId: String,
             categoryName: String,
-            maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
-            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
-            wantedId: String? = null,
+            kind: VodKind,
+            maxItems: Int,
+            lanOrigin: LanArtworkOriginPolicy.Pin?,
+            wantedId: String?,
         ): VodCategoryPageResult {
+            val isMovie = kind == VodKind.MOVIE
+            val idField = if (isMovie) "stream_id" else "series_id"
+            val posterField = if (isMovie) "stream_icon" else "cover"
+            val timestampField = if (isMovie) "added" else "last_modified"
+            val idPrefix = if (isMovie) "xc_vod" else "xc_ser"
+
             val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
             val seenIds = HashSet<String>()
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
                 val ok = forEachArrayOrObjectItemWhile(reader, handleObjectEntry = { key ->
-                if (key.equals("error", ignoreCase = true)) throw IOException("Xtream catalog request failed")
-                false
-            }) {
+                    if (key.equals("error", ignoreCase = true)) throw IOException("Xtream catalog request failed")
+                    false
+                }) {
                     if (out.size >= maxItems) {
                         truncated = true
                         return@forEachArrayOrObjectItemWhile false
@@ -1084,12 +1091,12 @@ class XtreamClient(
                         reader.skipValue()
                         return@forEachArrayOrObjectItemWhile true
                     }
-                    var streamId = ""
+                    var itemId = ""
                     var name = ""
-                    var icon = ""
+                    var poster = ""
                     var rating = ""
                     var year = ""
-                    var added = 0L
+                    var timestamp = 0L
                     var ext = "mp4"
                     var itemCatId = categoryId
                     var isAdult = false
@@ -1097,9 +1104,9 @@ class XtreamClient(
                     reader.beginObject()
                     while (reader.hasNext()) {
                         when (reader.nextName()) {
-                            "stream_id" -> streamId = readProviderId(reader)
+                            idField -> itemId = readProviderId(reader)
                             "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
-                            "stream_icon" -> icon = readFlexibleString(reader, "").trim()
+                            posterField -> poster = readFlexibleString(reader, "").trim()
                             "rating" -> {
                                 val r = readFlexibleString(reader, "").trim()
                                 if (r.isNotEmpty() && r != "0" && r != "0.0") rating = r
@@ -1112,10 +1119,12 @@ class XtreamClient(
                                 val raw = readFlexibleString(reader, "").trim()
                                 if (year.isEmpty()) year = IngestRegexes.YEAR_HINT_RE.find(raw)?.groupValues?.getOrNull(1).orEmpty()
                             }
-                            "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
-                            "container_extension" -> {
+                            timestampField -> timestamp = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
+                            "container_extension" -> if (isMovie) {
                                 val candidate = readFlexibleString(reader, "mp4").trim().lowercase()
                                 ext = if (SAFE_EXT_RE.matches(candidate)) candidate else "mp4"
+                            } else {
+                                reader.skipValue()
                             }
                             "category_id" -> {
                                 val c = readFlexibleString(reader, "").trim()
@@ -1127,9 +1136,9 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (streamId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
-                    val id = "xc_vod:$sourceId:$streamId"
-                    if (wantedId != null && wantedId != id && wantedId != streamId) return@forEachArrayOrObjectItemWhile true
+                    if (itemId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
+                    val id = "$idPrefix:$sourceId:$itemId"
+                    if (wantedId != null && wantedId != id && wantedId != itemId) return@forEachArrayOrObjectItemWhile true
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
@@ -1137,17 +1146,17 @@ class XtreamClient(
                         VodCatalogItem(
                             id = id,
                             sourceId = sourceId,
-                            kind = VodKind.MOVIE,
+                            kind = kind,
                             title = cleanTitle,
                             categoryId = itemCatId,
                             categoryName = categoryName,
-                            posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin),
+                            posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(poster, lanOrigin),
                             rating = rating,
                             year = effectiveYear,
-                            addedEpochSec = added,
-                            streamRef = "xtream:vod:$streamId.$ext",
+                            addedEpochSec = timestamp,
+                            streamRef = if (isMovie) "xtream:vod:$itemId.$ext" else "",
                             containerExt = ext,
-                            providerItemId = streamId.toString(),
+                            providerItemId = itemId,
                             isAdult = isAdult,
                         ),
                     )
@@ -1157,6 +1166,25 @@ class XtreamClient(
             }
             return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
         }
+
+        fun parseVodStreams(
+            source: BufferedSource,
+            sourceId: String,
+            categoryId: String,
+            categoryName: String,
+            maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            wantedId: String? = null,
+        ): VodCategoryPageResult = parseVodOrSeriesList(
+            source = source,
+            sourceId = sourceId,
+            categoryId = categoryId,
+            categoryName = categoryName,
+            kind = VodKind.MOVIE,
+            maxItems = maxItems,
+            lanOrigin = lanOrigin,
+            wantedId = wantedId,
+        )
 
         fun parseSeriesList(
             source: BufferedSource,
@@ -1166,92 +1194,16 @@ class XtreamClient(
             maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
             wantedId: String? = null,
-        ): VodCategoryPageResult {
-            val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
-            val seenIds = HashSet<String>()
-            var truncated = false
-            val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
-            PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItemWhile(reader, handleObjectEntry = { key ->
-                if (key.equals("error", ignoreCase = true)) throw IOException("Xtream catalog request failed")
-                false
-            }) {
-                    if (out.size >= maxItems) {
-                        truncated = true
-                        return@forEachArrayOrObjectItemWhile false
-                    }
-                    if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
-                        reader.skipValue()
-                        return@forEachArrayOrObjectItemWhile true
-                    }
-                    var seriesId = ""
-                    var name = ""
-                    var cover = ""
-                    var rating = ""
-                    var year = ""
-                    var lastMod = 0L
-                    var itemCatId = categoryId
-                    var isAdult = false
-
-                    reader.beginObject()
-                    while (reader.hasNext()) {
-                        when (reader.nextName()) {
-                            "series_id" -> seriesId = readProviderId(reader)
-                            "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
-                            "cover" -> cover = readFlexibleString(reader, "").trim()
-                            "rating" -> {
-                                val r = readFlexibleString(reader, "").trim()
-                                if (r.isNotEmpty() && r != "0" && r != "0.0") rating = r
-                            }
-                            "rating_5based" -> {
-                                val r = readFlexibleString(reader, "").trim()
-                                if (rating.isEmpty() && r.isNotEmpty() && r != "0" && r != "0.0") rating = r
-                            }
-                            "releaseDate", "release_date", "year" -> {
-                                val raw = readFlexibleString(reader, "").trim()
-                                if (year.isEmpty()) year = IngestRegexes.YEAR_HINT_RE.find(raw)?.groupValues?.getOrNull(1).orEmpty()
-                            }
-                            "last_modified" -> lastMod = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
-                            "category_id" -> {
-                                val c = readFlexibleString(reader, "").trim()
-                                if (c.isNotEmpty()) itemCatId = c
-                            }
-                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
-                            else -> reader.skipValue()
-                        }
-                    }
-                    reader.endObject()
-
-                    if (seriesId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
-                    val id = "xc_ser:$sourceId:$seriesId"
-                    if (wantedId != null && wantedId != id && wantedId != seriesId) return@forEachArrayOrObjectItemWhile true
-                    if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
-                    val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
-                    val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
-                    out.add(
-                        VodCatalogItem(
-                            id = id,
-                            sourceId = sourceId,
-                            kind = VodKind.SERIES,
-                            title = cleanTitle,
-                            categoryId = itemCatId,
-                            categoryName = categoryName,
-                            posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(cover, lanOrigin),
-                            rating = rating,
-                            year = effectiveYear,
-                            addedEpochSec = lastMod,
-                            streamRef = "",
-                            containerExt = "mp4",
-                            providerItemId = seriesId.toString(),
-                            isAdult = isAdult,
-                        ),
-                    )
-                    wantedId == null
-                }
-                if (!ok) throw IOException("Invalid Xtream on-demand catalog response")
-            }
-            return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
-        }
+        ): VodCategoryPageResult = parseVodOrSeriesList(
+            source = source,
+            sourceId = sourceId,
+            categoryId = categoryId,
+            categoryName = categoryName,
+            kind = VodKind.SERIES,
+            maxItems = maxItems,
+            lanOrigin = lanOrigin,
+            wantedId = wantedId,
+        )
 
         private data class XtreamInfoFields(
             val plot: String = "",

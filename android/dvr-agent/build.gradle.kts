@@ -15,7 +15,6 @@ dependencies {
     implementation(project(":core-vm"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
-    implementation(libs.androidx.sqlite.bundled)
     implementation(libs.okhttp)
     implementation(libs.jna)
 

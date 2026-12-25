@@ -6,11 +6,11 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ChannelStagingEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.StoredPrefixRow
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.MappedChannelCandidate
@@ -22,7 +22,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import okio.Buffer
 import okio.BufferedSource
+import okio.HashingSink
 import okio.IOException
+import okio.blackholeSink
 import okio.use
 import kotlin.math.abs
 
@@ -46,6 +48,9 @@ internal class PlaylistIngestContext(
     private val msg: (SyncStringKey, String) -> String,
     private val pluralMsg: (SyncStringKey, Int, String) -> String,
     val filterDsl: com.dialbird.app.data.mapping.SourceFilterDsl.CompiledFilter? = null,
+    val rawFilterDsl: String = "",
+    val marketPrefsFingerprint: String = "",
+    val syncDayEpoch: Long = 0L,
     val udpxyBaseUrl: String? = null,
     private val pruneCandidates: MutableSet<String>? = null,
     val preferenceIds: Set<String> = emptySet(),
@@ -56,7 +61,7 @@ internal class PlaylistIngestContext(
     private val confirmedReadCount: Int = 0,
     private val onHeld: (Int) -> Unit = {},
     /** Runs inside the commit transaction, before stored channel rows are replaced. */
-    val onCatalogCommit: () -> Unit = {},
+    val onCatalogCommit: suspend () -> Unit = {},
 ) {
     var remapped = ChannelIdRemapper.Effects()
     var unresolvedIds = emptySet<String>()
@@ -71,16 +76,79 @@ internal class PlaylistIngestContext(
 
     private var parsedBeforeFilter = 0
     private val hiddenSavedIds = HashSet<String>()
-    private val batch = ArrayList<ChannelStagingEntity>(500)
-    private val lineupText = Buffer()
+    private val batch = ArrayList<ChannelEntity>(500)
+    private var sealRow: ((ChannelEntity) -> ChannelEntity)? = null
+    private var lineupHasher = HashingSink.sha256(blackholeSink())
+    private val hashScratch = Buffer()
     private val digests = ArrayList<String>()
     private var storedDigests = emptyList<String>()
 
     /** True while every batch repeats the stored line-up. Its rows are then only noted in [repeatedIds], not staged. */
     private var repeating = false
     private val repeatedIds = ArrayList<String>()
+    private var adoptedRawPrefix = false
     private var adjusted = false
     private var unchanged = false
+
+    val isUnchanged: Boolean get() = unchanged
+    val isAdjusted: Boolean get() = adjusted
+
+    private fun hashUtf8(s: String) {
+        hashScratch.writeUtf8(s).writeByte(0)
+        if (hashScratch.size >= 4096L) flushHashScratch()
+    }
+
+    private fun hashInt(v: Int) {
+        hashScratch.writeInt(v)
+    }
+
+    private fun hashBool(v: Boolean) {
+        hashScratch.writeByte(if (v) 1 else 0)
+    }
+
+    private fun flushHashScratch() {
+        if (hashScratch.size > 0L) {
+            lineupHasher.write(hashScratch, hashScratch.size)
+        }
+    }
+
+    private fun writeChannelToHash(rowId: String, ch: ChannelEntity) {
+        hashUtf8(rowId)
+        hashUtf8(ch.channelId)
+        hashUtf8(ch.sourceId)
+        hashUtf8(ch.streamRef)
+        hashUtf8(ch.tvgId)
+        hashUtf8(ch.tvgIdLower)
+        hashUtf8(ch.tvgName)
+        hashUtf8(ch.title)
+        hashUtf8(ch.rawGroup)
+        hashUtf8(ch.bucket)
+        hashUtf8(ch.visibility)
+        hashBool(ch.channelNumber != null)
+        hashInt(ch.channelNumber ?: 0)
+        hashUtf8(ch.logoUrl)
+        hashUtf8(ch.callSign)
+        hashUtf8(ch.network)
+        hashUtf8(ch.canonicalKey)
+        hashUtf8(ch.secondaryNetworkKey)
+        hashInt(ch.fpsTier)
+        hashInt(ch.heightPx)
+        hashBool(ch.hasCatchup)
+        hashUtf8(ch.catchupType)
+        hashInt(ch.catchupDays)
+        hashUtf8(ch.catchupSource)
+        hashUtf8(ch.streamUserAgent)
+        hashUtf8(ch.streamReferer)
+        hashUtf8(ch.normBlob)
+        hashUtf8(ch.paddedBlob)
+        hashInt(ch.sortOrder)
+        hashUtf8(ch.drmScheme)
+        hashUtf8(ch.drmLicenseRef)
+        hashInt(ch.tvgShiftMinutes)
+        hashInt(ch.catchupCorrectionMinutes)
+        hashUtf8(ch.streamHeadersRef)
+        hashBool(ch.isAdult)
+    }
 
     private suspend fun storedLineup(): String {
         val lineup = db.playlistSourceDao().getById(source.id)?.lineupDigest.orEmpty()
@@ -88,12 +156,60 @@ internal class PlaylistIngestContext(
         return if (size == db.channelDao().countForSource(source.id).toString()) lineup else ""
     }
 
+    fun setSealRow(sealer: ((ChannelEntity) -> ChannelEntity)?) {
+        sealRow = sealer
+    }
+
+    fun countRawCandidate(candidate: MappedChannelCandidate): Boolean {
+        parsedBeforeFilter++
+        if (!passesFilters(candidate.rawGroup, candidate.title)) return false
+        rawCount++
+        return true
+    }
+
+    fun revertRawCounters(parsedDelta: Int, acceptedDelta: Int) {
+        parsedBeforeFilter -= parsedDelta
+        rawCount -= acceptedDelta
+    }
+
+    fun adoptUnchangedVisibleCount(count: Int) {
+        visibleCount = count
+        unchanged = true
+    }
+
+    /** Copies stored rows belonging to a matched raw-lineup prefix directly into staging on mid-playlist divergence. */
+    suspend fun adoptRepeatedPrefixRows(rows: List<StoredPrefixRow>) {
+        repeating = false
+        adoptedRawPrefix = true
+        if (rows.isEmpty()) return
+        val ids = ArrayList<String>(rows.size)
+        for (r in rows) {
+            ids.add(r.channelId)
+            seenIds.add(r.channelId)
+            pruneCandidates?.remove(r.channelId)
+            if (r.visibility == "visible" || r.visibility == "standby") {
+                visibleCount++
+                if (r.bucket != "Live Events") nonEventVisibleCount++
+            }
+        }
+        val before = db.channelDao().countStagingForSource(stagingId)
+        ids.chunked(900).forEach { db.channelDao().stageStoredChannels(stagingId, source.id, it) }
+        if (db.channelDao().countStagingForSource(stagingId) - before != ids.size) {
+            throw IOException("The channels changed during their refresh")
+        }
+    }
+
     /**
      * Runs one import attempt with empty staging, and empties it again if the attempt fails.
-     * [streamKey] is the key that seals the rows.
+     * [streamKey] is the key that seals the rows. [sealRow] runs only on non-repeating flush batches (`R1a`).
      */
-    suspend fun <R> staging(streamKey: String = "", block: suspend () -> R): R {
+    suspend fun <R> staging(
+        streamKey: String = "",
+        sealRow: ((ChannelEntity) -> ChannelEntity)? = null,
+        block: suspend () -> R,
+    ): R {
         batch.clear()
+        this.sealRow = sealRow
         seenIds.clear()
         hiddenSavedIds.clear()
         rawCount = 0
@@ -101,11 +217,17 @@ internal class PlaylistIngestContext(
         nonEventVisibleCount = 0
         parsedBeforeFilter = 0
         fallbackNotice = ""
+        adoptedRawPrefix = false
         adjusted = false
+        unchanged = false
         digests.clear()
         repeatedIds.clear()
-        lineupText.clear()
-        lineupText.writeUtf8("$streamKey\n${source.classificationMode}\n$allowedGroupKeys\n")
+        hashScratch.clear()
+        lineupHasher = HashingSink.sha256(blackholeSink())
+        hashUtf8("v2")
+        hashUtf8(streamKey)
+        hashUtf8(source.classificationMode)
+        for (g in allowedGroupKeys) hashUtf8(g)
         val stored = storedLineup()
         storedDigests = stored.substringAfter(':').split(' ')
         repeating = stored.isNotEmpty() && !stored.startsWith("~")
@@ -124,23 +246,32 @@ internal class PlaylistIngestContext(
             visibleCount++
             if (row.bucket != "Live Events") nonEventVisibleCount++
         }
-        lineupText.writeUtf8(row.channelId).writeUtf8(plain.toString()).writeUtf8("\n")
-        batch.add(row.toStaging(stagingId))
+        writeChannelToHash(row.channelId, plain)
+        batch.add(row)
         if (batch.size >= 500) flush()
     }
 
     private suspend fun flush() {
         if (batch.isEmpty()) return
         // Each digest also covers the ones before it.
-        val digest = lineupText.sha256().substring(0, 12).base64()
-        lineupText.clear()
-        lineupText.writeUtf8(digest)
+        flushHashScratch()
+        val digest = lineupHasher.hash.substring(0, 12).base64()
+        lineupHasher = HashingSink.sha256(blackholeSink())
+        hashUtf8(digest)
         if (repeating && storedDigests.getOrNull(digests.size) != digest) stageRepeated()
         digests.add(digest)
-        // Fallback rows are never part of the stored line-up.
-        val (repeated, rows) = batch.partition { repeating && it.visibility != "import_fallback" }
-        repeated.mapTo(repeatedIds) { it.channelId }
-        if (rows.isNotEmpty()) db.channelDao().insertStagingBatch(rows)
+        // Fallback rows are never part of the stored line-up; defer AES-GCM sealing until !repeating (R1a).
+        val sealer = sealRow
+        val toStage = ArrayList<com.dialbird.app.data.db.ChannelStagingEntity>(if (repeating) 0 else batch.size)
+        for (row in batch) {
+            if (repeating && row.visibility != "import_fallback") {
+                repeatedIds.add(row.channelId)
+            } else {
+                val sealed = if (sealer != null) sealer(row) else row
+                toStage.add(sealed.toStaging(stagingId))
+            }
+        }
+        if (toStage.isNotEmpty()) db.channelDao().insertStagingBatch(toStage)
         batch.clear()
     }
 
@@ -163,25 +294,26 @@ internal class PlaylistIngestContext(
     suspend fun <R> commit(block: suspend () -> R): R {
         flush()
         val stored = storedLineup()
-        unchanged = stored.isNotEmpty() && stored.substringAfter(':') == digests.joinToString(" ")
+        unchanged = !adoptedRawPrefix && stored.isNotEmpty() && stored.substringAfter(':') == digests.joinToString(" ")
         if (!unchanged) stageRepeated()
         return db.runWithDeferredFtsRebuild(deferChannelsFts = !unchanged, block = block)
     }
 
     /** [exact] is false when the stored rows end up different from the staged line-up. */
-    suspend fun replaceChannels(exact: Boolean = true) {
+    suspend fun replaceChannels(exact: Boolean = true, rawLineupDigest: String = "") {
         if (unchanged) {
             db.channelDao().deleteStagingBySource(stagingId)
         } else {
             onCatalogCommit()
             db.channelDao().commitStagingChannels(stagingId, source.id)
         }
-        val digest = if (exact) {
-            (if (adjusted) "~" else "") + "${db.channelDao().countForSource(source.id)}:${digests.joinToString(" ")}"
+        val storedCount = db.channelDao().countForSource(source.id)
+        val digest = if (exact && !adoptedRawPrefix) {
+            (if (adjusted) "~" else "") + "$storedCount:${digests.joinToString(" ")}"
         } else {
             ""
         }
-        db.playlistSourceDao().saveLineup(source.id, rawCount, visibleCount, digest)
+        db.playlistSourceDao().saveLineup(source.id, rawCount, visibleCount, digest, rawLineupDigest)
     }
 
     suspend fun renumberedChannels(): Map<String, String> = if (resolvedPrevSourceCount == 0) emptyMap() else {
@@ -275,9 +407,9 @@ internal class PlaylistIngestContext(
             adjusted = restored > 0
             return
         }
-        adjusted = true
         // Keep Live Events rows in Live Events while rescuing only import_fallback and hidden_pool rows (A4).
         val rescued = db.channelDao().restoreStagingFallbackAndHiddenPool(stagingId)
+        adjusted = rescued > 0
         val count = visibleCount + rescued
         // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
         fallbackNotice = when {
@@ -419,6 +551,7 @@ internal class SourcePlaylistIngest(
             newServerTz = fetchStats.accountInfo.serverTimezone,
             preferredXtreamDnsIndex = usedXtreamDnsIndex,
             visibleCount = ctx.visibleCount,
+            freshCatalog = !ctx.isUnchanged,
             replayWarning = replayWarning,
         )
     }
@@ -437,7 +570,10 @@ internal class SourcePlaylistIngest(
         val epgIds = mutableMapOf<String, String>()
         val seenGuideIds = HashSet<String>()
         try {
-            ctx.staging(secured.streamStorageKey) {
+            ctx.staging(
+                streamKey = secured.streamStorageKey,
+                sealRow = { ch -> ch.copy(streamRef = cipher.seal(ch.streamRef)) },
+            ) {
                 portal.channelsAsync { candidate, command ->
                     SyncRequests.checkActive()
                     val portalId = candidate.streamRef.removePrefix("stalker:")
@@ -448,7 +584,8 @@ internal class SourcePlaylistIngest(
                     }
                     if (channel != null && ctx.seenIds.add(channel.channelId)) {
                         if (seenGuideIds.add(channel.tvgIdLower)) epgIds[portalId] = channel.tvgIdLower
-                        ctx.stage(channel.copy(streamRef = cipher.seal(command)), channel.copy(streamRef = command))
+                        val plainRow = channel.copy(streamRef = command)
+                        ctx.stage(plainRow, plainRow)
                     }
                 }
                 ctx.commit {
@@ -502,6 +639,7 @@ internal class SourcePlaylistIngest(
             newPlaylistLastMod = source.playlistLastModified,
             newServerTz = source.serverTimezone,
             visibleCount = ctx.visibleCount,
+            freshCatalog = !ctx.isUnchanged,
             replayWarning = replayWarning,
             inlineGuideOutcome = inlineGuideOutcome,
         )
@@ -579,8 +717,70 @@ internal class SourcePlaylistIngest(
             )
         }
 
+        suspend fun computeM3uRawConfigHash(udpxyBase: String?): String {
+            val hasher = HashingSink.sha256(blackholeSink())
+            val scratch = Buffer()
+            fun add(s: String) {
+                scratch.writeUtf8(s).writeByte(0)
+            }
+            add("m3u-raw-v1")
+            add(source.id)
+            add(storedSecrets.streamStorageKey)
+            add(source.classificationMode)
+            add(if (source.includeUnmatchedGroups) "1" else "0")
+            for (g in ctx.allowedGroupKeys) add(g)
+            add("|dsl|")
+            add(ctx.rawFilterDsl)
+            add(udpxyBase.orEmpty())
+            add(if (allowLanM3u) "1" else "0")
+            add(ctx.marketPrefsFingerprint)
+            add(SyncRepository.CHANNEL_KEY_FORMULA_VERSION)
+            if (source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+                add(ctx.syncDayEpoch.toString())
+            }
+            hasher.write(scratch, scratch.size)
+            return hasher.hash.substring(0, 16).base64()
+        }
+
+        fun writeCandidateToRawHash(scratch: Buffer, hasher: HashingSink, c: MappedChannelCandidate) {
+            fun add(s: String) {
+                scratch.writeUtf8(s).writeByte(0)
+                if (scratch.size >= 4096L) hasher.write(scratch, scratch.size)
+            }
+            add(c.streamRef)
+            add(c.tvgId)
+            add(c.tvgName)
+            add(c.title)
+            add(c.rawGroup)
+            scratch.writeByte(if (c.channelNumber != null) 1 else 0)
+            scratch.writeInt(c.channelNumber ?: 0)
+            add(c.logoUrl)
+            scratch.writeByte(if (c.hasCatchup) 1 else 0)
+            add(c.catchupType)
+            scratch.writeInt(c.catchupDays)
+            add(c.catchupSource)
+            add(c.streamUserAgent)
+            add(c.streamReferer)
+            scratch.writeLong(c.addedEpochSec)
+            scratch.writeInt(c.sortOrder)
+            add(c.identityKey)
+            add(c.drmScheme)
+            add(c.drmLicenseRef)
+            scratch.writeInt(c.tvgShiftMinutes)
+            scratch.writeInt(c.catchupCorrectionMinutes)
+            scratch.writeInt(c.streamHeaders.size)
+            if (c.streamHeaders.isNotEmpty()) {
+                for ((hk, hv) in c.streamHeaders.entries.sortedBy { it.key }) {
+                    add(hk)
+                    add(hv)
+                }
+            }
+            scratch.writeByte(if (c.isAdult) 1 else 0)
+            if (scratch.size >= 4096L) hasher.write(scratch, scratch.size)
+        }
+
+        var rawShortCircuited = false
         suspend fun parseAndCommit(stream: BufferedSource): M3uStreamStats = ctx.staging(storedSecrets.streamStorageKey) {
-            val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets, source.id, ctx.protectedIds)
             val udpxyBase = ctx.udpxyBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
             val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
                 { raw ->
@@ -589,6 +789,78 @@ internal class SourcePlaylistIngest(
             } else {
                 null
             }
+            val rawConfigHash = computeM3uRawConfigHash(udpxyBase)
+            val storedRowCount = if (hasExistingChannels && !keyRotated) db.channelDao().countForSource(source.id) else 0
+            val expectedRawPrefix = "v1|$storedRowCount|$rawConfigHash:"
+            val storedRawDigest = if (storedRowCount > 0) {
+                db.playlistSourceDao().getById(source.id)?.rawLineupDigest.orEmpty()
+            } else {
+                ""
+            }
+            val canUseRawFastPath = storedRowCount > 0 &&
+                storedRawDigest.startsWith(expectedRawPrefix) &&
+                run {
+                    val sampleRef = db.channelDao().sampleSealedStreamRef(source.id)
+                    sampleRef != null &&
+                        runCatching { cipher.open(sampleRef, allowLegacyV1WithoutAad = true) }.isSuccess &&
+                        !db.channelDao().needsStreamProtection(source.id)
+                }
+            val storedRawChunks = if (canUseRawFastPath) {
+                storedRawDigest.substringAfter(':').let { if (it.isEmpty()) emptyList() else it.split(' ') }
+            } else {
+                emptyList()
+            }
+            var rawRepeating = canUseRawFastPath && storedRawChunks.isNotEmpty()
+            var storage: M3uChannelStorage? = null
+            val rawBatch = ArrayList<MappedChannelCandidate>(if (rawRepeating) 500 else 0)
+            var rawBatchAccepted = 0
+            val rawChunks = ArrayList<String>()
+            var rawInChunk = 0
+            var lastMatchedSortOrder = -1
+            val rawScratch = Buffer()
+            var rawHasher = HashingSink.sha256(blackholeSink())
+            rawScratch.writeUtf8(rawConfigHash).writeByte(0)
+
+            fun finishRawChunk(): String {
+                if (rawScratch.size > 0L) rawHasher.write(rawScratch, rawScratch.size)
+                val digest = rawHasher.hash.substring(0, 12).base64()
+                rawHasher = HashingSink.sha256(blackholeSink())
+                rawScratch.writeUtf8(digest).writeByte(0)
+                return digest
+            }
+
+            suspend fun activateFullIngest(replayCurrentBatch: Boolean) {
+                if (storage != null) return
+                val st = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets, source.id, ctx.protectedIds)
+                storage = st
+                ctx.setSealRow(st::sealChannel)
+                if (lastMatchedSortOrder >= 0) {
+                    val prefixRows = db.channelDao().getStoredPrefixForFastPath(source.id, lastMatchedSortOrder)
+                    if (prefixRows.isNotEmpty()) {
+                        st.markInstalledIdsClaimed(prefixRows.map { it.channelId })
+                        ctx.adoptRepeatedPrefixRows(prefixRows)
+                    }
+                    if (source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+                        ctx.keepSavedChannels()
+                    }
+                }
+                if (replayCurrentBatch && rawBatch.isNotEmpty()) {
+                    ctx.revertRawCounters(rawBatch.size, rawBatchAccepted)
+                    rawBatchAccepted = 0
+                    for (cand in rawBatch) {
+                        val mapped = ctx.mapChannel(cand, st)
+                        if (mapped != null && ctx.seenIds.add(mapped.channelId)) {
+                            ctx.stage(st.prepareIdentityForStaging(mapped), mapped)
+                        }
+                    }
+                    rawBatch.clear()
+                }
+            }
+
+            if (!rawRepeating) {
+                activateFullIngest(replayCurrentBatch = false)
+            }
+
             val stats = M3uStreamParser.parseStreamingWithCommunityFallbackAsync(
                 stream,
                 tokenContext,
@@ -599,9 +871,80 @@ internal class SourcePlaylistIngest(
                 acceptLiveGroup = if (ctx.allowedGroupKeys.isEmpty()) null else ctx::acceptsGroup,
             ) { candidate ->
                 tryCaptureXtreamProbe(candidate.streamRef)
-                val mapped = ctx.mapChannel(candidate, storage)
-                if (mapped != null && ctx.seenIds.add(mapped.channelId)) ctx.stage(storage.prepareForStaging(mapped), mapped)
+                writeCandidateToRawHash(rawScratch, rawHasher, candidate)
+                rawInChunk++
+                if (rawRepeating) {
+                    rawBatch.add(candidate)
+                    if (ctx.countRawCandidate(candidate)) rawBatchAccepted++
+                    if (rawInChunk >= 500) {
+                        val chunkDigest = finishRawChunk()
+                        rawInChunk = 0
+                        if (storedRawChunks.getOrNull(rawChunks.size) == chunkDigest) {
+                            rawChunks.add(chunkDigest)
+                            lastMatchedSortOrder = candidate.sortOrder
+                            rawBatch.clear()
+                            rawBatchAccepted = 0
+                        } else {
+                            rawRepeating = false
+                            rawChunks.add(chunkDigest)
+                            activateFullIngest(replayCurrentBatch = true)
+                        }
+                    }
+                } else {
+                    if (rawInChunk >= 500) {
+                        rawChunks.add(finishRawChunk())
+                        rawInChunk = 0
+                    }
+                    val st = storage!!
+                    val mapped = ctx.mapChannel(candidate, st)
+                    if (mapped != null && ctx.seenIds.add(mapped.channelId)) {
+                        ctx.stage(st.prepareIdentityForStaging(mapped), mapped)
+                    }
+                }
             }
+
+            if (rawInChunk > 0) {
+                val finalChunk = finishRawChunk()
+                if (rawRepeating) {
+                    if (storedRawChunks.getOrNull(rawChunks.size) == finalChunk &&
+                        rawChunks.size + 1 == storedRawChunks.size
+                    ) {
+                        rawChunks.add(finalChunk)
+                        rawBatch.clear()
+                        rawBatchAccepted = 0
+                    } else {
+                        rawRepeating = false
+                        rawChunks.add(finalChunk)
+                        activateFullIngest(replayCurrentBatch = true)
+                    }
+                } else {
+                    rawChunks.add(finalChunk)
+                }
+            } else if (rawRepeating && rawChunks.size != storedRawChunks.size) {
+                rawRepeating = false
+                activateFullIngest(replayCurrentBatch = false)
+            }
+
+            // R1b: Entire incoming raw M3U lineup matched stored rawLineupDigest -> skip M3uChannelStorage decrypt & commit!
+            if (rawRepeating && !stats.truncated) {
+                rawShortCircuited = true
+                if (source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+                    ctx.keepSavedChannels()
+                }
+                val existingReplays = db.sportsReplayDao().countReplaysForSource(source.id)
+                if (stats.discoveredReplays.isNotEmpty() || existingReplays > 0) {
+                    val replays = stats.discoveredReplays.map { it.copy(streamRef = cipher.seal(it.streamRef)) }
+                    db.sportsReplayDao().replaceSourceReplays(source.id, replays)
+                }
+                ctx.adoptUnchangedVisibleCount(db.channelDao().countVisibleForSource(source.id))
+                return@staging stats
+            }
+
+            if (storage == null) {
+                activateFullIngest(replayCurrentBatch = true)
+            }
+            val activeStorage = storage!!
+
             if (stats.truncated && ctx.rawCount == 0) {
                 throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
             }
@@ -614,7 +957,7 @@ internal class SourcePlaylistIngest(
                     throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
                 }
                 val replays = stats.discoveredReplays.map { it.copy(streamRef = cipher.seal(it.streamRef)) }
-                ctx.unresolvedIds = storage.resolveStagedMoves(db, ctx.stagingId, ctx.preferenceIds)
+                ctx.unresolvedIds = activeStorage.resolveStagedMoves(db, ctx.stagingId, ctx.preferenceIds)
                 // Stage 2: Durably persist streamStorageKey BEFORE atomic Room commit so published
                 // sealed rows never reference a lost key (while failed fetches/parses never mutate Keystore).
                 persistStreamStorageKeyPreCommit(
@@ -623,8 +966,14 @@ internal class SourcePlaylistIngest(
                     storedSecrets.streamStorageKey,
                     keyRotated,
                 )
-                ctx.replaceChannels(exact = !storage.movedStagedIds)
-                ctx.remapped = remapChannelIdsLocked(storage.filteredRemaps(db, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null, ctx.preferenceIds))
+                val canSaveRawDigest = !stats.truncated && !ctx.isAdjusted && ctx.unresolvedIds.isEmpty() && rawChunks.isNotEmpty()
+                ctx.replaceChannels(exact = !activeStorage.movedStagedIds, rawLineupDigest = "")
+                if (canSaveRawDigest) {
+                    val finalRowCount = db.channelDao().countForSource(source.id)
+                    val nextRawDigest = "v1|$finalRowCount|$rawConfigHash:${rawChunks.joinToString(" ")}"
+                    db.playlistSourceDao().updateRawLineupDigest(source.id, nextRawDigest)
+                }
+                ctx.remapped = remapChannelIdsLocked(activeStorage.filteredRemaps(db, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null, ctx.preferenceIds))
                 if (stats.truncated) {
                     // Channels and replays past the limit were not read, so their absence means nothing.
                     ctx.keepSavedChannels()
@@ -688,6 +1037,7 @@ internal class SourcePlaylistIngest(
                 },
             )
         } else {
+            if (rawShortCircuited) freshCatalog = false
             if (result.insecureLiveEntries > 0 && StreamUrlResolver.isStrictHttpsCredentialsEnabled()) {
                 replayWarning = pluralMsg(
                     SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES,
@@ -763,7 +1113,18 @@ internal class SourcePlaylistIngest(
             val newIdByNum = HashMap<Int, String?>()
             val titles = HashMap<String, String>()
             // Parse, seal, and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
-            ctx.staging(storedSecrets.streamStorageKey) {
+            ctx.staging(
+                streamKey = storedSecrets.streamStorageKey,
+                sealRow = { ent ->
+                    ent.copy(
+                        streamRef = cipher.seal(ent.streamRef),
+                        streamReferer = cipher.seal(ent.streamReferer),
+                        catchupSource = cipher.seal(ent.catchupSource),
+                        drmLicenseRef = cipher.seal(ent.drmLicenseRef),
+                        streamHeadersRef = cipher.seal(ent.streamHeadersRef),
+                    )
+                },
+            ) {
                 val stats = DispatcharrIngest.parsePlaylistAsync(
                     source = Buffer().write(bytes),
                     cfg = cfg,
@@ -781,16 +1142,7 @@ internal class SourcePlaylistIngest(
                         ent.channelNumber?.let { num ->
                             if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
                         }
-                        ctx.stage(
-                            ent.copy(
-                                streamRef = cipher.seal(ent.streamRef),
-                                streamReferer = cipher.seal(ent.streamReferer),
-                                catchupSource = cipher.seal(ent.catchupSource),
-                                drmLicenseRef = cipher.seal(ent.drmLicenseRef),
-                                streamHeadersRef = cipher.seal(ent.streamHeadersRef),
-                            ),
-                            ent,
-                        )
+                        ctx.stage(ent, ent)
                     }
                 }
                 if (stats.truncated) {
@@ -847,7 +1199,7 @@ internal class SourcePlaylistIngest(
             newPlaylistLastMod = "",
             newServerTz = source.serverTimezone,
             visibleCount = visibleCount,
-            freshCatalog = freshCatalog,
+            freshCatalog = freshCatalog && !ctx.isUnchanged,
         )
     }
 
@@ -908,6 +1260,7 @@ internal class SourcePlaylistIngest(
             newPlaylistLastMod = source.playlistLastModified,
             newServerTz = source.serverTimezone,
             visibleCount = ctx.visibleCount,
+            freshCatalog = !ctx.isUnchanged,
         )
     }
 
@@ -932,6 +1285,7 @@ internal class SourcePlaylistIngest(
             newPlaylistLastMod = "",
             newServerTz = "",
             visibleCount = ctx.visibleCount,
+            freshCatalog = !ctx.isUnchanged,
         )
     }
 }

@@ -5,11 +5,19 @@ import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.jsonBoolOrNull
+import com.dialbird.app.data.config.jsonDoubleOrNull
+import com.dialbird.app.data.config.jsonInt
+import com.dialbird.app.data.config.jsonIntOrNull
+import com.dialbird.app.data.config.jsonLong
+import com.dialbird.app.data.config.jsonStringIgnoreCase
+import com.dialbird.app.data.config.jsonTrimmedString
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IngestRegexes
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.ParsedHttpUrl
@@ -1201,14 +1209,9 @@ class JellyfinClient(
             return if (cleanToken.isNotEmpty()) """$base, Token="$cleanToken"""" else base
         }
 
-        fun isSameOriginUrl(serverUrl: String, candidateUrl: String): Boolean {
-            if (!StreamUrlResolver.isSafeHttpUrl(candidateUrl)) return false
-            val base = serverUrl.trim().toParsedHttpUrlOrNull() ?: return false
-            val cand = candidateUrl.trim().toParsedHttpUrlOrNull() ?: return false
-            return base.scheme.equals(cand.scheme, ignoreCase = true) &&
-                base.host.equals(cand.host, ignoreCase = true) &&
-                base.port == cand.port
-        }
+        fun isSameOriginUrl(serverUrl: String, candidateUrl: String): Boolean =
+            StreamUrlResolver.isSafeHttpUrl(candidateUrl) &&
+                IptvHttpSecurity.sameOriginUrl(serverUrl.trim(), candidateUrl.trim())
 
         fun resolveSafeSameOriginPath(serverUrl: String, relativeOrAbsolute: String, stripApiKey: Boolean = true): String? {
             val clean = relativeOrAbsolute.trim()
@@ -1903,20 +1906,12 @@ class JellyfinClient(
             )
         }
 
-        private fun JsonObject.str(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        private fun JsonObject.strIgnoreCase(key: String): String {
-            str(key).takeIf { it.isNotEmpty() }?.let { return it }
-            for ((k, v) in this) {
-                if (k.equals(key, ignoreCase = true)) {
-                    return (v as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                }
-            }
-            return ""
-        }
-        private fun JsonObject.int(key: String): Int = (this[key] as? JsonPrimitive)?.intOrNull ?: 0
-        private fun JsonObject.intOrNull(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
-        private fun JsonObject.long(key: String): Long = (this[key] as? JsonPrimitive)?.longOrNull ?: 0L
-        private fun JsonObject.doubleOrNull(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
-        private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
+        private fun JsonObject.str(key: String): String = jsonTrimmedString(key)
+        private fun JsonObject.strIgnoreCase(key: String): String = jsonStringIgnoreCase(key)
+        private fun JsonObject.int(key: String): Int = jsonInt(key)
+        private fun JsonObject.intOrNull(key: String): Int? = jsonIntOrNull(key)
+        private fun JsonObject.long(key: String): Long = jsonLong(key)
+        private fun JsonObject.doubleOrNull(key: String): Double? = jsonDoubleOrNull(key)
+        private fun JsonObject.bool(key: String): Boolean? = jsonBoolOrNull(key)
     }
 }

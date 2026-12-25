@@ -94,6 +94,7 @@ interface UxPersonalizationHost {
     fun updateCaptionOffsetMs(offsetMs: Long)
     fun activeVodCaptionScopeKey(): String?
     fun readGlobalCaptionStyle(): CaptionStylePrefs
+    fun republishWatchNextForPreferenceChange() {}
 }
 
 /**

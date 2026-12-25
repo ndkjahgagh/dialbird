@@ -48,6 +48,7 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
             )
         }
     },
+    effectiveGuideIds: Map<String, String> = emptyMap(),
 ): AutoDvrEvaluationResult = evaluateAndSchedule(
     rules = rules,
     upcomingPrograms = upcomingPrograms,
@@ -64,4 +65,5 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
     trimFn = trimFn,
     scheduleWithTrimsFn = scheduleWithTrimsFn,
     parentAllowsProgram = parentAllowsProgram,
+    effectiveGuideIds = effectiveGuideIds,
 )

@@ -28,6 +28,7 @@ object PlaybackConstants {
     const val MAX_PLAYBACK_SPEED: Float = 2.0f
     const val MIN_AUDIO_GAIN_PERCENT: Int = 100
     const val MAX_AUDIO_GAIN_PERCENT: Int = 200
+    const val PLEX_SMB_FALLBACK_URL_HEADER: String = "X-Dialbird-Smb-Fallback-Url"
 
     fun clampAudioGainPercent(percent: Int): Int =
         percent.coerceIn(MIN_AUDIO_GAIN_PERCENT, MAX_AUDIO_GAIN_PERCENT)
@@ -258,18 +259,22 @@ data class PictureAdjustments(
     val sharpen: Float = 0f,
 ) {
     fun normalized(): PictureAdjustments = copy(
-        contrast = contrast.coerceIn(-100, 100),
-        brightness = brightness.coerceIn(-100, 100),
-        saturation = saturation.coerceIn(-100, 100),
-        gamma = gamma.coerceIn(-100, 100),
-        hue = hue.coerceIn(-100, 100),
+        contrast = contrast.coerceIn(MIN_ADJUSTMENT, MAX_ADJUSTMENT),
+        brightness = brightness.coerceIn(MIN_ADJUSTMENT, MAX_ADJUSTMENT),
+        saturation = saturation.coerceIn(MIN_ADJUSTMENT, MAX_ADJUSTMENT),
+        gamma = gamma.coerceIn(MIN_ADJUSTMENT, MAX_ADJUSTMENT),
+        hue = hue.coerceIn(MIN_ADJUSTMENT, MAX_ADJUSTMENT),
         sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, MAX_SHARPEN) else 0f,
     )
+
+    fun clamped(): PictureAdjustments = normalized()
 
     val isDefault: Boolean
         get() = contrast == 0 && brightness == 0 && saturation == 0 && gamma == 0 && hue == 0 && sharpen <= 0f
 
     companion object {
+        const val MIN_ADJUSTMENT: Int = -100
+        const val MAX_ADJUSTMENT: Int = 100
         const val MAX_SHARPEN: Float = 2f
         val DEFAULT = PictureAdjustments()
     }

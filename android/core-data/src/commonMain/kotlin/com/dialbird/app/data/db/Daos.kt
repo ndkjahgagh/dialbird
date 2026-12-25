@@ -122,11 +122,20 @@ interface PlaylistSourceDao {
 
     @Query(
         "UPDATE playlist_sources SET lastSyncReadCount = :readCount, lastSyncChannelCount = :channelCount, " +
-            "lineupDigest = :lineupDigest WHERE id = :id"
+            "lineupDigest = :lineupDigest, rawLineupDigest = :rawLineupDigest WHERE id = :id"
     )
-    suspend fun saveLineup(id: String, readCount: Int, channelCount: Int, lineupDigest: String)
+    suspend fun saveLineup(
+        id: String,
+        readCount: Int,
+        channelCount: Int,
+        lineupDigest: String,
+        rawLineupDigest: String = "",
+    )
 
-    @Query("UPDATE playlist_sources SET lineupDigest = '' WHERE id = :id")
+    @Query("UPDATE playlist_sources SET rawLineupDigest = :rawLineupDigest WHERE id = :id")
+    suspend fun updateRawLineupDigest(id: String, rawLineupDigest: String)
+
+    @Query("UPDATE playlist_sources SET lineupDigest = '', rawLineupDigest = '' WHERE id = :id")
     suspend fun clearLineupDigest(id: String)
 
     /** A6: Update only the deduplicated visible channel count without touching metadata or validators. */
@@ -176,6 +185,8 @@ interface PlaylistSourceDao {
 }
 
 data class StoredStreamIdentity(val channelId: String, val streamRef: String, val tvgId: String, val title: String, val rawGroup: String)
+
+data class StoredPrefixRow(val channelId: String, val visibility: String, val bucket: String)
 
 data class StagedGroupVisibility(val rawGroup: String, val hasVisible: Boolean)
 
@@ -258,7 +269,9 @@ interface ChannelDao {
     @Query(
         "SELECT COUNT(*) FROM channels c " +
             "LEFT JOIN channel_prefs p ON c.channelId = p.channelId " +
-            "WHERE c.sourceId = :sourceId AND c.visibility = 'visible' AND EXISTS (" +
+            "WHERE c.sourceId = :sourceId AND c.visibility = 'visible' " +
+            "AND COALESCE(NULLIF(LOWER(TRIM(p.customEpgTvgId)), ''), c.tvgIdLower) != '' " +
+            "AND EXISTS (" +
             "SELECT 1 FROM epg_programs e " +
             "WHERE e.tvgIdLower = COALESCE(NULLIF(LOWER(TRIM(p.customEpgTvgId)), ''), c.tvgIdLower) " +
             "AND (e.sourceId IN (SELECT id FROM playlist_sources WHERE enabled = 1) " +
@@ -295,6 +308,10 @@ interface ChannelDao {
 
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId")
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
+
+    /** Stored rows whose parser order index falls within the matched raw-lineup prefix `[0..maxOrderIdx]`. */
+    @Query("SELECT channelId, visibility, bucket FROM channels WHERE sourceId = :sourceId AND (sortOrder % 1000000) <= :maxOrderIdx")
+    suspend fun getStoredPrefixForFastPath(sourceId: String, maxOrderIdx: Int): List<StoredPrefixRow>
 
     /** [StoredStreamIdentity.tvgId] holds the lower-case guide ID, which is private to the channel when it has none. */
     @Query("SELECT channelId, streamRef, tvgIdLower AS tvgId, title, rawGroup FROM channels_staging WHERE sourceId = :stagingSourceId")
@@ -337,7 +354,8 @@ interface ChannelDao {
     @Query(
         "SELECT c.channelId, c.sourceId, c.canonicalKey, c.visibility, c.bucket, c.fpsTier, c.heightPx, c.channelNumber, c.title " +
             "FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
-            "WHERE s.enabled = 1 ORDER BY s.priority ASC, c.sortOrder ASC"
+            "WHERE s.enabled = 1 AND c.visibility IN ('visible', 'standby') AND c.canonicalKey != '' AND c.bucket != 'Live Events' " +
+            "ORDER BY s.priority ASC, c.sortOrder ASC"
     )
     suspend fun getDedupRowsForEnabledSources(): List<DedupRow>
 
@@ -661,8 +679,7 @@ interface EpgProgramDao {
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
             "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
-            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
-            "ORDER BY COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC"
+            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec"
     )
     suspend fun getSlimProgramsForTvgsInWindowChunk(
         tvgIdsLower: List<String>,
@@ -674,7 +691,14 @@ interface EpgProgramDao {
         tvgIdsLower: List<String>,
         windowStartSec: Long,
         windowEndSec: Long,
-    ): List<EpgProgramEntity> = readWindowChunks(tvgIdsLower) { getSlimProgramsForTvgsInWindowChunk(it, windowStartSec, windowEndSec) }
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty()) return emptyList()
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return getSlimProgramsForTvgsInWindowChunk(distinct, windowStartSec, windowEndSec)
+        }
+        return distinct.chunked(900).flatMap { getSlimProgramsForTvgsInWindowChunk(it, windowStartSec, windowEndSec) }
+    }
 
     @Query(
         "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, e.subtitle, " +
@@ -1088,7 +1112,7 @@ interface EpgProgramDao {
 
     @Query("""
         DELETE FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND (EXISTS (
-            SELECT 1 FROM epg_programs AS liveHigher INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+            SELECT 1 FROM epg_programs AS liveHigher INDEXED BY index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId
             WHERE liveHigher.sourceId = :liveSourceId
               AND liveHigher.feedKey IN (:higherPriorityKeys)
               AND liveHigher.tvgIdLower = epg_programs_staging.tvgIdLower
@@ -1142,7 +1166,11 @@ interface EpgProgramDao {
         liveSourceId: String,
         unchanged: Map<Long, UnchangedRows> = emptyMap(),
     ) {
-        removeReplaced(liveSourceId, unchanged) { true }
+        if (unchanged.values.none { it.count > 0 }) {
+            deleteBySource(liveSourceId)
+        } else {
+            removeReplaced(liveSourceId, unchanged) { true }
+        }
         copyStagingProgramsToLive(stagingSourceId, liveSourceId)
         deleteStagingBySource(stagingSourceId)
     }
@@ -1182,9 +1210,12 @@ interface EpgProgramDao {
             if (idx > 0) {
                 pruneLowerPriorityStaged(stagingSourceId, feedKey, liveSourceId, configuredKeys.subList(0, idx))
             }
-            removeLowerPriorityLiveSupersededByStaged(
-                liveSourceId, configuredKeys.drop(idx + 1) + 0L, stagingSourceId, feedKey,
-            )
+            val lowerKeys = if (partialRefresh) configuredKeys.drop(idx + 1) + 0L else configuredKeys.drop(idx + 1)
+            if (lowerKeys.isNotEmpty()) {
+                removeLowerPriorityLiveSupersededByStaged(
+                    liveSourceId, lowerKeys, stagingSourceId, feedKey,
+                )
+            }
         }
         copyStagingProgramsToLive(stagingSourceId, liveSourceId)
         deleteStagingBySource(stagingSourceId)

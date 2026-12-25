@@ -144,12 +144,12 @@ internal object EpgSyncCoordinator {
     }
 
     /**
-     * Streams the EPG cache-scope digest directly through [HashingSink.sha256] (`P2-21`) in O(1)
-     * memory instead of materializing a 20–30 MiB intermediate `okio.Buffer` + `ByteArray`.
+     * Streams the catalog portion of the EPG cache-scope digest directly through [HashingSink.sha256] (`P2-21`)
+     * in O(1) memory, allowing callers (e.g. `syncExtraEpgSources`) to compute the 150k-ID/alias sort+hash once
+     * and combine it per feed URL via [computeEpgScopeForCatalogHash].
      */
     @OptIn(ExperimentalEncodingApi::class)
-    internal fun computeEpgScope(
-        url: String,
+    internal fun computeEpgCatalogScopeHash(
         day: Long,
         catchupDays: Int,
         ids: Set<String>,
@@ -163,8 +163,7 @@ internal object EpgSyncCoordinator {
                 sink.writeUtf8(s)
                 sink.writeByte(0)
             }
-            add("v3-a7-overlap")
-            add(url)
+            add("v4-a7-cat")
             add(day.toString())
             if (catchupDaysById.isEmpty()) {
                 add(catchupDays.toString())
@@ -193,6 +192,48 @@ internal object EpgSyncCoordinator {
         return Base64.encode(hashingSink.hash.toByteArray())
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
+    internal fun computeEpgScopeForCatalogHash(
+        url: String,
+        catalogScopeHash: String,
+    ): String {
+        val hashingSink = HashingSink.sha256(blackholeSink())
+        hashingSink.buffer().use { sink ->
+            sink.writeUtf8("v4-a7-url")
+            sink.writeByte(0)
+            sink.writeUtf8(url)
+            sink.writeByte(0)
+            sink.writeUtf8(catalogScopeHash)
+            sink.writeByte(0)
+            sink.flush()
+        }
+        return Base64.encode(hashingSink.hash.toByteArray())
+    }
+
+    /**
+     * Streams the EPG cache-scope digest directly through [HashingSink.sha256] (`P2-21`) in O(1)
+     * memory instead of materializing a 20–30 MiB intermediate `okio.Buffer` + `ByteArray`.
+     */
+    internal fun computeEpgScope(
+        url: String,
+        day: Long,
+        catchupDays: Int,
+        ids: Set<String>,
+        displayNameToTvgLower: Map<String, String>,
+        fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        catchupDaysById: Map<String, Int> = emptyMap(),
+    ): String = computeEpgScopeForCatalogHash(
+        url = url,
+        catalogScopeHash = computeEpgCatalogScopeHash(
+            day = day,
+            catchupDays = catchupDays,
+            ids = ids,
+            displayNameToTvgLower = displayNameToTvgLower,
+            fallbackTargets = fallbackTargets,
+            catchupDaysById = catchupDaysById,
+        ),
+    )
+
     /**
      * Shared ingestion of a guide that comes from the server's own API, used by both EPG-only refresh and full
      * playlist sync (`P3-2`). [read] hands over rows of the staging source and returns how many there were.
@@ -207,9 +248,10 @@ internal object EpgSyncCoordinator {
         val stagingId = "${source.id}__staging"
         val unchanged = UnchangedRows()
         return try {
+            val existingCount = db.epgProgramDao().countForSource(source.id)
             db.epgProgramDao().deleteStagingBySource(stagingId)
             val totalInserted = read(stagingId) { chunk ->
-                db.stageAgainstLive(source.id, stagingId, chunk, unchanged)
+                db.stageAgainstLive(source.id, stagingId, chunk, unchanged, liveEmpty = existingCount == 0)
             }
             if (totalInserted > 0) {
                 db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
@@ -366,7 +408,7 @@ internal object EpgSyncCoordinator {
                         nowEpochSec = nowSec,
                         lowMemory = lowMemoryDevice,
                     ) { batch ->
-                        db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey)
+                        db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey, liveEmpty = existingCount == 0)
                     }
                 }
                 val validNonEmptyFeed = stats.programsKept > 0 || stats.programsParsedRaw > 0 || stats.programsSkipped > 0

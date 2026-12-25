@@ -21,10 +21,7 @@ fun DispatcharrConfig.Companion.fromSecrets(secrets: SourceSecrets): Dispatcharr
 /**
  * Pure URL helpers for Dispatcharr (https://github.com/Dispatcharr/Dispatcharr).
  */
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class DispatcharrUrlsBase()
-
-object DispatcharrUrls : DispatcharrUrlsBase() {
+object DispatcharrUrls {
     data class NormalizedInput(val baseUrl: String, val profileFromPath: String)
 
     const val DEFAULT_PORT: Int = 9191
@@ -133,9 +130,7 @@ object DispatcharrUrls : DispatcharrUrlsBase() {
     fun isExactTokenOrigin(baseUrl: String, candidateUrl: String): Boolean {
         val base = normalizeBaseUrl(baseUrl)?.baseUrl?.toParsedHttpUrlOrNull() ?: return false
         val target = candidateUrl.trim().toParsedHttpUrlOrNull() ?: return false
-        return base.scheme == target.scheme &&
-            base.host.equals(target.host, ignoreCase = true) &&
-            base.port == target.port
+        return IptvHttpSecurity.sameOrigin(base, target)
     }
 
     fun discoverUrl(cfg: DispatcharrConfig): String {

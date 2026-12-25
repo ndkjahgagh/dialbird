@@ -319,7 +319,7 @@ internal class SettingsCoordinator(
         if (normalized.effectiveDvr && !prev.effectiveDvr) {
             store.jobs.launchTracked(store.parentScope) {
                 val smbCfg = withContext(store.ioDispatcher) {
-                    runCatching { store.smbSecretStoreInternal.getSmbDvrConfig() }
+                    runCatching { store.smbSecretStore.getSmbDvrConfig() }
                         .getOrDefault(com.dialbird.app.data.config.SmbDvrConfig())
                 }
                 if (smbCfg.isConfigured && store.uiStateHolder.value.smbDvr.enabled) {

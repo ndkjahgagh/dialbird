@@ -87,7 +87,7 @@ class PlexPlaybackContinuityTest {
         repeat(30) {
             for (local in listOf(true, false)) {
                 val calls = mutableListOf<String>()
-                val racer = PlexEndpointRacer(identityProbe = { url, _, _ ->
+                val racer = PlexEndpointRacer(identityProbe = { url, _ ->
                     calls += url
                     delay(if (local || url == "wan") 50L else 5_000L)
                     PlexEndpointProbeResult(url, PlexRouteTier.WAN, "a")
@@ -102,14 +102,14 @@ class PlexPlaybackContinuityTest {
             }
         }
         // When LAN fails fast (null before WAN completes), WAN still resolves at its 450ms completion time.
-        val fastFailLanRacer = PlexEndpointRacer(identityProbe = { url, _, _ ->
+        val fastFailLanRacer = PlexEndpointRacer(identityProbe = { url, _ ->
             delay(50L)
             if (url == "wan") PlexEndpointProbeResult(url, PlexRouteTier.WAN, "a") else null
         })
         val fastFailStart = testScheduler.currentTime
         assertEquals("wan", fastFailLanRacer.raceBestEndpoint(cfg)?.baseUrl)
         assertEquals(450L, testScheduler.currentTime - fastFailStart)
-        val mismatched = PlexEndpointRacer(identityProbe = { url, _, _ ->
+        val mismatched = PlexEndpointRacer(identityProbe = { url, _ ->
             PlexEndpointProbeResult(url, PlexRouteTier.WAN, if (url == "lan") "" else "other")
         })
         assertNull(mismatched.raceBestEndpoint(cfg))

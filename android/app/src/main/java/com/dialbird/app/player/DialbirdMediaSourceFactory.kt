@@ -470,6 +470,12 @@ internal object DialbirdMediaSourceFactory {
         hasSeenDiscontinuityStall: Boolean,
     ): Boolean = !isMultiView && !hasSeenDiscontinuityStall
 
+    /** `RD-R2`: SMB data sources already carry a 1 MiB [SmbReadAheadBuffer]; avoid double-buffering them. */
+    internal fun shouldWrapProgressiveReadAhead(
+        isLive: Boolean,
+        isAnySmb: Boolean,
+    ): Boolean = !isLive && !isAnySmb
+
     internal fun hasParserException(error: Throwable?): Boolean {
         var cur = error
         var depth = 0
@@ -756,7 +762,7 @@ internal object DialbirdMediaSourceFactory {
                         ): Array<Extractor> =
                             wrapMkv(baseExtractors.createExtractors(uri, responseHeaders))
                     }
-                    val progressiveDsFactory = if (!isLive) {
+                    val progressiveDsFactory = if (shouldWrapProgressiveReadAhead(isLive = isLive, isAnySmb = isAnySmb)) {
                         DataSource.Factory { ReadAheadDataSource(dsFactory.createDataSource()) }
                     } else {
                         dsFactory

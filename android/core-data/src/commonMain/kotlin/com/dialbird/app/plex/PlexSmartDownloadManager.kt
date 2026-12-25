@@ -96,7 +96,7 @@ class PlexSmartDownloadManager(
         onTransferStateChanged: ((downloadId: String, activeTitle: String?) -> Unit)? = null,
     ): SmartSyncResult {
         val serverMachineId = config.serverMachineId.trim()
-        if (!config.isConfigured || baseUrl.isBlank() || serverMachineId.isEmpty() || config.homeSessionLocked) {
+        if (!config.isConfigured || baseUrl.isBlank() || serverMachineId.isEmpty() || config.homeSessionLocked || routeTier == PlexRouteTier.RELAY) {
             return SmartSyncResult()
         }
         val cleanBase = PlexClient.normalizeServerBaseUrl(baseUrl)
@@ -300,8 +300,11 @@ class PlexSmartDownloadManager(
                         }
                     }
 
-                    val allowLan = routeTier != PlexRouteTier.WAN ||
-                        (cleanBase.toParsedHttpUrlOrNull()?.host?.let(StreamUrlResolver::isPrivateLanHostString) == true)
+                    val allowLan = when {
+                        routeTier == PlexRouteTier.RELAY -> false
+                        !routeTier.isRemote -> true
+                        else -> cleanBase.toParsedHttpUrlOrNull()?.host?.let(StreamUrlResolver::isPrivateLanHostString) == true
+                    }
                     val headers = PlexClient.buildPlexHeaders(token = ruleToken, clientIdentifier = clientId)
                     val posterUrl = fullEp.thumb.takeIf { it.isNotBlank() }?.let { thumb ->
                         PlexClient.buildImageUrl(cleanBase, thumb, ruleToken)

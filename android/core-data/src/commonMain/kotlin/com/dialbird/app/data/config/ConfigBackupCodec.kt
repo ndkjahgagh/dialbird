@@ -450,10 +450,7 @@ data class DialbirdBackupPayload(
     }
 }
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class ConfigBackupCodecBase()
-
-object ConfigBackupCodec : ConfigBackupCodecBase() {
+object ConfigBackupCodec {
     // Only a catalog exceeding the original limit requires a new reader. Continue to
     // produce the oldest compatible version for ordinary exports.
     const val CURRENT_SCHEMA_VERSION = 10

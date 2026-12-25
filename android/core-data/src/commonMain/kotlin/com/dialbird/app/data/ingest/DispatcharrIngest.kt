@@ -56,6 +56,20 @@ object DispatcharrIngest {
             return cand.copy(identityKey = "dsp:$key")
         }
 
+        inline fun acceptCandidate(
+            cand: MappedChannelCandidate,
+            emit: (MappedChannelCandidate) -> Unit,
+        ) {
+            val keyed = withDispatcharrIdentity(cand)
+            if (xcBuffer != null) xcBuffer.add(keyed) else emit(keyed)
+        }
+
+        inline fun flushBuffered(emit: (MappedChannelCandidate) -> Unit) {
+            if (xcBuffer != null) {
+                for (cand in remapXcEpgChannelIds(xcBuffer)) emit(cand)
+            }
+        }
+
         fun toStats(stats: M3uStreamStats): Stats = Stats(
             parsedCount = stats.parsedCount,
             skippedForeignOrigin = skippedForeign,
@@ -90,13 +104,8 @@ object DispatcharrIngest {
             acceptStreamUrl = ctx::acceptStreamUrl,
             rewriteStreamUrl = ctx::rewriteStreamUrl,
             detectVodEntries = false,
-        ) { cand ->
-            val keyed = ctx.withDispatcharrIdentity(cand)
-            if (ctx.xcBuffer != null) ctx.xcBuffer.add(keyed) else onCandidate(keyed)
-        }
-        if (ctx.xcBuffer != null) {
-            for (cand in remapXcEpgChannelIds(ctx.xcBuffer)) onCandidate(cand)
-        }
+        ) { cand -> ctx.acceptCandidate(cand) { onCandidate(it) } }
+        ctx.flushBuffered { onCandidate(it) }
         return ctx.toStats(stats)
     }
 
@@ -120,13 +129,8 @@ object DispatcharrIngest {
             acceptStreamUrl = ctx::acceptStreamUrl,
             rewriteStreamUrl = ctx::rewriteStreamUrl,
             detectVodEntries = false,
-        ) { cand ->
-            val keyed = ctx.withDispatcharrIdentity(cand)
-            if (ctx.xcBuffer != null) ctx.xcBuffer.add(keyed) else onCandidate(keyed)
-        }
-        if (ctx.xcBuffer != null) {
-            for (cand in remapXcEpgChannelIds(ctx.xcBuffer)) onCandidate(cand)
-        }
+        ) { cand -> ctx.acceptCandidate(cand, onCandidate) }
+        ctx.flushBuffered(onCandidate)
         return ctx.toStats(stats)
     }
 

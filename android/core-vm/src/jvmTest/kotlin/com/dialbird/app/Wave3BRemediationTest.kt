@@ -336,7 +336,7 @@ class Wave3BRemediationTest {
             serverMachineId = "machine-1",
             lanBaseUrls = listOf("http://192.168.1.50:32400"),
         )
-        val winner = racer.raceBestEndpoint(cfg, token = "secret-account-token")
+        val winner = racer.raceBestEndpoint(cfg)
         assertNotNull(winner)
         assertTrue(
             "Identity probe must not transmit X-Plex-Token, got=${observedTokenHeader.get()}",

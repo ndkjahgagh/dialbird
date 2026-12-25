@@ -1,4 +1,4 @@
-"""Shared CI guardrails for GitHub Actions and GitLab CI."""
+"""Shared CI guardrails for GitHub Actions."""
 import argparse
 import os
 import pathlib

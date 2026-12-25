@@ -284,8 +284,12 @@ internal class UxPreferencesDelegate(
             ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
+        val prev = ctx.ui.value.hideUnstartedEpisodeSpoilers
         ctx.prefs.edit { putBoolean("hide_unstarted_episode_spoilers", enabled) }
         ctx.ui.update { cur -> cur.copy(hideUnstartedEpisodeSpoilers = enabled) }
+        if (prev != enabled) {
+            ctx.host.republishWatchNextForPreferenceChange()
+        }
     }
 
     fun reloadUxAndProfilePrefs(profileId: String) {

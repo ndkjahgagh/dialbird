@@ -28,16 +28,17 @@ data class ResolvedPlexSmbTarget(
  * 3. `WAN` (`*.plex.direct`, 3,000 ms)
  */
 class PlexEndpointRacer(
-    private val identityProbe: suspend (baseUrl: String, token: String, timeoutMs: Long) -> PlexEndpointProbeResult?,
+    private val identityProbe: suspend (baseUrl: String, timeoutMs: Long) -> PlexEndpointProbeResult?,
     private val smbProbe: suspend (host: String, share: String, relPath: String) -> Boolean = { _, _, _ -> false },
 ) {
     constructor(
         plexClient: PlexClient,
         smbProbe: suspend (host: String, share: String, relPath: String) -> Boolean = { _, _, _ -> false },
     ) : this(
-        identityProbe = { baseUrl, token, timeoutMs ->
+        identityProbe = { baseUrl, timeoutMs ->
             try {
-                plexClient.probeIdentity(baseUrl = baseUrl, token = token, timeoutMs = timeoutMs)
+                // M01: Never send live X-Plex-Token on unverified /identity probes.
+                plexClient.probeIdentity(baseUrl = baseUrl, token = "", timeoutMs = timeoutMs)
             } catch (c: CancellationException) {
                 throw c
             } catch (_: Throwable) {
@@ -49,7 +50,6 @@ class PlexEndpointRacer(
 
     suspend fun raceBestEndpoint(
         config: PlexConfig,
-        token: String = config.effectiveTokenForUser(),
         sampleServerFilePath: String? = null,
     ): PlexEndpointProbeResult? {
         val expectedMachineId = config.serverMachineId.trim()
@@ -60,14 +60,14 @@ class PlexEndpointRacer(
         val fastest = coroutineScope {
             val result = CompletableDeferred<PlexEndpointProbeResult?>()
             val lanDeferred = if (lanUrls.isNotEmpty()) {
-                async { raceTier(lanUrls, PlexRouteTier.LAN_HTTP, LAN_HTTP_TIMEOUT_MS, expectedMachineId, token) }
+                async { raceTier(lanUrls, PlexRouteTier.LAN_HTTP, LAN_HTTP_TIMEOUT_MS, expectedMachineId) }
             } else {
                 null
             }
             val tsDeferred = if (tsUrls.isNotEmpty()) {
                 async {
                     if (lanDeferred != null) delay(200L)
-                    raceTier(tsUrls, PlexRouteTier.TAILSCALE, TAILSCALE_TIMEOUT_MS, expectedMachineId, token)
+                    raceTier(tsUrls, PlexRouteTier.TAILSCALE, TAILSCALE_TIMEOUT_MS, expectedMachineId)
                 }
             } else {
                 null
@@ -76,7 +76,7 @@ class PlexEndpointRacer(
                 async {
                     val staggerMs = (if (lanDeferred != null) 200L else 0L) + (if (tsDeferred != null) 200L else 0L)
                     if (staggerMs > 0L) delay(staggerMs)
-                    raceTier(wanUrls, PlexRouteTier.WAN, WAN_TIMEOUT_MS, expectedMachineId, token)
+                    raceTier(wanUrls, PlexRouteTier.WAN, WAN_TIMEOUT_MS, expectedMachineId)
                 }
             } else {
                 null
@@ -172,7 +172,6 @@ class PlexEndpointRacer(
         tier: PlexRouteTier,
         timeoutMs: Long,
         expectedMachineId: String,
-        token: String,
     ): PlexEndpointProbeResult? {
         val cleanUrls = urls.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
         if (cleanUrls.isEmpty()) return null
@@ -183,8 +182,7 @@ class PlexEndpointRacer(
                 val jobs = cleanUrls.map { url ->
                     launch {
                         val res = try {
-                            // M01: Never send live X-Plex-Token on unverified /identity probes.
-                            identityProbe(url, "", timeoutMs)
+                            identityProbe(url, timeoutMs)
                         } catch (c: CancellationException) {
                             throw c
                         } catch (_: Throwable) {

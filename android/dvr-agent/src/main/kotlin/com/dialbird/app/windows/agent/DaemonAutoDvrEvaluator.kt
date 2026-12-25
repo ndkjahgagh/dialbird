@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.mapping.EffectiveGuideIdResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.AutoDvrEvaluationResult
@@ -109,6 +110,33 @@ class DaemonAutoDvrEvaluator(
             owner.id,
             parentalProvider(),
         )
+        val availableTvgIds = runCatching {
+            db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L).toHashSet()
+        }.getOrDefault(emptySet())
+        val blockedGuideIds: Set<String> = if (!policy.rules.restricted) {
+            emptySet()
+        } else {
+            val allowedIds = HashSet<String>()
+            val blockedIds = HashSet<String>()
+            for (ch in channels) {
+                val own = ch.tvgIdLower
+                if (own.isBlank() || own.startsWith("dialbird-name:")) continue
+                if (policy.allowsChannelSnapshot(ch, channelPrefs[ch.channelId], allSourcesById[ch.sourceId]?.sourceType)) {
+                    allowedIds.add(own)
+                } else {
+                    blockedIds.add(own)
+                }
+            }
+            blockedIds - allowedIds
+        }
+        val effectiveGuideIds = EffectiveGuideIdResolver.resolveAll(
+            channels = channels,
+            channelPrefs = channelPrefs,
+            availableTvgIds = availableTvgIds,
+            sourceTypeById = enabledSourcesById.mapValues { it.value.sourceType },
+            parentRules = policy.rules,
+            blockedGuideIds = blockedGuideIds,
+        )
         val (programs, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
             db = db,
             rules = rules,
@@ -119,6 +147,7 @@ class DaemonAutoDvrEvaluator(
             teamAliasesByQuery = teamAliases,
             windowStartSec = nowSec - padSec,
             windowEndSec = windowEndSec + padSec,
+            effectiveGuideIds = effectiveGuideIds,
         )
         runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
         return AutoDvrRuleEvaluator.evaluateAndSchedule(
@@ -138,6 +167,7 @@ class DaemonAutoDvrEvaluator(
             teamAliasesByQuery = teamAliases,
             winningSourceByChannelId = winningSourceByChannelId,
             scheduleWithTrimsFn = scheduleFn,
+            effectiveGuideIds = effectiveGuideIds,
         )
     }
 

@@ -89,6 +89,34 @@ object EffectiveGuideIdResolver {
         return CandidateInfo(tvgIdLower, country, compact, shift, cs, net)
     }
 
+    private class ReverseGuideIndex(
+        val byCallSignNet: HashMap<String, MutableSet<String>>,
+        val byCountryCompact: HashMap<String, MutableSet<String>>,
+        val infoById: HashMap<String, CandidateInfo>,
+    )
+
+    private fun buildReverseGuideIndex(
+        availableTvgIds: Set<String>,
+        effectiveBlockedGuideIds: Set<String>,
+    ): ReverseGuideIndex {
+        val byCallSignNet = HashMap<String, MutableSet<String>>()
+        val byCountryCompact = HashMap<String, MutableSet<String>>()
+        val infoById = HashMap<String, CandidateInfo>(availableTvgIds.size)
+        for (rawId in availableTvgIds) {
+            val id = rawId.lowercase()
+            if (id in effectiveBlockedGuideIds || id.startsWith("dialbird-name:")) continue
+            val info = buildCandidateInfo(id) ?: continue
+            infoById[id] = info
+            if (info.callSign.isNotEmpty() && info.networkHint.isNotEmpty()) {
+                byCallSignNet.getOrPut("${info.callSign}\u0000${info.networkHint}") { LinkedHashSet() }.add(id)
+            }
+            if (info.country != null && info.compactName.length >= 3 && info.compactName !in GENERIC_COMPACT_STOP) {
+                byCountryCompact.getOrPut("${info.country}\u0000${info.compactName}") { LinkedHashSet() }.add(id)
+            }
+        }
+        return ReverseGuideIndex(byCallSignNet, byCountryCompact, infoById)
+    }
+
     /**
      * Builds `channelId -> effectiveTvgIdLower` across [channels].
      *
@@ -154,21 +182,22 @@ object EffectiveGuideIdResolver {
             }
         }
 
-        // Lazy indices over non-blocked availableTvgIds for rules 4 (callsign+network) and 5 (country+compactName).
-        val byCallSignNet = HashMap<Pair<String, String>, MutableSet<String>>()
-        val byCountryCompact = HashMap<Pair<String, String>, MutableSet<String>>()
-        val infoById = HashMap<String, CandidateInfo>(availableTvgIds.size)
-        for (rawId in availableTvgIds) {
-            val id = rawId.lowercase()
-            if (id in effectiveBlockedGuideIds || id.startsWith("dialbird-name:")) continue
-            val info = buildCandidateInfo(id) ?: continue
-            infoById[id] = info
-            if (info.callSign.isNotEmpty() && info.networkHint.isNotEmpty()) {
-                byCallSignNet.getOrPut(info.callSign to info.networkHint) { LinkedHashSet() }.add(id)
+        // C4: Truly lazy reverse indices over non-blocked availableTvgIds — only built on the first channel
+        // that actually reaches Rule 4 (callsign+network) or Rule 5 (country+compactName).
+        val reverseIndex by lazy(LazyThreadSafetyMode.NONE) {
+            buildReverseGuideIndex(availableTvgIds, effectiveBlockedGuideIds)
+        }
+        val shiftTagCache = HashMap<String, String>()
+        fun shiftTagOf(title: String): String = shiftTagCache.getOrPut(title) { extractShiftTag(title) }
+        val groupCountryCache = HashMap<String, String>()
+        fun countryOf(ch: ChannelEntity): String? {
+            val grpCountry = groupCountryCache.getOrPut(ch.rawGroup) {
+                CountryChannelFilter.detectFromGroup(ch.rawGroup).orEmpty()
             }
-            if (info.country != null && info.compactName.length >= 3 && info.compactName !in GENERIC_COMPACT_STOP) {
-                byCountryCompact.getOrPut(info.country to info.compactName) { LinkedHashSet() }.add(id)
-            }
+            if (grpCountry.isNotEmpty()) return grpCountry
+            CountryChannelFilter.detectFromTitle(ch.title)?.let { return it }
+            CountryChannelFilter.detectFromTvgId(ch.tvgIdLower)?.let { return it }
+            return null
         }
 
         for (ch in channels) {
@@ -187,23 +216,29 @@ object EffectiveGuideIdResolver {
                 continue
             }
 
-            val chShift = extractShiftTag(ch.title)
+            var cachedChShift: String? = null
+            fun chShift(): String = cachedChShift ?: shiftTagOf(ch.title).also { cachedChShift = it }
+
             // Rule 3: Borrow from same canonicalKey copy with programmes (same source first; refuse disagreements).
-            val copies = copiesByCanon[ch.canonicalKey]?.filter { copy ->
-                extractShiftTag(copy.title) == chShift &&
-                    SmartChannelMapper.networksCompatibleForSameCallSign(ch, copy)
-            }
-            if (!copies.isNullOrEmpty()) {
-                val sameSrcIds = copies.filter { it.sourceId == ch.sourceId }.mapTo(LinkedHashSet()) { it.tvgIdLower }
-                val allIds = copies.mapTo(LinkedHashSet()) { it.tvgIdLower }
-                when {
-                    sameSrcIds.size == 1 -> {
-                        result[ch.channelId] = sameSrcIds.first()
-                        continue
-                    }
-                    allIds.size == 1 -> {
-                        result[ch.channelId] = allIds.first()
-                        continue
+            val rawCopies = copiesByCanon[ch.canonicalKey]
+            if (!rawCopies.isNullOrEmpty()) {
+                val shift = chShift()
+                val copies = rawCopies.filter { copy ->
+                    shiftTagOf(copy.title) == shift &&
+                        SmartChannelMapper.networksCompatibleForSameCallSign(ch, copy)
+                }
+                if (copies.isNotEmpty()) {
+                    val sameSrcIds = copies.filter { it.sourceId == ch.sourceId }.mapTo(LinkedHashSet()) { it.tvgIdLower }
+                    val allIds = copies.mapTo(LinkedHashSet()) { it.tvgIdLower }
+                    when {
+                        sameSrcIds.size == 1 -> {
+                            result[ch.channelId] = sameSrcIds.first()
+                            continue
+                        }
+                        allIds.size == 1 -> {
+                            result[ch.channelId] = allIds.first()
+                            continue
+                        }
                     }
                 }
             }
@@ -216,6 +251,7 @@ object EffectiveGuideIdResolver {
                 continue
             }
 
+            val shift = chShift()
             // Rule 4: US call sign + network match.
             val cs = ch.callSign.trim().uppercase().ifEmpty {
                 SmartChannelMapper.resolveCallSign(ch.title, ch.tvgName, ch.rawGroup, allowAmbiguous = false, marketMatcher = null)
@@ -224,9 +260,10 @@ object EffectiveGuideIdResolver {
                 .ifEmpty { extractNetworkHint(ch.network) }
                 .ifEmpty { extractNetworkHint(ch.title) }
             if (cs.isNotEmpty() && netHint.isNotEmpty()) {
-                val csHits = byCallSignNet[cs to netHint]?.filter { cid ->
-                    val ci = infoById[cid] ?: return@filter false
-                    ci.shiftTag == chShift
+                val idx = reverseIndex
+                val csHits = idx.byCallSignNet["$cs\u0000$netHint"]?.filter { cid ->
+                    val ci = idx.infoById[cid] ?: return@filter false
+                    ci.shiftTag == shift
                 }.orEmpty()
                 if (csHits.size == 1) {
                     result[ch.channelId] = csHits.first()
@@ -235,12 +272,13 @@ object EffectiveGuideIdResolver {
             }
 
             // Rule 5: Country + compact name match (must agree on country & West/+1 shift tag; unique match only).
-            val chCountry = CountryChannelFilter.detectCountry(ch)
+            val chCountry = countryOf(ch)
             val chCompact = compactKey(ch.title)
             if (chCountry != null && chCompact.length >= 3 && chCompact !in GENERIC_COMPACT_STOP) {
-                val nameHits = byCountryCompact[chCountry to chCompact]?.filter { cid ->
-                    val ci = infoById[cid] ?: return@filter false
-                    ci.shiftTag == chShift
+                val idx = reverseIndex
+                val nameHits = idx.byCountryCompact["$chCountry\u0000$chCompact"]?.filter { cid ->
+                    val ci = idx.infoById[cid] ?: return@filter false
+                    ci.shiftTag == shift
                 }.orEmpty()
                 if (nameHits.size == 1) {
                     result[ch.channelId] = nameHits.first()

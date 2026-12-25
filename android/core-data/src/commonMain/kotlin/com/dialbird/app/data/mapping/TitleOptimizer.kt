@@ -216,14 +216,25 @@ object TitleOptimizer {
         private val stripCountryPrefixes: Boolean,
         private val rules: List<CompiledRule>,
         private val cacheLock: SynchronizedObject? = null,
-        private val cleanedCache: HashMap<String, String>? = null,
+        cleanedCache: HashMap<String, String>? = null,
         private val tags: Set<String> = emptySet(),
     ) {
+        // C5: Two-generation bounded cache eliminates the 50k wipe cliff on 50k–150k channel catalogs.
+        private var currentCache: HashMap<String, String>? = cleanedCache
+        private var previousCache: HashMap<String, String>? = null
+
         fun clean(rawTitle: String): String {
             if (!enabled) return rawTitle
-            if (cacheLock != null && cleanedCache != null) {
+            if (cacheLock != null && currentCache != null) {
                 synchronized(cacheLock) {
-                    cleanedCache[rawTitle]?.let { return it }
+                    val cur = currentCache!!
+                    cur[rawTitle]?.let { return it }
+                    previousCache?.get(rawTitle)?.let { hit ->
+                        if (cur.size < MAX_CLEANED_CACHE_ENTRIES) {
+                            cur[rawTitle] = hit
+                        }
+                        return hit
+                    }
                 }
             }
             val original = rawTitle.trim()
@@ -254,19 +265,24 @@ object TitleOptimizer {
             }
             working = cleanTags(working, stripCountryPrefixes, tags)
             val result = if (working.any { it.isLetterOrDigit() }) working else original
-            if (cacheLock != null && cleanedCache != null) {
+            if (cacheLock != null && currentCache != null) {
                 synchronized(cacheLock) {
-                    if (cleanedCache.size >= MAX_CLEANED_CACHE_ENTRIES) {
-                        cleanedCache.clear()
+                    val cur = currentCache!!
+                    if (cur.size >= MAX_CLEANED_CACHE_ENTRIES) {
+                        previousCache = cur
+                        val next = HashMap<String, String>(4096)
+                        next[rawTitle] = result
+                        currentCache = next
+                    } else {
+                        cur[rawTitle] = result
                     }
-                    cleanedCache[rawTitle] = result
                 }
             }
             return result
         }
     }
 
-    private const val MAX_CLEANED_CACHE_ENTRIES = 50_000
+    private const val MAX_CLEANED_CACHE_ENTRIES = 65_536
     private val compileCacheLock = SynchronizedObject()
     private var cachedConfigKey: TitleOptimizerConfig? = null
     private var cachedCompiled: Compiled? = null

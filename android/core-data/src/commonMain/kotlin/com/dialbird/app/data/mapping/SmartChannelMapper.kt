@@ -730,6 +730,7 @@ object SmartChannelMapper {
      */
     fun normalizeDisplayText(text: String?): String {
         if (text.isNullOrEmpty()) return ""
+        cleanAsciiOrNull(text)?.let { return it }
         val sb = StringBuilder(text.length)
         for (ch in text) {
             sb.append(SUPERSCRIPT_MAP[ch] ?: ch)
@@ -1343,6 +1344,34 @@ object SmartChannelMapper {
         return ""
     }
 
+    private fun regionSuffixForCountry(country: String?): String =
+        country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
+
+    private fun isAffiliateEligibleBucket(bucket: String): Boolean =
+        bucket in AFFILIATE_BUCKETS || bucket !in BUCKET_ORDER || bucket == "Live TV"
+
+    private fun formatCallSignKey(cs: String, digital: String?, region: String): String =
+        if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region"
+
+    private fun selectEffectiveLinearWords(
+        rawWords: List<String>,
+        noiseWords: Set<String>,
+        qualityOnlyWords: Set<String>,
+    ): List<String> {
+        val filteredWords = rawWords.filter { it !in noiseWords }
+        return if (filteredWords.any { w -> w.any(Char::isLetter) }) {
+            filteredWords
+        } else {
+            rawWords.filter { it !in qualityOnlyWords }.ifEmpty { rawWords }
+        }
+    }
+
+    private fun formatLinearPrimaryKey(linTok: String, channelId: String, bucket: String): String = when {
+        linTok.isEmpty() -> "id:$channelId"
+        bucket == "Live Events" -> "ev:$linTok"
+        else -> "lin:$linTok"
+    }
+
     /**
      * Computes the canonical key that Dialbird 3.8.0 produced for [ch], so bookings, parental locks,
      * and companion schedules created before 3.8.1's A8 key cleanup still recognise the same channel.
@@ -1351,9 +1380,9 @@ object SmartChannelMapper {
         if (isDispatcharrRow(ch)) return ch.canonicalKey
         val country = CountryChannelFilter.detectFromTitle(ch.title)
             ?: CountryChannelFilter.detectFromGroupLegacy380(ch.rawGroup)
-        val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
-        val isAffiliateEligibleBucket = ch.bucket in AFFILIATE_BUCKETS || ch.bucket !in BUCKET_ORDER || ch.bucket == "Live TV"
-        val cs = if (isAffiliateEligibleBucket) {
+        val region = regionSuffixForCountry(country)
+        val isAffiliateEligible = isAffiliateEligibleBucket(ch.bucket)
+        val cs = if (isAffiliateEligible) {
             extractCallSignLegacy380(ch.title, ch.tvgName, allowAmbiguous = ch.bucket in AFFILIATE_BUCKETS)
                 .ifEmpty {
                     if (ch.bucket in AFFILIATE_BUCKETS) ch.callSign.trim().uppercase() else ""
@@ -1361,30 +1390,20 @@ object SmartChannelMapper {
         } else {
             ""
         }
-        if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
+        if (cs.isNotEmpty() && isAffiliateEligible) {
             val digital = LEGACY_CALL_SIGN_RE.findAll(ch.title.uppercase()).firstOrNull {
                 it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
             }?.value?.substringAfterLast("-D")
-            return if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region"
+            return formatCallSignKey(cs, digital, region)
         }
         var cleaned = stripLeadingLinearPrefix(normalizeProviderText(ch.title).uppercase())
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
         cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
         val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
-        val filteredWords = rawWords.filter { it !in LEGACY_QUALITY_NOISE_WORDS }
-        val effectiveWords = if (filteredWords.any { w -> w.any(Char::isLetter) }) {
-            filteredWords
-        } else {
-            rawWords.filter { it !in LEGACY_QUALITY_ONLY_WORDS }.ifEmpty { rawWords }
-        }
+        val effectiveWords = selectEffectiveLinearWords(rawWords, LEGACY_QUALITY_NOISE_WORDS, LEGACY_QUALITY_ONLY_WORDS)
         val linTok = effectiveWords.joinToString(" ")
-        val primaryKey = when {
-            linTok.isEmpty() -> "id:${ch.channelId}"
-            ch.bucket == "Live Events" -> "ev:$linTok"
-            else -> "lin:$linTok"
-        }
-        return primaryKey + region
+        return formatLinearPrimaryKey(linTok, ch.channelId, ch.bucket) + region
     }
 
     fun canonicalChannelIdentity(
@@ -1402,18 +1421,18 @@ object SmartChannelMapper {
         val country = CountryChannelFilter.detectFromTitle(title)
             ?: if (!hasTitleTag) CountryChannelFilter.detectFromGroup(rawGroup) else null
         // Preserve existing keys for untagged and US feeds, distinguish explicit foreign markets.
-        val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
+        val region = regionSuffixForCountry(country)
         var cs = callSign.trim().uppercase()
-        val isAffiliateEligibleBucket = bucket in AFFILIATE_BUCKETS || bucket !in BUCKET_ORDER || bucket == "Live TV"
-        if (cs.isEmpty() && isAffiliateEligibleBucket && !callSignAlreadyInferred) {
+        val isAffiliateEligible = isAffiliateEligibleBucket(bucket)
+        if (cs.isEmpty() && isAffiliateEligible && !callSignAlreadyInferred) {
             cs = resolveCallSign(title = title, tvgName = "", rawGroup = rawGroup, allowAmbiguous = false, marketMatcher = marketMatcher)
         }
-        if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
+        if (cs.isNotEmpty() && isAffiliateEligible) {
             val titleUp = normalizeProviderText(title).uppercase()
             val digital = CALL_SIGN_RE.findAll(titleUp).firstOrNull { m ->
                 m.groupValues[1] == cs && DIGITAL_SUBCHANNEL_RE.containsMatchIn(m.value)
             }?.value?.let { DIGITAL_SUBCHANNEL_RE.find(it)?.groupValues?.get(1) }
-            return (if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region") to ""
+            return formatCallSignKey(cs, digital, region) to ""
         }
 
         var cleaned = stripLinearPrefixLayers(normalizeProviderText(title).uppercase())
@@ -1429,20 +1448,12 @@ object SmartChannelMapper {
         } else {
             rawWordsAll
         }
-        val filteredWords = rawWords.filter { it !in QUALITY_NOISE_WORDS }
         // Fallback to quality-stripped raw tokens when noise stripping leaves no letters
         // (e.g. "USA Network HD" or "Channel 4 HD") so distinct networks never collapse (M70).
-        val effectiveWords = (if (filteredWords.any { w -> w.any(Char::isLetter) }) {
-            filteredWords
-        } else {
-            rawWords.filter { it !in QUALITY_ONLY_WORDS }.ifEmpty { rawWords }
-        }).map { if (it == "SPORTS") "SPORT" else it }
+        val effectiveWords = selectEffectiveLinearWords(rawWords, QUALITY_NOISE_WORDS, QUALITY_ONLY_WORDS)
+            .map { if (it == "SPORTS") "SPORT" else it }
         val linTok = UnicodeTextUtils.collapseLetterDigitGap(effectiveWords.joinToString(" "))
-        val primaryKey = when {
-            linTok.isEmpty() -> "id:$channelId"
-            bucket == "Live Events" -> "ev:$linTok"
-            else -> "lin:$linTok"
-        }
+        val primaryKey = formatLinearPrimaryKey(linTok, channelId, bucket)
 
         var secondaryKey = ""
         val netUp = network.trim().uppercase()
@@ -1472,14 +1483,34 @@ object SmartChannelMapper {
         return "ch_${sha256Hex16(sourceId, stableKey)}"
     }
 
+    private val EMPTY_MARKET_MATCHER = CompiledMarketMatcher(false, emptySet(), emptySet())
+
+    private fun buildChannelNormBlob(title: String, tvgName: String): String {
+        val raw = if (tvgName.isBlank() || tvgName.equals(title, ignoreCase = true)) {
+            title
+        } else {
+            "$title $tvgName"
+        }
+        return normalizeSearchBlob(raw)
+    }
+
     fun streamingMapper(
         source: PlaylistSourceEntity,
         nowEpochSec: Long,
         marketPrefs: UserMarketPrefs,
+        precompiledMatcher: CompiledMarketMatcher? = null,
     ): (MappedChannelCandidate) -> ChannelEntity? {
-        val matcher = compileMarketMatcher(marketPrefs)
         val mode = ClassificationMode.fromString(source.classificationMode)
-        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        val matcher = precompiledMatcher ?: if (mode == ClassificationMode.CURATED_PASSTHROUGH && marketPrefs.allMetros.isEmpty()) {
+            EMPTY_MARKET_MATCHER
+        } else {
+            compileMarketMatcher(marketPrefs)
+        }
+        val refDate = if (mode == ClassificationMode.CURATED_PASSTHROUGH) {
+            null
+        } else {
+            Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        }
         return { candidate -> mapCandidateWithMatcher(source, mode, candidate, candidate.sortOrder, nowEpochSec, matcher, refDate) }
     }
 
@@ -1537,7 +1568,7 @@ object SmartChannelMapper {
             marketMatcher = marketMatcher,
             callSignAlreadyInferred = affiliateLookup,
         )
-        val normBlob = normalizeSearchBlob("$title $tvgName")
+        val normBlob = buildChannelNormBlob(title, tvgName)
         val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
         val baseOrder = (BUCKET_ORDER_RANK[outcome.bucket] ?: 50) * 1_000_000 + idx.coerceAtMost(999_999)
 
@@ -1635,7 +1666,7 @@ object SmartChannelMapper {
         val cs = extractCallSign(title = title, tvgName = tvgName, allowAmbiguous = false)
         val net = detectNetwork(grp, title, tvgName)
         val (fpsTier, heightPx) = detectQualityMetrics(title, tvgName, groupTitle = grp)
-        val normBlob = normalizeSearchBlob("$title $tvgName")
+        val normBlob = buildChannelNormBlob(title, tvgName)
         val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
         return ChannelEntity(
             channelId = channelId,
@@ -1830,6 +1861,36 @@ object SmartChannelMapper {
         return "standby"
     }
 
+    private fun <T : Any> selectDedupWinners(
+        rows: List<T>,
+        groupKeys: List<String?>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+        preferredIds: Set<String>,
+        channelIdOf: (T) -> String,
+        sourceIdOf: (T) -> String,
+        fpsTierOf: (T) -> Int,
+        heightPxOf: (T) -> Int,
+        channelNumberOf: (T) -> Int?,
+        titleOf: (T) -> String,
+    ): Map<String, T> {
+        val rank = compareBy<T>(
+            { if (channelIdOf(it) in preferredIds) 0 else 1 },
+            { sourcesById[sourceIdOf(it)]?.priority ?: 100 },
+            { -fpsTierOf(it) },
+            { -heightPxOf(it) },
+            { channelNumberOf(it) ?: Int.MAX_VALUE },
+            { titleOf(it).uppercase() },
+        )
+        val winnersByKey = HashMap<String, T>()
+        for (i in rows.indices) {
+            val key = groupKeys[i] ?: continue
+            val row = rows[i]
+            val current = winnersByKey[key]
+            if (current == null || rank.compare(row, current) < 0) winnersByKey[key] = row
+        }
+        return winnersByKey
+    }
+
     /**
      * Deduplicates visible linear channels across all enabled sources and resets demoted `standby`
      * peers back to `visible` when a higher-priority source is disabled/deleted or drops a channel.
@@ -1847,21 +1908,18 @@ object SmartChannelMapper {
     ): List<ChannelEntity> {
         if (channels.isEmpty()) return emptyList()
         val groupKeys = buildDedupGroupKeys(channels, { it.canonicalKey }, { it.title }, { it.visibility }, { it.bucket })
-        val rank = compareBy<ChannelEntity>(
-            { if (it.channelId in preferredIds) 0 else 1 },
-            { sourcesById[it.sourceId]?.priority ?: 100 },
-            { -it.fpsTier },
-            { -it.heightPx },
-            { it.channelNumber ?: Int.MAX_VALUE },
-            { it.title.uppercase() },
+        val winnersByKey = selectDedupWinners(
+            rows = channels,
+            groupKeys = groupKeys,
+            sourcesById = sourcesById,
+            preferredIds = preferredIds,
+            channelIdOf = { it.channelId },
+            sourceIdOf = { it.sourceId },
+            fpsTierOf = { it.fpsTier },
+            heightPxOf = { it.heightPx },
+            channelNumberOf = { it.channelNumber },
+            titleOf = { it.title },
         )
-        val winnersByKey = HashMap<String, ChannelEntity>()
-        for (i in channels.indices) {
-            val key = groupKeys[i] ?: continue
-            val row = channels[i]
-            val current = winnersByKey[key]
-            if (current == null || rank.compare(row, current) < 0) winnersByKey[key] = row
-        }
         return channels.mapIndexed { i, ch ->
             val winner = groupKeys[i]?.let(winnersByKey::get)
             val nextVis = resolveDedupTargetVisibility(
@@ -1900,21 +1958,18 @@ object SmartChannelMapper {
     ): List<Pair<String, String>> {
         if (rows.isEmpty()) return emptyList()
         val groupKeys = buildDedupGroupKeys(rows, { it.canonicalKey }, { it.title }, { it.visibility }, { it.bucket })
-        val rank = compareBy<DedupRow>(
-            { if (it.channelId in preferredIds) 0 else 1 },
-            { sourcesById[it.sourceId]?.priority ?: 100 },
-            { -it.fpsTier },
-            { -it.heightPx },
-            { it.channelNumber ?: Int.MAX_VALUE },
-            { it.title.uppercase() },
+        val winnersByKey = selectDedupWinners(
+            rows = rows,
+            groupKeys = groupKeys,
+            sourcesById = sourcesById,
+            preferredIds = preferredIds,
+            channelIdOf = { it.channelId },
+            sourceIdOf = { it.sourceId },
+            fpsTierOf = { it.fpsTier },
+            heightPxOf = { it.heightPx },
+            channelNumberOf = { it.channelNumber },
+            titleOf = { it.title },
         )
-        val winnersByKey = HashMap<String, DedupRow>()
-        for (i in rows.indices) {
-            val key = groupKeys[i] ?: continue
-            val row = rows[i]
-            val current = winnersByKey[key]
-            if (current == null || rank.compare(row, current) < 0) winnersByKey[key] = row
-        }
         val out = ArrayList<Pair<String, String>>()
         for (i in rows.indices) {
             val row = rows[i]

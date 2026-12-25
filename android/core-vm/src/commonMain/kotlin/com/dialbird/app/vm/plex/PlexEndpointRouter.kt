@@ -160,7 +160,6 @@ internal class PlexEndpointRouter(
                 runSuspendCatching {
                     racer.raceBestEndpoint(
                         config = cfg,
-                        token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
                         sampleServerFilePath = effectiveSamplePath,
                     ) ?: raceDirectory(cfg, sessionGen, racer, plexClient) ?: current
                 }.getOrNull()
@@ -224,7 +223,6 @@ internal class PlexEndpointRouter(
         }
         suspend fun race(lan: List<String>, tailscale: List<String>, wan: List<String>) = racer.raceBestEndpoint(
             cfg.copy(lanBaseUrls = lan, tailscaleBaseUrls = tailscale, wanBaseUrls = wan, allowSmbDirectPath = false),
-            token = "",
         )
         val found = withTimeoutOrNull(DIRECTORY_RACE_TIMEOUT_MS) {
             runSuspendCatching { client.fetchServerRoutes(cfg.accountToken, cfg.clientIdentifier, machineId) }.getOrNull()?.let { server ->

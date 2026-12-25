@@ -384,7 +384,7 @@ internal class LocalDvrDelegate(
                 channelsById = raw.byId,
                 rules = effRules,
                 channelPrefs = state.channelPrefs,
-                channelsByFeedKey = raw.byFeedKey,
+                channelsByFeedKey = if (effRules.restricted && item.feedKey.isNotBlank()) raw.byFeedKey else null,
                 channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
             )
         ) {

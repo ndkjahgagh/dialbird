@@ -877,8 +877,8 @@ internal class ParentalSessionCoordinator(
                     channelsById = raw.byId,
                     rules = effRules,
                     channelPrefs = state.channelPrefs,
-                    channelsByFeedKey = raw.byFeedKey,
-                    channelsByNormTitle = raw.byNormTitle,
+                    channelsByFeedKey = if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID && rec.feedKey.isNotBlank() && rec.channelId !in raw.byId) raw.byFeedKey else null,
+                    channelsByNormTitle = if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID && rec.channelId !in raw.byId) raw.byNormTitle else null,
                 )
             ) {
                 return@filter false
@@ -978,6 +978,9 @@ internal class ParentalSessionCoordinator(
         raw: CatalogIndex = store.catalogProjection.catalogIndex.ifEmpty(stateForOfflineCheck.allEnabledChannels),
     ): List<PlaybackProgressEntity> {
         val effRules = ParentalGate.effectiveRules(parent, activeProfile)
+        val needSharedFeedLookup = effRules.restricted && recordings.any {
+            it.sourceId == Recording.NAS_SHARED_SOURCE_ID && it.feedKey.isNotBlank() && it.channelId !in raw.byId
+        }
         val parentFiltered = ParentalGate.filterContinueWatching(
             items = items,
             rules = effRules,
@@ -985,7 +988,7 @@ internal class ParentalSessionCoordinator(
             allEnabledChannels = raw.channels,
             channelPrefs = channelPrefs,
             channelsByIdOverride = raw.byId,
-            channelsByFeedKey = raw.byFeedKey,
+            channelsByFeedKey = if (needSharedFeedLookup) raw.byFeedKey else null,
             // Other profiles never match by title, so they do not wait for that lookup.
             channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
         )

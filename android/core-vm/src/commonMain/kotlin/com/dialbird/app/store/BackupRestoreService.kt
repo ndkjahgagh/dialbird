@@ -263,10 +263,10 @@ internal class BackupRestoreService(
         val plexConfigForBackup = runCatching { store.plexSecretStore.getPlexConfig() }.getOrNull()?.takeIf {
             it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
         }
-        val tmdbConfigForBackup = runCatching { store.tmdbSecretStoreInternal.getTmdbConfig() }.getOrNull()?.takeIf {
+        val tmdbConfigForBackup = runCatching { store.tmdbSecretStore.getTmdbConfig() }.getOrNull()?.takeIf {
             it.enabled || it.apiReadAccessToken.isNotBlank()
         }
-        val userSyncConfigForBackup = runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig() }.getOrNull()?.takeIf {
+        val userSyncConfigForBackup = runCatching { store.userSyncSecretStore.getUserSyncConfig() }.getOrNull()?.takeIf {
             it.enabled || it.backend != UserSyncBackend.NONE
         }
         val uxSettingsForBackup = UxPreferencesStore.readUxSettings(store.prefs)
@@ -330,7 +330,7 @@ internal class BackupRestoreService(
             multiViewPresets = store.db.multiViewPresetDao().getAll(),
             extraEpgSources = store.db.extraEpgSourceDao().getAll(),
             autoDvrRules = store.db.autoDvrRuleDao().getAll(),
-            smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
+            smbDvrConfig = store.smbSecretStore.getSmbDvrConfig(),
             jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
             sourceCatchupOffsets = st.sourceCatchupOffsets,
             sourceFilters = store.sync.readSourceFilters(),
@@ -791,11 +791,11 @@ internal class BackupRestoreService(
                     val previousExtraExisting = extraEpgReplacements.keys.filter { it in existingExtraUrls }.associateWith { existingExtraUrls[it].orEmpty() }
                     val newlyAddedExtraKeys = extraEpgReplacements.keys.filter { it !in existingExtraUrls }
 
-                    val previousSmb = runCatching { store.smbSecretStoreInternal.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
+                    val previousSmb = runCatching { store.smbSecretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
                     val previousJellyfin = runCatching { store.jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
                     val previousPlex = runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-                    val previousTmdb = runCatching { store.tmdbSecretStoreInternal.getTmdbConfig() }.getOrDefault(TmdbConfig())
-                    val previousUserSync = runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
+                    val previousTmdb = runCatching { store.tmdbSecretStore.getTmdbConfig() }.getOrDefault(TmdbConfig())
+                    val previousUserSync = runCatching { store.userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
                     // H08: Only overwrite existing Plex/TMDB/UserSync configs when the backup actually contains a configured section.
                     val incomingPlex = payload.plexConfig?.takeIf {
                         it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
@@ -960,11 +960,11 @@ internal class BackupRestoreService(
                             check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                             store.secretStore.setSecretsBatch(replacements)
                             if (extraEpgReplacements.isNotEmpty()) store.secretStore.setExtraEpgUrlsBatch(extraEpgReplacements)
-                            if (nextSmb != null) store.smbSecretStoreInternal.setSmbDvrConfig(nextSmb)
+                            if (nextSmb != null) store.smbSecretStore.setSmbDvrConfig(nextSmb)
                             if (nextJellyfin != null) store.jellyfinSecretStore.setJellyfinConfig(nextJellyfin)
                             if (nextPlex != null) store.plexSecretStore.setPlexConfig(nextPlex)
-                            if (nextTmdb != null) store.tmdbSecretStoreInternal.setTmdbConfig(nextTmdb)
-                            if (nextUserSync != null) store.userSyncSecretStoreInternal.setUserSyncConfig(nextUserSync)
+                            if (nextTmdb != null) store.tmdbSecretStore.setTmdbConfig(nextTmdb)
+                            if (nextUserSync != null) store.userSyncSecretStore.setUserSyncConfig(nextUserSync)
                             if (nextExtensions != null) store.secretStore.writeBackupExtensions(nextExtensions)
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
@@ -1000,11 +1000,11 @@ internal class BackupRestoreService(
                             for (newExtraKey in newlyAddedExtraKeys) {
                                 runCatching { store.secretStore.deleteExtraEpgUrl(newExtraKey) }.onFailure { failure.addSuppressed(it) }
                             }
-                            if (nextSmb != null) runCatching { store.smbSecretStoreInternal.setSmbDvrConfig(previousSmb) }.onFailure { failure.addSuppressed(it) }
+                            if (nextSmb != null) runCatching { store.smbSecretStore.setSmbDvrConfig(previousSmb) }.onFailure { failure.addSuppressed(it) }
                             if (nextJellyfin != null) runCatching { store.jellyfinSecretStore.setJellyfinConfig(previousJellyfin) }.onFailure { failure.addSuppressed(it) }
                             if (nextPlex != null) runCatching { store.plexSecretStore.setPlexConfig(previousPlex) }.onFailure { failure.addSuppressed(it) }
-                            if (nextTmdb != null) runCatching { store.tmdbSecretStoreInternal.setTmdbConfig(previousTmdb) }.onFailure { failure.addSuppressed(it) }
-                            if (nextUserSync != null) runCatching { store.userSyncSecretStoreInternal.setUserSyncConfig(previousUserSync) }.onFailure { failure.addSuppressed(it) }
+                            if (nextTmdb != null) runCatching { store.tmdbSecretStore.setTmdbConfig(previousTmdb) }.onFailure { failure.addSuppressed(it) }
+                            if (nextUserSync != null) runCatching { store.userSyncSecretStore.setUserSyncConfig(previousUserSync) }.onFailure { failure.addSuppressed(it) }
                             store.refreshActiveConfiguredSecretsInternal()
                             throw failure
                         }
@@ -1453,7 +1453,7 @@ internal class BackupRestoreService(
                             .takeIf { rc.restoredJfCredGen >= 0L && store.jellyfin.jellyfinCredentialGen.get() == rc.restoredJfCredGen }
                             ?.let(store.jellyfin::syncJellyfinArtworkAuth)
                     } else {
-                        store.resolvedJellyfinPlatformInternal.clearJellyfinArtworkAuth()
+                        store.resolvedJellyfinPlatform.clearJellyfinArtworkAuth()
                     }
                 }
                 rc.retiredPlexPlayback?.let { store.plexController.adoptRestoredAccount(it, rc.plexIdentityChanged) }
@@ -1618,7 +1618,7 @@ internal class BackupRestoreService(
         // M29: Stamp monotonic sync timestamps & clear tombstones for restored rows in one batch so the
         // next User Sync does not undo a backup restore on a synced device.
         val hasSyncConfiguredOrHistory = withContext(store.ioDispatcher) {
-            runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig().isConfigured }.getOrDefault(false) ||
+            runCatching { store.userSyncSecretStore.getUserSyncConfig().isConfigured }.getOrDefault(false) ||
                 store.userSync.hasSyncedBefore()
         }
         if (rc != null && hasSyncConfiguredOrHistory) {

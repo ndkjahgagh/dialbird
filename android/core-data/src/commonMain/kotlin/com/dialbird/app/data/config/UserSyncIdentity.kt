@@ -15,7 +15,13 @@ internal class UserSyncIdentity(
     private val db: DialbirdDatabase,
     private val secrets: SourceSecretProvider,
 ) {
-    private class Provider(val id: String, val type: SourceType, val key: String, val auth: SourceSecrets) {
+    private class Provider(
+        val id: String,
+        val type: SourceType,
+        val key: String,
+        val auth: SourceSecrets,
+        val legacyKeys: List<String> = emptyList(),
+    ) {
         fun channel(row: StoredStreamIdentity): String? {
             val ref = runCatching {
                 StreamFieldCipher.open(row.streamRef, auth, allowLegacyPlaintext = true)
@@ -56,7 +62,9 @@ internal class UserSyncIdentity(
         val fields = with(auth) {
             when (type) {
                 SourceType.XTREAM -> listOf(xtreamBaseUrl, xtreamUsername)
-                SourceType.DISPATCHARR -> listOf(dispatcharrUrl, dispatcharrProfile, xtreamUsername, dispatcharrApiUsername)
+                // DA-7: Canonical Dispatcharr identity omits optional DVR API username so watch-only
+                // and DVR-configured devices on the same server/profile/XC account sync seamlessly.
+                SourceType.DISPATCHARR -> listOf(dispatcharrUrl, dispatcharrProfile, xtreamUsername)
                 SourceType.STALKER -> listOf(portalUrl, portalMac.uppercase(), portalUser)
                 SourceType.M3U_PLAYLIST -> listOf(playlistUrl, exportHeaderName, exportHeaderValue)
                 SourceType.HDHOMERUN -> listOf(hdhomerunHost)
@@ -68,7 +76,18 @@ internal class UserSyncIdentity(
             val path = if (type == SourceType.M3U_PLAYLIST) it.encodedPath else it.encodedPath.trimEnd('/')
             listOf(it.scheme, it.host.lowercase(), it.port.toString(), path, it.encodedQuery.orEmpty(), it.encodedUsername, it.encodedPassword)
         } ?: if (type == SourceType.HDHOMERUN) listOf(raw.lowercase()) else return@mapNotNull null
-        Provider(row.id, type, digest(listOf(type.name) + endpoint + fields.drop(1)), auth)
+        val canonicalKey = digest(listOf(type.name) + endpoint + fields.drop(1))
+        val legacyKeys = if (type == SourceType.DISPATCHARR) {
+            buildList {
+                add(digest(listOf(type.name) + endpoint + listOf(auth.dispatcharrProfile, auth.xtreamUsername, auth.dispatcharrApiUsername)))
+                if (auth.dispatcharrApiUsername.isNotEmpty()) {
+                    add(digest(listOf(type.name) + endpoint + listOf(auth.dispatcharrProfile, auth.xtreamUsername, "")))
+                }
+            }.distinct().filter { it != canonicalKey }
+        } else {
+            emptyList()
+        }
+        Provider(row.id, type, canonicalKey, auth, legacyKeys)
     }.associateBy { it.id }
 
     suspend fun export(payload: UserSyncPayload): UserSyncPayload {
@@ -82,7 +101,14 @@ internal class UserSyncIdentity(
                 provider.channel(identity)?.let { keys[row.channelId] = it }
             }
         }
-        return payload.copy(sourceKeys = sources.mapValues { it.value.key }, channelKeys = keys)
+        val legacyMap = sources.mapNotNull { (id, provider) ->
+            provider.legacyKeys.takeIf { it.isNotEmpty() }?.let { id to it }
+        }.toMap()
+        return payload.copy(
+            sourceKeys = sources.mapValues { it.value.key },
+            channelKeys = keys,
+            legacySourceKeys = legacyMap,
+        )
     }
 
     // Resolve newly arrived favorites even when the receiving device has no preferences
@@ -91,10 +117,13 @@ internal class UserSyncIdentity(
         if (payload.sourceKeys.isEmpty() && payload.channelKeys.isEmpty()) return payload
         val sources = providers()
         val localKeys = sources.mapValues { it.value.key }
-        val known = payload.channelKeys.filter { (id, key) ->
-            snapshot?.channelKeys?.get(id) == key && key.substringBefore(':') in localKeys.values
+        val legacyToCanonical = buildLocalLegacyKeyMap(sources.values, payload, snapshot)
+        val normalizedPayload = payload.normalizeLegacyKeys(legacyToCanonical)
+        val normalizedSnapshot = snapshot?.normalizeLegacyKeys(legacyToCanonical)
+        val known = normalizedPayload.channelKeys.filter { (id, key) ->
+            normalizedSnapshot?.channelKeys?.get(id) == key && key.substringBefore(':') in localKeys.values
         }
-        val wanted = (payload.channelKeys - known.keys).values.toHashSet()
+        val wanted = (normalizedPayload.channelKeys - known.keys).values.toHashSet()
         val byProvider = wanted.mapTo(hashSetOf()) { it.substringBefore(':') }
         val matches = mutableMapOf<String, String>()
         val uniqueSources = sources.values.groupBy { it.key }
@@ -114,13 +143,41 @@ internal class UserSyncIdentity(
                 if (page.size < 256) break
             }
         }
-        val channelMap = payload.channelKeys.mapNotNull { (id, key) ->
+        val channelMap = normalizedPayload.channelKeys.mapNotNull { (id, key) ->
             matches[key]?.takeIf { it.isNotEmpty() }?.let { id to it }
         }.toMap() + known.keys.associateWith { it }
-        val existing = snapshot?.let { local ->
+        val existing = normalizedSnapshot?.let { local ->
             LocalRows(local, db.playlistSourceDao().getAll().mapTo(hashSetOf()) { it.id } - localKeys.keys)
         }
-        return payload.translate(localKeys, channelMap, localOnly = true, existing = existing)
+        return normalizedPayload.translate(localKeys, channelMap, localOnly = true, existing = existing)
+    }
+
+    private fun buildLocalLegacyKeyMap(
+        localProviders: Collection<Provider>,
+        vararg payloads: UserSyncPayload?,
+    ): Map<String, String> {
+        val owners = HashMap<String, MutableSet<String>>()
+        for (provider in localProviders) {
+            for (legacy in provider.legacyKeys) {
+                if (legacy.isNotEmpty() && legacy != provider.key) {
+                    owners.getOrPut(legacy) { LinkedHashSet() }.add(provider.key)
+                }
+            }
+        }
+        for (p in payloads) {
+            if (p == null) continue
+            for ((srcId, legacyList) in p.legacySourceKeys) {
+                val canonical = p.sourceKeys[srcId] ?: continue
+                for (legacy in legacyList) {
+                    if (legacy.isNotEmpty() && legacy != canonical) {
+                        owners.getOrPut(legacy) { LinkedHashSet() }.add(canonical)
+                    }
+                }
+            }
+        }
+        return owners.mapNotNull { (legacy, canonicals) ->
+            canonicals.singleOrNull()?.let { legacy to it }
+        }.toMap()
     }
 
     companion object {
@@ -130,7 +187,62 @@ internal class UserSyncIdentity(
         /** Normalize competing edits to one key before timestamp resolution, including tombstones. */
         fun align(local: UserSyncPayload, remote: UserSyncPayload): UserSyncPayload {
             if (remote.sourceKeys.isEmpty() && remote.channelKeys.isEmpty()) return remote
-            return remote.translate(local.sourceKeys, alignKeys(local.channelKeys, remote.channelKeys), localOnly = false)
+            val legacyToCanonical = buildPayloadLegacyKeyMap(local, remote)
+            val normLocal = local.normalizeLegacyKeys(legacyToCanonical)
+            val normRemote = remote.normalizeLegacyKeys(legacyToCanonical)
+            return normRemote.translate(
+                normLocal.sourceKeys,
+                alignKeys(normLocal.channelKeys, normRemote.channelKeys),
+                localOnly = false,
+            )
+        }
+
+        private fun buildPayloadLegacyKeyMap(vararg payloads: UserSyncPayload): Map<String, String> {
+            val owners = HashMap<String, MutableSet<String>>()
+            for (p in payloads) {
+                for ((srcId, legacyList) in p.legacySourceKeys) {
+                    val canonical = p.sourceKeys[srcId] ?: continue
+                    for (legacy in legacyList) {
+                        if (legacy.isNotEmpty() && legacy != canonical) {
+                            owners.getOrPut(legacy) { LinkedHashSet() }.add(canonical)
+                        }
+                    }
+                }
+            }
+            return owners.mapNotNull { (legacy, canonicals) ->
+                canonicals.singleOrNull()?.let { legacy to it }
+            }.toMap()
+        }
+
+        private fun rewriteChannelKey(key: String, legacyToCanonical: Map<String, String>): String {
+            val sep = key.indexOf(':')
+            if (sep <= 0) return key
+            val prefix = key.substring(0, sep)
+            val canonical = legacyToCanonical[prefix] ?: return key
+            return "$canonical${key.substring(sep)}"
+        }
+
+        private fun UserSyncPayload.normalizeLegacyKeys(legacyToCanonical: Map<String, String>): UserSyncPayload {
+            if (legacyToCanonical.isEmpty()) return this
+            var sourceChanged = false
+            val nextSourceKeys = LinkedHashMap<String, String>(sourceKeys.size)
+            for ((id, key) in sourceKeys) {
+                val mapped = legacyToCanonical[key] ?: key
+                if (mapped != key) sourceChanged = true
+                nextSourceKeys[id] = mapped
+            }
+            var channelChanged = false
+            val nextChannelKeys = LinkedHashMap<String, String>(channelKeys.size)
+            for ((id, key) in channelKeys) {
+                val mapped = rewriteChannelKey(key, legacyToCanonical)
+                if (mapped != key) channelChanged = true
+                nextChannelKeys[id] = mapped
+            }
+            if (!sourceChanged && !channelChanged) return this
+            return copy(
+                sourceKeys = if (sourceChanged) nextSourceKeys else sourceKeys,
+                channelKeys = if (channelChanged) nextChannelKeys else channelKeys,
+            )
         }
 
         private fun aliases(local: Map<String, String>, remote: Map<String, String>): Map<String, String> {
@@ -212,6 +324,7 @@ internal class UserSyncIdentity(
             return copy(
                 sourceKeys = sourceKeys.mapKeys { sources[it.key] ?: it.key },
                 channelKeys = channelKeys.mapKeys { channel(it.key) },
+                legacySourceKeys = legacySourceKeys.mapKeys { sources[it.key] ?: it.key },
                 favorites = favorites.filter { available(it.channelId) || (existing != null && it in existing) }.map { it.copy(channelId = channel(it.channelId)) },
                 channelPrefs = channelPrefs.filter { available(it.channelId) }.map {
                     it.copy(

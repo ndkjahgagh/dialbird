@@ -15,6 +15,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.smb.SmbSessionPool
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMBApiException
 import java.io.File
@@ -379,10 +380,21 @@ internal class GrowingFileDataSource(
 internal class GrowingSafDataSource(
     private val context: Context,
     private val isGrowingProvider: () -> Boolean,
+    private val handleOpener: (Uri?) -> SafReadableHandle = { uri -> openDefaultSafHandle(context, uri) },
 ) : BaseDataSource(/* isNetwork = */ false) {
+    internal class SafReadableHandle(
+        val fileLength: Long,
+        val stream: FileInputStream,
+        private val closeAction: () -> Unit,
+    ) : java.io.Closeable {
+        override fun close() {
+            runCatching { stream.close() }
+            runCatching { closeAction() }
+        }
+    }
+
     private var currentUri: Uri? = null
-    private var pfd: android.os.ParcelFileDescriptor? = null
-    private var input: FileInputStream? = null
+    private var activeHandle: SafReadableHandle? = null
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false
     private var openedGrowing: Boolean = false
@@ -392,26 +404,35 @@ internal class GrowingSafDataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         closedFlag = false
+        val previous = activeHandle
+        activeHandle = null
+        runCatching { previous?.close() }
         currentUri = dataSpec.uri
-        val descriptor = context.contentResolver.openFileDescriptor(dataSpec.uri, "r")
-            ?: throw IOException("Unable to open SAF recording descriptor")
-        val fis = FileInputStream(descriptor.fileDescriptor)
+        if (dataSpec.position < 0L) {
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        val handle = handleOpener(dataSpec.uri)
+        val fileLen = handle.fileLength
+        if (fileLen >= 0L && dataSpec.position > fileLen) {
+            runCatching { handle.close() }
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
         if (dataSpec.position > 0L) {
             try {
-                fis.channel.position(dataSpec.position)
+                handle.stream.channel.position(dataSpec.position)
             } catch (e: Exception) {
-                runCatching { fis.close() }
-                runCatching { descriptor.close() }
+                runCatching { handle.close() }
                 throw IOException("Unable to seek SAF recording descriptor", e)
             }
         }
-        pfd = descriptor
-        input = fis
+        activeHandle = handle
         openedGrowing = isGrowingProvider() && dataSpec.length == C.LENGTH_UNSET.toLong()
         bytesRemaining = when {
             openedGrowing -> C.LENGTH_UNSET.toLong()
+            dataSpec.length != C.LENGTH_UNSET.toLong() && fileLen >= 0L ->
+                minOf(dataSpec.length, (fileLen - dataSpec.position).coerceAtLeast(0L))
             dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-            descriptor.statSize >= 0L -> (descriptor.statSize - dataSpec.position).coerceAtLeast(0L)
+            fileLen >= 0L -> (fileLen - dataSpec.position).coerceAtLeast(0L)
             else -> C.LENGTH_UNSET.toLong()
         }
         opened = true
@@ -422,7 +443,7 @@ internal class GrowingSafDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (bytesRemaining == 0L || closedFlag) return C.RESULT_END_OF_INPUT
-        val stream = input ?: throw IOException("SAF data source is not open")
+        val stream = activeHandle?.stream ?: throw IOException("SAF data source is not open")
         var stallWaitedMs = 0L
         while (!closedFlag) {
             val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length
@@ -435,7 +456,19 @@ internal class GrowingSafDataSource(
                 bytesTransferred(n)
                 return n
             }
-            if (!openedGrowing || !isGrowingProvider() || closedFlag || stallWaitedMs >= MAX_GROWING_STALL_MS) {
+            if (!openedGrowing || closedFlag || stallWaitedMs >= MAX_GROWING_STALL_MS) {
+                return C.RESULT_END_OF_INPUT
+            }
+            if (!isGrowingProvider()) {
+                // Capture transitioned out of ACTIVE: drain any final bytes flushed before the writer closed.
+                val finalRead = stream.read(buffer, offset, toRead)
+                if (finalRead > 0) {
+                    if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                        bytesRemaining = (bytesRemaining - finalRead.toLong()).coerceAtLeast(0L)
+                    }
+                    bytesTransferred(finalRead)
+                    return finalRead
+                }
                 return C.RESULT_END_OF_INPUT
             }
             val elapsedMs = awaitGrowingDataPoll(waitLock) { !closedFlag && isGrowingProvider() }
@@ -451,15 +484,35 @@ internal class GrowingSafDataSource(
         closedFlag = true
         synchronized(waitLock) { waitLock.notifyAll() }
         currentUri = null
-        val s = input
-        val d = pfd
-        input = null
-        pfd = null
-        runCatching { s?.close() }
-        runCatching { d?.close() }
+        val handle = activeHandle
+        activeHandle = null
+        runCatching { handle?.close() }
         if (opened) {
             opened = false
             transferEnded()
+        }
+    }
+
+    companion object {
+        private fun openDefaultSafHandle(context: Context, uri: Uri?): SafReadableHandle {
+            val targetUri = uri ?: throw IOException("Missing SAF recording URI")
+            val descriptor = context.contentResolver.openFileDescriptor(targetUri, "r")
+                ?: throw IOException("Unable to open SAF recording descriptor")
+            return try {
+                val fis = FileInputStream(descriptor.fileDescriptor)
+                // Prefer live fstat via FileChannel.size() over cached ParcelFileDescriptor.statSize.
+                val liveSize = runCatching { fis.channel.size() }.getOrNull()?.takeIf { it >= 0L }
+                    ?: descriptor.statSize.takeIf { it >= 0L }
+                    ?: -1L
+                SafReadableHandle(
+                    fileLength = liveSize,
+                    stream = fis,
+                    closeAction = { descriptor.close() },
+                )
+            } catch (t: Throwable) {
+                runCatching { descriptor.close() }
+                throw t
+            }
         }
     }
 }

@@ -121,46 +121,35 @@ internal class CatalogProjectionCoordinator(
     @Volatile
     var rawVodDownloads: List<VodDownloadEntity> = emptyList()
 
-    // P48: Shared fingerprint & mutex so observeDatabase() and reloadCatalogFromDb() do not
-    // run two full DB channel loads + 40k projections for the exact same source/catalog revision.
-    private data class CatalogSourceKey(
+    // P48 / C1: Shared fingerprint & mutex so observeDatabase() and reloadCatalogFromDb() do not
+    // run full 150k-channel DB reloads/projections for metadata-only playlist_sources writes
+    // (name, connection limits, epgOffsetMinutes, userAgent, serverTimezone, sync counters).
+    internal data class CatalogSourceKey(
         val id: String,
         val enabled: Boolean,
         val priority: Int,
-        val name: String,
         val sourceType: String,
-        val classificationMode: String,
-        val maxConnections: Int,
-        val providerConnectionLimit: Int?,
-        val includeUnmatchedGroups: Boolean,
-        val includeSportsReplayVod: Boolean,
-        val includedGroupsJson: String,
-        val epgOffsetMinutes: Int,
-        val userAgent: String,
-        val serverTimezone: String,
     )
 
-    private fun sourceKeysOf(sources: List<PlaylistSourceEntity>): List<CatalogSourceKey> = sources.map {
+    internal fun sourceKeysOf(sources: List<PlaylistSourceEntity>): List<CatalogSourceKey> = sources.map {
         CatalogSourceKey(
             id = it.id,
             enabled = it.enabled,
             priority = it.priority,
-            name = it.name,
             sourceType = it.sourceType,
-            classificationMode = it.classificationMode,
-            maxConnections = it.maxConnections,
-            providerConnectionLimit = it.providerConnectionLimit,
-            includeUnmatchedGroups = it.includeUnmatchedGroups,
-            includeSportsReplayVod = it.includeSportsReplayVod,
-            includedGroupsJson = it.includedGroupsJson.orEmpty(),
-            epgOffsetMinutes = it.epgOffsetMinutes,
-            userAgent = it.userAgent.orEmpty(),
-            serverTimezone = it.serverTimezone,
         )
     }
 
+    private fun sourceEpgOffsetsOf(sources: List<PlaylistSourceEntity>): List<Pair<String, Int>> =
+        sources.map { it.id to it.epgOffsetMinutes }
+
+    private fun sourceConnLimitsOf(sources: List<PlaylistSourceEntity>): List<Triple<String, Int, Int?>> =
+        sources.map { Triple(it.id, it.maxConnections, it.providerConnectionLimit) }
+
     private val catalogLoadMutex = Mutex()
     @Volatile private var lastObservedSourceKeys: List<CatalogSourceKey>? = null
+    @Volatile private var lastObservedSourceEpgOffsets: List<Pair<String, Int>>? = null
+    @Volatile private var lastObservedSourceConnLimits: List<Triple<String, Int, Int?>>? = null
     @Volatile private var lastObservedGroupPrefs: List<GroupPrefEntity>? = null
     @Volatile private var lastObservedChannelPrefsById: Map<String, ChannelPrefEntity>? = null
     @Volatile private var lastObservedCatalogRev: Long = -1L
@@ -443,6 +432,7 @@ internal class CatalogProjectionCoordinator(
                     it.itemId in trashed
             }
             val visibleRecordings = if (trashed.isEmpty()) st.recordings else st.recordings.filterNot { it.id in trashed }
+            val restricted = st.effectiveParentRules.restricted
             store.tvHomeHook.publishWatchNext(
                 progressItems = visibleProgress,
                 recordings = visibleRecordings,
@@ -450,8 +440,8 @@ internal class CatalogProjectionCoordinator(
                 liveReplayIds = st.sportsReplays.map { it.replayId }.toSet(),
                 channelPrefs = st.channelPrefs,
                 channelsByIdOverride = raw?.byId,
-                channelsByFeedKey = raw?.byFeedKey,
-                channelsByNormTitle = raw?.byNormTitle,
+                channelsByFeedKey = if (restricted) raw?.byFeedKey else null,
+                channelsByNormTitle = if (restricted) raw?.byNormTitle else null,
             )
             lastWatchNextPublishElapsedMs = store.storePlatform.elapsedRealtimeMs()
             pendingWatchNextDeferred = false
@@ -475,6 +465,8 @@ internal class CatalogProjectionCoordinator(
                 Triple(srcs, gps, cps)
             }
             val curSourceKeys = sourceKeysOf(sources)
+            val curSourceEpgOffsets = sourceEpgOffsetsOf(sources)
+            val curSourceConnLimits = sourceConnLimitsOf(sources)
             val channelMap = channelPrefsList.associateBy { it.channelId }
             val uiSnap = store.uiStateHolder.value
             val alreadyPublishedSame = !force &&
@@ -486,7 +478,23 @@ internal class CatalogProjectionCoordinator(
                 lastObservedChannelPrefsById == channelMap &&
                 lastObservedParentRules == uiSnap.parent &&
                 lastObservedProfileId == uiSnap.activeProfile.id
-            if (alreadyPublishedSame) return@withLock
+            if (alreadyPublishedSame) {
+                latestDbSources = sources
+                if (uiSnap.sources != sources) {
+                    store.uiStateHolder.update { it.copy(sources = sources) }
+                }
+                val epgOffsetsChanged = lastObservedSourceEpgOffsets != null && lastObservedSourceEpgOffsets != curSourceEpgOffsets
+                val connLimitsChanged = lastObservedSourceConnLimits != null && lastObservedSourceConnLimits != curSourceConnLimits
+                lastObservedSourceEpgOffsets = curSourceEpgOffsets
+                lastObservedSourceConnLimits = curSourceConnLimits
+                if (connLimitsChanged) {
+                    store.multiView.refreshConnectionBudgetAsync(sources.filter { it.enabled })
+                }
+                if (epgOffsetsChanged) {
+                    store.epgGuide.rebuildEpgAndSportsIndex()
+                }
+                return@withLock
+            }
             val rawAllEnabled = withContext(store.ioDispatcher) {
                 store.db.readChannelCatalog(rawEnabledChannelsById).also {
                     catalogIndex = CatalogIndex(it)
@@ -498,6 +506,7 @@ internal class CatalogProjectionCoordinator(
             latestDbGroupPrefs = groupMap
             latestDbHiddenGroups = hiddenSet
             latestDbChannelPrefs = channelMap
+            seedInitialFavoritesIfNeeded(hiddenSet)
             val published = projectCatalogOffMain(
                 sources = sources,
                 rawAllEnabled = rawAllEnabled,
@@ -510,6 +519,8 @@ internal class CatalogProjectionCoordinator(
             )
             if (published) {
                 lastObservedSourceKeys = curSourceKeys
+                lastObservedSourceEpgOffsets = curSourceEpgOffsets
+                lastObservedSourceConnLimits = curSourceConnLimits
                 lastObservedGroupPrefs = groupPrefsList
                 lastObservedChannelPrefsById = channelMap
                 lastObservedCatalogRev = catalogRev
@@ -604,7 +615,7 @@ internal class CatalogProjectionCoordinator(
             val progressMap = filteredCw.associateBy { it.itemKey }
             val customGroups = extractAvailableCustomGroups(effChannelPrefs, effParent)
             if (recomputeConnectionBudget) {
-                store.feedHealthStoreInternal.reconcileCatalogTitles(allowedById)
+                store.feedHealthStore.reconcileCatalogTitles(allowedById)
             }
             val fastBudget = MultiViewBudgetPolicy.computeBudget(
                 enabledSources = enabled,
@@ -646,7 +657,7 @@ internal class CatalogProjectionCoordinator(
                 unifiedContinueWatching = unifiedCw,
                 vodDownloads = filteredDownloads,
                 customGroups = customGroups,
-                unhealthyIds = store.feedHealthStoreInternal.unhealthyChannelIds(),
+                unhealthyIds = store.feedHealthStore.unhealthyChannelIds(),
                 budget = fastBudget,
             )
         }
@@ -701,8 +712,6 @@ internal class CatalogProjectionCoordinator(
             }
         }
         if (!published) return false
-        // The first tune looks up feeds by title, so prepare that lookup before it is needed.
-        store.jobs.launchTracked(store.parentScope, store.defaultDispatcher) { loadedIndex.byNormTitle }
         // A nonempty previous result may still omit a newly visible group.
         store.uiStateHolder.value.directorySearchQuery.takeIf { it.isNotBlank() }?.let {
             store.epgGuide.setDirectorySearchQuery(it)
@@ -808,6 +817,76 @@ internal class CatalogProjectionCoordinator(
             cur.jellyfin.serverUrl == snap.jellyfin.serverUrl &&
             cur.jellyfin.userId == snap.jellyfin.userId
 
+    private data class ContinueWatchingSnapshot(
+        val continueWatching: List<PlaybackProgressEntity>,
+        val progressByKey: Map<String, PlaybackProgressEntity>,
+        val unifiedContinueWatching: List<UnifiedContinueWatchingItem>,
+    )
+
+    private fun computeContinueWatchingSnapshot(
+        snap: MainUiState,
+        progress: List<PlaybackProgressEntity>,
+        recordings: List<Recording> = snap.recordings,
+        rawDownloads: List<VodDownloadEntity> = currentRawDownloads(snap),
+        previewState: MainUiState = snap,
+    ): ContinueWatchingSnapshot {
+        val cw = store.parentalSession.filterContinueWatchingForParent(
+            items = progress,
+            parent = snap.parent,
+            recordings = recordings,
+            channelPrefs = snap.channelPrefs,
+            activeProfile = snap.activeProfile,
+            vodDownloads = rawDownloads,
+            stateForOfflineCheck = snap,
+        )
+        val map = cw.associateBy { it.itemKey }
+        val top30 = cw.take(30)
+        val ucw = computeUnifiedContinueWatching(
+            previewState.copy(continueWatching = top30, progressByKey = map),
+        )
+        return ContinueWatchingSnapshot(top30, map, ucw)
+    }
+
+    private fun publishContinueWatchingSnapshot(
+        snap: MainUiState,
+        snapshot: ContinueWatchingSnapshot,
+        capturedProgress: List<PlaybackProgressEntity>? = null,
+        fallbackProgress: () -> List<PlaybackProgressEntity> = { allProgressRows },
+        abortIf: (MainUiState) -> Boolean = { false },
+        guardMatch: (MainUiState) -> Boolean = { sameProjectionSessionGuard(it, snap) },
+        onGuardMatch: (MainUiState) -> MainUiState = { it },
+        onGuardMismatch: (MainUiState) -> MainUiState = { it },
+    ) {
+        store.uiStateHolder.update { cur ->
+            if (abortIf(cur)) return@update cur
+            if (!guardMatch(cur)) {
+                return@update projectWatchProgress(onGuardMismatch(cur), fallbackProgress())
+            }
+            val applied = onGuardMatch(cur).copy(
+                continueWatching = snapshot.continueWatching,
+                progressByKey = snapshot.progressByKey,
+                unifiedContinueWatching = snapshot.unifiedContinueWatching,
+            )
+            if (capturedProgress != null) applied.withLatestWatchProgress(capturedProgress) else applied
+        }
+    }
+
+    /** C7: Seed initial favorites before the first hidden-group projection so favoriteDao.observeAll does not re-project. */
+    private suspend fun seedInitialFavoritesIfNeeded(hiddenGroups: Set<String>) {
+        if (hiddenGroups.isEmpty() || hasLoadedFavoritesFromRoom) return
+        val pid = store.uiStateHolder.value.activeProfile.id
+        val dbFavs = withContext(store.ioDispatcher) { store.db.favoriteDao().getAll(pid) }
+        val favOrder = dbFavs.map { it.channelId }
+        val favIds = favOrder.toSet()
+        store.uiStateHolder.update { cur ->
+            if (hasLoadedFavoritesFromRoom || cur.activeProfile.id != pid) {
+                cur
+            } else {
+                cur.copy(favoriteChannelIds = favIds, favoriteOrderIds = favOrder)
+            }
+        }
+    }
+
     fun cancelDbObservers() {
         dbObserverJobs.forEach { it.cancel() }
         dbObserverJobs = emptyList()
@@ -816,25 +895,6 @@ internal class CatalogProjectionCoordinator(
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeDatabase() {
         cancelDbObservers()
-        data class RecordingProjection(
-            val recs: List<Recording>,
-            val cw: List<PlaybackProgressEntity>,
-            val progressMap: Map<String, PlaybackProgressEntity>,
-            val unifiedCw: List<UnifiedContinueWatchingItem>,
-        )
-        data class DownloadProjection(
-            val downloads: List<VodDownloadEntity>,
-            val cw: List<PlaybackProgressEntity>,
-            val progressMap: Map<String, PlaybackProgressEntity>,
-            val unifiedCw: List<UnifiedContinueWatchingItem>,
-        )
-        data class PlexSessionProjection(
-            val downloads: List<VodDownloadEntity>,
-            val watchlist: List<VodWatchlistItem>,
-            val cw: List<PlaybackProgressEntity>,
-            val progressMap: Map<String, PlaybackProgressEntity>,
-            val unifiedCw: List<UnifiedContinueWatchingItem>,
-        )
         val observed = mutableListOf<Job>()
         val activeProfileIds = store.uiStateHolder.raw.map { it.activeProfile.id }.distinctUntilChanged()
         val iptvLiveEnabled = store.uiStateHolder.raw.map { it.enabledModules.iptvLive }.distinctUntilChanged()
@@ -844,36 +904,22 @@ internal class CatalogProjectionCoordinator(
                 rawRecordings = all
                 val snap = store.uiStateHolder.value
                 val progress = allProgressRows
-                val projection = withContext(store.defaultDispatcher) {
-                    val recs = store.parentalSession.filterRecordingsForState(all, snap)
-                    val cw = store.parentalSession.filterContinueWatchingForParent(
-                        items = progress,
-                        parent = snap.parent,
-                        recordings = recs,
-                        channelPrefs = snap.channelPrefs,
-                        activeProfile = snap.activeProfile,
-                        vodDownloads = currentRawDownloads(snap),
-                        stateForOfflineCheck = snap,
+                val (recs, cwSnap) = withContext(store.defaultDispatcher) {
+                    val filteredRecs = store.parentalSession.filterRecordingsForState(all, snap)
+                    filteredRecs to computeContinueWatchingSnapshot(
+                        snap = snap,
+                        progress = progress,
+                        recordings = filteredRecs,
+                        previewState = snap.copy(recordings = filteredRecs),
                     )
-                    val map = cw.associateBy { it.itemKey }
-                    val ucw = computeUnifiedContinueWatching(
-                        snap.copy(recordings = recs, continueWatching = cw.take(30), progressByKey = map),
-                    )
-                    RecordingProjection(recs, cw.take(30), map, ucw)
                 }
-                store.uiStateHolder.update { cur ->
-                    val usePrecomputed = sameProjectionSessionGuard(cur, snap)
-                    if (!usePrecomputed) return@update projectWatchProgress(
-                        cur.copy(recordings = store.parentalSession.filterRecordingsForState(all, cur)),
-                        allProgressRows,
-                    )
-                    cur.copy(
-                        recordings = projection.recs,
-                        continueWatching = projection.cw,
-                        progressByKey = projection.progressMap,
-                        unifiedContinueWatching = projection.unifiedCw,
-                    ).withLatestWatchProgress(progress)
-                }
+                publishContinueWatchingSnapshot(
+                    snap = snap,
+                    snapshot = cwSnap,
+                    capturedProgress = progress,
+                    onGuardMatch = { it.copy(recordings = recs) },
+                    onGuardMismatch = { it.copy(recordings = store.parentalSession.filterRecordingsForState(all, it)) },
+                )
                 hasLoadedRecordings = true
                 scheduleTvHomeWatchNextSync(rawContinueWatching)
                 store.deepLinks.maybeExecutePendingDeepLink()
@@ -882,38 +928,19 @@ internal class CatalogProjectionCoordinator(
         observed += store.jobs.launchTracked(store.parentScope) {
             activeProfileIds.flatMapLatest { pid ->
                 store.db.playbackProgressDao().observeAll(pid)
-            }.collectLatest { allItems ->
-                val items = allItems
-                allProgressByKey = allItems.associateBy { it.itemKey }
+            }.collectLatest { items ->
+                allProgressByKey = items.associateBy { it.itemKey }
                 allProgressRows = items
                 val snap = store.uiStateHolder.value
-                val (filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
-                    val cw = store.parentalSession.filterContinueWatchingForParent(
-                        items = items,
-                        parent = snap.parent,
-                        recordings = snap.recordings,
-                        channelPrefs = snap.channelPrefs,
-                        activeProfile = snap.activeProfile,
-                        vodDownloads = currentRawDownloads(snap),
-                        stateForOfflineCheck = snap,
-                    )
-                    val map = cw.associateBy { it.itemKey }
-                    val ucw = computeUnifiedContinueWatching(
-                        snap.copy(continueWatching = cw.take(30), progressByKey = map),
-                    )
-                    Triple(cw, map, ucw)
+                val cwSnap = withContext(store.defaultDispatcher) {
+                    computeContinueWatchingSnapshot(snap = snap, progress = items)
                 }
-                store.uiStateHolder.update { cur ->
-                    if (!sameProjectionSessionGuard(cur, snap) || !sameDownloadAccess(cur.vodDownloads, snap.vodDownloads)) {
-                        projectWatchProgress(cur, items)
-                    } else {
-                        cur.copy(
-                            continueWatching = filteredCw.take(30),
-                            progressByKey = progressMap,
-                            unifiedContinueWatching = unifiedCw,
-                        )
-                    }
-                }
+                publishContinueWatchingSnapshot(
+                    snap = snap,
+                    snapshot = cwSnap,
+                    fallbackProgress = { items },
+                    guardMatch = { sameProjectionSessionGuard(it, snap) && sameDownloadAccess(it.vodDownloads, snap.vodDownloads) },
+                )
                 scheduleTvHomeWatchNextSync(items)
             }
         }
@@ -963,6 +990,8 @@ internal class CatalogProjectionCoordinator(
             iptvLiveEnabled.flatMapLatest { enabled ->
                 if (!enabled) {
                     lastObservedSourceKeys = null
+                    lastObservedSourceEpgOffsets = null
+                    lastObservedSourceConnLimits = null
                     lastObservedChannelPrefsById = null
                     lastObservedGroupPrefs = null
                     lastObservedCatalogRev = -1L
@@ -982,7 +1011,11 @@ internal class CatalogProjectionCoordinator(
             }.collectLatest { (sources, groupPrefsList, channelPrefsList, catalogRev) ->
                 catalogLoadMutex.withLock {
                 val curSourceKeys = sourceKeysOf(sources)
+                val curSourceEpgOffsets = sourceEpgOffsetsOf(sources)
+                val curSourceConnLimits = sourceConnLimitsOf(sources)
                 val sourcesCatalogChanged = lastObservedSourceKeys != curSourceKeys || lastObservedCatalogRev != catalogRev
+                val sourceEpgOffsetsChanged = lastObservedSourceEpgOffsets != null && lastObservedSourceEpgOffsets != curSourceEpgOffsets
+                val sourceConnLimitsChanged = lastObservedSourceConnLimits != null && lastObservedSourceConnLimits != curSourceConnLimits
                 val groupPrefsChanged = lastObservedGroupPrefs != groupPrefsList
                 val channelMap = channelPrefsList.associateBy { it.channelId }
                 val prevChMap = lastObservedChannelPrefsById
@@ -1038,11 +1071,16 @@ internal class CatalogProjectionCoordinator(
                 val needsProjection = sourcesCatalogChanged || groupPrefsChanged || visibilityPrefsChanged || lastObservedSourceKeys == null
                 if (!needsProjection || !store.uiStateHolder.value.enabledModules.iptvLive) {
                     store.uiStateHolder.update { it.copy(sources = sources, channelPrefs = channelMap) }
-                    if (epgPrefsChanged && store.uiStateHolder.value.enabledModules.iptvLive) {
-                        store.epgGuide.rebuildEpgAndSportsIndex()
-                    }
                     if (store.uiStateHolder.value.enabledModules.iptvLive) {
+                        if (sourceConnLimitsChanged) {
+                            store.multiView.refreshConnectionBudgetAsync(sources.filter { it.enabled })
+                        }
+                        if (epgPrefsChanged || sourceEpgOffsetsChanged) {
+                            store.epgGuide.rebuildEpgAndSportsIndex()
+                        }
                         lastObservedSourceKeys = curSourceKeys
+                        lastObservedSourceEpgOffsets = curSourceEpgOffsets
+                        lastObservedSourceConnLimits = curSourceConnLimits
                         lastObservedGroupPrefs = groupPrefsList
                         lastObservedChannelPrefsById = channelMap
                         lastObservedCatalogRev = catalogRev
@@ -1051,6 +1089,7 @@ internal class CatalogProjectionCoordinator(
                     }
                     return@withLock
                 }
+                seedInitialFavoritesIfNeeded(hiddenSet)
                 var published = false
                 var attempt = 0
                 while (!published && attempt < 5) {
@@ -1061,8 +1100,8 @@ internal class CatalogProjectionCoordinator(
                         groupPrefsOverride = groupMap,
                         hiddenGroupsOverride = hiddenSet,
                         channelPrefsOverride = channelMap,
-                        recomputeConnectionBudget = sourcesCatalogChanged,
-                        rebuildEpgAndSports = sourcesCatalogChanged || groupPrefsChanged || epgPrefsChanged || visibilityPrefsChanged,
+                        recomputeConnectionBudget = sourcesCatalogChanged || sourceConnLimitsChanged,
+                        rebuildEpgAndSports = sourcesCatalogChanged || groupPrefsChanged || epgPrefsChanged || sourceEpgOffsetsChanged || visibilityPrefsChanged,
                         triggerPostLoadActions = sourcesCatalogChanged,
                         authoritativeFromDb = true,
                     )
@@ -1072,6 +1111,8 @@ internal class CatalogProjectionCoordinator(
                 }
                 if (published) {
                     lastObservedSourceKeys = curSourceKeys
+                    lastObservedSourceEpgOffsets = curSourceEpgOffsets
+                    lastObservedSourceConnLimits = curSourceConnLimits
                     lastObservedGroupPrefs = groupPrefsList
                     lastObservedChannelPrefsById = channelMap
                     lastObservedCatalogRev = catalogRev
@@ -1145,38 +1186,26 @@ internal class CatalogProjectionCoordinator(
                 rawVodDownloads = downloads
                 val snap = store.uiStateHolder.value
                 val progress = allProgressRows
-                val projection = withContext(store.defaultDispatcher) {
-                    val dls = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
-                    val cw = store.parentalSession.filterContinueWatchingForParent(
-                        items = progress,
-                        parent = snap.parent,
-                        recordings = snap.recordings,
-                        channelPrefs = snap.channelPrefs,
-                        activeProfile = snap.activeProfile,
-                        vodDownloads = downloads,
-                        stateForOfflineCheck = snap,
+                val (dls, cwSnap) = withContext(store.defaultDispatcher) {
+                    val filteredDls = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
+                    filteredDls to computeContinueWatchingSnapshot(
+                        snap = snap,
+                        progress = progress,
+                        rawDownloads = downloads,
+                        previewState = snap.copy(vodDownloads = filteredDls),
                     )
-                    val map = cw.associateBy { it.itemKey }
-                    val ucw = computeUnifiedContinueWatching(
-                        snap.copy(vodDownloads = dls, continueWatching = cw.take(30), progressByKey = map),
-                    )
-                    DownloadProjection(dls, cw.take(30), map, ucw)
                 }
                 lastDownloadEmitAtMs = store.storePlatform.currentTimeMs()
                 lastDownloadStatusSignature = statusSignature
-                store.uiStateHolder.update { cur ->
-                    val sameGuard = sameProjectionSessionGuard(cur, snap)
-                    if (!sameGuard) return@update projectWatchProgress(
-                        cur.copy(vodDownloads = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) }),
-                        allProgressRows,
-                    )
-                    cur.copy(
-                        vodDownloads = projection.downloads,
-                        continueWatching = projection.cw,
-                        progressByKey = projection.progressMap,
-                        unifiedContinueWatching = projection.unifiedCw,
-                    ).withLatestWatchProgress(progress)
-                }
+                publishContinueWatchingSnapshot(
+                    snap = snap,
+                    snapshot = cwSnap,
+                    capturedProgress = progress,
+                    onGuardMatch = { it.copy(vodDownloads = dls) },
+                    onGuardMismatch = {
+                        it.copy(vodDownloads = downloads.filter { dl -> store.parentalSession.canAccessOfflineDownload(dl, it) })
+                    },
+                )
                 hasLoadedVodDownloads = true
                 store.deepLinks.maybeExecutePendingDeepLink()
             }
@@ -1331,46 +1360,36 @@ internal class CatalogProjectionCoordinator(
                         UxPreferencesStore.readVodWatchlist(store.prefs, profileId = snap.activeProfile.id)
                     }
                     val progress = allProgressRows
-                    val projection = withContext(store.defaultDispatcher) {
-                        val dls = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
-                        val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
-                        val cw = store.parentalSession.filterContinueWatchingForParent(
-                            items = progress,
-                            parent = snap.parent,
-                            recordings = snap.recordings,
-                            channelPrefs = snap.channelPrefs,
-                            activeProfile = snap.activeProfile,
-                            vodDownloads = rawDls,
-                            stateForOfflineCheck = snap,
+                    val (dls, wl, cwSnap) = withContext(store.defaultDispatcher) {
+                        val filteredDls = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
+                        val filteredWl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
+                        Triple(
+                            filteredDls,
+                            filteredWl,
+                            computeContinueWatchingSnapshot(
+                                snap = snap,
+                                progress = progress,
+                                rawDownloads = rawDls,
+                                previewState = snap.copy(vodDownloads = filteredDls, vodWatchlist = filteredWl),
+                            ),
                         )
-                        val map = cw.associateBy { it.itemKey }
-                        val ucw = computeUnifiedContinueWatching(
-                            snap.copy(vodDownloads = dls, vodWatchlist = wl, continueWatching = cw.take(30), progressByKey = map),
-                        )
-                        PlexSessionProjection(dls, wl, cw.take(30), map, ucw)
                     }
-                    store.uiStateHolder.update { cur ->
-                        // A toggle can commit while the preference read or filtering is in flight.
-                        // On contention, re-read under the preference lock and apply the current profile and parental rules.
-                        if (cur.activeProfile.id != snap.activeProfile.id) return@update cur
-                        if (!sameProjectionSessionGuard(cur, snap) || cur.vodWatchlist !== snap.vodWatchlist) {
-                            projectWatchProgress(
-                                cur.copy(
-                                    vodDownloads = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
-                                    vodWatchlist = latestVisibleWatchlist(cur),
-                                ),
-                                allProgressRows,
+                    // A toggle can commit while the preference read or filtering is in flight.
+                    // On contention, re-read under the preference lock and apply the current profile and parental rules.
+                    publishContinueWatchingSnapshot(
+                        snap = snap,
+                        snapshot = cwSnap,
+                        capturedProgress = progress,
+                        abortIf = { it.activeProfile.id != snap.activeProfile.id },
+                        guardMatch = { sameProjectionSessionGuard(it, snap) && it.vodWatchlist === snap.vodWatchlist },
+                        onGuardMatch = { it.copy(vodDownloads = dls, vodWatchlist = wl) },
+                        onGuardMismatch = {
+                            it.copy(
+                                vodDownloads = rawDls.filter { dl -> store.parentalSession.canAccessOfflineDownload(dl, it) },
+                                vodWatchlist = latestVisibleWatchlist(it),
                             )
-                        } else {
-                            cur.copy(
-                                vodDownloads = projection.downloads,
-                                vodWatchlist = projection.watchlist,
-                                continueWatching = projection.cw,
-                                progressByKey = projection.progressMap,
-                                unifiedContinueWatching = projection.unifiedCw,
-                            ).withLatestWatchProgress(progress)
-                        }
-                    }
+                        },
+                    )
                 }
         }
         dbObserverJobs = observed
@@ -1431,23 +1450,21 @@ internal class CatalogProjectionCoordinator(
     }
 
     suspend fun reloadProfileScopedState(profileId: String) {
+        data class ProfileDbRows(
+            val favs: List<FavoriteChannelEntity>,
+            val recents: List<RecentChannelEntity>,
+            val progress: List<PlaybackProgressEntity>,
+            val downloads: List<VodDownloadEntity>,
+        )
         val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
-        val (favs, recents, allProgressItems, downloads) = withContext(store.ioDispatcher) {
-            val f = store.db.favoriteDao().getAll(cleanPid)
-            val r = store.db.recentChannelDao().getRecents(40, cleanPid)
-            val p = store.db.playbackProgressDao().getAll(cleanPid)
-            val d = store.db.vodDownloadDao().getForProfile(cleanPid)
-            listOf(f, r, p, d)
+        val (typedFavs, typedRecents, typedProgress, typedDownloads) = withContext(store.ioDispatcher) {
+            ProfileDbRows(
+                favs = store.db.favoriteDao().getAll(cleanPid),
+                recents = store.db.recentChannelDao().getRecents(40, cleanPid),
+                progress = store.db.playbackProgressDao().getAll(cleanPid),
+                downloads = store.db.vodDownloadDao().getForProfile(cleanPid),
+            )
         }
-        @Suppress("UNCHECKED_CAST")
-        val typedFavs = favs as List<FavoriteChannelEntity>
-        @Suppress("UNCHECKED_CAST")
-        val typedRecents = recents as List<RecentChannelEntity>
-        @Suppress("UNCHECKED_CAST")
-        val allTypedProgress = allProgressItems as List<PlaybackProgressEntity>
-        val typedProgress = allTypedProgress
-        @Suppress("UNCHECKED_CAST")
-        val typedDownloads = downloads as List<VodDownloadEntity>
 
         // Capture this before IO. A later snapshot can already include an intervening edit.
         val watchlistBeforeRead = store.uiStateHolder.value.vodWatchlist
@@ -1463,77 +1480,68 @@ internal class CatalogProjectionCoordinator(
         }
         val snap = store.uiStateHolder.value
         if (snap.activeProfile.id != cleanPid) return
-        val (filteredDls, filteredWl, filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
+        val favOrder = typedFavs.map { it.channelId }
+        val favSet = favOrder.toSet()
+        val recentIds = typedRecents.map { it.channelId }
+        val (finalDls, finalWl, cwSnap) = withContext(store.defaultDispatcher) {
             val dls = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
             val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
-            val cw = store.parentalSession.filterContinueWatchingForParent(
-                items = typedProgress,
-                parent = snap.parent,
-                recordings = snap.recordings,
-                channelPrefs = snap.channelPrefs,
-                activeProfile = snap.activeProfile,
-                vodDownloads = typedDownloads,
-                stateForOfflineCheck = snap,
-            )
-            val map = cw.associateBy { it.itemKey }
             val preview = snap.copy(
-                favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
-                favoriteOrderIds = typedFavs.map { it.channelId },
-                recentChannelIds = typedRecents.map { it.channelId },
-                continueWatching = cw.take(30),
-                progressByKey = map,
+                favoriteChannelIds = favSet,
+                favoriteOrderIds = favOrder,
+                recentChannelIds = recentIds,
                 vodDownloads = dls,
                 vodWatchlist = wl,
                 followedProgrammes = followedForProfile,
                 trashedRecordingIds = trashedForProfile,
             )
-            val ucw = computeUnifiedContinueWatching(preview)
-            listOf(dls, wl, cw, map, ucw)
+            Triple(
+                dls,
+                wl,
+                computeContinueWatchingSnapshot(
+                    snap = snap,
+                    progress = typedProgress,
+                    rawDownloads = typedDownloads,
+                    previewState = preview,
+                ),
+            )
         }
-        @Suppress("UNCHECKED_CAST")
-        val finalDls = filteredDls as List<VodDownloadEntity>
-        @Suppress("UNCHECKED_CAST")
-        val finalWl = filteredWl as List<VodWatchlistItem>
-        @Suppress("UNCHECKED_CAST")
-        val finalCw = (filteredCw as List<PlaybackProgressEntity>).take(30)
-        @Suppress("UNCHECKED_CAST")
-        val finalMap = progressMap as Map<String, PlaybackProgressEntity>
-        @Suppress("UNCHECKED_CAST")
-        val finalUcw = unifiedCw as List<UnifiedContinueWatchingItem>
         withContext(store.mainImmediate) {
             if (store.uiStateHolder.value.activeProfile != snap.activeProfile) return@withContext
-            allProgressByKey = allTypedProgress.associateBy { it.itemKey }
+            allProgressByKey = typedProgress.associateBy { it.itemKey }
             allProgressRows = typedProgress
             rawVodDownloads = typedDownloads
             hasLoadedFavoritesFromRoom = true
             hasLoadedRecentsFromRoom = true
-            store.uiStateHolder.update { cur ->
-                if (cur.activeProfile != snap.activeProfile) return@update cur
-                if (!sameProjectionSessionGuard(cur, snap) || cur.vodWatchlist !== watchlistBeforeRead) {
-                    val latest = cur.copy(
-                        favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
-                        favoriteOrderIds = typedFavs.map { it.channelId },
-                        recentChannelIds = typedRecents.map { it.channelId },
+            publishContinueWatchingSnapshot(
+                snap = snap,
+                snapshot = cwSnap,
+                fallbackProgress = { typedProgress },
+                abortIf = { it.activeProfile != snap.activeProfile },
+                guardMatch = { sameProjectionSessionGuard(it, snap) && it.vodWatchlist === watchlistBeforeRead },
+                onGuardMatch = { cur ->
+                    cur.copy(
+                        favoriteChannelIds = favSet,
+                        favoriteOrderIds = favOrder,
+                        recentChannelIds = recentIds,
+                        vodDownloads = finalDls,
+                        vodWatchlist = finalWl,
+                        followedProgrammes = if (cur.followedProgrammes === followedBeforeRead) followedForProfile else cur.followedProgrammes,
+                        trashedRecordingIds = trashedForProfile,
+                    )
+                },
+                onGuardMismatch = { cur ->
+                    cur.copy(
+                        favoriteChannelIds = favSet,
+                        favoriteOrderIds = favOrder,
+                        recentChannelIds = recentIds,
                         vodDownloads = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
                         vodWatchlist = latestVisibleWatchlist(cur),
                         followedProgrammes = if (cur.followedProgrammes === followedBeforeRead) followedForProfile else cur.followedProgrammes,
                         trashedRecordingIds = trashedForProfile,
                     )
-                    return@update projectWatchProgress(latest, typedProgress)
-                }
-                cur.copy(
-                    favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
-                    favoriteOrderIds = typedFavs.map { it.channelId },
-                    recentChannelIds = typedRecents.map { it.channelId },
-                    continueWatching = finalCw,
-                    progressByKey = finalMap,
-                    vodDownloads = finalDls,
-                    vodWatchlist = finalWl,
-                    followedProgrammes = if (cur.followedProgrammes === followedBeforeRead) followedForProfile else cur.followedProgrammes,
-                    trashedRecordingIds = trashedForProfile,
-                    unifiedContinueWatching = finalUcw,
-                )
-            }
+                },
+            )
             if (store.uiStateHolder.value.activeProfile == snap.activeProfile) {
                 hasLoadedVodDownloads = true
                 store.deepLinks.maybeExecutePendingDeepLink()
@@ -1812,7 +1820,7 @@ internal class CatalogProjectionCoordinator(
         store.showToast(
             store.str(
                 VmStringKey.ERR_CHANNEL_DECODER_SET,
-                mode?.let { store.stringsInternal.decoderLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
+                mode?.let { store.strings.decoderLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
             ),
         )
     }
@@ -1832,7 +1840,7 @@ internal class CatalogProjectionCoordinator(
         store.showToast(
             store.str(
                 VmStringKey.ERR_CHANNEL_AUDIO_SET,
-                mode?.let { store.stringsInternal.audioOutputLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
+                mode?.let { store.strings.audioOutputLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
             ),
         )
     }

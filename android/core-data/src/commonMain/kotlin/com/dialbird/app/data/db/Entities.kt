@@ -85,6 +85,11 @@ data class PlaylistSourceEntity(
      * rows may differ from it. A leading "~" marks rows that the import adjusted after reading them all.
      */
     @ColumnInfo(defaultValue = "''") val lineupDigest: String = "",
+    /**
+     * Pre-identity raw-lineup digest covering incoming M3U candidates and mapping/filter config,
+     * allowing unchanged M3U refreshes to short-circuit without decrypting [com.dialbird.app.data.ingest.M3uChannelStorage].
+     */
+    @ColumnInfo(defaultValue = "''") val rawLineupDigest: String = "",
 )
 
 @Entity(
@@ -233,7 +238,8 @@ data class ChannelFtsEntity(
     tableName = "epg_programs",
     indices = [
         Index(value = ["endEpochSec", "startEpochSec"]),
-        Index(value = ["tvgIdLower", "startEpochSec", "endEpochSec"]),
+        Index(value = ["tvgIdLower", "endEpochSec", "startEpochSec", "sourceId"]),
+        Index(value = ["sourceId", "endEpochSec", "tvgIdLower"]),
         Index(value = ["sourceId", "feedKey", "startEpochSec", "endEpochSec"]),
     ],
 )

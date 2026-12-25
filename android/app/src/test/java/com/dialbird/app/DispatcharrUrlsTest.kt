@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.fromSecrets
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -122,19 +123,25 @@ class DispatcharrUrlsTest {
     @Test
     fun originAndProxyPathChecks() {
         val cfg = DispatcharrConfig(baseUrl = "https://tv.example.com/dispatcharr")
-        // Scheme-aware origin check (P2-38 / APP-P2-10): http:// downgrade is NOT same origin as https://
-        assertFalse(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com/proxy/ts/stream/$uuid".toHttpUrl()))
-        assertTrue(DispatcharrUrls.isSameOrigin(cfg, "https://TV.example.com:443/x".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com:8080/x".toHttpUrl()))
+        // Scheme-aware exact origin check (P2-38 / APP-P2-10): http:// downgrade is NOT exact token origin as https://
+        assertFalse(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "http://tv.example.com/proxy/ts/stream/$uuid"))
+        assertTrue(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "https://TV.example.com:443/x"))
+        assertFalse(DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, "http://tv.example.com:8080/x"))
+        // Reverse-proxied HTTPS base accepts default-port HTTP M3U entries for upgradeToBaseScheme
+        assertTrue(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com/proxy/ts/stream/$uuid".toParsedHttpUrlOrNull()!!))
+        assertEquals(
+            "https://tv.example.com/proxy/ts/stream/$uuid",
+            DispatcharrUrls.upgradeToBaseScheme(cfg, "http://tv.example.com/proxy/ts/stream/$uuid"),
+        )
         val lan = DispatcharrConfig(baseUrl = base)
-        assertTrue(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.50:9191/proxy/ts/stream/$uuid".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.51:9191/proxy/ts/stream/$uuid".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.50:9192/proxy/ts/stream/$uuid".toHttpUrl()))
+        assertTrue(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.50:9191/proxy/ts/stream/$uuid".toParsedHttpUrlOrNull()!!))
+        assertFalse(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.51:9191/proxy/ts/stream/$uuid".toParsedHttpUrlOrNull()!!))
+        assertFalse(DispatcharrUrls.isSameOrigin(lan, "http://192.168.1.50:9192/proxy/ts/stream/$uuid".toParsedHttpUrlOrNull()!!))
 
-        assertTrue(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/ts/stream/$uuid".toHttpUrl()))
-        assertTrue(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/prefix/proxy/ts/stream/$uuid/".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/ts/stream/abcdef0123456789abcdef".toHttpUrl()))
-        assertFalse(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/hls/stream/$uuid".toHttpUrl()))
+        assertTrue(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/ts/stream/$uuid".toParsedHttpUrlOrNull()!!))
+        assertTrue(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/prefix/proxy/ts/stream/$uuid/".toParsedHttpUrlOrNull()!!))
+        assertFalse(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/ts/stream/abcdef0123456789abcdef".toParsedHttpUrlOrNull()!!))
+        assertFalse(DispatcharrUrls.isDispatcharrProxyStreamPath("$base/proxy/hls/stream/$uuid".toParsedHttpUrlOrNull()!!))
     }
 
     @Test

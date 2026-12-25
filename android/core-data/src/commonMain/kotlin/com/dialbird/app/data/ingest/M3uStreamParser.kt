@@ -78,6 +78,35 @@ object M3uStreamParser {
         else -> false
     }
 
+    /** Zero-alloc check matching `(duration.toDoubleOrNull() ?: 0.0) > 0` for `#EXTINF:<duration>...`. */
+    private fun hasFinitePositiveExtinfDuration(trimmed: String): Boolean {
+        val colon = trimmed.indexOf(':')
+        if (colon < 0) return false
+        var i = colon + 1
+        val len = trimmed.length
+        while (i < len && trimmed[i].isWhitespace()) i++
+        if (i >= len || trimmed[i] == '-') return false
+        var sawDot = false
+        var sawDigit = false
+        var sawNonZero = false
+        while (i < len) {
+            val ch = trimmed[i]
+            when {
+                ch in '0'..'9' -> {
+                    sawDigit = true
+                    if (ch != '0') sawNonZero = true
+                }
+                ch == '.' -> {
+                    if (sawDot) return false
+                    sawDot = true
+                }
+                else -> break
+            }
+            i++
+        }
+        return sawDigit && sawNonZero
+    }
+
     private val KNOWN_ATTR_AFTER_COMMA_RE = Regex(
         """^\s*(?:tvg-[a-z0-9-]+|group-title|channel-number|channel-id|tvc-[a-z0-9-]+|radio|aspect-ratio|audio-track|url-tvg|x-tvg-url|catchup[a-z0-9-]*|cookies?|user-agent|referrer?)\s*=\s*(?:["']|[^,\s])""",
         RegexOption.IGNORE_CASE,
@@ -102,8 +131,7 @@ object M3uStreamParser {
     private val CLEARKEY_TOKEN_RE = Regex("""^[A-Za-z0-9_\-]{16,128}={0,2}$""")
 
     private class PendingM3uEntryState {
-        var attrs: Map<String, String>? = null
-        var title: String = ""
+        var rawExtinfLine: String? = null
         var finiteDuration: Boolean = false
         var extGrp: String = ""
         var userAgent: String = ""
@@ -124,8 +152,7 @@ object M3uStreamParser {
         }
 
         fun resetAll() {
-            attrs = null
-            title = ""
+            rawExtinfLine = null
             finiteDuration = false
             resetHeadersOnly()
         }
@@ -163,12 +190,10 @@ object M3uStreamParser {
                 return true
             }
             if (trimmed.startsWith("#EXTINF", ignoreCase = true)) {
-                if (attrs != null) resetHeadersOnly()
-                val duration = trimmed.substringAfter(':').trimStart().takeWhile { it.isDigit() || it == '.' || it == '-' }
-                finiteDuration = (duration.toDoubleOrNull() ?: 0.0) > 0
-                val (parsedAttrs, disp) = parseExtinfLine(trimmed)
-                attrs = parsedAttrs
-                title = disp
+                if (rawExtinfLine != null) resetHeadersOnly()
+                finiteDuration = hasFinitePositiveExtinfDuration(trimmed)
+                // Defer parseExtinfLine until after the stream URL VOD/series fast-reject (R3).
+                rawExtinfLine = trimmed
                 return true
             }
             return false
@@ -181,6 +206,7 @@ object M3uStreamParser {
         private var pos = 0
         private var limit = 0
         private var eof = false
+        private var lineSb = StringBuilder(256)
 
         private fun ensureBuffered(minBytes: Int): Boolean {
             if (limit - pos >= minBytes) return true
@@ -220,7 +246,12 @@ object M3uStreamParser {
         fun readLine(): String? {
             discarded = false
             if (pos >= limit && !ensureBuffered(1)) return null
-            val sb = StringBuilder(256)
+            if (lineSb.capacity() > 4096) {
+                lineSb = StringBuilder(256)
+            } else {
+                lineSb.setLength(0)
+            }
+            val sb = lineSb
             while (pos < limit || ensureBuffered(1)) {
                 val start = pos
                 while (pos < limit) {
@@ -459,7 +490,7 @@ object M3uStreamParser {
             !trimmedProbe.startsWith("#EXTINF", ignoreCase = true) &&
             (trimmedProbe.startsWith("[") || trimmedProbe.contains(",#genre#", ignoreCase = true) || trimmedProbe.contains(", #genre#", ignoreCase = true))
         if (!looksLikeCommunity) {
-            return parseStreamingAsync(
+            return parseStreamingAsyncInternal(
                 source = peekSource,
                 redactionCtx = redactionCtx,
                 maxEntries = maxEntries,
@@ -468,6 +499,7 @@ object M3uStreamParser {
                 rewriteStreamUrl = rewriteStreamUrl,
                 acceptLiveGroup = acceptLiveGroup,
                 logoSanitizer = { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanOrigin) },
+                alreadyBounded = true,
                 onCandidate = onCandidate,
             )
         }
@@ -546,12 +578,17 @@ object M3uStreamParser {
         rewriteStreamUrl: ((String) -> String)?,
         detectVodEntries: Boolean,
         collectEntryExtensions: Boolean = false,
+        alreadyBounded: Boolean = false,
     ): M3uStreamSession {
-        val isGzip = source.request(2) &&
-            (source.buffer[0].toInt() and 0xFF) == 0x1F &&
-            (source.buffer[1].toInt() and 0xFF) == 0x8B
-        val rawEffective: BufferedSource = if (isGzip) wrapGzipBufferedSource(source) else source
-        val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
+        val effective: BufferedSource = if (alreadyBounded) {
+            source
+        } else {
+            val isGzip = source.request(2) &&
+                (source.buffer[0].toInt() and 0xFF) == 0x1F &&
+                (source.buffer[1].toInt() and 0xFF) == 0x8B
+            val rawEffective: BufferedSource = if (isGzip) wrapGzipBufferedSource(source) else source
+            BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
+        }
         return M3uStreamSession(
             reader = effective,
             redactionCtx = redactionCtx,
@@ -673,18 +710,16 @@ object M3uStreamParser {
                 if (pending.consumeDirective(trimmed, parseKodiProps = true)) continue
                 if (trimmed.startsWith("#")) continue
 
-                val inlineMatch = if (pending.attrs == null) SIMPLE_INLINE_NAME_RE.matchEntire(trimmed) else null
-                val attrs: Map<String, String>
+                val rawExtinf = pending.rawExtinfLine
+                val inlineMatch = if (rawExtinf == null) SIMPLE_INLINE_NAME_RE.matchEntire(trimmed) else null
                 val streamLine: String
                 val inlineTitle: String
                 val finiteDuration: Boolean
-                if (pending.attrs != null) {
-                    attrs = pending.attrs!!
+                if (rawExtinf != null) {
                     streamLine = trimmed
                     inlineTitle = ""
                     finiteDuration = pending.finiteDuration
                 } else if (inlineMatch != null) {
-                    attrs = emptyMap()
                     streamLine = inlineMatch.groupValues[1].trim()
                     inlineTitle = inlineMatch.groupValues[2].trim()
                     finiteDuration = false
@@ -693,16 +728,33 @@ object M3uStreamParser {
                     continue
                 }
 
-                val declaredRadio = isDeclaredRadio(attrs["radio"])
+                // R3: Fast-reject VOD/series URLs and non-radio finite durations BEFORE parsing #EXTINF attributes.
                 if (detectVodEntries && !includeSportsReplayVod && rewriteStreamUrl == null) {
                     val quickPath = streamLine.substringBefore('|').substringBefore('?')
-                    if ((finiteDuration && !declaredRadio) ||
-                        VOD_PATH_RE.containsMatchIn(quickPath) ||
-                        VOD_EXT_RE.containsMatchIn(quickPath)
+                    if (VOD_PATH_RE.containsMatchIn(quickPath) ||
+                        VOD_EXT_RE.containsMatchIn(quickPath) ||
+                        (finiteDuration && (rawExtinf == null || !rawExtinf.contains("radio", ignoreCase = true)))
                     ) {
                         pending.resetAll()
                         continue
                     }
+                }
+
+                val attrs: Map<String, String>
+                val parsedTitle: String
+                if (rawExtinf != null) {
+                    val parsed = parseExtinfLine(rawExtinf)
+                    attrs = parsed.first
+                    parsedTitle = parsed.second
+                } else {
+                    attrs = emptyMap()
+                    parsedTitle = ""
+                }
+
+                val declaredRadio = isDeclaredRadio(attrs["radio"])
+                if (detectVodEntries && !includeSportsReplayVod && rewriteStreamUrl == null && finiteDuration && !declaredRadio) {
+                    pending.resetAll()
+                    continue
                 }
 
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(streamLine)
@@ -717,7 +769,7 @@ object M3uStreamParser {
                     }
                 }
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
-                val title = pending.title.ifBlank { inlineTitle }.ifBlank { tvgName }.ifBlank { "Untitled" }
+                val title = parsedTitle.ifBlank { inlineTitle }.ifBlank { tvgName }.ifBlank { "Untitled" }
                 val rawLogo = attrs["tvg-logo"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pending.userAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pending.referer }
@@ -907,6 +959,36 @@ object M3uStreamParser {
         detectVodEntries: Boolean = true,
         acceptLiveGroup: ((String) -> Boolean)? = null,
         onCandidate: suspend (MappedChannelCandidate) -> Unit,
+    ): M3uStreamStats = parseStreamingAsyncInternal(
+        source = source,
+        redactionCtx = redactionCtx,
+        maxEntries = maxEntries,
+        includeSportsReplayVod = includeSportsReplayVod,
+        allowPrivateLan = allowPrivateLan,
+        logoSanitizer = logoSanitizer,
+        channelNumberParser = channelNumberParser,
+        acceptStreamUrl = acceptStreamUrl,
+        rewriteStreamUrl = rewriteStreamUrl,
+        detectVodEntries = detectVodEntries,
+        acceptLiveGroup = acceptLiveGroup,
+        alreadyBounded = false,
+        onCandidate = onCandidate,
+    )
+
+    private suspend fun parseStreamingAsyncInternal(
+        source: BufferedSource,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
+        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
+        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
+        acceptStreamUrl: ((String) -> Boolean)? = null,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        detectVodEntries: Boolean = true,
+        acceptLiveGroup: ((String) -> Boolean)? = null,
+        alreadyBounded: Boolean = false,
+        onCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats = openStreamSession(
         source = source,
         redactionCtx = redactionCtx,
@@ -918,6 +1000,7 @@ object M3uStreamParser {
         acceptStreamUrl = acceptStreamUrl,
         rewriteStreamUrl = rewriteStreamUrl,
         detectVodEntries = detectVodEntries,
+        alreadyBounded = alreadyBounded,
     ).use { session ->
         val job = currentCoroutineContext()[Job]
         while (true) {
@@ -1225,22 +1308,30 @@ object M3uStreamParser {
                 if (pending.consumeDirective(trimmed, parseKodiProps = false)) continue
                 if (trimmed.startsWith("#")) continue
 
-                val attrs = pending.attrs
-                if (attrs == null) {
+                val rawExtinf = pending.rawExtinfLine
+                if (rawExtinf == null) {
                     pending.resetHeadersOnly()
                     continue
                 }
+                val finiteDuration = pending.finiteDuration
+                if (!finiteDuration) {
+                    val quickPath = trimmed.substringBefore('|').substringBefore('?')
+                    if (!VOD_PATH_RE.containsMatchIn(quickPath) && !VOD_EXT_RE.containsMatchIn(quickPath)) {
+                        pending.resetAll()
+                        continue
+                    }
+                }
+                val (attrs, parsedTitle) = parseExtinfLine(rawExtinf)
 
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
                 val rawUrl = parsedPipe.cleanUrl
                 val rawGrpFull = (attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pending.extGrp).trim()
                 val (rawGrp, _) = parseGroupTitleAndTags(rawGrpFull)
-                val rawTitle = pending.title.ifBlank { attrs["tvg-name"].orEmpty().trim() }.ifBlank { "Untitled" }
+                val rawTitle = parsedTitle.ifBlank { attrs["tvg-name"].orEmpty().trim() }.ifBlank { "Untitled" }
                 val rawLogo = attrs["tvg-logo"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pending.userAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pending.referer }
                 val rawCookie = parsedPipe.cookie.ifBlank { attrs["cookies"] ?: attrs["cookie"] ?: pending.cookie }
-                val finiteDuration = pending.finiteDuration
 
                 pending.resetAll()
 

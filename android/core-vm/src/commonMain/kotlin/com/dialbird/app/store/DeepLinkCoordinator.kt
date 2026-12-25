@@ -326,7 +326,7 @@ internal class DeepLinkCoordinator(
                     channelsById = raw.byId,
                     rules = effectiveRules,
                     channelPrefs = st.channelPrefs,
-                    channelsByFeedKey = raw.byFeedKey,
+                    channelsByFeedKey = if (effectiveRules.restricted && rec.feedKey.isNotBlank()) raw.byFeedKey else null,
                     channelsByNormTitle = if (effectiveRules.restricted) raw.byNormTitle else null,
                 )
                 if (!allowed) {

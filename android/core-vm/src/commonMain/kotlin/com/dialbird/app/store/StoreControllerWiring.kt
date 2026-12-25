@@ -152,6 +152,29 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
             singlePlayback.activeVodTrackScopeKey()
                 ?: singlePlayback.activeOfflineDownload?.let { "offline_vod:${it.downloadId}" }
         override fun readGlobalCaptionStyle(): CaptionStylePrefs = readStoredCaptionStyle()
+        override fun republishWatchNextForPreferenceChange() {
+            val snap = uiStateHolder.value
+            if (snap.isProfileSelectionRequired) return
+            if (snap.enabledModules.plex) {
+                val effRules = snap.effectiveParentRules
+                val continueItems = if ((effRules.restricted && effRules.lockReplays) || snap.plex.homeSessionLocked) {
+                    emptyList()
+                } else {
+                    snap.plex.hubs
+                        .firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
+                        ?.items
+                        .orEmpty()
+                }
+                val activeBaseUrl = snap.plex.activeBaseUrl
+                jobs.launchTracked(parentScope, ioDispatcher) {
+                    val cfg = runCatching { plexSecretStore.getPlexConfig() }
+                        .getOrDefault(com.dialbird.app.data.config.PlexConfig())
+                    if (!cfg.isConfigured) return@launchTracked
+                    resolvedPlexPlatform.publishWatchNext(continueItems, cfg, activeBaseUrl)
+                }
+            }
+            catalogProjection.scheduleTvHomeWatchNextSync(catalogProjection.rawContinueWatching, force = true)
+        }
     },
     toasts = toasts,
     strings = strings,

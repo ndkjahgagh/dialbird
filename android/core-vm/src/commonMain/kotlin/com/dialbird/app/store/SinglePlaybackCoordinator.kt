@@ -410,11 +410,11 @@ internal class SinglePlaybackCoordinator(
             stallReconnectUsed = false
             singleSessionTriedChannelIds.clear()
             accountRefusals.clear()
-            store.circuitBreakerInternal.resetChannelFailures(slot.currentStreamUrl)
+            store.circuitBreaker.resetChannelFailures(slot.currentStreamUrl)
             if (chId.isNotEmpty()) {
                 singleSessionTriedChannelIds.add(chId)
-                store.feedHealthStoreInternal.clearChannel(chId)
-                store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+                store.feedHealthStore.clearChannel(chId)
+                store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStore.unhealthyChannelIds()) }
             }
         }.also { it.onStatus(store.slotState0Internal()?.status ?: slot.status) }
     }
@@ -502,10 +502,10 @@ internal class SinglePlaybackCoordinator(
         }
         if (channel.channelId != slot.channelId) return
         if (outcome == null) {
-            store.reliabilityInternal.begin(slot.slotId, slot.prepGen, slot.channelId, channel.sourceId)
+            store.reliability.begin(slot.slotId, slot.prepGen, slot.channelId, channel.sourceId)
             return
         }
-        store.reliabilityInternal.observe(
+        store.reliability.observe(
             slot.slotId,
             slot.prepGen,
             slot.channelId,
@@ -603,7 +603,7 @@ internal class SinglePlaybackCoordinator(
                 if (slot.isMultiView && slot.isLive && store.hostLifecycle.isHostForeground &&
                     store.uiStateHolder.value.activeSection == NavSection.MULTI_VIEW
                 ) {
-                    val tile = store.resolvedTilePlaybackInternal.getSlot(slotId) ?: return@launchTracked
+                    val tile = store.resolvedTilePlayback.getSlot(slotId) ?: return@launchTracked
                     store.multiView.handleTerminalTileError(
                         tile,
                         slot.prepGen,
@@ -872,7 +872,7 @@ internal class SinglePlaybackCoordinator(
                 }
             }
             val nextAudio = store.uiStateHolder.value.multiView.audioPlayingTileIndex
-            if (nextAudio != previousAudio) store.resolvedTilePlaybackInternal.setFocusedAudioSlot(nextAudio)
+            if (nextAudio != previousAudio) store.resolvedTilePlayback.setFocusedAudioSlot(nextAudio)
             if (index == 0 && store.hostLifecycle.backgroundLiveAudioActive && !store.hostLifecycle.isHostForeground) {
                 store.hostLifecycle.backgroundLiveAudioActive = false
                 store.playbackServiceHook.stop()
@@ -1539,7 +1539,7 @@ internal class SinglePlaybackCoordinator(
                 sameTitlePeers = sameTitlePeers,
                 explicitBackup = explicitBackup,
                 sourceTypeBySourceId = sourceTypeById,
-                healthTiers = store.feedHealthStoreInternal.healthSnapshot(),
+                healthTiers = store.feedHealthStore.healthSnapshot(),
                 verifiedStats = stSnapshot.verifiedStreamStats,
                 allowsChannel = { cand ->
                     stSnapshot.sources.any { it.enabled && it.id == cand.sourceId } &&
@@ -2325,7 +2325,7 @@ internal class SinglePlaybackCoordinator(
                         return@runSuspendCatching emptyList()
                     }
                     val fetched = SyncRequests.run {
-                        store.shortEpgXtreamClientInternal.fetchShortEpgWithFailoverAsync(
+                        store.shortEpgXtreamClient.fetchShortEpgWithFailoverAsync(
                             sourceId = source.id,
                             secrets = secrets,
                             streamId = streamId,
@@ -3411,7 +3411,7 @@ internal class SinglePlaybackCoordinator(
         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
         store.uiStateHolder.update { it.copy(singlePlayer = it.singlePlayer.copy(aspectMode = next)) }
         store.playbackEngine.applyLiveSettings(0, store.currentEngineConfig(store.uiStateHolder.value.singlePlayer.activeChannelId), next)
-        store.showToast(store.str(VmStringKey.ERR_ASPECT_RATIO_SET, store.stringsInternal.aspectLabel(next)))
+        store.showToast(store.str(VmStringKey.ERR_ASPECT_RATIO_SET, store.strings.aspectLabel(next)))
     }
 
     fun refreshTrackOptions(slotIndex: Int = 0) {

@@ -1,8 +1,6 @@
 package com.dialbird.app.data.config
 
 import com.dialbird.app.data.net.DialbirdIpUtils
-import com.dialbird.app.data.net.toParsedHttpUrlOrNull
-import okhttp3.HttpUrl
 import java.net.InetAddress
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -30,9 +28,4 @@ actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
 
     fun isPrivateLanAddress(addr: InetAddress): Boolean =
         DialbirdIpUtils.isPrivateLanAddressBytes(addr.address)
-
-    fun isConfiguredDispatcharrProxyUrl(url: HttpUrl): Boolean {
-        val parsed = url.toString().toParsedHttpUrlOrNull() ?: return false
-        return StreamUrlResolver.isConfiguredDispatcharrProxyUrl(parsed)
-    }
 }

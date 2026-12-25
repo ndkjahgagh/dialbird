@@ -194,6 +194,9 @@ data class UserSyncPayload(
     // Only digests, never a provider URL, stream reference or account name.
     val sourceKeys: Map<String, String> = emptyMap(),
     val channelKeys: Map<String, String> = emptyMap(),
+    // Legacy 3.8.1 source digests (e.g., Dispatcharr keys that included dispatcharrApiUsername)
+    // mapped from sourceId -> legacy digests for mixed 3.8.1/3.9.0 sync compatibility (DA-7).
+    val legacySourceKeys: Map<String, List<String>> = emptyMap(),
 ) {
     companion object {
         const val CURRENT_SYNC_SCHEMA_VERSION = 3

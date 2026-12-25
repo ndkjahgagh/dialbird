@@ -1,21 +1,15 @@
 package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.net.LanUdpDiscovery
 import com.dialbird.app.recording.SmbRecordingStorage
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
-import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
-import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 internal actual suspend fun platformDiscoverHdHomeRunIps(
@@ -23,40 +17,17 @@ internal actual suspend fun platformDiscoverHdHomeRunIps(
     port: Int,
     timeoutMs: Long,
 ): List<String> = withContext(Dispatchers.IO) {
-    val socket = runCatching { DatagramSocket() }.getOrNull() ?: return@withContext emptyList()
-    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-        if (cause != null) runCatching { socket.close() }
-    }
-    try {
-        socket.use { sock ->
-            runCatching { sock.broadcast = true }
-            val targets = LinkedHashSet<InetAddress>()
-            runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-            runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces()
-                while (ifaces != null && ifaces.hasMoreElements()) {
-                    val nif = ifaces.nextElement()
-                    if (!nif.isUp || nif.isLoopback) continue
-                    for (ia in nif.interfaceAddresses) {
-                        val bcast = ia.broadcast
-                        if (bcast is Inet4Address && SmbRecordingStorage.isAllowedLanInetAddress(ia.address)) {
-                            targets.add(bcast)
-                        }
-                    }
-                }
-            }
-            collectHdHomeRunResponders(
-                sock = sock,
-                queryPacket = queryPacket,
-                port = port,
-                targets = targets,
-                timeoutMs = timeoutMs,
-                isAllowedResponder = SmbRecordingStorage::isAllowedLanInetAddress,
-            )
-        }
-    } finally {
-        cancelHandle?.dispose()
-    }
+    val targets = LanUdpDiscovery.collectIpv4LanBroadcastTargets(SmbRecordingStorage::isAllowedLanInetAddress)
+    LanUdpDiscovery.withCancellableSocket { sock ->
+        collectHdHomeRunResponders(
+            sock = sock,
+            queryPacket = queryPacket,
+            port = port,
+            targets = targets,
+            timeoutMs = timeoutMs,
+            isAllowedResponder = SmbRecordingStorage::isAllowedLanInetAddress,
+        )
+    } ?: emptyList()
 }
 
 /**
@@ -71,40 +42,21 @@ internal suspend fun collectHdHomeRunResponders(
     timeoutMs: Long,
     isAllowedResponder: (InetAddress) -> Boolean,
 ): List<String> {
-    val maxResponders = 64
     val respondingIps = LinkedHashSet<String>()
-    fun sendQueries() {
-        for (dest in targets) {
-            runCatching {
-                sock.send(DatagramPacket(queryPacket, queryPacket.size, dest, port))
-            }
-        }
-    }
-    sock.soTimeout = 300
-    sendQueries()
-    val startNs = System.nanoTime()
-    val windowNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(400L, 3_500L))
-    var resent = false
-    val recvBuf = ByteArray(1024)
-    while (respondingIps.size < maxResponders) {
-        currentCoroutineContext().ensureActive()
-        val elapsedNs = System.nanoTime() - startNs
-        if (elapsedNs >= windowNs) break
-        if (!resent && elapsedNs >= windowNs / 3) {
-            resent = true
-            sendQueries()
-        }
-        val pkt = DatagramPacket(recvBuf, recvBuf.size)
-        try {
-            sock.receive(pkt)
-        } catch (_: SocketTimeoutException) {
-            continue
-        } catch (_: Exception) {
-            break
-        }
-        val addr = pkt.address ?: continue
-        if (!isAllowedResponder(addr)) continue
-        if (pkt.length >= 8 && HdHomeRunClient.isDiscoveryReplyPacket(pkt.data, pkt.length)) {
+    LanUdpDiscovery.sendAndReceiveLoop(
+        socket = sock,
+        payload = queryPacket,
+        targets = targets,
+        port = port,
+        timeoutMs = timeoutMs.coerceIn(400L, 3_500L),
+        soTimeoutMs = 300,
+        recvBufferSize = 1024,
+        resendAtThirdWindow = true,
+        maxResults = LanUdpDiscovery.MAX_RESPONDERS,
+        currentResultCount = { respondingIps.size },
+    ) { addr, data, _, length ->
+        if (!isAllowedResponder(addr)) return@sendAndReceiveLoop
+        if (length >= 8 && HdHomeRunClient.isDiscoveryReplyPacket(data, length)) {
             addr.hostAddress?.substringBefore('%')?.let { respondingIps.add(it) }
         }
     }

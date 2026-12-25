@@ -45,9 +45,41 @@ class SportsChannelMatcher(
         @Volatile var replays: List<SportsReplayEntity> = emptyList(),
         val queryProgramsOnDemand: Boolean = false,
     ) {
-        val candidatesByCanonKey: Map<String, List<ChannelEntity>>
-        val candidatesBySecNetKey: Map<String, List<ChannelEntity>>
-        val candidatesByCopyKey: Map<String, List<ChannelEntity>>
+        private class FailoverLookups(
+            val byCanonKey: Map<String, List<ChannelEntity>>,
+            val bySecNetKey: Map<String, List<ChannelEntity>>,
+            val byCopyKey: Map<String, List<ChannelEntity>>,
+        )
+
+        // DATA-3 / C3: Build failover maps lazily in a single pass on first playback failover lookup
+        // instead of eagerly running normalizeCopyFallbackKey across 150k channels during cold start.
+        private val failoverLookups by lazy { buildFailoverLookups() }
+        val candidatesByCanonKey: Map<String, List<ChannelEntity>> get() = failoverLookups.byCanonKey
+        val candidatesBySecNetKey: Map<String, List<ChannelEntity>> get() = failoverLookups.bySecNetKey
+        val candidatesByCopyKey: Map<String, List<ChannelEntity>> get() = failoverLookups.byCopyKey
+
+        private fun buildFailoverLookups(): FailoverLookups {
+            val canonTmp = HashMap<String, MutableList<ChannelEntity>>()
+            val secNetTmp = HashMap<String, MutableList<ChannelEntity>>()
+            val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
+            for (ch in channels) {
+                if (ch.canonicalKey.isNotEmpty()) {
+                    canonTmp.getOrPut(ch.canonicalKey) { ArrayList(2) }.add(ch)
+                }
+                if (ch.secondaryNetworkKey.isNotEmpty()) {
+                    secNetTmp.getOrPut(ch.secondaryNetworkKey) { ArrayList(2) }.add(ch)
+                }
+                val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
+                if (copyKey.isNotEmpty()) {
+                    copyTmp.getOrPut(copyKey) { ArrayList(2) }.add(ch)
+                }
+            }
+            return FailoverLookups(
+                byCanonKey = canonTmp,
+                bySecNetKey = secNetTmp,
+                byCopyKey = copyTmp,
+            )
+        }
 
         private class SportsLookups(
             /** Hidden sports-matching bucket for Dispatcharr rows (their visible bucket is the server's group-title). */
@@ -67,27 +99,6 @@ class SportsChannelMatcher(
 
         /** Bucket used for sports-matching tiers: the semantic class for Dispatcharr rows, else the row's own bucket. */
         fun matchBucket(ch: ChannelEntity): String = sportsLookups.matchBucketById[ch.channelId] ?: ch.bucket
-
-        init {
-            val canonTmp = HashMap<String, MutableList<ChannelEntity>>()
-            val secNetTmp = HashMap<String, MutableList<ChannelEntity>>()
-            val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
-            for (ch in channels) {
-                if (ch.canonicalKey.isNotEmpty()) {
-                    canonTmp.getOrPut(ch.canonicalKey) { mutableListOf() }.add(ch)
-                }
-                if (ch.secondaryNetworkKey.isNotEmpty()) {
-                    secNetTmp.getOrPut(ch.secondaryNetworkKey) { mutableListOf() }.add(ch)
-                }
-                val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
-                if (copyKey.isNotEmpty()) {
-                    copyTmp.getOrPut(copyKey) { mutableListOf() }.add(ch)
-                }
-            }
-            candidatesByCanonKey = canonTmp
-            candidatesBySecNetKey = secNetTmp
-            candidatesByCopyKey = copyTmp
-        }
 
         private fun buildSportsLookups(): SportsLookups {
             val mbTmp = HashMap<String, String>()

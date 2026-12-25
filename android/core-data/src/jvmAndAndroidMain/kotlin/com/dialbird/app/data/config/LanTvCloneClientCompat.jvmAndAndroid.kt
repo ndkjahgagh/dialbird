@@ -1,18 +1,15 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.net.LanUdpDiscovery
 import com.dialbird.app.recording.SmbRecordingStorage
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
 import java.net.Proxy
-import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -115,51 +112,23 @@ actual open class LanTvCloneClientBase actual constructor() {
     }
 
     fun discoverSharingTvs(timeoutMs: Long = 1_500L): List<DiscoveredCloneTv> {
-        val maxDiscovered = 64
         val found = LinkedHashMap<String, DiscoveredCloneTv>()
-        val socket = runCatching { DatagramSocket() }.getOrNull() ?: return emptyList()
-        socket.use { sock ->
-            runCatching { sock.broadcast = true }
-            sock.soTimeout = 350
-            val queryBytes = LanTvCloneClient.DISCOVERY_QUERY.toByteArray(Charsets.US_ASCII)
-            val targets = LinkedHashSet<InetAddress>()
-            runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-            runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces()
-                while (ifaces != null && ifaces.hasMoreElements()) {
-                    val nif = ifaces.nextElement()
-                    if (!nif.isUp || nif.isLoopback) continue
-                    for (ia in nif.interfaceAddresses) {
-                        val bcast = ia.broadcast
-                        if (bcast is Inet4Address && SmbRecordingStorage.isAllowedLanInetAddress(ia.address)) {
-                            targets.add(bcast)
-                        }
-                    }
-                }
-            }
-            for (dest in targets) {
-                runCatching {
-                    sock.send(DatagramPacket(queryBytes, queryBytes.size, dest, LanTvCloneClient.DISCOVERY_PORT))
-                }
-            }
-            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(400L, 4_000L))
-            val recvBuf = ByteArray(512)
-            while (System.nanoTime() - deadlineNs < 0L && found.size < maxDiscovered) {
-                val pkt = DatagramPacket(recvBuf, recvBuf.size)
-                try {
-                    sock.receive(pkt)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Exception) {
-                    break
-                }
-                val addr = pkt.address ?: continue
-                if (!SmbRecordingStorage.isAllowedLanInetAddress(addr)) continue
-                val ip = addr.hostAddress?.substringBefore('%') ?: continue
-                val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
-                val parsed = LanTvCloneClient.parseDiscoveryReply(text, ip) ?: continue
-                found["$ip:${parsed.port}"] = parsed
-            }
+        val targets = LanUdpDiscovery.collectIpv4LanBroadcastTargets(SmbRecordingStorage::isAllowedLanInetAddress)
+        LanUdpDiscovery.sendAndReceiveBlocking(
+            payload = LanTvCloneClient.DISCOVERY_QUERY.toByteArray(Charsets.US_ASCII),
+            targets = targets,
+            port = LanTvCloneClient.DISCOVERY_PORT,
+            timeoutMs = timeoutMs.coerceIn(400L, 4_000L),
+            soTimeoutMs = 350,
+            recvBufferSize = 512,
+            maxResults = LanUdpDiscovery.MAX_RESPONDERS,
+            currentResultCount = { found.size },
+        ) { addr, data, offset, length ->
+            if (!SmbRecordingStorage.isAllowedLanInetAddress(addr)) return@sendAndReceiveBlocking
+            val ip = addr.hostAddress?.substringBefore('%') ?: return@sendAndReceiveBlocking
+            val text = String(data, offset, length, Charsets.UTF_8).trim()
+            val parsed = LanTvCloneClient.parseDiscoveryReply(text, ip) ?: return@sendAndReceiveBlocking
+            found["$ip:${parsed.port}"] = parsed
         }
         return found.values.toList()
     }

@@ -1,6 +1,7 @@
 package com.dialbird.app.plex
 
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.jsonContentOrNull
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -98,8 +99,7 @@ internal class PlexActivityEvents(private val clientId: String) {
         val root = try { Json.parseToJsonElement(body) as? JsonObject } catch (_: IllegalArgumentException) { null }
             ?: return false
         val container = root["NotificationContainer"] as? JsonObject ?: root
-        fun JsonObject.field(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
-        if (container.field("type")?.let { it != "playing" } == true) return false
+        if (container.jsonContentOrNull("type")?.let { it != "playing" } == true) return false
         val updates = when (val payload = container["PlaySessionStateNotification"]) {
             is JsonObject -> listOf(payload)
             is JsonArray -> payload
@@ -107,8 +107,9 @@ internal class PlexActivityEvents(private val clientId: String) {
         }
         return updates.any { raw ->
             val event = raw as? JsonObject ?: return@any false
-            val origin = event.field("clientIdentifier") ?: (event["Player"] as? JsonObject)?.field("machineIdentifier")
-            event.field("state") == "stopped" && (origin == null || origin != clientId)
+            val origin = event.jsonContentOrNull("clientIdentifier")
+                ?: (event["Player"] as? JsonObject)?.jsonContentOrNull("machineIdentifier")
+            event.jsonContentOrNull("state") == "stopped" && (origin == null || origin != clientId)
         }
     }
 
