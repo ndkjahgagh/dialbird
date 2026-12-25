@@ -79,7 +79,7 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: 17
 
       - name: Setup Gradle
@@ -334,7 +334,7 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: 17
 
       - name: Setup Gradle
