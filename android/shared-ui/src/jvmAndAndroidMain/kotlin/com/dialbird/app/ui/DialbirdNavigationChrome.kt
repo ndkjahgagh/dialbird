@@ -4,13 +4,11 @@ import com.dialbird.app.ui.theme.PlayBird
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -22,24 +20,19 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
@@ -61,12 +54,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdWhite
@@ -201,7 +192,6 @@ private fun NavigationItem(
     selected: Boolean,
     stacked: Boolean,
     modifier: Modifier = Modifier,
-    iconOnly: Boolean = false,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -254,7 +244,6 @@ private fun NavigationItem(
             }
         }
         .onFocusChanged { focused = it.isFocused }
-        .then(if (iconOnly) Modifier.semantics { contentDescription = label } else Modifier)
         .selectable(
             selected = selected,
             interactionSource = interactionSource,
@@ -302,10 +291,10 @@ private fun NavigationItem(
         Row(
             target.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = if (iconOnly) Arrangement.Center else Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             icon()
-            if (!iconOnly) text()
+            text()
         }
     }
 }

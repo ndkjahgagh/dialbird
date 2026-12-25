@@ -342,7 +342,6 @@ class V340SharedUiModulesTest {
                             PlexQuickSignInCard(
                                 plex = PlexUiState(
                                     isSigningIn = true,
-                                    pinId = 42L,
                                     pinCode = "ABCD",
                                     pinLinkUrl = "https://plex.tv/link",
                                     activeRouteTier = PlexRouteTier.LAN_SMB,

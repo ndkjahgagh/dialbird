@@ -426,7 +426,7 @@ class DialbirdStore(
         IptvHttpClient.hydrateDohPrefs(prefs)
         singlePlayback.wirePlayerCallbacks()
         if (autoStartStartupLoads) {
-            startBackgroundInitialization()
+            bootstrap.startBackgroundInitialization()
         }
         storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_PLAYER_CHANNEL_ID)
             ?.takeIf { it.isNotBlank() }
@@ -441,17 +441,9 @@ class DialbirdStore(
 
     // ==================== INITIALIZATION & BOOTSTRAP (delegated to StoreBootstrapCoordinator) ====================
 
-    internal fun readStoredRemoteKeyBindings(): RemoteKeyBindings = bootstrap.readStoredRemoteKeyBindings()
-    internal fun readStoredCaptionStyle(): CaptionStylePrefs = bootstrap.readStoredCaptionStyle()
-    internal fun readStoredSourceCatchupOffsets(): Map<String, Int> = bootstrap.readStoredSourceCatchupOffsets()
-    internal fun readStoredTitleOptimizerWords(): List<String> = bootstrap.readStoredTitleOptimizerWords()
-    internal fun readStoredEnabledAppModules(): EnabledAppModules = bootstrap.readStoredEnabledAppModules()
-    internal fun readStoredPlexPassthroughCodecs(): Set<PlexAudioPassthroughCodec> = bootstrap.readStoredPlexPassthroughCodecs()
-
     fun retryCustomSeedBootstrap() = bootstrap.retryCustomSeedBootstrap()
     fun continueAfterCustomSeedFailure() = bootstrap.continueAfterCustomSeedFailure()
     internal fun startBackgroundInitialization(skipCustomSeed: Boolean = false) = bootstrap.startBackgroundInitialization(skipCustomSeed)
-    internal suspend fun applyUserSyncModuleInference() = bootstrap.applyUserSyncModuleInference()
     internal fun reloadUxAndProfilePrefs(profileId: String) = bootstrap.reloadUxAndProfilePrefs(profileId)
 
     // ==================== DIAGNOSTICS & ENGINE CONFIG ====================

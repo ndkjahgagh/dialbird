@@ -36,9 +36,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isAltPressed
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -64,6 +61,7 @@ import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.isDesktopFullscreenShortcut
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -125,8 +123,8 @@ internal fun Modifier.desktopVolumeWheel(
 }
 
 /**
- * Shared fullscreen keyboard shortcut handler (`F11`, `Alt+Enter`, `Escape`) reused across the main
- * window and every pop-out Multi-View / tile window (VP2-DSK-10).
+ * Shared fullscreen keyboard shortcut handler (`F11` on Windows/Linux, `Alt+Enter`, `Ctrl+Cmd+F`
+ * on macOS, `Escape`) reused across the main window and every pop-out Multi-View / tile window (VP2-DSK-10).
  */
 internal class DesktopFullscreenToggleState(
     private val windowState: WindowState,
@@ -156,20 +154,7 @@ internal class DesktopFullscreenToggleState(
     }
 
     fun handleKeyEvent(ev: KeyEvent): Boolean = when {
-        ev.type == KeyEventType.KeyDown && ev.key == Key.F11 -> {
-            toggleFullscreen()
-            true
-        }
-        ev.type == KeyEventType.KeyDown &&
-            ev.isAltPressed &&
-            (ev.key == Key.Enter || ev.key == Key.NumPadEnter) -> {
-            toggleFullscreen()
-            true
-        }
-        ev.type == KeyEventType.KeyDown &&
-            ev.isCtrlPressed &&
-            ev.isMetaPressed &&
-            ev.key == Key.F -> {
+        ev.isDesktopFullscreenShortcut() -> {
             toggleFullscreen()
             true
         }

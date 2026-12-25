@@ -81,6 +81,21 @@ import kotlin.math.roundToInt
 
 private const val GUIDE_MIN_TOUCH_CELL_WIDTH_DP: Float = 48f
 
+private class CellFocusTracker {
+    var lastFocusedCellKey: String? = null
+    var lastFocusedCellMidSec: Long? = null
+
+    fun record(key: String, midSec: Long) {
+        lastFocusedCellKey = key
+        lastFocusedCellMidSec = midSec
+    }
+
+    fun clear() {
+        lastFocusedCellKey = null
+        lastFocusedCellMidSec = null
+    }
+}
+
 data class TimelineCellSpec(
     val key: String,
     val startSec: Long,
@@ -596,14 +611,11 @@ internal fun TimelineChannelRowVirtualized(
 
         // Exact absolute-positioned timeline Layout aligned strictly to header columns & now-line (U-G1)
         val spanSec = (windowEndSec - windowStartSec).coerceAtLeast(1L).toDouble()
-        var lastFocusedCellKey by remember { mutableStateOf<String?>(null) }
-        var lastFocusedCellMidSec by remember { mutableStateOf<Long?>(null) }
+        val cellFocusTracker = remember { CellFocusTracker() }
         val cellReplacementRequester = remember { FocusRequester() }
         val latestCells by rememberUpdatedState(cells)
         val transferCellIdx = remember(
             cells,
-            lastFocusedCellKey,
-            lastFocusedCellMidSec,
             anchorCellIndex,
             channel.channelId,
             rowJumpFocusRequester,
@@ -614,8 +626,8 @@ internal fun TimelineChannelRowVirtualized(
             } else {
                 findTimelineFocusTransferIndex(
                     cells = cells,
-                    lostCellKey = lastFocusedCellKey,
-                    lostCellMidSec = lastFocusedCellMidSec,
+                    lostCellKey = cellFocusTracker.lastFocusedCellKey,
+                    lostCellMidSec = cellFocusTracker.lastFocusedCellMidSec,
                     anchorCellIndex = anchorCellIndex,
                     channelId = channel.channelId,
                 )
@@ -636,10 +648,9 @@ internal fun TimelineChannelRowVirtualized(
                 .onFocusChanged { focusState ->
                     if (!focusState.hasFocus) {
                         restoredChildStart = null
-                        val activeKey = lastFocusedCellKey
+                        val activeKey = cellFocusTracker.lastFocusedCellKey
                         if (activeKey != null && latestCells.any { it.key == activeKey }) {
-                            lastFocusedCellKey = null
-                            lastFocusedCellMidSec = null
+                            cellFocusTracker.clear()
                         }
                     }
                 },
@@ -721,8 +732,7 @@ internal fun TimelineChannelRowVirtualized(
                             onNavigateAboveTopRow = onNavigateAboveTopRow,
                             onFocused = {
                                 restoredChildStart = child?.startEpochSec?.takeIf { it == preferredStart }
-                                lastFocusedCellKey = cell.key
-                                lastFocusedCellMidSec = cellMidSec
+                                cellFocusTracker.record(cell.key, cellMidSec)
                                 if (cell.program != null) {
                                     onFocusItem(cell.program, cellMidSec, null, null, GuideGapState.NONE)
                                 } else {

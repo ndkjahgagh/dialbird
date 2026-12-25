@@ -11,7 +11,6 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.mapping.EffectiveGuideIdResolver
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
@@ -311,38 +310,8 @@ internal class FollowAndWatchlistDelegate(
                 runSuspendCatching {
                     val allSourcesById = st.sources.associateBy { it.id }
                     val enabledSourcesById = st.sources.filter { it.enabled }.associateBy { it.id }
-                    if (resolvedGuideIds.isEmpty() && candidates.isNotEmpty()) {
-                        val availableIds = runSuspendCatching {
-                            ctx.db.epgProgramDao().getActiveDistinctTvgIds(nowEpochSec - 24L * 3600L).toHashSet()
-                        }.getOrDefault(emptySet())
-                        if (availableIds.isNotEmpty()) {
-                            val blockedGuideIds = if (!expectedParentRules.restricted) {
-                                emptySet()
-                            } else {
-                                val unfiltered = runSuspendCatching { ctx.db.channelDao().getAllEnabledChannels() }
-                                    .getOrDefault(st.allEnabledChannels)
-                                val allowedIds = HashSet<String>()
-                                val blockedIds = HashSet<String>()
-                                for (ch in unfiltered) {
-                                    val own = ch.tvgIdLower
-                                    if (own.isBlank() || own.startsWith("dialbird-name:")) continue
-                                    if (ParentalGate.allowsChannel(ch, expectedParentRules, st.channelPrefs[ch.channelId]?.customGroup)) {
-                                        allowedIds.add(own)
-                                    } else {
-                                        blockedIds.add(own)
-                                    }
-                                }
-                                blockedIds - allowedIds
-                            }
-                            resolvedGuideIds = EffectiveGuideIdResolver.resolveAll(
-                                channels = st.allEnabledChannels.ifEmpty { candidates },
-                                channelPrefs = st.channelPrefs,
-                                availableTvgIds = availableIds,
-                                sourceTypeById = enabledSourcesById.mapValues { it.value.sourceType },
-                                parentRules = expectedParentRules,
-                                blockedGuideIds = blockedGuideIds,
-                            )
-                        }
+                    if (candidates.isNotEmpty()) {
+                        resolvedGuideIds = ctx.host.ensureEffectiveGuideIds(st)
                     }
                     val maxSrcOff = enabledSourcesById.values.maxOfOrNull {
                         abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)

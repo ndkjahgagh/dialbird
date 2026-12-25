@@ -88,7 +88,6 @@ class AndroidPlaybackServiceHook(
             context = app,
             title = title,
             subtitle = subtitle,
-            isPlaying = isPlaying,
         )
     }
 
@@ -192,6 +191,7 @@ class AndroidLocaleHost(
                 LocaleListCompat.forLanguageTags(normalizedTag)
             }
             runCatching { AppCompatDelegate.setApplicationLocales(locales) }
+            AppLocaleContext.invalidateCache()
         }
     }
 

@@ -150,8 +150,6 @@ class SourceSyncController(
     /** A5: Per-provider active & queued sync indicators for source cards. */
     private val _activeSyncSourceId = MutableStateFlow<String?>(null)
     val activeSyncSourceId: StateFlow<String?> = _activeSyncSourceId.asStateFlow()
-    private val _activeSyncStage = MutableStateFlow("")
-    val activeSyncStage: StateFlow<String> = _activeSyncStage.asStateFlow()
     private val _queuedSyncSourceIds = MutableStateFlow<Set<String>>(emptySet())
     val queuedSyncSourceIds: StateFlow<Set<String>> = _queuedSyncSourceIds.asStateFlow()
 
@@ -207,7 +205,6 @@ class SourceSyncController(
             completedPlaylistIds.clear()
             completedGuideIds.clear()
             _activeSyncSourceId.value = null
-            _activeSyncStage.value = ""
         }
     }
 
@@ -219,9 +216,8 @@ class SourceSyncController(
         kotlinx.atomicfu.locks.synchronized(queueLock) { completedGuideIds.add(sourceId) }
     }
 
-    private fun recordSourceProgress(sourceId: String, stage: String) {
+    private fun recordSourceProgress(sourceId: String, @Suppress("UNUSED_PARAMETER") stage: String) {
         _activeSyncSourceId.value = sourceId
-        _activeSyncStage.value = stage
     }
 
     @Volatile private var syncJob: Job? = null
@@ -231,7 +227,6 @@ class SourceSyncController(
                 if (syncJob === value) {
                     activeSyncScope = null
                     _activeSyncSourceId.value = null
-                    _activeSyncStage.value = ""
                 }
             }
         }

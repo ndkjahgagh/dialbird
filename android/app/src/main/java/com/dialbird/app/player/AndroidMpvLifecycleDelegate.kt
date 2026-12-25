@@ -364,6 +364,8 @@ internal class AndroidMpvLifecycleDelegate(
             holder.swFallbackJob = null
             holder.telemetryJob?.cancel()
             holder.telemetryJob = null
+            holder.audioRoutingUpdateJob?.cancel()
+            holder.audioRoutingUpdateJob = null
             audioDelegate.clearTransientPause(slotId)
             holder.providerDrain.begin()
             StreamCapacity.device.release(holder)

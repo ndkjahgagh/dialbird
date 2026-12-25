@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,6 +103,12 @@ internal fun PlayerLiveStatusTag(
     progressState: PlayerProgressState,
     isRtl: Boolean,
 ) {
+    val liveBehindSecState = remember(progressState) {
+        derivedStateOf {
+            val sec = progressState.liveBehindMs / 1_000L
+            if (sec >= 4L) sec else 0L
+        }
+    }
     when {
         sp.isPlexPlayback -> DialbirdMetadataTag(
             "${stringResource(Res.string.plex_label)} · ${formatPlexPlayMethodLabel(sp.activePlexPlayMethod, sp.isOfflinePlayback)}",
@@ -115,8 +122,8 @@ internal fun PlayerLiveStatusTag(
         sp.isIptvVodPlayback -> DialbirdMetadataTag(stringResource(Res.string.vod_badge_short), PlayerAccent)
         sp.isReplayPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_replay), PlayerAccent)
         sp.isCatchupPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), PlayerLiveGreen)
-        progressState.liveBehindMs >= 4_000L -> DialbirdMetadataTag(
-            "-${LocaleFormatters.formatDuration(progressState.liveBehindMs, isRtl = isRtl)}",
+        liveBehindSecState.value >= 4L -> DialbirdMetadataTag(
+            "-${LocaleFormatters.formatDuration(liveBehindSecState.value * 1_000L, isRtl = isRtl)}",
             PlayerAccent,
         )
         sp.isLiveStream -> DialbirdMetadataTag(stringResource(Res.string.common_live), PlayerLiveGreen)
@@ -129,7 +136,10 @@ internal fun PlayerJumpToLivePill(
     progressState: PlayerProgressState,
     onJumpToLive: () -> Unit,
 ) {
-    if (progressState.liveBehindMs >= 4_000L) {
+    val showJumpToLive by remember(progressState) {
+        derivedStateOf { progressState.liveBehindMs >= 4_000L }
+    }
+    if (showJumpToLive) {
         DialbirdActionPill(
             label = stringResource(Res.string.player_jump_to_live),
             selected = true,
@@ -575,13 +585,17 @@ internal fun PlayerSkipSegmentHost(
     onSeekPerformed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val activeSkipSeg = if (jellyfinSkipMode != JellyfinSkipSegmentMode.OFF &&
+    val canShowSkipSegment = jellyfinSkipMode != JellyfinSkipSegmentMode.OFF &&
         sp.supportsSkipSegments && !touchLocked && !hasModalOpen &&
         !isInPictureInPictureMode && !effectiveRecoveryVisible && !showUpNextCard
-    ) {
-        sp.activeSkipSegment(progressState.positionMs)
-    } else {
-        null
+    val activeSkipSeg by remember(sp, canShowSkipSegment, progressState) {
+        derivedStateOf {
+            if (canShowSkipSegment) {
+                sp.activeSkipSegment(progressState.positionMs)
+            } else {
+                null
+            }
+        }
     }
     PlayerSkipSegmentOverlay(
         segment = activeSkipSeg,

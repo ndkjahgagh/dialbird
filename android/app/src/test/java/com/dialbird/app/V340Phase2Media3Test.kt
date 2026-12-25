@@ -402,14 +402,13 @@ class V340Phase2Media3Test {
 
         // Tunneling respects explicit opt-in and is disabled when the speed processor is needed.
         val defaultCfg = PlayerEngineConfig(tunneledPlayback = false, doviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1)
-        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false, isLiveContent = false, isTvDevice = true))
+        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false))
         assertFalse(com.dialbird.app.player.DialbirdAudioSinkWrapper.shouldEnableTunneling(
-            defaultCfg.copy(tunneledPlayback = true), false, false, true, playbackSpeed = 1.5f,
+            defaultCfg.copy(tunneledPlayback = true), isMultiView = false, playbackSpeed = 1.5f,
         ))
-        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false, isLiveContent = true, isTvDevice = true))
-        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = true, isLiveContent = false, isTvDevice = true))
-        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg.copy(doviProfile7Mode = DoviProfile7Mode.PASS_RAW), isMultiView = false, isLiveContent = false, isTvDevice = true))
-        assertTrue(IptvPlayerPool.shouldEnableTunneling(defaultCfg.copy(tunneledPlayback = true), isMultiView = false, isLiveContent = true, isTvDevice = false))
+        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = true))
+        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg.copy(doviProfile7Mode = DoviProfile7Mode.PASS_RAW), isMultiView = false))
+        assertTrue(IptvPlayerPool.shouldEnableTunneling(defaultCfg.copy(tunneledPlayback = true), isMultiView = false))
     }
 
     @Test

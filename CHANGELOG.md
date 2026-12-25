@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.9.1] - 2026-12-25 (`versionCode 391`)
+
+Room schema stays `v20`. This pre-Play-Console hardening release fixes a Smart Filter `rawLineupDigest` data-loss bug and targeted `3.9.0` regressions, improves Android/TV, Compose, ViewModel, and SMB playback efficiency, and cleans up Android manifest, ProGuard, dependency, and dead-code hygiene.
+
+### Fixed
+
+- **Smart Filter playlist data safety (`DATA-1`, `DATA-4`):** suppressed persisting `playlist_sources.rawLineupDigest` whenever Smart Filter discards `import_fallback` rows and disabled the M3U raw fast path and prefix adoption when channel `sortOrder` saturates at `999,999`, preventing partial or empty lineup commits on subsequent refreshes; aligned M3U raw config hashing with local calendar dates around midnight.
+- **SMB chase-play & pooled session recovery (`DATA-2`):** refreshed file lengths on reused `SmbLoopbackHttpProxy` sessions before byte-range checks so growing recordings do not hit stale HTTP 416 errors, automatically replacing broken pooled sessions if a length refresh fails.
+- **Audio routing, Cast, stream variants & guide consistency (`APP-2`, `APP-11`, `VM-2`, `VM-5`, `UI-10`):** cancelled in-flight `libmpv` audio-routing re-probes on stop/pause and guarded audio-output reloads against stopped or paused playback; fixed `DialbirdCastController` retry-cooldown queueing, cleared pending callbacks on release, and avoided retaining Activity references in route picker callbacks; trimmed `canonicalKey` when building channel stream variants; refreshed effective guide IDs inside running EPG loads when catalog revisions change; and unified macOS/Desktop fullscreen shortcut handling in pop-out windows.
+
+### Changed
+
+- **Store, guide & catalog efficiency (`VM-1`–`VM-4`, `VM-6`, `VM-9`, `DATA-6`):** shared and memoized `ensureEffectiveGuideIds` across EPG, DVR, and UX controllers (keeping steady-state empty overrides cached); pre-warmed `CatalogIndex` and sports failover lookups off the main thread and offloaded failover peer searches and large-catalog Multi-View budget calculations; replaced linear full-catalog scans in Multi-View restore and standby with O(1) index lookups; avoided unnecessary `catalogRevision` bumps on LAN editor channel/group edits, skipped redundant catalog reloads when sources are unchanged, reused previous EPG max-end timestamps on HTTP `304`, and coalesced display-setting reprojections via keyed jobs.
+- **Android/TV playback & Compose responsiveness (`APP-1`, `APP-3`–`APP-5`, `APP-9`, `APP-10`, `UI-1`–`UI-9`, `UI-11`):** deduplicated per-slot audio capability probes and live-settings passes across Media3 and `libmpv`, switched `DeviceMediaCapabilities` prewarm to `Dispatchers.IO`, cached thermal status and resolved override locale, fast-pathed healthy `AudioTrack` buffers while preserving post-stall reset windows, and removed duplicate cold-start AFR/PiP work; cut unnecessary Compose recompositions and idle polling across TV Guide rows/modals/hover dwell, player timeline/OSD/stats/sleep widgets, VOD downloads, artwork loading, and focus cards while preserving TV D-pad focus-band navigation.
+- **Manifest, ProGuard, dependencies & dead-code cleanup:** removed legacy `USE_FINGERPRINT` permission, redundant `usesCleartextTraffic`, and `mipmap-anydpi-v26` launcher qualifiers; normalized `dialbird://` intent data filters and excluded `META-INF/LICENSE.md`; pruned redundant ProGuard rules, unused Gradle dependencies in `:core-data` and `:shared-ui`, and verified unreferenced shims, wrappers, and dead code across `:app`, `:core-data`, `:core-vm`, and `:shared-ui`; unified `SharedMpvOptions.aspectModeProperties` across Android and Desktop; and added orphan cache cleanup in `VodReplayCache`.
+
 ## [3.9.0] - 2026-12-25 (`versionCode 390`)
 
 The local database moves to Room schema `v20`. All existing channels, guide data, favorites, watch progress, recordings, and settings are preserved, but Dialbird `3.8.1` and earlier cannot open an upgraded `v20` database. This release focuses on major channel, playlist, and guide refresh speedups across every platform, Android/TV/Fire TV and Desktop/DVR Agent fixes, Windows/Linux/macOS packaging & LGPL compliance improvements, Apple performance/parity/CI upgrades, and deep internal architectural cleanup.

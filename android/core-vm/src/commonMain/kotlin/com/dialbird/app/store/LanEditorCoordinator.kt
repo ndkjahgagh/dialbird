@@ -19,7 +19,6 @@ import com.dialbird.app.data.config.EditorExtraEpgItem
 import com.dialbird.app.data.config.EditorGroupItem
 import com.dialbird.app.data.config.EditorProbeTarget
 import com.dialbird.app.data.config.LanPlaylistEditorHandler
-import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.vm.core.VmStringKey
@@ -195,7 +194,6 @@ internal class LanEditorCoordinator(
                         }
                     }
                 }
-                SyncRepository.bumpCatalogRevision()
                 if (epgTouched) {
                     withContext(store.mainImmediate) { store.epgGuide.rebuildEpgAndSportsIndex() }
                 }
@@ -260,7 +258,6 @@ internal class LanEditorCoordinator(
                 }
                 if (movedIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(movedIds)
                 if (updatedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(updatedGroupKeys)
-                SyncRepository.bumpCatalogRevision()
                 EditorApplyResult(ok = true, updated = patches.size, message = store.str(VmStringKey.COMMON_DONE))
             }
         },

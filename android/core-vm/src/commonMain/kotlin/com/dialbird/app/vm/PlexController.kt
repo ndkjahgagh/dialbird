@@ -868,7 +868,6 @@ class PlexController(
         const val DEFAULT_TIMELINE_HEARTBEAT_MS = 10_000L
         const val PIN_TIMEOUT_MS = 300_000L
         const val MAX_PIN_POLL_ATTEMPTS = 300
-        const val SCROBBLE_THRESHOLD_RATIO = 0.90
         internal const val DEFAULT_SEARCH_DEBOUNCE_MS = PlexLibraryDelegate.DEFAULT_SEARCH_DEBOUNCE_MS
 
         internal fun decodeOfflineSidecars(rawJson: String): List<PlexExternalSubtitle> =

@@ -106,7 +106,7 @@ internal class PlexAuthAndHomeDelegate(
         val message = ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED)
         ctx.ui.update { current ->
             val plex = current.plex.copy(errorMessage = message)
-            current.copy(plex = if (pinAttempt == null) plex else plex.copy(isSigningIn = false, pinCode = "", pinId = 0L))
+            current.copy(plex = if (pinAttempt == null) plex else plex.copy(isSigningIn = false, pinCode = ""))
         }
         ctx.showToast(message)
     }
@@ -276,7 +276,6 @@ internal class PlexAuthAndHomeDelegate(
             cur.copy(
                 plex = cur.plex.copy(
                     isSigningIn = true,
-                    pinId = 0L,
                     pinCode = "",
                     pinExpiresAtText = "",
                     errorMessage = null,
@@ -318,7 +317,6 @@ internal class PlexAuthAndHomeDelegate(
                 cur.copy(
                     plex = cur.plex.copy(
                         isSigningIn = true,
-                        pinId = pin.id,
                         pinCode = pin.code,
                         pinLinkUrl = pin.linkUrl,
                         pinExpiresAtText = pin.expiresAt,
@@ -522,7 +520,6 @@ internal class PlexAuthAndHomeDelegate(
                                 plex = ctx.plexConfigToUiState(savedCfg).copy(
                                     smartRules = cur.plex.smartRules,
                                     isSigningIn = false,
-                                    pinId = 0L,
                                     pinCode = "",
                                     pinExpiresAtText = "",
                                     homeUsers = users,
@@ -548,7 +545,6 @@ internal class PlexAuthAndHomeDelegate(
                     cur.copy(
                         plex = cur.plex.copy(
                             isSigningIn = false,
-                            pinId = 0L,
                             pinCode = "",
                             pinExpiresAtText = "",
                             errorMessage = ctx.str(VmStringKey.PLEX_ERR_PIN_EXPIRED),
@@ -567,7 +563,6 @@ internal class PlexAuthAndHomeDelegate(
             cur.copy(
                 plex = cur.plex.copy(
                     isSigningIn = false,
-                    pinId = 0L,
                     pinCode = "",
                     pinExpiresAtText = "",
                     errorMessage = null,

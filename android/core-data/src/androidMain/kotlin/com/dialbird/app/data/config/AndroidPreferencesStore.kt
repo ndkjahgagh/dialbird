@@ -1,6 +1,5 @@
 package com.dialbird.app.data.config
 
-import android.content.Context
 import android.content.SharedPreferences
 
 /** [PreferencesStore] backed by Android [SharedPreferences]. */
@@ -43,10 +42,5 @@ class AndroidSharedPreferencesStore(
             delegate.apply()
             true
         }
-    }
-
-    companion object {
-        fun fromContext(context: Context, name: String = "dialbird_prefs"): AndroidSharedPreferencesStore =
-            AndroidSharedPreferencesStore(context.getSharedPreferences(name, Context.MODE_PRIVATE))
     }
 }

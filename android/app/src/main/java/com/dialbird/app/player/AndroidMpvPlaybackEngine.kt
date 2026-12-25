@@ -22,8 +22,10 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.StreamCapacity
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -574,19 +576,27 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     )
                 ) {
                     val expectedPrepGen = holder.prepGen
-                    holder.audioRoutingUpdateJob = scope.launch(Dispatchers.IO) {
-                        val freshProbe = probeDirectAudioCapabilities(appContext, normalized)
-                        withContext(Dispatchers.Main.immediate) {
-                            if (holder.isDisposedOrDestroying()) return@withContext
-                            val stillActive = synchronized(stateLock) {
-                                slotHolders[slotId] === holder && holder.prepGen == expectedPrepGen
+                    holder.audioRoutingUpdateJob = launchAudioRoutingReprobe(
+                        scope = scope,
+                        probe = { probeDirectAudioCapabilities(appContext, normalized) },
+                        canApply = {
+                            synchronized(stateLock) {
+                                canApplyAudioRoutingReprobe(
+                                    slotHolderMatches = slotHolders[slotId] === holder,
+                                    prepGenMatches = holder.prepGen == expectedPrepGen,
+                                    isDisposedOrDestroying = holder.isDisposedOrDestroying(),
+                                    stoppingIntentionally = holder.stoppingIntentionally,
+                                    hasMediaItem = holder.hasMediaItem,
+                                    desiredPlayWhenReady = holder.desiredPlayWhenReady,
+                                )
                             }
-                            if (!stillActive) return@withContext
+                        },
+                        onApply = { freshProbe ->
                             holder.audioProbe = freshProbe
                             holder.bluetoothAudioActive = freshProbe.bluetoothAudioActive
                             audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, holder.engineConfig, freshProbe)
-                        }
-                    }
+                        },
+                    )
                 } else {
                     audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, normalized, holder.audioProbe)
                 }
@@ -801,6 +811,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.isPlaying = false
                 holder.telemetryJob?.cancel()
                 holder.telemetryJob = null
+                holder.audioRoutingUpdateJob?.cancel()
+                holder.audioRoutingUpdateJob = null
                 holder.smoothnessDetector.reset(nowMs = SystemClock.elapsedRealtime())
                 holder.nativeExecutor.submit {
                     holder.mpv.setPropertyBoolean("pause", true)
@@ -1228,6 +1240,35 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             return wantsPassthrough || currentBluetoothActive || currentProbe.bluetoothAudioActive
         }
 
+        internal fun canApplyAudioRoutingReprobe(
+            slotHolderMatches: Boolean,
+            prepGenMatches: Boolean,
+            isDisposedOrDestroying: Boolean,
+            stoppingIntentionally: Boolean,
+            hasMediaItem: Boolean,
+            desiredPlayWhenReady: Boolean,
+        ): Boolean = !isDisposedOrDestroying &&
+            slotHolderMatches &&
+            prepGenMatches &&
+            !stoppingIntentionally &&
+            hasMediaItem &&
+            desiredPlayWhenReady
+
+        internal fun launchAudioRoutingReprobe(
+            scope: CoroutineScope,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+            mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            probe: suspend () -> DirectAudioProbeResult,
+            canApply: () -> Boolean,
+            onApply: (DirectAudioProbeResult) -> Unit,
+        ): Job = scope.launch(ioDispatcher) {
+            val freshProbe = probe()
+            withContext(mainDispatcher) {
+                if (!canApply()) return@withContext
+                onApply(freshProbe)
+            }
+        }
+
         internal fun computeLiveMpvConfigDelta(
             prev: PlayerEngineConfig,
             next: PlayerEngineConfig,
@@ -1239,12 +1280,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 prev.plexAudioPassthroughCodecs != next.plexAudioPassthroughCodecs ||
                 prev.forceTrueHdPassthrough != next.forceTrueHdPassthrough,
         )
-
-        internal fun parseHttpStatusFromMpvLog(text: String): Int? =
-            MpvOptionsBuilder.parseHttpStatusFromMpvLog(text)
-
-        internal fun isAudioOutputInitFailure(prefix: String, level: Int, text: String): Boolean =
-            MpvOptionsBuilder.isAudioOutputInitFailure(prefix, level, text)
 
         fun buildRuntimeMpvOptions(
             request: ResolvedPlaybackRequest,

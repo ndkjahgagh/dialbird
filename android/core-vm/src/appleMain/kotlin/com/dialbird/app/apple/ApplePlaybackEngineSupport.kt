@@ -762,9 +762,6 @@ object AppleModelBuilders {
     fun withSidecarRoles(tracks: List<MediaTrackOption>, sidecars: List<ExternalSubtitleConfig>): List<MediaTrackOption> =
         MpvTrackList.attachSidecarRoles(tracks, sidecars)
 
-    fun programsForChannels(state: MainUiState, ids: List<String>): Map<String, List<EpgProgramEntity>> =
-        ids.associateWith { state.epgByChannelId[it].orEmpty() }
-
     /** Bounded current + next EPG pair avoiding bridging full 7-day schedules to Swift. */
     fun nowAndNextProgram(state: MainUiState, channelId: String, nowSec: Long): AppleNowNextProgram {
         val progs = state.epgByChannelId[channelId] ?: return AppleNowNextProgram(null, null)
@@ -816,10 +813,6 @@ object AppleModelBuilders {
     /** O(1) per-channel pref lookup avoiding bridging the full channelPrefs Map to Swift. */
     fun channelPref(state: MainUiState, channelId: String): ChannelPrefEntity? =
         state.channelPrefs[channelId]
-
-    /** O(1) first visible channel ID without bridging visibleChannels to Swift. */
-    fun firstVisibleChannelId(state: MainUiState): String? =
-        state.visibleChannels.firstOrNull()?.channelId
 
     /** Resolves the active diagnostics channel ID in Kotlin without bridging 40k visibleChannels. */
     fun resolveDiagnosticsChannelId(

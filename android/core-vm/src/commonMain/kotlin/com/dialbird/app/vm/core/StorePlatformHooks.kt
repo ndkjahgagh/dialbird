@@ -12,7 +12,6 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.MediaTrackOption
-import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.recording.Recording

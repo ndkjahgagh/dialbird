@@ -57,7 +57,6 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
-import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher

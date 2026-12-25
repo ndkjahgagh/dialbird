@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -74,6 +73,7 @@ import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.DialbirdPauseGlyph
 import com.dialbird.app.ui.DialbirdPlayGlyph
+import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.dialbirdIsCanceled
@@ -544,8 +544,8 @@ internal fun rememberSleepRemainingSec(
             },
         )
     }
-    LaunchedEffect(endsAtMs) {
-        val end = endsAtMs ?: run { remainingSec = null; return@LaunchedEffect }
+    PlatformRepeatWhileStarted(key1 = endsAtMs, key2 = pollIntervalMs) {
+        val end = endsAtMs ?: run { remainingSec = null; return@PlatformRepeatWhileStarted }
         while (true) {
             val remMs = (end - PlatformSystemInfo.elapsedRealtimeMs()).coerceAtLeast(0L)
             val rem = if (remMs > 0L) ((remMs + 999L) / 1000L).toInt() else 0
@@ -558,12 +558,40 @@ internal fun rememberSleepRemainingSec(
 }
 
 @Composable
+internal fun rememberSleepRemainingMinutes(
+    viewModel: DialbirdStore,
+): Int? {
+    val endsAtMs by viewModel.sleepTimerEndsAtMs.collectAsStateMultiplatform()
+    var remainingMin by remember(endsAtMs) {
+        mutableStateOf(
+            endsAtMs?.let { end ->
+                val remMs = (end - PlatformSystemInfo.elapsedRealtimeMs()).coerceAtLeast(0L)
+                if (remMs > 0L) ((remMs + 59_999L) / 60_000L).toInt() else 0
+            },
+        )
+    }
+    PlatformRepeatWhileStarted(key1 = endsAtMs) {
+        val end = endsAtMs ?: run { remainingMin = null; return@PlatformRepeatWhileStarted }
+        while (true) {
+            val remMs = (end - PlatformSystemInfo.elapsedRealtimeMs()).coerceAtLeast(0L)
+            val rem = if (remMs > 0L) ((remMs + 59_999L) / 60_000L).toInt() else 0
+            remainingMin = rem
+            if (rem <= 0) break
+            val nextBoundaryRemMs = (rem - 1).toLong() * 60_000L
+            val delayMs = (remMs - nextBoundaryRemMs + 50L).coerceAtLeast(250L)
+            delay(delayMs)
+        }
+    }
+    return remainingMin
+}
+
+@Composable
 internal fun SleepTimerBadgeHost(
     viewModel: DialbirdStore,
 ) {
-    val remainingSec = rememberSleepRemainingSec(viewModel, pollIntervalMs = 5_000L) ?: return
-    if (remainingSec > 0) {
-        DialbirdMetadataTag(stringResource(Res.string.player_sleep_badge, (remainingSec + 59) / 60), PlayerAccent)
+    val remainingMinutes = rememberSleepRemainingMinutes(viewModel) ?: return
+    if (remainingMinutes > 0) {
+        DialbirdMetadataTag(stringResource(Res.string.player_sleep_badge, remainingMinutes), PlayerAccent)
     }
 }
 
@@ -572,8 +600,7 @@ internal fun PlayerOptionsSleepPill(
     viewModel: DialbirdStore,
     onSleep: () -> Unit,
 ) {
-    val sleepRemSec = rememberSleepRemainingSec(viewModel, pollIntervalMs = 1_000L)
-    val sleepMinutes = sleepRemSec?.takeIf { it > 0 }?.let { (it + 59) / 60 }
+    val sleepMinutes = rememberSleepRemainingMinutes(viewModel)?.takeIf { it > 0 }
     DialbirdActionPill(
         label = sleepMinutes?.let { stringResource(Res.string.player_sleep_pill_active, it) }
             ?: stringResource(Res.string.player_sleep_timer_lower),

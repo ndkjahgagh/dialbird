@@ -17,6 +17,10 @@
     <uses-permission
         android:name="com.google.android.gms.permission.AD_ID"
         tools:node="remove" />
+    <!-- Strip deprecated USE_FINGERPRINT merged by androidx.biometric (minSdk >= 28 uses BiometricPrompt). -->
+    <uses-permission
+        android:name="android.permission.USE_FINGERPRINT"
+        tools:node="remove" />
 
     <uses-feature
         android:name="android.software.leanback"
@@ -61,8 +65,7 @@
         android:localeConfig="@xml/locales_config"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Dialbird"
-        android:usesCleartextTraffic="true">
+        android:theme="@style/Theme.Dialbird">
 
         <!-- Defer eager WorkManager init off cold start (lazy via DialbirdApplication Configuration.Provider). -->
         <provider
@@ -142,10 +145,13 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <!-- Exported strictly for Android TV system launcher / TvProvider poster loads (persisted URIs survive reboots);
+             TvPosterContentProvider enforces read-only per-install HMAC-SHA256 filenames and canonical path checks. -->
         <provider
             android:name=".tvhome.TvPosterContentProvider"
             android:authorities="${applicationId}.tvposters"
-            android:exported="true" />
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|colorMode|density|fontScale|mcc|mnc|touchscreen"
@@ -166,13 +172,14 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="dialbird" android:host="channel" />
-                <data android:scheme="dialbird" android:host="replay" />
-                <data android:scheme="dialbird" android:host="recording" />
-                <data android:scheme="dialbird" android:host="catchup" />
-                <data android:scheme="dialbird" android:host="home" />
-                <data android:scheme="dialbird" android:host="plex" />
-                <data android:scheme="dialbird" android:host="offline_vod" />
+                <data android:scheme="dialbird" />
+                <data android:host="channel" />
+                <data android:host="replay" />
+                <data android:host="recording" />
+                <data android:host="catchup" />
+                <data android:host="home" />
+                <data android:host="plex" />
+                <data android:host="offline_vod" />
             </intent-filter>
         </activity>
 

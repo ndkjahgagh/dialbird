@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +26,7 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
@@ -48,7 +48,7 @@ internal fun StatsForNerdsOverlay(
 ) {
     val isTv = LocalIsTvDevice.current
     var memorySample by remember(sp.activeChannelId) { mutableStateOf<ProcessMemorySample?>(null) }
-    LaunchedEffect(sp.activeChannelId, playerPoolRevision) {
+    PlatformRepeatWhileStarted(key1 = sp.activeChannelId, key2 = playerPoolRevision) {
         var hasSampledPss = false
         var cachedPssMb: Int? = null
         var lastPssSampleAtMs = 0L

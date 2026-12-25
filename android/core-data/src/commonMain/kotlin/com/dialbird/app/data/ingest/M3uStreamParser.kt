@@ -45,10 +45,7 @@ data class M3uParseResult(
     val truncated: Boolean = false,
     val playlistTvgShiftMinutes: Int = 0,
     val entryExtensionsByStreamRef: Map<String, M3uEntryExtensions> = emptyMap(),
-) {
-    val discoveredEpgUrl: String
-        get() = discoveredEpgUrls.firstOrNull().orEmpty()
-}
+)
 
 data class M3uStreamStats(
     val discoveredEpgUrls: List<String> = emptyList(),

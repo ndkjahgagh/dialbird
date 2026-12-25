@@ -107,13 +107,11 @@ internal fun TvGuideFilterBar(
     compactGuide: Boolean,
     showGuideSearch: Boolean,
     showGroupsDialog: Boolean,
-    hasFocusableHealthBanner: Boolean,
-    healthBannerFocusRequester: FocusRequester,
     dateJumpFocus: FocusRequester,
     searchBtnFocusRequester: FocusRequester,
     filterBarEntryFocusRequester: FocusRequester,
     favFilterFocusRequester: FocusRequester,
-    onFocusBelowHealthBanner: () -> Boolean,
+    onFocusBelowFilterBar: () -> Boolean,
     onJumpNow: () -> Unit,
     onOpenDateJump: () -> Unit,
     onToggleCompactGuide: () -> Unit,
@@ -142,10 +140,7 @@ internal fun TvGuideFilterBar(
                     if (!state.isTvDevice || ev.type != KeyEventType.KeyDown || !ev.isDpadDownKey()) {
                         return@onPreviewKeyEvent false
                     }
-                    if (hasFocusableHealthBanner && runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)) {
-                        return@onPreviewKeyEvent true
-                    }
-                    onFocusBelowHealthBanner()
+                    onFocusBelowFilterBar()
                 }
                 .pointerInput(filterIsRtl) {
                     awaitPointerEventScope {
@@ -471,6 +466,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
     viewModel: DialbirdStore,
     listState: LazyListState,
     displayedChannels: List<ChannelEntity>,
+    rowIndexById: Map<String, Int>,
     replayFilterResult: ReplayFilterResult?,
     showReplaysOnly: Boolean,
     hasResolvedProjectionKey: Boolean,
@@ -502,6 +498,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
         autoPreviewEnabled = state.autoPreviewInGuide,
         isTvDevice = state.isTvDevice,
         controller = listPreviewController,
+        positions = rowIndexById,
     )
     // Until the first list is ready, a running preview would look like a channel that is not listed.
     if (hasResolvedProjectionKey) ChannelListPreviewSection(
@@ -517,6 +514,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
         onRestoreFocusAfterStop = {
             restoreChannelOrFallbackFocus(targetFocusRequester, favFilterFocusRequester)
         },
+        positions = rowIndexById,
         modifier = Modifier.padding(bottom = 8.dp),
     )
     val rowLabels = rememberChannelGuideRowLabels()

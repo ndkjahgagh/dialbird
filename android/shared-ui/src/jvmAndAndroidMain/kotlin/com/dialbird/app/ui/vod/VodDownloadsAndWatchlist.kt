@@ -56,6 +56,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -217,16 +218,30 @@ internal fun VodDownloadsBody(
         }
         return
     }
-    val directoryBytes by androidx.compose.runtime.produceState<Long?>(null, directoryUsage) {
-        val usage = directoryUsage ?: return@produceState
+    val hasActiveDownloads = remember(uniqueDownloads) {
+        uniqueDownloads.any {
+            it.status == VodDownloadEntity.STATUS_DOWNLOADING || it.status == VodDownloadEntity.STATUS_QUEUED
+        }
+    }
+    val usageStructureKey = remember(uniqueDownloads) {
+        uniqueDownloads.map { it.downloadId to it.status }
+    }
+    var directoryBytes by remember(directoryUsage) { mutableStateOf<Long?>(null) }
+    PlatformRepeatWhileStarted(
+        key1 = directoryUsage,
+        key2 = hasActiveDownloads,
+        key3 = usageStructureKey,
+    ) {
+        val usage = directoryUsage ?: return@PlatformRepeatWhileStarted
         while (true) {
-            value = try {
+            directoryBytes = try {
                 usage()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
             }
+            if (!hasActiveDownloads) break
             kotlinx.coroutines.delay(5_000L)
         }
     }

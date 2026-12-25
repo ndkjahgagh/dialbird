@@ -73,9 +73,7 @@ kotlin {
         androidMain.dependencies {
             // Android keeps SMBJ's SLF4J output silent; desktop routes it to java.util.logging (jvmMain).
             implementation(libs.slf4j.nop)
-            implementation(libs.androidx.core.ktx)
             implementation(libs.androidx.security.crypto)
-            implementation(libs.kotlinx.coroutines.android)
         }
         jvmMain.dependencies {
             // Desktop UI + DVR agent: SLF4J -> java.util.logging -> rotating <dataDir>/Logs files (DesktopDiagnosticsLogging).

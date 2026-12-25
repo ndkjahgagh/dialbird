@@ -219,8 +219,6 @@ internal object MpvStreamSecurity {
         }
     }
 
-    fun isHttpsUrl(rawUrl: String): Boolean = SharedMpvStreamSecurity.isHttpsUrl(rawUrl)
-
     fun isHttpOrHttpsUrl(rawUrl: String): Boolean = SharedMpvStreamSecurity.isHttpOrHttpsUrl(rawUrl)
 
     fun hasSensitiveAuthHeaders(headers: Map<String, String>): Boolean =

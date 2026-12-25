@@ -7,6 +7,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
@@ -50,6 +51,7 @@ internal fun IptvPlayerPool.ext_buildRenderersFactory(
     assHandler: AssHandler?,
     slotIndex: Int,
     streamGenProvider: () -> Long,
+    precomputedAudioCapabilities: AudioCapabilities? = null,
 ): RenderersFactory = DialbirdRenderersFactory.build(
     context = context,
     config = config,
@@ -89,6 +91,7 @@ internal fun IptvPlayerPool.ext_buildRenderersFactory(
     assHandler = assHandler,
     slotIndex = slotIndex,
     streamGenProvider = streamGenProvider,
+    precomputedAudioCapabilities = precomputedAudioCapabilities,
 )
 
 @OptIn(UnstableApi::class)
@@ -96,6 +99,8 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
     slotIndex: Int,
     config: PlayerEngineConfig,
     aspectMode: VideoAspectMode?,
+    precomputedBtActive: Boolean? = null,
+    precomputedAudioPipelineSignature: String? = null,
 ) {
     updateAudioSyncOffsetMs(config.audioSyncOffsetMs)
     updateBroadcastLoudnessMode(config.broadcastLoudnessMode)
@@ -105,7 +110,7 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
     if (aspectMode != null) {
         slot.lastAspectMode = aspectMode
     }
-    val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
+    val btActive = precomputedBtActive ?: DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
     latestBluetoothAudioActive = btActive
     val audioSettingKey = buildAudioSettingKey(config)
     if (slotLastAudioSignature[slotIndex] != audioSettingKey) {
@@ -141,7 +146,7 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
         }
     }
 
-    val newAudioSig = computeAudioPipelineSignature(
+    val newAudioSig = precomputedAudioPipelineSignature ?: computeAudioPipelineSignature(
         isMultiView = slot.isMultiViewMode,
         preferExtensionAudio = slot.requestedPreferExtensionAudio,
         config = config,
@@ -171,8 +176,6 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
         shouldEnableTunneling(
             config = config,
             isMultiView = slot.isMultiViewMode,
-            isLiveContent = slot.isLiveStream,
-            isTvDevice = isTvDevice(context),
             bluetoothAudioActive = btActive,
         )
     slot.tunnelingActive = tunnelingAllowed
@@ -221,6 +224,7 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
     enableMediaSession: Boolean,
     config: PlayerEngineConfig,
     isLiveContent: Boolean,
+    aspectMode: VideoAspectMode? = null,
 ): ManagedSlot {
     synchronized(lifecycleLock) {
         slotLifecycleCoordinator.beginOpen(slotIndex)
@@ -247,11 +251,13 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
     val skipDownmixForSpatializer = !isMultiView &&
         config.stereoDownmix &&
         DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
-    val hasPassthroughCaps = ext_hasPassthroughCaps(
+    val effectiveAudioCapabilities = ext_buildEffectiveAudioCapabilities(
         config = config,
         isMultiView = isMultiView,
         bitstreamForceFailed = bitstreamForceFailed,
+        btActive = btActive,
     )
+    val hasPassthroughCaps = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCapabilities)
     val routingPlan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
         config = config,
         isMultiView = isMultiView,
@@ -265,8 +271,6 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
     val effectiveTunneling = !tunnelingFailed && shouldEnableTunneling(
         config = config,
         isMultiView = isMultiView,
-        isLiveContent = isLiveContent,
-        isTvDevice = tvDevice,
         bluetoothAudioActive = btActive,
     )
     val effectiveLiveTimeshiftSec = if (!isMultiView && isLiveContent) {
@@ -334,6 +338,8 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
         config = config,
         btActive = btActive,
         bitstreamForceFailed = bitstreamForceFailed,
+        precomputedHasPassthroughCaps = hasPassthroughCaps,
+        precomputedSkipDownmixForSpatializer = skipDownmixForSpatializer,
     )
     slots[slotIndex]?.let { existing ->
         if (existing.configSignature == structuralSignature) {
@@ -353,7 +359,13 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
             existing.activeSpatializerSkipDownmix = routingPlan.skipDownmixForSpatializer
             existing.lastEngineConfig = config
             existing.lastEnableMediaSession = enableMediaSession
-            applyLiveSettings(slotIndex, config)
+            ext_applyLiveSettings(
+                slotIndex = slotIndex,
+                config = config,
+                aspectMode = aspectMode,
+                precomputedBtActive = btActive,
+                precomputedAudioPipelineSignature = audioPipelineSignature,
+            )
             return existing
         }
         prevChannelId = existing.currentChannelId
@@ -422,6 +434,7 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
         },
         assHandler = assHandler,
         slotIndex = slotIndex,
+        precomputedAudioCapabilities = effectiveAudioCapabilities,
     )
 
     val displayMax = queryPrimaryDisplayMaxSizeAndFps(context)
@@ -542,6 +555,13 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
         player.volume = 0f
     }
     slots[slotIndex] = managed
+    ext_applyLiveSettings(
+        slotIndex = slotIndex,
+        config = config,
+        aspectMode = aspectMode,
+        precomputedBtActive = btActive,
+        precomputedAudioPipelineSignature = audioPipelineSignature,
+    )
     if (mediaSession != null && slotIndex == 0 && !isMultiView) {
         runCatching { BackgroundSessionRegistry.publish(mediaSession) }
     }

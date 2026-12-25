@@ -116,11 +116,13 @@ internal class AfrDisplayController(
     private fun revalidateDisplayState(
         activeDisplay: Display?,
         resetAppliedIfMismatched: Boolean = false,
+        precomputedSupported: List<MainActivity.DisplayModeSpec>? = null,
+        precomputedCurrentSpec: MainActivity.DisplayModeSpec? = null,
     ) {
-        val currentMode = activeDisplay?.mode ?: return
-        val displayId = activeDisplay.displayId
-        val rawSupported = activeDisplay.supportedModes?.map { it.toSpec() }.orEmpty()
-        val currentSpec = currentMode.toSpec()
+        val display = activeDisplay ?: return
+        val currentSpec = precomputedCurrentSpec ?: display.mode?.toSpec() ?: return
+        val displayId = display.displayId
+        val rawSupported = precomputedSupported ?: display.supportedModes?.map { it.toSpec() }.orEmpty()
         val effectiveSupported = if (rawSupported.any { it.modeId == currentSpec.modeId }) {
             rawSupported
         } else {
@@ -293,7 +295,12 @@ internal class AfrDisplayController(
                 } else {
                     rawSupported + currentSpec
                 }
-                revalidateDisplayState(activeDisplay, resetAppliedIfMismatched = false)
+                revalidateDisplayState(
+                    activeDisplay = activeDisplay,
+                    resetAppliedIfMismatched = false,
+                    precomputedSupported = rawSupported,
+                    precomputedCurrentSpec = currentSpec,
+                )
                 val baselineSpec = baselineDisplaySpec
                     ?: effectiveModes.firstOrNull { it.modeId == baselineDisplayModeId }
                     ?: currentSpec

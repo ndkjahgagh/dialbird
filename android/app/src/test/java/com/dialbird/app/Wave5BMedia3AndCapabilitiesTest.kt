@@ -346,8 +346,6 @@ class Wave5BMedia3AndCapabilitiesTest {
             IptvPlayerPool.shouldEnableTunneling(
                 config = cleanTvVod,
                 isMultiView = false,
-                isLiveContent = false,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
             ),
         )
@@ -355,8 +353,6 @@ class Wave5BMedia3AndCapabilitiesTest {
             IptvPlayerPool.shouldEnableTunneling(
                 config = cleanTvVod,
                 isMultiView = false,
-                isLiveContent = false,
-                isTvDevice = true,
                 bluetoothAudioActive = true,
             ),
         )
@@ -364,8 +360,6 @@ class Wave5BMedia3AndCapabilitiesTest {
             IptvPlayerPool.shouldEnableTunneling(
                 config = cleanTvVod.copy(broadcastLoudnessMode = BroadcastLoudnessMode.SPEECH),
                 isMultiView = false,
-                isLiveContent = false,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
             ),
         )
@@ -373,8 +367,6 @@ class Wave5BMedia3AndCapabilitiesTest {
             IptvPlayerPool.shouldEnableTunneling(
                 config = cleanTvVod.copy(audioGainPercent = 150),
                 isMultiView = false,
-                isLiveContent = false,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
             ),
         )
@@ -382,8 +374,6 @@ class Wave5BMedia3AndCapabilitiesTest {
             IptvPlayerPool.shouldEnableTunneling(
                 config = cleanTvVod.copy(audioSyncOffsetMs = -80),
                 isMultiView = false,
-                isLiveContent = false,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
             ),
         )

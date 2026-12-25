@@ -60,9 +60,18 @@ internal class AudioTrackStallDetector(
     }
 
     private var lastHeadPos: Int = -1
+    @Volatile
     private var lastProgressElapsedMs: Long = Long.MIN_VALUE
     private var advancingSinceElapsedMs: Long = Long.MIN_VALUE
+    @Volatile
     private var flushAttemptedForCurrentStall: Boolean = false
+
+    /**
+     * Lock-free fast-path predicate: returns `true` when either a stall timer or post-flush
+     * sustained-advance recovery window is active so healthy buffers still clear escalation state.
+     */
+    fun hasActiveStallOrRecoveryWindow(): Boolean =
+        lastProgressElapsedMs != Long.MIN_VALUE || flushAttemptedForCurrentStall
 
     @Synchronized
     fun observe(
@@ -302,8 +311,6 @@ internal object DialbirdAudioSinkWrapper {
     fun shouldEnableTunneling(
         config: PlayerEngineConfig,
         isMultiView: Boolean,
-        isLiveContent: Boolean,
-        isTvDevice: Boolean,
         bluetoothAudioActive: Boolean = false,
         hasActiveAudioDspOrOffset: Boolean = hasTunnelingIncompatibleAudioProcessing(config),
         playbackSpeed: Float = 1f,
@@ -401,24 +408,32 @@ internal object DialbirdAudioSinkWrapper {
             ): Boolean {
                 val pendingBytes = buffer.remaining()
                 val consumed = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+                val isBlockedWithoutProgress = !consumed && buffer.remaining() == pendingBytes
+                if (!isBlockedWithoutProgress) {
+                    lastTimestampFramePos = Long.MIN_VALUE
+                }
                 val track = trackedAudioTrackRef.get()
-                if (track != null && pendingBytes > 0) {
+                if (track != null && pendingBytes > 0 &&
+                    (isBlockedWithoutProgress || stallDetector.hasActiveStallOrRecoveryWindow())
+                ) {
                     val headPos = runCatching { track.playbackHeadPosition }.getOrDefault(-1)
                     val playing = runCatching { track.playState == AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(false)
-                    val timestampAdvanced = playing && runCatching {
-                        if (track.getTimestamp(audioTimestamp)) {
-                            val nextFrame = audioTimestamp.framePosition
-                            val moved = lastTimestampFramePos != Long.MIN_VALUE && nextFrame > lastTimestampFramePos
-                            lastTimestampFramePos = nextFrame
-                            moved
-                        } else {
-                            false
-                        }
-                    }.getOrDefault(false)
+                    val timestampAdvanced = if (isBlockedWithoutProgress && playing) {
+                        runCatching {
+                            if (track.getTimestamp(audioTimestamp)) {
+                                val nextFrame = audioTimestamp.framePosition
+                                val moved = lastTimestampFramePos != Long.MIN_VALUE && nextFrame > lastTimestampFramePos
+                                lastTimestampFramePos = nextFrame
+                                moved
+                            } else {
+                                false
+                            }
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
                     if (headPos >= 0) {
-                        val effectiveActivelyBlocked = !consumed &&
-                            buffer.remaining() == pendingBytes &&
-                            !timestampAdvanced
+                        val effectiveActivelyBlocked = isBlockedWithoutProgress && !timestampAdvanced
                         val action = stallDetector.observe(
                             headPosition = headPos,
                             isPlaying = playing,

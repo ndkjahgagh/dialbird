@@ -281,7 +281,7 @@ interface ChannelDao {
     suspend fun countVisibleChannelsWithGuideForSource(sourceId: String): Int
 
     @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
-    suspend fun discardStagingFallback(sourceId: String)
+    suspend fun discardStagingFallback(sourceId: String): Int
 
     @Query(
         "UPDATE channels_staging SET channelId = :installedId, " +
@@ -310,8 +310,12 @@ interface ChannelDao {
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
 
     /** Stored rows whose parser order index falls within the matched raw-lineup prefix `[0..maxOrderIdx]`. */
-    @Query("SELECT channelId, visibility, bucket FROM channels WHERE sourceId = :sourceId AND (sortOrder % 1000000) <= :maxOrderIdx")
+    @Query("SELECT channelId, visibility, bucket FROM channels WHERE sourceId = :sourceId AND :maxOrderIdx < 999999 AND (sortOrder % 1000000) <= :maxOrderIdx")
     suspend fun getStoredPrefixForFastPath(sourceId: String, maxOrderIdx: Int): List<StoredPrefixRow>
+
+    /** True if any stored row saturated `SmartChannelMapper.MAX_SORT_ORDER_INDEX`, disabling raw prefix adoption. */
+    @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE sourceId = :sourceId AND (sortOrder % 1000000) >= 999999)")
+    suspend fun hasSaturatedSortOrder(sourceId: String): Boolean
 
     /** [StoredStreamIdentity.tvgId] holds the lower-case guide ID, which is private to the channel when it has none. */
     @Query("SELECT channelId, streamRef, tvgIdLower AS tvgId, title, rawGroup FROM channels_staging WHERE sourceId = :stagingSourceId")

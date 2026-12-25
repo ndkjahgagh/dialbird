@@ -60,7 +60,6 @@ import coil3.request.crossfade
 import coil3.size.Precision
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.ui.PlatformLogging
-import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.configureVodPosterBitmapPolicy
 import com.dialbird.app.ui.extractBadgeCode
 import com.dialbird.app.ui.rememberPlatformArtworkHost
@@ -404,49 +403,58 @@ internal fun VodPosterArtwork(
                     .build()
             }
             key(effectiveLoader, activeUrl, retryGeneration) {
+                var loaded by remember(effectiveLoader, activeUrl, retryGeneration) { mutableStateOf(false) }
                 val painter = rememberAsyncImagePainter(
                     model = req,
                     imageLoader = effectiveLoader,
                     contentScale = ContentScale.Crop,
-                    onSuccess = {
-                        latestItemKey?.let { keyId ->
-                            latestOnTerminalResult?.invoke(keyId, true, null, latestActiveCacheKey)
-                        }
-                    },
-                    onError = { err ->
-                        val t = err.result.throwable
-                        val httpCode = (t as? HttpException)?.response?.code
-                        val code = classifyArtworkFailure(t)
-                        val isDecodeFailure = t is IllegalStateException
-                        val failedKey = latestActiveCacheKey
-                        if (isDecodeFailure && latestIsJellyfin && !failedKey.isNullOrBlank()) {
-                            artworkHost.evictJellyfinDiskCacheKeysAsync(listOf(failedKey))
-                        }
-                        // AND-PERF-5: Compute fallback URLs lazily only on failure instead of eagerly per card.
-                        val rawCandidate = if (fallbackMode == 0 && httpCode == 500) {
-                            latestRawOriginalUrl.ifBlank { latestRawOriginalProvider?.invoke().orEmpty() }
-                        } else ""
-                        val jpgCandidate = if (fallbackMode == 0 && isDecodeFailure && rawCandidate.isBlank()) {
-                            latestForceJpgUrl.ifBlank { latestForceJpgProvider?.invoke().orEmpty() }
-                        } else ""
-                        if (rawCandidate.isNotBlank() && rawCandidate != activeUrl) {
-                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying raw original")
-                            resolvedFallbackUrl = rawCandidate
-                            fallbackMode = 1
-                        } else if (jpgCandidate.isNotBlank() && jpgCandidate != activeUrl) {
-                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying jpg fallback")
-                            resolvedFallbackUrl = jpgCandidate
-                            fallbackMode = 2
-                        } else {
-                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code)")
-                            latestItemKey?.let { keyId ->
-                                latestOnTerminalResult?.invoke(keyId, false, code, failedKey)
+                    onState = { painterState ->
+                        when (painterState) {
+                            is AsyncImagePainter.State.Success -> {
+                                loaded = true
+                                latestItemKey?.let { keyId ->
+                                    latestOnTerminalResult?.invoke(keyId, true, null, latestActiveCacheKey)
+                                }
+                            }
+                            is AsyncImagePainter.State.Error -> {
+                                loaded = false
+                                val t = painterState.result.throwable
+                                val httpCode = (t as? HttpException)?.response?.code
+                                val code = classifyArtworkFailure(t)
+                                val isDecodeFailure = t is IllegalStateException
+                                val failedKey = latestActiveCacheKey
+                                if (isDecodeFailure && latestIsJellyfin && !failedKey.isNullOrBlank()) {
+                                    artworkHost.evictJellyfinDiskCacheKeysAsync(listOf(failedKey))
+                                }
+                                // AND-PERF-5: Compute fallback URLs lazily only on failure instead of eagerly per card.
+                                val rawCandidate = if (fallbackMode == 0 && httpCode == 500) {
+                                    latestRawOriginalUrl.ifBlank { latestRawOriginalProvider?.invoke().orEmpty() }
+                                } else ""
+                                val jpgCandidate = if (fallbackMode == 0 && isDecodeFailure && rawCandidate.isBlank()) {
+                                    latestForceJpgUrl.ifBlank { latestForceJpgProvider?.invoke().orEmpty() }
+                                } else ""
+                                if (rawCandidate.isNotBlank() && rawCandidate != activeUrl) {
+                                    PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying raw original")
+                                    resolvedFallbackUrl = rawCandidate
+                                    fallbackMode = 1
+                                } else if (jpgCandidate.isNotBlank() && jpgCandidate != activeUrl) {
+                                    PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying jpg fallback")
+                                    resolvedFallbackUrl = jpgCandidate
+                                    fallbackMode = 2
+                                } else {
+                                    PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code)")
+                                    latestItemKey?.let { keyId ->
+                                        latestOnTerminalResult?.invoke(keyId, false, code, failedKey)
+                                    }
+                                }
+                            }
+                            else -> {
+                                loaded = false
                             }
                         }
                     },
                 )
-                val painterState by painter.state.collectAsStateMultiplatform()
-                if (painterState is AsyncImagePainter.State.Success) {
+                if (loaded) {
                     Image(
                         painter = painter,
                         contentDescription = title,

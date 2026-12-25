@@ -3,9 +3,12 @@ package com.dialbird.app
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration as AndroidConfiguration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.work.Configuration
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
@@ -16,9 +19,11 @@ import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.VodReplayCache
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.recording.SmbSharedDvrIndex
@@ -63,10 +68,11 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
                 store.getJellyfinConfig()
             }
         }
-        // Defer stale backup export sweep off the cold-start critical path.
+        // Defer stale backup export & VOD replay orphan sweeps off the cold-start critical path.
         appInitScope.launch {
             delay(BACKUP_EXPORT_SWEEP_DELAY_MS)
             runCatching { com.dialbird.app.ui.sweepStaleBackupExports(cacheDir) }
+            sweepVodReplayOrphans()
         }
         // Registration involves Binder calls and need not wait for the Keystore.
         appInitScope.launch { registerDnsInvalidationCallback() }
@@ -114,6 +120,16 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
                 }
             })
         }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun sweepVodReplayOrphans() {
+        runCatching { VodReplayCache.sweepOrphanCacheFilesAsync(cacheDir) }
+    }
+
+    override fun onConfigurationChanged(newConfig: AndroidConfiguration) {
+        super.onConfigurationChanged(newConfig)
+        AppLocaleContext.invalidateCache()
     }
 
     override fun onTrimMemory(level: Int) {

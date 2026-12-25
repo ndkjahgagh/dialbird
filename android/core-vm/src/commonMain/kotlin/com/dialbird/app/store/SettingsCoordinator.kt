@@ -557,9 +557,9 @@ class SettingsCoordinator internal constructor(
     }
 
     internal fun reprojectForDisplaySettings() {
-        val st = store.uiStateHolder.value
-        val raw = store.catalogProjection.catalogIndex.channels.ifEmpty { st.allEnabledChannels }
-        store.jobs.launchTracked(store.parentScope) {
+        store.jobs.launchKeyed(store.parentScope, JOB_DISPLAY_SETTINGS_REPROJECT) {
+            val st = store.uiStateHolder.value
+            val raw = store.catalogProjection.catalogIndex.channels.ifEmpty { st.allEnabledChannels }
             store.catalogProjection.projectCatalogOffMain(
                 sources = st.sources,
                 rawAllEnabled = raw,
@@ -858,6 +858,7 @@ class SettingsCoordinator internal constructor(
         internal const val JOB_ERROR_RECOVERY = "error_recovery"
         internal const val JOB_TUNE_DEADLINE = "tune_deadline"
         internal const val JOB_STALL_WATCHDOG = "stall_watchdog"
+        internal const val JOB_DISPLAY_SETTINGS_REPROJECT = "display_settings_reproject"
 
         internal fun resolveNonEqualThemeScheduleMinute(
             currentMin: Int,

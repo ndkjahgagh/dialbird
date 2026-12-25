@@ -169,7 +169,6 @@ internal class JellyfinPlaybackSessionDelegate(
             imageUrl = imageUrl,
             authHeaderValue = authHeaderValue,
             allowPrivateLan = allowPrivateLan,
-            tileIndex = tileIndex,
             row = row,
             column = column,
             tileWidthPx = trickplay.width,

@@ -123,11 +123,11 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             enableMediaSession = enableSession,
             config = updatedConfig,
             isLiveContent = isLive,
+            aspectMode = savedAspect,
         )
         if (isMultiView) rebuilt.gridAudio.requestedVolume = slot.gridAudio.requestedVolume
         rebuilt.automaticSoftwareRetry = automaticSoftwareRetry && updatedConfig.videoDecoderMode == VideoDecoderMode.SOFTWARE
         applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
-        applyLiveSettings(slotIndex, updatedConfig, savedAspect)
         playStream(
             slot = rebuilt,
             channelId = channelId,

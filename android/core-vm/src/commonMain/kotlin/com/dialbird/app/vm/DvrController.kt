@@ -53,6 +53,8 @@ interface DvrHost {
     ): Boolean
     /** The loaded catalogue, including channels that parental rules block. */
     fun catalogIndex(): CatalogIndex
+    /** Memoized sparse effective guide-id overrides (VM-1). */
+    suspend fun ensureEffectiveGuideIds(state: MainUiState): Map<String, String> = state.effectiveGuideIds
     /** M18: Called after a recording is moved into or restored from per-profile local trash. */
     fun onLocalTrashChanged() = Unit
 }

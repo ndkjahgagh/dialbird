@@ -620,19 +620,11 @@ class MediaPlaybackService : MediaSessionService() {
             )
         }
 
-        fun start(
-            context: Context,
-            title: String,
-            subtitle: String = "",
-            isPlaying: Boolean = true,
-        ): Boolean = startTracked(context, title, subtitle, isPlaying) > 0L
-
         /** Starts foreground handoff and returns a non-zero attempt token, or 0L if refused immediately. */
         fun startTracked(
             context: Context,
             title: String,
             subtitle: String = "",
-            isPlaying: Boolean = true,
         ): Long {
             // No session to adopt (e.g. casting released slot 0) means no media notification: refuse
             // up front instead of starting a foreground service that would immediately exit.
@@ -669,7 +661,6 @@ class MediaPlaybackService : MediaSessionService() {
             context: Context,
             title: String,
             subtitle: String = "",
-            isPlaying: Boolean = true,
         ) {
             if (!isRunning) return
             val intent = Intent(context, MediaPlaybackService::class.java)

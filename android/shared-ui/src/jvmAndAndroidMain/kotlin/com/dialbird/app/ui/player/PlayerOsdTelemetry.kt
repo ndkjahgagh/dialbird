@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +55,17 @@ import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
 private val PLAYER_RESOLUTION_PILLS = setOf("8K", "4K", "1440p", "1080p", "720p")
+private const val STREAM_LOCK_POPUP_TIMEOUT_MS = 6_000L
+
+@Immutable
+private data class OsdFormatBadgeKey(
+    val width: Int,
+    val height: Int,
+    val fpsInt: Int,
+    val isRadio: Boolean,
+    val outputReady: Boolean,
+    val popupPills: List<String>,
+)
 
 @Stable
 internal class PlayerDiagnosticsState {
@@ -171,7 +184,7 @@ internal fun PlayerTelemetryCollectorLeaf(
         while (true) {
             val snap = viewModel.captureCurrentDiagnostics(0)
             diagnosticsState.lockDiag = snap
-            diagnosticsState.popupPills = if (snap == null) {
+            val nextPills = if (snap == null) {
                 emptyList()
             } else {
                 PremiumFormatFormatter.buildPopupBadgePills(
@@ -186,7 +199,22 @@ internal fun PlayerTelemetryCollectorLeaf(
                     audioOutput = snap.audioOutput,
                 )
             }
+            if (diagnosticsState.popupPills != nextPills) {
+                diagnosticsState.popupPills = nextPills
+            }
             delay(1_000L)
+        }
+    }
+
+    // Bound post-outputReady lock polling so genuinely metadata-less/silent streams stop 1 Hz
+    // diagnostic capture after a short lock window even when popupPills stays empty.
+    val awaitingStreamLockPopup = !isCasting && showFormatBadges && !showStatsForNerds &&
+        !streamLockPopupShown && outputReady
+    PlatformRepeatWhileStarted(key1 = streamLockKey, key2 = awaitingStreamLockPopup) {
+        if (!awaitingStreamLockPopup) return@PlatformRepeatWhileStarted
+        delay(STREAM_LOCK_POPUP_TIMEOUT_MS)
+        if (!streamLockPopupShown) {
+            streamLockPopupShown = true
         }
     }
 
@@ -280,29 +308,47 @@ internal fun PlayerOsdFormatBadgesHost(
     showFormatBadges: Boolean,
 ) {
     if (!showFormatBadges) return
-    val snap = diagnosticsState.lockDiag
-    val popupPills = diagnosticsState.popupPills
-    val liveVerifiedBadge = snap?.takeIf { it.videoWidth > 0 && it.videoHeight > 0 }?.let {
-        VerifiedStreamStatsFormatter.formatBadge(
-            VerifiedStreamStats(
-                width = it.videoWidth,
-                height = it.videoHeight,
-                fps = it.frameRate.roundToInt(),
-                // The shared HDR pill below carries the current detected format.
-                hdrFormat = "SDR",
-                titleHash = 0,
-                observedAtMs = 0L,
-            ),
-        )
+    val badgeKey by remember(diagnosticsState) {
+        derivedStateOf {
+            val snap = diagnosticsState.lockDiag
+            OsdFormatBadgeKey(
+                width = snap?.videoWidth ?: 0,
+                height = snap?.videoHeight ?: 0,
+                fpsInt = snap?.frameRate?.takeIf { it.isFinite() }?.roundToInt() ?: 0,
+                isRadio = diagnosticsState.isRadioStation,
+                outputReady = diagnosticsState.outputReady,
+                popupPills = diagnosticsState.popupPills,
+            )
+        }
     }
-    if (!diagnosticsState.isRadioStation && diagnosticsState.outputReady && !liveVerifiedBadge.isNullOrBlank()) {
+    val liveVerifiedBadge = remember(badgeKey.width, badgeKey.height, badgeKey.fpsInt) {
+        if (badgeKey.width > 0 && badgeKey.height > 0) {
+            VerifiedStreamStatsFormatter.formatBadge(
+                VerifiedStreamStats(
+                    width = badgeKey.width,
+                    height = badgeKey.height,
+                    fps = badgeKey.fpsInt,
+                    // The shared HDR pill below carries the current detected format.
+                    hdrFormat = "SDR",
+                    titleHash = 0,
+                    observedAtMs = 0L,
+                ),
+            )
+        } else {
+            null
+        }
+    }
+    if (!badgeKey.isRadio && badgeKey.outputReady && !liveVerifiedBadge.isNullOrBlank()) {
         DialbirdMetadataTag(liveVerifiedBadge, PlayerLiveGreen)
     }
+    val popupPills = badgeKey.popupPills
     if (popupPills.isNotEmpty()) {
-        val hudPills = if (!liveVerifiedBadge.isNullOrBlank()) {
-            popupPills.dropWhile { it in PLAYER_RESOLUTION_PILLS || it.endsWith("p") }
-        } else {
-            popupPills
+        val hudPills = remember(popupPills, liveVerifiedBadge) {
+            if (!liveVerifiedBadge.isNullOrBlank()) {
+                popupPills.dropWhile { it in PLAYER_RESOLUTION_PILLS || it.endsWith("p") }
+            } else {
+                popupPills
+            }
         }
         hudPills.forEach { pill ->
             DialbirdMetadataTag(

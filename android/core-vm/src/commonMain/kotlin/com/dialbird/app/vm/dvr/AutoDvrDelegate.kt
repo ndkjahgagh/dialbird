@@ -2,13 +2,10 @@ package com.dialbird.app.vm.dvr
 
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
-import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlatformCrypto
-import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
-import com.dialbird.app.data.mapping.EffectiveGuideIdResolver
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
@@ -410,42 +407,9 @@ internal class AutoDvrDelegate(
                     teamAliases[team.teamKey.trim().lowercase()] = allNames
                 }
             }
-            val effectiveGuideIds = state.effectiveGuideIds.ifEmpty {
-                val availableIds = runSuspendCatching {
-                    ctx.db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L).toHashSet()
-                }.getOrDefault(emptySet())
-                if (availableIds.isEmpty()) {
-                    emptyMap()
-                } else {
-                    val effRules = state.effectiveParentRules
-                    val blockedGuideIds = if (!effRules.restricted) {
-                        emptySet()
-                    } else {
-                        val unfiltered = runSuspendCatching { ctx.db.channelDao().getAllEnabledChannels() }
-                            .getOrDefault(channels)
-                        val allowedIds = HashSet<String>()
-                        val blockedIds = HashSet<String>()
-                        for (ch in unfiltered) {
-                            val own = ch.tvgIdLower
-                            if (own.isBlank() || own.startsWith("dialbird-name:")) continue
-                            if (ParentalGate.allowsChannel(ch, effRules, chPrefs[ch.channelId]?.customGroup)) {
-                                allowedIds.add(own)
-                            } else {
-                                blockedIds.add(own)
-                            }
-                        }
-                        blockedIds - allowedIds
-                    }
-                    EffectiveGuideIdResolver.resolveAll(
-                        channels = channels,
-                        channelPrefs = chPrefs,
-                        availableTvgIds = availableIds,
-                        sourceTypeById = sourcesById.mapValues { it.value.sourceType },
-                        parentRules = effRules,
-                        blockedGuideIds = blockedGuideIds,
-                    )
-                }
-            }
+            val effectiveGuideIds = ctx.host.ensureEffectiveGuideIds(
+                if (state.allEnabledChannels.isEmpty()) state.copy(allEnabledChannels = channels) else state,
+            )
             val (shiftedPrograms, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
                 db = ctx.db,
                 rules = rules,

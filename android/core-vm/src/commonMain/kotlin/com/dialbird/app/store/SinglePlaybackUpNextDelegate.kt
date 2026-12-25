@@ -256,7 +256,6 @@ internal class SinglePlaybackUpNextDelegate(
             imageUrl = base + path,
             authHeaderValue = "",
             allowPrivateLan = target.plan.allowPrivateLan,
-            tileIndex = 0,
             row = 0,
             column = 0,
             tileWidthPx = 160,

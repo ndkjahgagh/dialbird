@@ -9,12 +9,28 @@ import com.dialbird.app.data.db.ChannelEntity
  */
 class CatalogIndex(val channels: List<ChannelEntity>) {
     val byId: Map<String, ChannelEntity> = channels.associateBy { it.channelId }
-    val byFeedKey: Map<String, List<ChannelEntity>> by lazy { channels.groupedBy { it.canonicalKey.trim() } }
-    val byTvgIdLower: Map<String, List<ChannelEntity>> by lazy { channels.groupedBy { it.tvgIdLower } }
+    private val byFeedKeyLazy: Lazy<Map<String, List<ChannelEntity>>> =
+        lazy { channels.groupedBy { it.canonicalKey.trim() } }
+    private val byTvgIdLowerLazy: Lazy<Map<String, List<ChannelEntity>>> =
+        lazy { channels.groupedBy { it.tvgIdLower } }
 
     /** Built once on first use, because normalizing every title of a large catalogue is slow. */
-    val byNormTitle: Map<String, List<ChannelEntity>> by lazy {
-        channels.groupedBy { ParentalGate.normalizeTitleForMatch(it.title) }
+    private val byNormTitleLazy: Lazy<Map<String, List<ChannelEntity>>> =
+        lazy { channels.groupedBy { ParentalGate.normalizeTitleForMatch(it.title) } }
+
+    val byFeedKey: Map<String, List<ChannelEntity>> get() = byFeedKeyLazy.value
+    val byTvgIdLower: Map<String, List<ChannelEntity>> get() = byTvgIdLowerLazy.value
+    val byNormTitle: Map<String, List<ChannelEntity>> get() = byNormTitleLazy.value
+
+    internal val isByFeedKeyInitialized: Boolean get() = byFeedKeyLazy.isInitialized()
+    internal val isByTvgIdLowerInitialized: Boolean get() = byTvgIdLowerLazy.isInitialized()
+    internal val isByNormTitleInitialized: Boolean get() = byNormTitleLazy.isInitialized()
+
+    /** Pre-warms live-tune lookup maps off Main without eagerly normalizing all channel titles. */
+    internal fun prewarmPlaybackLookups() {
+        if (channels.isEmpty()) return
+        byFeedKeyLazy.value
+        byTvgIdLowerLazy.value
     }
 
     /** This index, or one for [fallback] while no catalogue has loaded. */

@@ -30,6 +30,12 @@ object AppLocaleContext {
     const val PREFS_NAME = "dialbird_prefs"
     const val PREF_APP_LANGUAGE_TAG = "app_language_tag"
 
+    private data class CachedOverrideLocale(
+        val configLocalesTag: String,
+        val storedTag: String,
+        val overrideLocale: Locale?,
+    )
+
     private data class CachedWrappedContext(
         val localeTag: String,
         val baseConfig: Configuration,
@@ -37,7 +43,15 @@ object AppLocaleContext {
     )
 
     @Volatile
+    private var cachedOverrideLocale: CachedOverrideLocale? = null
+
+    @Volatile
     private var cachedAppWrapped: CachedWrappedContext? = null
+
+    fun invalidateCache() {
+        cachedOverrideLocale = null
+        cachedAppWrapped = null
+    }
 
     fun readStoredTag(context: Context): String {
         val raw = runCatching {
@@ -53,7 +67,7 @@ object AppLocaleContext {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit { putString(PREF_APP_LANGUAGE_TAG, normalized) }
         }
-        cachedAppWrapped = null
+        invalidateCache()
         return normalized
     }
 
@@ -82,6 +96,15 @@ object AppLocaleContext {
     }
 
     internal fun resolveOverrideLocale(context: Context): Locale? {
+        val appOrSelf = runCatching { context.applicationContext }.getOrNull() ?: context
+        val configLocalesTag = runCatching {
+            appOrSelf.resources?.configuration?.locales?.toLanguageTags().orEmpty()
+        }.getOrDefault("")
+        val storedTag = readStoredTag(context)
+        val cached = cachedOverrideLocale
+        if (cached != null && cached.configLocalesTag == configLocalesTag && cached.storedTag == storedTag) {
+            return cached.overrideLocale
+        }
         val platformLocale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
                 val locales = context.getSystemService(LocaleManager::class.java)?.applicationLocales
@@ -94,12 +117,17 @@ object AppLocaleContext {
             val locales = AppCompatDelegate.getApplicationLocales()
             if (!locales.isEmpty) locales[0] else null
         }.getOrNull()
-        val storedTag = readStoredTag(context)
-        return resolveEffectiveOverrideLocale(
+        val resolved = resolveEffectiveOverrideLocale(
             platformLocale = platformLocale,
             appCompatLocale = appCompatLocale,
             storedTag = storedTag,
         )
+        cachedOverrideLocale = CachedOverrideLocale(
+            configLocalesTag = configLocalesTag,
+            storedTag = storedTag,
+            overrideLocale = resolved,
+        )
+        return resolved
     }
 
     internal fun resolveEffectiveOverrideLocale(

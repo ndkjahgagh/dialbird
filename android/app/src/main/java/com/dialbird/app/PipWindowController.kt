@@ -52,14 +52,13 @@ internal class PipWindowController(
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 MediaPlaybackService.ACTION_TOGGLE_PAUSE -> {
-                    val isPlaying = viewModel.toggleBackgroundLiveAudioPause()
+                    viewModel.toggleBackgroundLiveAudioPause()
                     val sp = viewModel.uiState.value.singlePlayer
                     if (MediaPlaybackService.isRunning) {
                         MediaPlaybackService.update(
                             context = activity,
                             title = sp.title,
                             subtitle = sp.currentProgramTitle.ifBlank { sp.subtitle },
-                            isPlaying = isPlaying,
                         )
                     }
                 }
@@ -87,7 +86,6 @@ internal class PipWindowController(
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             pipReceiverRegistered = true
-            updatePipParams()
         }
         if (!isTvDevice && !bgAudioReceiverRegistered) {
             val bgFilter = IntentFilter().apply {
@@ -173,7 +171,6 @@ internal class PipWindowController(
             context = activity,
             title = sp.title,
             subtitle = sp.currentProgramTitle.ifBlank { sp.subtitle },
-            isPlaying = true,
         )
         if (attemptId > 0L) {
             pendingBgAudioAttemptId = attemptId
@@ -199,7 +196,6 @@ internal class PipWindowController(
                     context = activity,
                     title = sp.title,
                     subtitle = sp.currentProgramTitle.ifBlank { sp.subtitle },
-                    isPlaying = true,
                 )
             }
             viewModel.onBackgroundStop(keepLiveAudioAlive = attemptId > 0L, bgHandoffAttemptId = attemptId)

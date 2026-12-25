@@ -23,7 +23,6 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.jellyfin.JellyfinItem
-import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexSmartDownloadManager

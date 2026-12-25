@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.player.VideoAspectMode
 import com.sun.jna.CallbackReference
 import com.sun.jna.Memory
@@ -933,12 +934,12 @@ internal class MpvRenderPipeline(
             aspectMode: VideoAspectMode,
         ): AspectMpvOptions {
             val effectiveMode = if (initializedInWidMode) aspectMode else VideoAspectMode.FIT
-            return when (effectiveMode) {
-                VideoAspectMode.FIT -> AspectMpvOptions(keepAspect = "yes", videoAspectOverride = "-1", panscan = 0.0)
-                VideoAspectMode.FILL -> AspectMpvOptions(keepAspect = "yes", videoAspectOverride = "-1", panscan = 1.0)
-                VideoAspectMode.RATIO_16_9 -> AspectMpvOptions(keepAspect = "yes", videoAspectOverride = "16:9", panscan = 0.0)
-                VideoAspectMode.RATIO_4_3 -> AspectMpvOptions(keepAspect = "yes", videoAspectOverride = "4:3", panscan = 0.0)
-            }
+            val (videoAspectOverride, panscan) = SharedMpvOptions.aspectModeProperties(effectiveMode)
+            return AspectMpvOptions(
+                keepAspect = "yes",
+                videoAspectOverride = videoAspectOverride,
+                panscan = panscan,
+            )
         }
     }
 }

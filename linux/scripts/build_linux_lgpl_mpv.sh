@@ -38,7 +38,7 @@ done
 if [[ -z "${APP_VERSION}" && -f "${REPO_ROOT}/android/gradle.properties" ]]; then
     APP_VERSION="$(grep -E '^\s*dialbirdVersionName\s*=' "${REPO_ROOT}/android/gradle.properties" | head -n1 | cut -d= -f2 | tr -d '[:space:]')"
 fi
-APP_VERSION="${APP_VERSION:-3.9.0}"
+APP_VERSION="${APP_VERSION:-3.9.1}"
 
 ARCHIVES_DIR="${WORK_DIR}/archives"
 SRC_DIR="${WORK_DIR}/src"

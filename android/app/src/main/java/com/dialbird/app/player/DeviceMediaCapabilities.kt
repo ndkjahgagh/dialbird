@@ -30,7 +30,7 @@ import java.util.Locale
 @UnstableApi
 object DeviceMediaCapabilities {
 
-    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     data class StaticCodecProbeReport(
         val videoCodecs: Set<String> = setOf("h264"),
@@ -101,10 +101,6 @@ object DeviceMediaCapabilities {
                 DialbirdAudioCapabilities.probeDirectAudioCapabilities(
                     context = appCtx,
                     audioAttributes = DialbirdAudioCapabilities.mediaMovieAudioAttributes,
-                    verifyAudioTrackProbe = true,
-                )
-                DialbirdAudioCapabilities.probeDirectAudioCapabilities(
-                    context = appCtx,
                     verifyAudioTrackProbe = true,
                 )
             }

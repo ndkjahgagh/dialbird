@@ -20,6 +20,8 @@ import com.dialbird.app.recording.ProviderQuota
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import okio.Buffer
 import okio.BufferedSource
 import okio.HashingSink
@@ -27,6 +29,7 @@ import okio.IOException
 import okio.blackholeSink
 import okio.use
 import kotlin.math.abs
+import kotlin.time.Instant
 
 /** Use exactly the text presented in the picker for comparisons on every provider. */
 internal fun providerGroupLabel(raw: String): String =
@@ -50,7 +53,7 @@ internal class PlaylistIngestContext(
     val filterDsl: com.dialbird.app.data.mapping.SourceFilterDsl.CompiledFilter? = null,
     val rawFilterDsl: String = "",
     val marketPrefsFingerprint: String = "",
-    val syncDayEpoch: Long = 0L,
+    val syncLocalDate: String = "",
     val udpxyBaseUrl: String? = null,
     private val pruneCandidates: MutableSet<String>? = null,
     val preferenceIds: Set<String> = emptySet(),
@@ -88,10 +91,12 @@ internal class PlaylistIngestContext(
     private val repeatedIds = ArrayList<String>()
     private var adoptedRawPrefix = false
     private var adjusted = false
+    private var discardedFallback = false
     private var unchanged = false
 
     val isUnchanged: Boolean get() = unchanged
     val isAdjusted: Boolean get() = adjusted
+    val hasDiscardedFallback: Boolean get() = discardedFallback
 
     private fun hashUtf8(s: String) {
         hashScratch.writeUtf8(s).writeByte(0)
@@ -219,6 +224,7 @@ internal class PlaylistIngestContext(
         fallbackNotice = ""
         adoptedRawPrefix = false
         adjusted = false
+        discardedFallback = false
         unchanged = false
         digests.clear()
         repeatedIds.clear()
@@ -402,7 +408,8 @@ internal class PlaylistIngestContext(
             val restored = if (repeatedIds.isEmpty() && allowedGroupKeys.isNotEmpty() &&
                 source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
             ) restoreSelectedGroups() else 0
-            db.channelDao().discardStagingFallback(stagingId)
+            val discarded = db.channelDao().discardStagingFallback(stagingId)
+            discardedFallback = discarded > 0
             visibleCount += restored
             adjusted = restored > 0
             return
@@ -717,30 +724,18 @@ internal class SourcePlaylistIngest(
             )
         }
 
-        suspend fun computeM3uRawConfigHash(udpxyBase: String?): String {
-            val hasher = HashingSink.sha256(blackholeSink())
-            val scratch = Buffer()
-            fun add(s: String) {
-                scratch.writeUtf8(s).writeByte(0)
-            }
-            add("m3u-raw-v1")
-            add(source.id)
-            add(storedSecrets.streamStorageKey)
-            add(source.classificationMode)
-            add(if (source.includeUnmatchedGroups) "1" else "0")
-            for (g in ctx.allowedGroupKeys) add(g)
-            add("|dsl|")
-            add(ctx.rawFilterDsl)
-            add(udpxyBase.orEmpty())
-            add(if (allowLanM3u) "1" else "0")
-            add(ctx.marketPrefsFingerprint)
-            add(SyncRepository.CHANNEL_KEY_FORMULA_VERSION)
-            if (source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
-                add(ctx.syncDayEpoch.toString())
-            }
-            hasher.write(scratch, scratch.size)
-            return hasher.hash.substring(0, 16).base64()
-        }
+        fun computeM3uRawConfigHash(udpxyBase: String?): String = Companion.computeM3uRawConfigHash(
+            sourceId = source.id,
+            streamStorageKey = storedSecrets.streamStorageKey,
+            classificationMode = source.classificationMode,
+            includeUnmatchedGroups = source.includeUnmatchedGroups,
+            allowedGroupKeys = ctx.allowedGroupKeys,
+            rawFilterDsl = ctx.rawFilterDsl,
+            udpxyBase = udpxyBase,
+            allowLanM3u = allowLanM3u,
+            marketPrefsFingerprint = ctx.marketPrefsFingerprint,
+            syncLocalDate = ctx.syncLocalDate,
+        )
 
         fun writeCandidateToRawHash(scratch: Buffer, hasher: HashingSink, c: MappedChannelCandidate) {
             fun add(s: String) {
@@ -803,7 +798,8 @@ internal class SourcePlaylistIngest(
                     val sampleRef = db.channelDao().sampleSealedStreamRef(source.id)
                     sampleRef != null &&
                         runCatching { cipher.open(sampleRef, allowLegacyV1WithoutAad = true) }.isSuccess &&
-                        !db.channelDao().needsStreamProtection(source.id)
+                        !db.channelDao().needsStreamProtection(source.id) &&
+                        !db.channelDao().hasSaturatedSortOrder(source.id)
                 }
             val storedRawChunks = if (canUseRawFastPath) {
                 storedRawDigest.substringAfter(':').let { if (it.isEmpty()) emptyList() else it.split(' ') }
@@ -811,6 +807,7 @@ internal class SourcePlaylistIngest(
                 emptyList()
             }
             var rawRepeating = canUseRawFastPath && storedRawChunks.isNotEmpty()
+            var sawSaturatedSortOrder = false
             var storage: M3uChannelStorage? = null
             val rawBatch = ArrayList<MappedChannelCandidate>(if (rawRepeating) 500 else 0)
             var rawBatchAccepted = 0
@@ -834,7 +831,7 @@ internal class SourcePlaylistIngest(
                 val st = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets, source.id, ctx.protectedIds)
                 storage = st
                 ctx.setSealRow(st::sealChannel)
-                if (lastMatchedSortOrder >= 0) {
+                if (canAdoptStoredPrefix(lastMatchedSortOrder)) {
                     val prefixRows = db.channelDao().getStoredPrefixForFastPath(source.id, lastMatchedSortOrder)
                     if (prefixRows.isNotEmpty()) {
                         st.markInstalledIdsClaimed(prefixRows.map { it.channelId })
@@ -873,10 +870,20 @@ internal class SourcePlaylistIngest(
                 tryCaptureXtreamProbe(candidate.streamRef)
                 writeCandidateToRawHash(rawScratch, rawHasher, candidate)
                 rawInChunk++
+                if (isSaturatedSortOrder(candidate.sortOrder)) {
+                    sawSaturatedSortOrder = true
+                }
                 if (rawRepeating) {
                     rawBatch.add(candidate)
                     if (ctx.countRawCandidate(candidate)) rawBatchAccepted++
-                    if (rawInChunk >= 500) {
+                    if (sawSaturatedSortOrder) {
+                        rawRepeating = false
+                        if (rawInChunk >= 500) {
+                            rawChunks.add(finishRawChunk())
+                            rawInChunk = 0
+                        }
+                        activateFullIngest(replayCurrentBatch = true)
+                    } else if (rawInChunk >= 500) {
                         val chunkDigest = finishRawChunk()
                         rawInChunk = 0
                         if (storedRawChunks.getOrNull(rawChunks.size) == chunkDigest) {
@@ -926,7 +933,7 @@ internal class SourcePlaylistIngest(
             }
 
             // R1b: Entire incoming raw M3U lineup matched stored rawLineupDigest -> skip M3uChannelStorage decrypt & commit!
-            if (rawRepeating && !stats.truncated) {
+            if (rawRepeating && !stats.truncated && !sawSaturatedSortOrder) {
                 rawShortCircuited = true
                 if (source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
                     ctx.keepSavedChannels()
@@ -966,7 +973,14 @@ internal class SourcePlaylistIngest(
                     storedSecrets.streamStorageKey,
                     keyRotated,
                 )
-                val canSaveRawDigest = !stats.truncated && !ctx.isAdjusted && ctx.unresolvedIds.isEmpty() && rawChunks.isNotEmpty()
+                val canSaveRawDigest = canPersistRawLineupDigest(
+                    truncated = stats.truncated,
+                    adjusted = ctx.isAdjusted,
+                    discardedFallback = ctx.hasDiscardedFallback,
+                    hasUnresolvedIds = ctx.unresolvedIds.isNotEmpty(),
+                    hasRawChunks = rawChunks.isNotEmpty(),
+                    sawSaturatedSortOrder = sawSaturatedSortOrder,
+                )
                 ctx.replaceChannels(exact = !activeStorage.movedStagedIds, rawLineupDigest = "")
                 if (canSaveRawDigest) {
                     val finalRowCount = db.channelDao().countForSource(source.id)
@@ -1287,5 +1301,68 @@ internal class SourcePlaylistIngest(
             visibleCount = ctx.visibleCount,
             freshCatalog = !ctx.isUnchanged,
         )
+    }
+
+    companion object {
+        internal fun localCalendarDateString(
+            nowEpochSec: Long,
+            timeZone: TimeZone = TimeZone.currentSystemDefault(),
+        ): String = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(timeZone).date.toString()
+
+        internal fun isSaturatedSortOrder(sortOrder: Int): Boolean =
+            sortOrder >= SmartChannelMapper.MAX_SORT_ORDER_INDEX
+
+        internal fun canAdoptStoredPrefix(lastMatchedSortOrder: Int): Boolean =
+            lastMatchedSortOrder in 0 until SmartChannelMapper.MAX_SORT_ORDER_INDEX
+
+        internal fun canPersistRawLineupDigest(
+            truncated: Boolean,
+            adjusted: Boolean,
+            discardedFallback: Boolean,
+            hasUnresolvedIds: Boolean,
+            hasRawChunks: Boolean,
+            sawSaturatedSortOrder: Boolean,
+        ): Boolean = !truncated &&
+            !adjusted &&
+            !discardedFallback &&
+            !hasUnresolvedIds &&
+            hasRawChunks &&
+            !sawSaturatedSortOrder
+
+        internal fun computeM3uRawConfigHash(
+            sourceId: String,
+            streamStorageKey: String,
+            classificationMode: String,
+            includeUnmatchedGroups: Boolean,
+            allowedGroupKeys: Set<String>,
+            rawFilterDsl: String,
+            udpxyBase: String?,
+            allowLanM3u: Boolean,
+            marketPrefsFingerprint: String,
+            syncLocalDate: String,
+        ): String {
+            val hasher = HashingSink.sha256(blackholeSink())
+            val scratch = Buffer()
+            fun add(s: String) {
+                scratch.writeUtf8(s).writeByte(0)
+            }
+            add("m3u-raw-v1")
+            add(sourceId)
+            add(streamStorageKey)
+            add(classificationMode)
+            add(if (includeUnmatchedGroups) "1" else "0")
+            for (g in allowedGroupKeys) add(g)
+            add("|dsl|")
+            add(rawFilterDsl)
+            add(udpxyBase.orEmpty())
+            add(if (allowLanM3u) "1" else "0")
+            add(marketPrefsFingerprint)
+            add(SyncRepository.CHANNEL_KEY_FORMULA_VERSION)
+            if (classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+                add(syncLocalDate)
+            }
+            hasher.write(scratch, scratch.size)
+            return hasher.hash.substring(0, 16).base64()
+        }
     }
 }

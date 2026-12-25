@@ -31,7 +31,7 @@ import java.security.MessageDigest
  *    upstream with [UriHidingDataSource] so Media3 never persists raw provider URLs, credentials,
  *    or `exo_redir` redirected URLs into unencrypted `exoplayer_internal.db` / `cached_content_index.exi`.
  *  - All filesystem / `/proc/self/fd` / SQLite cache opens run off the Main thread via [acquireCacheOffMain].
- *  - Tracks active `CacheDataSource` reader refcounts so [clear] and [release] NEVER tear down a
+ *  - Tracks active `CacheDataSource` reader refcounts so [clear] NEVER tears down a
  *    live `SimpleCache` or wipe its directory under active readers; while readers are active, cached
  *    keys are evicted safely in-place and full release/wipe is deferred asynchronously onto
  *    [Dispatchers.IO] once the reader refcount returns to zero.
@@ -253,7 +253,11 @@ object VodReplayCache {
             val provider = StandaloneDatabaseProvider(appCtx)
             runCatching {
                 val dir = File(appCtx.cacheDir, DIR_NAME)
-                if (!dir.exists()) dir.mkdirs()
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                } else if (lifecycle.activeReaderCount == 0) {
+                    sweepOrphanFilesInDirLocked(dir)
+                }
                 SimpleCache(
                     dir,
                     LeastRecentlyUsedCacheEvictor(maxBytes),
@@ -352,6 +356,15 @@ object VodReplayCache {
         cleanupScope.launch { clearOffMain(appCtx) }
     }
 
+    private fun sweepOrphanFilesInDirLocked(dir: File) {
+        if (!dir.exists() || !dir.isDirectory) return
+        dir.listFiles()?.forEach { child ->
+            if (child.name.endsWith(".tmp") || child.name.endsWith(".orphan")) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+    }
+
     /**
      * Asynchronously sweeps orphaned temporary files under [cacheRoot]`/media3_vod_cache` on
      * [dispatcher] (defaulting to [Dispatchers.IO]) without touching active cache instances.
@@ -362,24 +375,7 @@ object VodReplayCache {
     ): Job = CoroutineScope(SupervisorJob() + dispatcher).launch {
         synchronized(lock) {
             if (cache != null || lifecycle.activeReaderCount > 0) return@launch
-            val dir = File(cacheRoot, DIR_NAME)
-            if (!dir.exists() || !dir.isDirectory) return@launch
-            dir.listFiles()?.forEach { child ->
-                if (child.name.endsWith(".tmp") || child.name.endsWith(".orphan")) {
-                    runCatching { child.deleteRecursively() }
-                }
-            }
-        }
-    }
-
-    fun release() {
-        val shouldReleaseNow = synchronized(lock) { lifecycle.requestRelease() }
-        if (shouldReleaseNow) {
-            if (isMainThread()) {
-                cleanupScope.launch { releaseIfIdle() }
-            } else {
-                releaseIfIdle()
-            }
+            sweepOrphanFilesInDirLocked(File(cacheRoot, DIR_NAME))
         }
     }
 

@@ -1,15 +1,11 @@
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 -renamesourcefileattribute SourceFile
 
-# WorkManager Workers (instantiated via reflection)
--keep class * extends androidx.work.ListenableWorker {
-    public <init>(android.content.Context, androidx.work.WorkerParameters);
+# Google Cast SDK OptionsProvider (instantiated via reflection on handheld devices only;
+# play-services-cast-framework consumer rules keep public <methods> but not <init>() under R8 Full Mode).
+-keep class com.dialbird.app.cast.DialbirdCastOptionsProvider {
+    public <init>();
 }
--keep class * extends androidx.work.InputMerger
-
-# Google Cast SDK OptionsProvider (instantiated via reflection on handheld devices only)
--keep class com.dialbird.app.cast.DialbirdCastOptionsProvider { *; }
--keep class * implements com.google.android.gms.cast.framework.OptionsProvider { *; }
 
 # Media3 ExoPlayer & in-tree Apache-2.0 Media3 FFmpeg JNI / reflection entry points.
 # media3-exoplayer ships consumer rules for the reflective extension-renderer constructors
@@ -20,12 +16,8 @@
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keep,includedescriptorclasses class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
 -dontwarn androidx.media3.**
--keepclasseswithmembernames,includedescriptorclasses class * {
-    native <methods>;
-}
 
-# LGPL libmpv (dev.jdtech.mpv.MPVLib) JNI, inner classes & native callbacks
--keep class dev.jdtech.mpv.MPVLib { *; }
+# LGPL libmpv (dev.jdtech.mpv.MPVLib) inner classes (MPVLib itself is kept by the AAR consumer rules)
 -keep class dev.jdtech.mpv.MPVLib$* { *; }
 -dontwarn dev.jdtech.mpv.**
 
@@ -49,15 +41,11 @@
 # smbj 0.13.0 + asn-one were audited for reflection; the only reflective entry points are:
 #  - SmbConfig.getDefaultAuthenticators(): Class.forName("...SpnegoAuthenticator$Factory").newInstance()
 #    (taken only on non-Android JVMs; kept so the lookup cannot break if detection changes);
-#  - EnumWithValue.EnumUtils: Class.getEnumConstants() on SMB flag/status enums (needs values());
+#  - EnumWithValue.EnumUtils: Class.getEnumConstants() on SMB flag/status enums (values() kept by proguard-android-optimize.txt);
 #  - SMBEventBus (MBassador): @net.engio.mbassy.listener.Handler methods discovered reflectively.
 # SMBJ's default BCSecurityProvider calls the BouncyCastle lightweight API directly (no JCA
 # provider lookup by class-name strings), so BouncyCastle needs no keep rules.
 -keep class com.hierynomus.smbj.auth.SpnegoAuthenticator$Factory { <init>(); }
--keepclassmembers enum com.hierynomus.** {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
 -keepclassmembers class com.hierynomus.** {
     @net.engio.mbassy.listener.Handler <methods>;
 }

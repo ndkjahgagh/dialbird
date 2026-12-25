@@ -57,19 +57,27 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
 
-private data class GuideHoverCandidate(
-    val channelId: String,
-    val programStartSec: Long? = null,
-    val gapStartSec: Long? = null,
-    val gapEndSec: Long? = null,
-    val gapState: GuideGapState = GuideGapState.NONE,
-)
-
 private const val GUIDE_HOVER_DWELL_MS: Long = 250L
+
+@Composable
+private fun GuideHoverDwellEffect(spotlightState: GuideSpotlightFocusState) {
+    LaunchedEffect(spotlightState) {
+        snapshotFlow { spotlightState.pendingHover }.collectLatest { candidate ->
+            if (candidate == null) return@collectLatest
+            delay(GUIDE_HOVER_DWELL_MS)
+            spotlightState.hoverChannelId = candidate.channelId
+            spotlightState.hoverProgramStart = candidate.programStartSec
+            spotlightState.hoverGapStartSec = candidate.gapStartSec
+            spotlightState.hoverGapEndSec = candidate.gapEndSec
+            spotlightState.hoverGapState = candidate.gapState
+        }
+    }
+}
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -212,7 +220,6 @@ internal fun VirtualizedTimelineEpgView(
     ) {
         GuideWindowSliceCache(maxEntries = 180)
     }
-    var pendingHover by remember { mutableStateOf<GuideHoverCandidate?>(null) }
     var groupedProgramDialog by remember { mutableStateOf<Pair<ChannelEntity, List<EpgProgramEntity>>?>(null) }
     var inspectedGapDialog by remember { mutableStateOf<Triple<ChannelEntity, Long, Pair<Long, GuideGapState>>?>(null) }
     val channelRestoreRequester = remember { FocusRequester() }
@@ -220,15 +227,7 @@ internal fun VirtualizedTimelineEpgView(
     val canMutate = !state.isMutationRestricted
     val timelineWidthDp = if (isPhoneCompact) gridWidth.value else (maxWidth - channelColWidth).value.coerceAtLeast(1f)
     val compactFontScale = LocalDensity.current.fontScale.coerceIn(1f, 2.5f)
-    LaunchedEffect(pendingHover) {
-        val candidate = pendingHover ?: return@LaunchedEffect
-        delay(GUIDE_HOVER_DWELL_MS)
-        spotlightState.hoverChannelId = candidate.channelId
-        spotlightState.hoverProgramStart = candidate.programStartSec
-        spotlightState.hoverGapStartSec = candidate.gapStartSec
-        spotlightState.hoverGapEndSec = candidate.gapEndSec
-        spotlightState.hoverGapState = candidate.gapState
-    }
+    GuideHoverDwellEffect(spotlightState = spotlightState)
     val lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?> = remember(sliceCache) {
         { channelId -> sliceCache.slot(channelId) }
     }
@@ -277,14 +276,31 @@ internal fun VirtualizedTimelineEpgView(
             guidePreviewChannelId = state.guidePreviewChannelId,
         )
 
+    val gridFocusBands = remember(healthBannerFocusRequester != null, showPinnedSpotlight) {
+        resolveGuideVerticalFocusBands(
+            hasFocusableHealthBanner = healthBannerFocusRequester != null,
+            isSpotlightVisible = showPinnedSpotlight,
+        )
+    }
+    val focusGridBand: (GuideFocusBand) -> Boolean = { band ->
+        when (band) {
+            GuideFocusBand.FILTER_BAR -> filterBarFocusRequester != null &&
+                runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false)
+            GuideFocusBand.HEALTH_BANNER -> healthBannerFocusRequester != null &&
+                runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)
+            GuideFocusBand.SPOTLIGHT -> spotlightActionFocusRequester != null &&
+                runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
+            GuideFocusBand.GRID -> runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false) ||
+                runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid) 3.dp else 8.dp)) {
         val navigateFromSpotlightUp: () -> Boolean = {
-            (healthBannerFocusRequester != null && runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)) ||
-                (filterBarFocusRequester != null && runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false))
+            focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.SPOTLIGHT, -1, focusGridBand)
         }
         val navigateFromSpotlightDown: () -> Boolean = {
-            runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false) ||
-                runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
+            focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.SPOTLIGHT, +1, focusGridBand)
         }
         GuideTimelineSpotlightSection(
             state = state,
@@ -467,16 +483,7 @@ internal fun VirtualizedTimelineEpgView(
             } else null
             val navigateAboveTopRow: () -> Boolean = {
                 edgeRestoreState.pending = null
-                val spotShown = showPinnedSpotlight
-                when {
-                    spotShown && spotlightActionFocusRequester != null &&
-                        runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false) -> true
-                    healthBannerFocusRequester != null &&
-                        runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false) -> true
-                    filterBarFocusRequester != null ->
-                        runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false)
-                    else -> false
-                }
+                focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.GRID, -1, focusGridBand)
             }
 
             LazyColumn(
@@ -486,7 +493,6 @@ internal fun VirtualizedTimelineEpgView(
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         // P2-N01: Any keyboard navigation clears pointer hover metadata immediately.
-                        pendingHover = null
                         spotlightState.clearHover()
                         val visibleFullRows = run {
                             val info = listState.layoutInfo
@@ -690,7 +696,6 @@ internal fun VirtualizedTimelineEpgView(
                         },
                         onNavigateAboveTopRow = navigateAboveTopRow,
                         onFocusItem = { prog, cellMidSec, gapStart, gapEnd, gapState ->
-                            pendingHover = null
                             spotlightState.clearHover()
                             val sameRow = spotlightState.focusedChannelId == ch.channelId
                             spotlightState.focusedRowIndex = rowIdx
@@ -704,7 +709,7 @@ internal fun VirtualizedTimelineEpgView(
                             }
                         },
                         onHoverEnter = { prog, gapStart, gapEnd, gapState ->
-                            pendingHover = GuideHoverCandidate(
+                            spotlightState.pendingHover = GuideHoverCandidate(
                                 channelId = ch.channelId,
                                 programStartSec = prog?.startEpochSec,
                                 gapStartSec = gapStart,
@@ -713,7 +718,6 @@ internal fun VirtualizedTimelineEpgView(
                             )
                         },
                         onHoverExit = {
-                            pendingHover = null
                             spotlightState.clearHover()
                         },
                         onOpenLive = {

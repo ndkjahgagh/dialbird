@@ -42,7 +42,6 @@ import com.dialbird.app.player.IptvPlayerPool.Companion.extractDolbyVisionProfil
 import com.dialbird.app.player.IptvPlayerPool.Companion.formatDecoderModeLabel
 import com.dialbird.app.player.IptvPlayerPool.Companion.hasHdr10PlusMetadata
 import com.dialbird.app.player.IptvPlayerPool.Companion.inferFormatFromUrl
-import com.dialbird.app.player.IptvPlayerPool.Companion.isTvDevice
 import com.dialbird.app.player.IptvPlayerPool.Companion.materializePortalRequest
 import com.dialbird.app.player.IptvPlayerPool.Companion.planJumpToLiveEdge
 import com.dialbird.app.player.IptvPlayerPool.Companion.queryPrimaryDisplayMaxSizeAndFps
@@ -594,8 +593,6 @@ internal fun IptvPlayerPool.ext_setPlaybackSpeed(slotIndex: Int, speed: Float) {
     val tunnel = slotTunnelingFailed[slotIndex] != true && DialbirdAudioSinkWrapper.shouldEnableTunneling(
         config = slot.lastEngineConfig,
         isMultiView = slot.isMultiViewMode,
-        isLiveContent = slot.isLiveStream,
-        isTvDevice = isTvDevice(context),
         bluetoothAudioActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes),
         playbackSpeed = clamped,
     )

@@ -1,6 +1,7 @@
 package com.dialbird.app
 
 import androidx.room.useReaderConnection
+import androidx.room.useWriterConnection
 import androidx.sqlite.execSQL
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
@@ -13,9 +14,11 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.createSchemaDatabase
+import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.PureXmltvPullParser
+import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.StreamingXmlCharReader
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.ingest.XmlDecodedEncoding
@@ -698,5 +701,323 @@ class Patch390RefreshPerfTests {
         }
         assertEquals("Channel 12345", compiled.clean("US | Channel 12345 HD"))
         assertNotEquals("", compiled.clean("UK | BBC One FHD"))
+    }
+
+    @Test
+    fun data1SmartFilterChunk0DiscardedFallbackPreservesChunk0AndNeverCommitsZeroOnChunk1Divergence(): Unit = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val source = PlaylistSourceEntity(
+                id = "m3u-data1-full",
+                name = "Alphabetical Smart M3U",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+            )
+            db.playlistSourceDao().upsert(source)
+            val secrets = InMemorySecretStore().apply {
+                setSecrets(source.id, SourceSecrets(playlistUrl = "https://provider.example.com/alpha.m3u"))
+            }
+
+            fun buildPlaylist(chunk1Group: String?, chunk1Count: Int): String = buildString {
+                append("#EXTM3U\n")
+                // Chunk 0 (0..499): wholly rejected by Smart Filter -> staged as import_fallback
+                for (i in 0 until 500) {
+                    append("#EXTINF:-1 tvg-id=\"af$i\" group-title=\"AF|Local\",Local Alpha $i\n")
+                    append("https://cdn.example.com/live/af_$i.ts\n")
+                }
+                // Chunk 1 (500..): Smart-matched visible on Sync 1, then diverged/dropped on later syncs
+                if (chunk1Group != null) {
+                    for (i in 0 until chunk1Count) {
+                        append("#EXTINF:-1 tvg-id=\"c1_$i\" group-title=\"$chunk1Group\",News Feed $i\n")
+                        append("https://cdn.example.com/live/c1_$i.ts\n")
+                    }
+                }
+            }
+
+            var activeBody = buildPlaylist(chunk1Group = "US | News", chunk1Count = 100)
+            val http = mockHttpClient { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(activeBody.toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = http)
+
+            // Sync 1: Chunk 0's 500 import_fallback rows are discarded because Chunk 1 has 100 Smart-matched visible rows.
+            // DATA-1: rawLineupDigest MUST NOT be persisted when import_fallback rows were discarded.
+            val sum1 = repo.syncAllEnabledSources()
+            assertEquals(1, sum1.syncedSources)
+            assertEquals(100, db.channelDao().countVisibleForSource(source.id))
+            val srcAfter1 = assertNotNull(db.playlistSourceDao().getById(source.id))
+            assertEquals("", srcAfter1.rawLineupDigest, "Discarded import_fallback must suppress rawLineupDigest")
+
+            // Sync 2: Chunk 0 unchanged, Chunk 1 renamed to unrecognized group -> all 600 channels must be rescued.
+            activeBody = buildPlaylist(chunk1Group = "ZZ|Other", chunk1Count = 100)
+            val sum2 = repo.syncAllEnabledSources()
+            assertEquals(1, sum2.syncedSources)
+            val visAfter2 = db.channelDao().getBySource(source.id).filter { it.visibility == "visible" }
+            assertEquals(600, visAfter2.size, "Must rescue Chunk 0 (500) + Chunk 1 (100) without losing Chunk 0")
+            assertEquals(500, visAfter2.count { it.rawGroup == "AF|Local" })
+
+            // Sync 3: Restore visible Chunk 1, then drop Chunk 1 completely (500 >= half of 600 -> passes shrink guard).
+            activeBody = buildPlaylist(chunk1Group = "US | News", chunk1Count = 100)
+            repo.syncAllEnabledSources()
+            assertEquals(100, db.channelDao().countVisibleForSource(source.id))
+            assertEquals("", assertNotNull(db.playlistSourceDao().getById(source.id)).rawLineupDigest)
+
+            activeBody = buildPlaylist(chunk1Group = null, chunk1Count = 0)
+            val sum4 = repo.syncAllEnabledSources()
+            assertEquals(1, sum4.syncedSources)
+            val visAfter4 = db.channelDao().getBySource(source.id).filter { it.visibility == "visible" }
+            assertEquals(500, visAfter4.size, "Dropping Chunk 1 visible rows must rescue Chunk 0 instead of committing 0 channels")
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun data1SmartFilterAllowedGroupKeysDoesNotPermanentlyLoseSelectedGroupFromChunk0(): Unit = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val source = PlaylistSourceEntity(
+                id = "m3u-data1-groups",
+                name = "Selected Groups Smart M3U",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("US | Movies", "US | News")),
+            )
+            db.playlistSourceDao().upsert(source)
+            val secrets = InMemorySecretStore().apply {
+                setSecrets(source.id, SourceSecrets(playlistUrl = "https://provider.example.com/groups.m3u"))
+            }
+
+            fun buildPlaylist(includeVisibleMovieInChunk1: Boolean): String = buildString {
+                append("#EXTM3U\n")
+                // Chunk 0 (0..499): selected group "US | Movies" rows dropped by US_24_7_LOOP_RE -> import_fallback
+                for (i in 0 until 500) {
+                    append("#EXTINF:-1 tvg-id=\"m$i\" group-title=\"US | Movies\",24/7 Classic Film $i\n")
+                    append("https://cdn.example.com/live/m_$i.ts\n")
+                }
+                // Chunk 1 (500..): 1 Smart-matched visible row of "US | Movies" + 100 visible rows of "US | News"
+                if (includeVisibleMovieInChunk1) {
+                    append("#EXTINF:-1 tvg-id=\"hbo\" group-title=\"US | Movies\",HBO Action\n")
+                    append("https://cdn.example.com/live/hbo.ts\n")
+                }
+                for (i in 0 until 100) {
+                    append("#EXTINF:-1 tvg-id=\"n$i\" group-title=\"US | News\",Headline News $i\n")
+                    append("https://cdn.example.com/live/n_$i.ts\n")
+                }
+            }
+
+            var activeBody = buildPlaylist(includeVisibleMovieInChunk1 = true)
+            val http = mockHttpClient { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(activeBody.toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = http)
+
+            // Sync 1: "US | Movies" has 1 visible row in Chunk 1, so Chunk 0's 500 import_fallback rows are discarded
+            // with adjusted = false; rawLineupDigest MUST NOT be saved.
+            val sum1 = repo.syncAllEnabledSources()
+            assertEquals(1, sum1.syncedSources)
+            assertEquals(101, db.channelDao().countVisibleForSource(source.id))
+            assertEquals("", assertNotNull(db.playlistSourceDao().getById(source.id)).rawLineupDigest)
+
+            // Sync 2: Chunk 0 unchanged, Chunk 1 removes the single visible "US | Movies" row.
+            // restoreSelectedGroups() MUST restore all 500 Chunk 0 "US | Movies" channels (zero permanent group loss).
+            activeBody = buildPlaylist(includeVisibleMovieInChunk1 = false)
+            val sum2 = repo.syncAllEnabledSources()
+            assertEquals(1, sum2.syncedSources)
+            val visAfter2 = db.channelDao().getBySource(source.id).filter { it.visibility == "visible" }
+            assertEquals(600, visAfter2.size)
+            assertEquals(500, visAfter2.count { it.rawGroup == "US | Movies" })
+            assertEquals(100, visAfter2.count { it.rawGroup == "US | News" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun data1SaturatedSortOrderDisablesRawFastPathAndPrefixAdoption(): Unit = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val source = PlaylistSourceEntity(
+                id = "m3u-data1-sat",
+                name = "Saturated SortOrder M3U",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                enabled = false,
+            )
+            db.playlistSourceDao().upsert(source)
+            db.channelDao().insertBatch(
+                listOf(
+                    ChannelEntity(
+                        channelId = "sat_499", sourceId = source.id, streamRef = "https://cdn.example.com/499.ts",
+                        tvgId = "c499", tvgIdLower = "c499", title = "Ch 499", rawGroup = "General",
+                        bucket = "General", visibility = "visible", canonicalKey = "lin:CH 499",
+                        sortOrder = 50_000_499,
+                    ),
+                    ChannelEntity(
+                        channelId = "sat_999998", sourceId = source.id, streamRef = "https://cdn.example.com/999998.ts",
+                        tvgId = "c999998", tvgIdLower = "c999998", title = "Ch 999998", rawGroup = "General",
+                        bucket = "General", visibility = "visible", canonicalKey = "lin:CH 999998",
+                        sortOrder = 50_999_998,
+                    ),
+                    ChannelEntity(
+                        channelId = "sat_999999", sourceId = source.id, streamRef = "https://cdn.example.com/999999.ts",
+                        tvgId = "c999999", tvgIdLower = "c999999", title = "Ch 999999", rawGroup = "General",
+                        bucket = "General", visibility = "visible", canonicalKey = "lin:CH 999999",
+                        sortOrder = 50_999_999,
+                    ),
+                ),
+            )
+            assertTrue(db.channelDao().hasSaturatedSortOrder(source.id))
+            assertEquals(
+                setOf("sat_499", "sat_999998"),
+                db.channelDao().getStoredPrefixForFastPath(source.id, 999_998).map { it.channelId }.toSet(),
+            )
+            assertTrue(
+                db.channelDao().getStoredPrefixForFastPath(source.id, 999_999).isEmpty(),
+                "maxOrderIdx >= 999_999 must never adopt saturated rows",
+            )
+            assertTrue(db.channelDao().getStoredPrefixForFastPath(source.id, 1_000_000).isEmpty())
+
+            // End-to-end: a stored saturated sortOrder row disables rawLineupDigest short-circuiting.
+            val src2 = source.copy(id = "m3u-data1-sat-e2e", enabled = true)
+            db.playlistSourceDao().upsert(src2)
+            val secrets = InMemorySecretStore().apply {
+                setSecrets(src2.id, SourceSecrets(playlistUrl = "https://provider.example.com/sat.m3u"))
+            }
+            val body = buildString {
+                append("#EXTM3U\n")
+                for (i in 0 until 600) {
+                    append("#EXTINF:-1 tvg-id=\"ch$i\" group-title=\"General\",Channel $i\n")
+                    append("https://cdn.example.com/live/s_$i.ts\n")
+                }
+            }
+            val http = mockHttpClient { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = http)
+            val sum1 = repo.syncAllEnabledSources()
+            assertEquals(1, sum1.syncedSources)
+            assertEquals(0, sum1.failedSources)
+            assertTrue(assertNotNull(db.playlistSourceDao().getById(src2.id)).rawLineupDigest.startsWith("v1|600|"))
+            assertFalse(db.channelDao().hasSaturatedSortOrder(src2.id))
+
+            // Inject a saturated stored sortOrder (and clear lineupDigest while retaining rawLineupDigest) ->
+            // next sync must disable raw fast-path instead of short-circuiting, and re-ingest cleanly.
+            db.useWriterConnection { conn ->
+                conn.usePrepared("UPDATE channels SET sortOrder = 50999999 WHERE sourceId = '${src2.id}' AND tvgId = 'ch599'") { it.step() }
+                conn.usePrepared("UPDATE playlist_sources SET lineupDigest = '' WHERE id = '${src2.id}'") { it.step() }
+            }
+            assertTrue(assertNotNull(db.playlistSourceDao().getById(src2.id)).rawLineupDigest.startsWith("v1|600|"))
+            assertTrue(db.channelDao().hasSaturatedSortOrder(src2.id))
+            val revBefore = SyncRepository.catalogRevision.value
+            val sum2 = repo.syncAllEnabledSources()
+            assertEquals(1, sum2.syncedSources)
+            assertEquals(0, sum2.failedSources)
+            assertEquals(revBefore + 1, SyncRepository.catalogRevision.value, "Saturated stored sortOrder must bypass rawLineupDigest short-circuit")
+            assertFalse(db.channelDao().hasSaturatedSortOrder(src2.id))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun data6Unchanged304EpgReusesPreviousMaxProgramEndEpochSec(): Unit = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val now = Instant.now().epochSecond
+            val source = PlaylistSourceEntity(
+                id = "m3u-data6-304",
+                name = "EPG 304 Source",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            )
+            db.playlistSourceDao().upsert(source)
+            val secrets = InMemorySecretStore().apply {
+                setSecrets(
+                    source.id,
+                    SourceSecrets(
+                        playlistUrl = "https://provider.example.com/list.m3u",
+                        epgUrl = "https://provider.example.com/guide.xml",
+                    ),
+                )
+            }
+            val m3u = "#EXTM3U\n#EXTINF:-1 tvg-id=\"news.us\" group-title=\"News\",News HD\nhttps://cdn.example.com/live/news.ts\n"
+            var epgEtag = "\"epg-v1\""
+            var epgEndSec = now + 7200L
+            var epg304Count = 0
+            val http = mockHttpClient { req ->
+                if (req.url.encodedPath.endsWith(".m3u")) {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(m3u.toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    if (req.header("If-None-Match") == epgEtag) {
+                        epg304Count++
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(304)
+                            .message("Not Modified")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                    } else {
+                        val xml = "<tv><programme channel=\"news.us\" start=\"${xmltvTs(now)}\" stop=\"${xmltvTs(epgEndSec)}\"><title>News Live</title></programme></tv>"
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .header("ETag", epgEtag)
+                            .body(xml.toResponseBody("application/xml".toMediaType()))
+                            .build()
+                    }
+                }
+            }
+            val healthStore = GuideHealthStore()
+            val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = http, guideHealthStore = healthStore)
+
+            // Sync 1: 200 OK commits EPG and records maxProgramEndEpochSec = now + 7200.
+            repo.syncAllEnabledSources()
+            assertEquals(now + 7200L, healthStore.snapshot()[source.id]?.maxProgramEndEpochSec)
+
+            // Mutate endEpochSec directly in DB; on 304 (!committedNewPrograms), recordGuideHealthLocked must reuse
+            // prevHealth.maxProgramEndEpochSec (now + 7200) instead of running maxEndEpochSecForSource (now + 10800).
+            db.useWriterConnection { conn ->
+                conn.usePrepared("UPDATE epg_programs SET endEpochSec = ${now + 10800L} WHERE sourceId = '${source.id}'") { it.step() }
+            }
+            repo.syncAllEnabledSources()
+            assertEquals(1, epg304Count, "Expected conditional EPG 304 hit")
+            assertEquals(now + 7200L, healthStore.snapshot()[source.id]?.maxProgramEndEpochSec)
+
+            // Sync 3: New EPG 200 OK (committedNewPrograms == true) must recompute maxProgramEndEpochSec via DB.
+            epgEtag = "\"epg-v2\""
+            epgEndSec = now + 14400L
+            repo.syncAllEnabledSources()
+            assertEquals(now + 14400L, healthStore.snapshot()[source.id]?.maxProgramEndEpochSec)
+        } finally {
+            db.close()
+        }
     }
 }

@@ -643,8 +643,8 @@ class AndroidMedia3PlaybackEngine(
                     enableMediaSession = config.enableMediaSession,
                     config = effectiveEngineConfig,
                     isLiveContent = config.isLive,
+                    aspectMode = config.aspectMode,
                 )
-                pool.applyLiveSettings(slotId, effectiveEngineConfig, config.aspectMode)
                 synchronized(stateLock) { tracksDirty.add(slotId) }
                 pool.playStream(
                     slot = managed,
@@ -844,8 +844,8 @@ class AndroidMedia3PlaybackEngine(
                     enableMediaSession = effectiveCfg.enableMediaSession,
                     config = effective,
                     isLiveContent = effectiveCfg.isLive,
+                    aspectMode = effectiveCfg.aspectMode,
                 )
-                pool.applyLiveSettings(slotId, effective, effectiveCfg.aspectMode)
                 if (effectiveReq != null) {
                     synchronized(stateLock) { tracksDirty.add(slotId) }
                     pool.playStream(
@@ -863,7 +863,6 @@ class AndroidMedia3PlaybackEngine(
                         preserveTrackOverrides = effectiveCfg.preserveTrackOverrides,
                     )
                     managed.backupDnsAttempted = effectiveCfg.backupDnsAttempted
-                    pool.applyLiveSettings(slotId, effective, effectiveCfg.aspectMode)
                 }
                 refreshSlotState(slotId)
             }

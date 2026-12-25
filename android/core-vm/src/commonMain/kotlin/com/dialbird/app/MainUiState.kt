@@ -252,7 +252,6 @@ data class JellyfinTrickplayTileSpec(
     val imageUrl: String,
     val authHeaderValue: String,
     val allowPrivateLan: Boolean,
-    val tileIndex: Int,
     val row: Int,
     val column: Int,
     val tileWidthPx: Int,
@@ -564,7 +563,6 @@ data class JellyfinUiState(
 
 data class PlexUiState(
     val isSigningIn: Boolean = false,
-    val pinId: Long = 0L,
     val pinCode: String = "",
     val pinLinkUrl: String = "https://plex.tv/link",
     val pinExpiresAtText: String = "",

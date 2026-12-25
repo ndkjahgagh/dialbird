@@ -15,6 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -470,9 +472,18 @@ internal fun PlayerChaptersModal(
     onSelectChapter: (JellyfinChapterInfo) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    JellyfinChaptersDialog(
-        chapters = chapters,
-        currentPosMs = progressState.positionMs,
+    val uniqueChapters = remember(chapters) {
+        chapters.distinctBy { ch -> "${ch.index}_${ch.startMs}_${ch.name}" }
+    }
+    val activeChapterIdx by remember(uniqueChapters, progressState) {
+        derivedStateOf {
+            val posMs = progressState.positionMs
+            uniqueChapters.indexOfLast { it.startMs <= posMs }
+        }
+    }
+    JellyfinChaptersDialogContent(
+        uniqueChapters = uniqueChapters,
+        activeChapterIdx = activeChapterIdx,
         isRtl = isRtl,
         onSelectChapter = onSelectChapter,
         onDismiss = onDismiss,
@@ -487,13 +498,30 @@ internal fun JellyfinChaptersDialog(
     onSelectChapter: (JellyfinChapterInfo) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val firstFocus = remember { FocusRequester() }
     val uniqueChapters = remember(chapters) {
         chapters.distinctBy { ch -> "${ch.index}_${ch.startMs}_${ch.name}" }
     }
     val activeChapterIdx = remember(uniqueChapters, currentPosMs) {
         uniqueChapters.indexOfLast { it.startMs <= currentPosMs }
     }
+    JellyfinChaptersDialogContent(
+        uniqueChapters = uniqueChapters,
+        activeChapterIdx = activeChapterIdx,
+        isRtl = isRtl,
+        onSelectChapter = onSelectChapter,
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+private fun JellyfinChaptersDialogContent(
+    uniqueChapters: List<JellyfinChapterInfo>,
+    activeChapterIdx: Int,
+    isRtl: Boolean,
+    onSelectChapter: (JellyfinChapterInfo) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.player_chapters_button),
         onDismissRequest = onDismiss,

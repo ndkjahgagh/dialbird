@@ -34,7 +34,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 /** Local DVR scheduling, removal, trash, padding/SAF prefs, and shared NAS library sync. */
 internal class LocalDvrDelegate(
@@ -379,13 +378,16 @@ internal class LocalDvrDelegate(
         val state = ctx.ui.value
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         val raw = ctx.host.catalogIndex().ifEmpty(state.allEnabledChannels)
+        val needSharedNasLookup = effRules.restricted &&
+            item.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
+            item.channelId !in raw.byId
         if (!ParentalGate.allowsRecording(
                 recording = item,
                 channelsById = raw.byId,
                 rules = effRules,
                 channelPrefs = state.channelPrefs,
-                channelsByFeedKey = if (effRules.restricted && item.feedKey.isNotBlank()) raw.byFeedKey else null,
-                channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
+                channelsByFeedKey = if (needSharedNasLookup && item.feedKey.isNotBlank()) raw.byFeedKey else null,
+                channelsByNormTitle = if (needSharedNasLookup) raw.byNormTitle else null,
             )
         ) {
             return false

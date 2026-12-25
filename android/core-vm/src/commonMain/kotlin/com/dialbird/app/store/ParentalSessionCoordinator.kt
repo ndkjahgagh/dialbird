@@ -26,7 +26,6 @@ import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.withProviderTitle
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
-import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -978,8 +977,18 @@ internal class ParentalSessionCoordinator(
         raw: CatalogIndex = store.catalogProjection.catalogIndex.ifEmpty(stateForOfflineCheck.allEnabledChannels),
     ): List<PlaybackProgressEntity> {
         val effRules = ParentalGate.effectiveRules(parent, activeProfile)
-        val needSharedFeedLookup = effRules.restricted && recordings.any {
-            it.sourceId == Recording.NAS_SHARED_SOURCE_ID && it.feedKey.isNotBlank() && it.channelId !in raw.byId
+        var needSharedFeedLookup = false
+        var needSharedTitleLookup = false
+        if (effRules.restricted && items.isNotEmpty()) {
+            for (rec in recordings) {
+                if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID && rec.channelId !in raw.byId) {
+                    needSharedTitleLookup = true
+                    if (rec.feedKey.isNotBlank()) {
+                        needSharedFeedLookup = true
+                        break
+                    }
+                }
+            }
         }
         val parentFiltered = ParentalGate.filterContinueWatching(
             items = items,
@@ -989,8 +998,7 @@ internal class ParentalSessionCoordinator(
             channelPrefs = channelPrefs,
             channelsByIdOverride = raw.byId,
             channelsByFeedKey = if (needSharedFeedLookup) raw.byFeedKey else null,
-            // Other profiles never match by title, so they do not wait for that lookup.
-            channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
+            channelsByNormTitle = if (needSharedTitleLookup) raw.byNormTitle else null,
         )
         val hasProfileGroupFilter = !activeProfile.allowedGroupsJson.isNullOrBlank()
         val hasProfileCountryFilter = ProfileController.parseCountryFilter(activeProfile.countryFilterJson)?.isActive == true

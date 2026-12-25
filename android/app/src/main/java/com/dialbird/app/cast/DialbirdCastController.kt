@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -125,6 +126,12 @@ class DialbirdCastController(
 
     internal fun dispatchMediaErrorForTest(detailedErrorCode: Int) {
         remoteMediaCallback.onMediaError(MediaError.Builder().setDetailedErrorCode(detailedErrorCode).build())
+    }
+
+    internal fun pendingOnInitializedCountForTest(): Int = pendingOnInitialized.size
+
+    internal fun setInitInFlightForTest(inFlight: Boolean) {
+        initInFlight.set(inFlight)
     }
 
     private fun classifyMediaError(detailedErrorCode: Int?): CastErrorReason {
@@ -402,12 +409,12 @@ class DialbirdCastController(
             onReady?.invoke()
             return
         }
-        if (onReady != null) {
-            pendingOnInitialized.add(onReady)
-        }
         val nowMs = monotonicElapsedMs()
         val prevFail = lastInitFailureElapsedMs
         if (prevFail != Long.MIN_VALUE && nowMs - prevFail < INIT_RETRY_COOLDOWN_MS) return
+        if (onReady != null) {
+            pendingOnInitialized.add(onReady)
+        }
         if (!initInFlight.compareAndSet(false, true)) return
 
         val hasGms = runCatching {
@@ -796,9 +803,11 @@ class DialbirdCastController(
         if (!_state.value.isSupported) return
         if (!initialized || routeSelector == null) {
             // H09: lazy-initialize Cast SDK on explicit user Cast tap and open picker once ready.
+            val activityRef = WeakReference(activity)
             initializeIfAllowed(isTvDevice = false) {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    showRoutePicker(activity, isDarkPalette)
+                val targetActivity = activityRef.get() ?: return@initializeIfAllowed
+                if (!targetActivity.isFinishing && !targetActivity.isDestroyed) {
+                    showRoutePicker(targetActivity, isDarkPalette)
                 }
             }
             return
@@ -831,6 +840,7 @@ class DialbirdCastController(
 
     fun release() {
         released = true
+        pendingOnInitialized.clear()
         detachObservedClient()
         activeSession?.let { runCatching { it.removeCastListener(castDeviceListener) } }
         activeSession = null

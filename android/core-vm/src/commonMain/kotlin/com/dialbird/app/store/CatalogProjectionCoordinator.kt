@@ -29,6 +29,7 @@ import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.data.mapping.CatalogSortPolicy
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.sports.ChannelDirectoryPolicy
+import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.mapping.TitleOptimizerConfig
@@ -206,6 +207,39 @@ internal class CatalogProjectionCoordinator(
     /** A channel the profile's rules allow. The state is searched only while no catalogue has loaded. */
     fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? = enabledChannelsById[channelId]
         ?: if (catalogIndex.channels.isEmpty()) state.allEnabledChannels.firstOrNull { it.channelId == channelId } else null
+
+    /** O(1) lookup of profile-permitted channels sharing [canonicalKey], honoring manual grouping. */
+    fun enabledChannelsByFeedKey(canonicalKey: String, state: MainUiState): List<ChannelEntity> {
+        val key = canonicalKey.trim()
+        if (key.isEmpty()) return emptyList()
+        manualFeedGroups[key]?.let { return it }
+        val raw = catalogIndex
+        if (raw.channels.isEmpty()) {
+            return state.allEnabledChannels.filter { it.canonicalKey.trim() == key }
+        }
+        val rawMatches = raw.byFeedKey[key].orEmpty()
+        if (rawMatches.isEmpty()) return emptyList()
+        val byId = enabledChannelsById
+        return rawMatches.mapNotNull { byId[it.channelId] }
+    }
+
+    internal fun scheduleCatalogIndexPrewarm(rawIndex: CatalogIndex = catalogIndex) {
+        if (rawIndex.channels.isEmpty() || (rawIndex.isByFeedKeyInitialized && rawIndex.isByTvgIdLowerInitialized)) return
+        store.jobs.launchKeyed(store.parentScope, JOB_CATALOG_INDEX_PREWARM, store.defaultDispatcher) {
+            if (catalogIndex === rawIndex && rawIndex.channels.isNotEmpty()) {
+                rawIndex.prewarmPlaybackLookups()
+            }
+        }
+    }
+
+    internal fun scheduleFailoverIndexPrewarm(sportsIndex: SportsChannelMatcher.CatalogIndex? = store.sports.catalogIndex) {
+        if (sportsIndex == null || sportsIndex.channels.isEmpty()) return
+        store.jobs.launchKeyed(store.parentScope, JOB_FAILOVER_INDEX_PREWARM, store.defaultDispatcher) {
+            if (store.sports.catalogIndex === sportsIndex && sportsIndex.channels.isNotEmpty()) {
+                sportsIndex.candidatesByCanonKey
+            }
+        }
+    }
 
     fun favoriteNavigationChannelsFor(state: MainUiState): List<ChannelEntity> {
         cachedFavoriteNav?.let { (channels, ids, favorites) ->
@@ -495,9 +529,17 @@ internal class CatalogProjectionCoordinator(
                 }
                 return@withLock
             }
-            val rawAllEnabled = withContext(store.ioDispatcher) {
-                store.db.readChannelCatalog(rawEnabledChannelsById).also {
-                    catalogIndex = CatalogIndex(it)
+            val rawAllEnabled = if (!force &&
+                catalogIndex.channels.isNotEmpty() &&
+                lastObservedCatalogRev == catalogRev &&
+                lastObservedSourceKeys == curSourceKeys
+            ) {
+                catalogIndex.channels
+            } else {
+                withContext(store.ioDispatcher) {
+                    store.db.readChannelCatalog(rawEnabledChannelsById).also {
+                        catalogIndex = CatalogIndex(it)
+                    }
                 }
             }
             val groupMap = groupPrefsList.associateBy { it.groupKey }
@@ -712,6 +754,7 @@ internal class CatalogProjectionCoordinator(
             }
         }
         if (!published) return false
+        scheduleCatalogIndexPrewarm(catalogIndex)
         // A nonempty previous result may still omit a newly visible group.
         store.uiStateHolder.value.directorySearchQuery.takeIf { it.isNotBlank() }?.let {
             store.epgGuide.setDirectorySearchQuery(it)
@@ -2176,5 +2219,7 @@ internal class CatalogProjectionCoordinator(
 
     companion object {
         internal const val WATCH_NEXT_ACTIVE_PLAYBACK_THROTTLE_MS = 180_000L
+        internal const val JOB_CATALOG_INDEX_PREWARM = "catalog_index_prewarm"
+        internal const val JOB_FAILOVER_INDEX_PREWARM = "failover_index_prewarm"
     }
 }

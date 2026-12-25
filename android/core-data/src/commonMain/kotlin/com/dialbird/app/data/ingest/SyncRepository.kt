@@ -110,8 +110,6 @@ data class DispatcharrChangeCheckResult(
     val deferredSourceIds: List<String>,
     val errors: List<String>,
 ) {
-    val anyCatalogChanged: Boolean get() = refreshedSourceIds.isNotEmpty()
-
     companion object {
         val EMPTY = DispatcharrChangeCheckResult(0, emptyList(), emptyList(), emptyList(), emptyList())
     }
@@ -877,10 +875,13 @@ class SyncRepository(
         catalogChanged: Boolean,
     ) {
         val epgSucceeded = epgOutcome.errorMessage.isBlank()
-        val maxEndEpochSec = if (epgSucceeded) {
-            db.epgProgramDao().maxEndEpochSecForSource(source.id)
-        } else null
         val prevHealth = effectiveGuideHealthStore.snapshot()[source.id]
+        val maxEndEpochSec = when {
+            !epgSucceeded -> null
+            !epgOutcome.committedNewPrograms && prevHealth != null && prevHealth.maxProgramEndEpochSec > 0L ->
+                prevHealth.maxProgramEndEpochSec
+            else -> db.epgProgramDao().maxEndEpochSecForSource(source.id)
+        }
         // R7: Skip the channels x epg_programs EXISTS join on HTTP 304 or failed EPG
         // when catalog & visible count are unchanged and a valid matchedChannels count is already recorded.
         val matchedCount = if (
@@ -1548,7 +1549,7 @@ class SyncRepository(
                 filterDsl = compiledFilterDsl,
                 rawFilterDsl = rawFilterDsl,
                 marketPrefsFingerprint = marketPrefsFingerprint(marketPrefs),
-                syncDayEpoch = nowSec / 86_400L,
+                syncLocalDate = SourcePlaylistIngest.localCalendarDateString(nowSec),
                 pruneCandidates = pruneCandidates,
                 udpxyBaseUrl = udpxyBaseUrl,
                 onCatalogCommit = {

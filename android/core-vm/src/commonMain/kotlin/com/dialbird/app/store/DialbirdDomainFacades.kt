@@ -10,7 +10,6 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
-import com.dialbird.app.StreamVariantOption
 import com.dialbird.app.UnifiedContinueWatchingItem
 import com.dialbird.app.data.config.LiveHandoffBookmark
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
@@ -18,7 +17,6 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexSmbPathMapping
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -112,9 +110,6 @@ class StoreEpgFacade internal constructor(
         windowStartSec: Long,
         windowEndSec: Long,
     ): Map<String, List<EpgProgramEntity>> = store.epgGuide.loadProgramsForWindow(channels, windowStartSec, windowEndSec)
-
-    suspend fun loadChannelCatchupPrograms(channel: ChannelEntity): List<EpgProgramEntity> =
-        store.epgGuide.loadChannelCatchupPrograms(channel)
 
     fun refreshGuideHealth() = store.epgGuide.refreshGuideHealth()
     fun setTvGuideReplaysOnly(replaysOnly: Boolean) = store.epgGuide.setTvGuideReplaysOnly(replaysOnly)
@@ -262,17 +257,6 @@ class StorePlaybackFacade internal constructor(
         if (assigned.size != requested.size) return store.showToast(store.str(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC))
         store.selectSection(NavSection.MULTI_VIEW, assigned)
     }
-
-    fun liveRequestAtDnsIndex(
-        channel: ChannelEntity,
-        backupDnsIndex: Int = 0,
-        preparingSinglePlayer: Boolean = false,
-    ): ResolvedPlaybackRequest? = store.singlePlayback.liveRequestAtDnsIndex(channel, backupDnsIndex, preparingSinglePlayer)
-
-    fun buildChannelStreamVariants(
-        channel: ChannelEntity,
-        state: MainUiState = store.uiStateHolder.value,
-    ): List<StreamVariantOption> = store.singlePlayback.buildChannelStreamVariants(channel, state)
 
     fun loadFreshLiveHandoff(): LiveHandoffBookmark? = store.singlePlayback.loadFreshLiveHandoff()
     fun resumeLiveHandoff(): Boolean = store.singlePlayback.resumeLiveHandoff()

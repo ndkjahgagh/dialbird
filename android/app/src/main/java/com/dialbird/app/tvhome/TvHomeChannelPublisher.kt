@@ -26,7 +26,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
-import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -87,9 +86,6 @@ object TvHomeChannelPublisher {
         authority: String?,
         pathSegments: List<String>,
     ): DeepLinkTarget? = TvDeepLinkParser.parseDeepLinkParts(scheme, authority, pathSegments)
-
-    internal fun resolveProviderIdFromIntentUri(uri: Uri?): String? =
-        TvDeepLinkParser.resolveProviderIdFromIntentUri(uri)
 
     internal fun resolveProviderIdFromDeepLinkTarget(target: DeepLinkTarget): String? =
         TvDeepLinkParser.resolveProviderIdFromDeepLinkTarget(target)
@@ -207,9 +203,6 @@ object TvHomeChannelPublisher {
         offlineSourceTypeByDownloadId = offlineSourceTypeByDownloadId,
     )
 
-    internal fun isPlexEpisodeItem(item: PlexMediaItem): Boolean =
-        TvWatchNextPublisher.isPlexEpisodeItem(item)
-
     internal fun selectEligiblePlexWatchNextItems(
         items: List<PlexMediaItem>,
         rules: ParentRules,
@@ -294,24 +287,6 @@ object TvHomeChannelPublisher {
         nowMs = nowMs,
     )
 
-    internal fun pruneProgramIdMap(
-        existing: Map<String, String>,
-        updates: Map<String, String> = emptyMap(),
-        maxEntries: Int = MAX_PROGRAM_ID_MAP_ENTRIES,
-    ): Map<String, String> = TvHomeDismissalStore.pruneProgramIdMap(existing, updates, maxEntries)
-
-    internal fun isWatchNextItemDismissed(
-        item: PlaybackProgressEntity,
-        targetIdentity: String,
-        dismissedAtByKey: Map<String, Long>,
-    ): Boolean = TvHomeDismissalStore.isWatchNextItemDismissed(item, targetIdentity, dismissedAtByKey)
-
-    internal fun isPlexItemDismissed(
-        ratingKey: String,
-        serverMachineId: String,
-        dismissedAtByKey: Map<String, Long>,
-    ): Boolean = TvHomeDismissalStore.isPlexItemDismissed(ratingKey, serverMachineId, dismissedAtByKey)
-
     internal fun matchingDismissalKeysForPlaybackId(
         playedId: String,
         existingKeys: Set<String>,
@@ -354,12 +329,6 @@ object TvHomeChannelPublisher {
         configured: Set<LanArtworkOriginPolicy.Pin>,
     ): Pair<String, LanArtworkOriginPolicy.Pin?>? =
         TvPosterCache.posterUrlAdmission(rawUrl, configured)
-
-    internal fun safePosterUri(
-        rawUrl: String?,
-        fallback: Uri,
-        dnsLookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
-    ): Uri = TvPosterCache.safePosterUri(rawUrl, fallback, dnsLookup)
 
     // ==================== SHARED PROVIDER HELPERS ====================
 

@@ -571,23 +571,29 @@ fun DialbirdDoubleRingCard(
     var selfFocused by remember { mutableStateOf(false) }
     var hasEverFocused by remember { mutableStateOf(false) }
     val keyHold = remember { CardKeyHoldState() }
-    val scope = rememberCoroutineScope()
+    val scope = if (onLongClick != null) rememberCoroutineScope() else null
+    val currentScope by rememberUpdatedState(scope)
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
 
-    DisposableEffect(Unit) {
-        onDispose { keyHold.reset() }
+    if (onLongClick != null) {
+        DisposableEffect(keyHold) {
+            onDispose { keyHold.reset() }
+        }
     }
 
     val palette = LocalDialbirdColors.current
     val onDarkVideo = LocalVideoOverlaySurface.current
     val motionEnabled = rememberMotionEnabled()
     val isTv = LocalIsTvDevice.current
-    val scaleAnim = remember(hasEverFocused) { if (hasEverFocused) Animatable(1f) else null }
+    val allowFocusScale = motionEnabled && !onDarkVideo
+    val scaleAnim = remember(hasEverFocused, allowFocusScale) {
+        if (hasEverFocused && allowFocusScale) Animatable(1f) else null
+    }
     if (scaleAnim != null) {
-        val targetScale = if (focused && motionEnabled && !onDarkVideo) {
+        val targetScale = if (focused) {
             if (isTv) CinemaTokens.FOCUS_SCALE_ARTWORK else CinemaTokens.FOCUS_SCALE_COMPACT
         } else 1f
         LaunchedEffect(targetScale) {
@@ -618,11 +624,17 @@ fun DialbirdDoubleRingCard(
     // detaches the active FocusTargetNode (which would drop TV D-pad focus back to the top tab bar).
     Box(
         modifier = modifier
-            .graphicsLayer {
-                val s = scaleAnim?.value ?: 1f
-                scaleX = s
-                scaleY = s
-            }
+            .then(
+                if (allowFocusScale) {
+                    Modifier.graphicsLayer {
+                        val s = scaleAnim?.value ?: 1f
+                        scaleX = s
+                        scaleY = s
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .then(
                 if (onLongClick != null && resolvedLongClickLabel != null) {
                     Modifier.semantics {
@@ -703,8 +715,9 @@ fun DialbirdDoubleRingCard(
                             keyHold.okDownArmed = true
                             keyHold.longPressConsumed = false
                             keyHold.longPressJob?.cancel()
-                            keyHold.longPressJob = if (currentOnLongClick != null) {
-                                scope.launch {
+                            val holdScope = currentScope
+                            keyHold.longPressJob = if (currentOnLongClick != null && holdScope != null) {
+                                holdScope.launch {
                                     delay(CinemaTokens.LONG_PRESS_MS)
                                     if (keyHold.okDownArmed && !keyHold.longPressConsumed) {
                                         keyHold.longPressConsumed = true

@@ -285,24 +285,9 @@ internal class MpvSurfaceCoordinator(
 
         internal fun applyAspectModeNative(mpv: MPVLib, mode: VideoAspectMode) {
             runCatching {
-                when (mode) {
-                    VideoAspectMode.RATIO_16_9 -> {
-                        mpv.setPropertyDouble("panscan", 0.0)
-                        mpv.setPropertyString("video-aspect-override", "16:9")
-                    }
-                    VideoAspectMode.RATIO_4_3 -> {
-                        mpv.setPropertyDouble("panscan", 0.0)
-                        mpv.setPropertyString("video-aspect-override", "4:3")
-                    }
-                    VideoAspectMode.FILL -> {
-                        mpv.setPropertyString("video-aspect-override", "-1")
-                        mpv.setPropertyDouble("panscan", 1.0)
-                    }
-                    VideoAspectMode.FIT -> {
-                        mpv.setPropertyString("video-aspect-override", "-1")
-                        mpv.setPropertyDouble("panscan", 0.0)
-                    }
-                }
+                val (aspectOverride, panscan) = SharedMpvOptions.aspectModeProperties(mode)
+                mpv.setPropertyString("video-aspect-override", aspectOverride)
+                mpv.setPropertyDouble("panscan", panscan)
             }
         }
     }

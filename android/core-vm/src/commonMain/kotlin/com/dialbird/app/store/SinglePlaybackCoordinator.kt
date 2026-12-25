@@ -3674,11 +3674,12 @@ internal class SinglePlaybackCoordinator(
         )
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         val normTitle = ParentalGate.normalizeTitleForMatch(channel.title)
+        val canonKey = channel.canonicalKey.trim()
         val raw = store.catalogProjection.catalogIndex
         val candidatePool: Collection<ChannelEntity> = if (raw.channels.isNotEmpty()) {
             val seen = LinkedHashMap<String, ChannelEntity>()
-            if (channel.canonicalKey.isNotEmpty()) {
-                for (c in raw.byFeedKey[channel.canonicalKey].orEmpty()) seen[c.channelId] = c
+            if (canonKey.isNotEmpty()) {
+                for (c in raw.byFeedKey[canonKey].orEmpty()) seen[c.channelId] = c
             }
             if (channel.tvgIdLower.isNotEmpty()) {
                 for (c in raw.byTvgIdLower[channel.tvgIdLower].orEmpty()) seen[c.channelId] = c
@@ -3699,10 +3700,10 @@ internal class SinglePlaybackCoordinator(
                 store.parentalSession.allowsChannelWithPrefs(cand, effRules, state.channelPrefs, state.activeProfile) &&
                 (
                     (cand.sourceId == channel.sourceId &&
-                        ((channel.canonicalKey.isNotEmpty() && cand.canonicalKey == channel.canonicalKey) ||
+                        ((canonKey.isNotEmpty() && cand.canonicalKey.trim() == canonKey) ||
                             (channel.tvgIdLower.isNotEmpty() && cand.tvgIdLower == channel.tvgIdLower) ||
                             (normTitle.isNotEmpty() && ParentalGate.normalizeTitleForMatch(cand.title) == normTitle))) ||
-                        (channel.canonicalKey.isNotEmpty() && cand.canonicalKey == channel.canonicalKey &&
+                        (canonKey.isNotEmpty() && cand.canonicalKey.trim() == canonKey &&
                             SourceType.fromString(sourceTypeById[cand.sourceId]) == SourceType.DISPATCHARR)
                     )
         }

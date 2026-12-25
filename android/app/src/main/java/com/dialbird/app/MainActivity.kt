@@ -228,7 +228,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         )
         deepLinkRouter.restoreInstanceState(savedInstanceState)
         deepLinkRouter.observeExternalPlayerLaunchEvents()
-        afrController.refreshWhitelistAsync(lifecycleScope)
         if (savedInstanceState == null) {
             deepLinkRouter.handleIncomingIntent(intent, isNewIntent = false)
         }
@@ -606,6 +605,11 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         pipController.onPictureInPictureUiStateChanged(pipState)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        com.dialbird.app.i18n.AppLocaleContext.invalidateCache()
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pipController.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
@@ -707,15 +711,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
             modes: List<DisplayModeSpec>,
             target: DisplayModeSpec,
         ): DisplayModeSpec? = AfrDisplayController.findMatchingMode(modes, target)
-
-        internal fun requiredHdrTypeForFormat(hdrFormat: String): Int? =
-            AfrDisplayController.requiredHdrTypeForFormat(hdrFormat)
-
-        internal fun hdrSafetyTier(
-            modeHdrTypes: Set<Int>,
-            activeHdrFormat: String,
-            anyModeReportsHdr: Boolean,
-        ): Int = AfrDisplayController.hdrSafetyTier(modeHdrTypes, activeHdrFormat, anyModeReportsHdr)
 
         internal fun selectBestAfrDisplayMode(
             afrMode: AfrMode,

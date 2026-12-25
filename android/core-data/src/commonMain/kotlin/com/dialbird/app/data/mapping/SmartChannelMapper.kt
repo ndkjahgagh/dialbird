@@ -570,6 +570,7 @@ object SmartChannelMapper {
         "US Documentaries",
         "US Kids",
     )
+    internal const val MAX_SORT_ORDER_INDEX: Int = 999_999
     private val BUCKET_ORDER_RANK: Map<String, Int> = BUCKET_ORDER.withIndex().associate { it.value to it.index }
     private val BUCKET_UK_CA_RE = Regex("""(?:^|[_/\s-])(?:UK|CA|CAN|CANADA|UK_CA)(?:$|[_/\s-])""")
 
@@ -1570,7 +1571,7 @@ object SmartChannelMapper {
         )
         val normBlob = buildChannelNormBlob(title, tvgName)
         val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
-        val baseOrder = (BUCKET_ORDER_RANK[outcome.bucket] ?: 50) * 1_000_000 + idx.coerceAtMost(999_999)
+        val baseOrder = (BUCKET_ORDER_RANK[outcome.bucket] ?: 50) * 1_000_000 + idx.coerceAtMost(MAX_SORT_ORDER_INDEX)
 
         return ChannelEntity(
             channelId = channelId,

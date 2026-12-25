@@ -231,9 +231,10 @@ object DialbirdAudioCapabilities {
         context: Context,
         audioAttributes: AudioAttributes = AudioAttributes.DEFAULT,
         verifyAudioTrackProbe: Boolean = true,
+        bluetoothAudioActiveOverride: Boolean? = null,
     ): DirectAudioProbeResult {
         val appCtx = context.applicationContext
-        val btActive = isBluetoothAudioOutputActive(appCtx, audioAttributes)
+        val btActive = bluetoothAudioActiveOverride ?: isBluetoothAudioOutputActive(appCtx, audioAttributes)
         // Pie has no direct-playback query. Media3 can still report HDMI encodings separately.
         if (Build.VERSION.SDK_INT < 29 || btActive) {
             return DirectAudioProbeResult(
@@ -451,8 +452,9 @@ object DialbirdAudioCapabilities {
         bitstreamForceFailed: Boolean = false,
         audioAttributes: AudioAttributes = AudioAttributes.DEFAULT,
         forceLocalPcmForDsp: Boolean = false,
+        bluetoothAudioActiveOverride: Boolean? = null,
     ): AudioCapabilities {
-        val btActive = isBluetoothAudioOutputActive(context, audioAttributes)
+        val btActive = bluetoothAudioActiveOverride ?: isBluetoothAudioOutputActive(context, audioAttributes)
         if (btActive || config.stereoDownmix) {
             return AudioCapabilities(intArrayOf(C.ENCODING_PCM_16BIT), 2)
         }
@@ -461,7 +463,12 @@ object DialbirdAudioCapabilities {
         }.getOrElse {
             AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES
         }
-        val directProbe = probeDirectAudioCapabilities(context, audioAttributes, verifyAudioTrackProbe = true)
+        val directProbe = probeDirectAudioCapabilities(
+            context = context,
+            audioAttributes = audioAttributes,
+            verifyAudioTrackProbe = true,
+            bluetoothAudioActiveOverride = btActive,
+        )
 
         val deviceEncodings = LinkedHashSet<Int>()
         for (enc in KNOWN_DEVICE_ENCODINGS) {

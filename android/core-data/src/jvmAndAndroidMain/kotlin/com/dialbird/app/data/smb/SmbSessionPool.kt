@@ -32,13 +32,6 @@ class SmbReadAheadBuffer(
     var bufferValidLength: Int = 0
         private set
 
-    val bufferEndOffset: Long
-        get() = if (bufferValidLength > 0 && bufferStartOffset >= 0L) {
-            bufferStartOffset + bufferValidLength.toLong()
-        } else {
-            -1L
-        }
-
     fun reset() {
         bufferStartOffset = -1L
         bufferValidLength = 0

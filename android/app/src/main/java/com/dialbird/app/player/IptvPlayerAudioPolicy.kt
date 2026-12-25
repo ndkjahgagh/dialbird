@@ -186,16 +186,9 @@ internal fun IptvPlayerPool.ext_renegotiateActiveSlotsOnAudioHotplug() {
             enableMediaSession = enableSession,
             config = savedConfig,
             isLiveContent = isLive,
-        )
-        rebuilt.audioPipelineSignature = computeAudioPipelineSignature(
-            isMultiView = false,
-            preferExtensionAudio = rebuilt.requestedPreferExtensionAudio,
-            config = savedConfig,
-            btActive = latestBluetoothAudioActive,
-            bitstreamForceFailed = false,
+            aspectMode = savedAspect,
         )
         applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
-        applyLiveSettings(slotIndex, savedConfig, savedAspect)
         playStream(
             slot = rebuilt,
             channelId = channelId,
@@ -323,23 +316,38 @@ internal fun IptvPlayerPool.ext_buildAudioSettingKey(config: PlayerEngineConfig)
     append(config.plexAudioPassthroughCodecs.sortedBy { it.ordinal }.joinToString(",") { it.name })
 }
 
-internal fun IptvPlayerPool.ext_hasPassthroughCaps(
+internal fun IptvPlayerPool.ext_buildEffectiveAudioCapabilities(
     config: PlayerEngineConfig,
     isMultiView: Boolean,
     bitstreamForceFailed: Boolean,
-): Boolean {
+    btActive: Boolean? = null,
+): AudioCapabilities {
     val forceLocalPcmForDsp = !isMultiView &&
         (config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
             config.clampedAudioGainPercent > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT)
-    val effectiveAudioCaps = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+    return DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
         context = context,
         config = config,
         bitstreamForceFailed = bitstreamForceFailed,
         audioAttributes = mediaAudioAttributes,
         forceLocalPcmForDsp = forceLocalPcmForDsp || isMultiView,
+        bluetoothAudioActiveOverride = btActive,
     )
-    return DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
 }
+
+internal fun IptvPlayerPool.ext_hasPassthroughCaps(
+    config: PlayerEngineConfig,
+    isMultiView: Boolean,
+    bitstreamForceFailed: Boolean,
+    btActive: Boolean? = null,
+): Boolean = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(
+    ext_buildEffectiveAudioCapabilities(
+        config = config,
+        isMultiView = isMultiView,
+        bitstreamForceFailed = bitstreamForceFailed,
+        btActive = btActive,
+    ),
+)
 
 internal fun IptvPlayerPool.ext_computeAudioPipelineSignature(
     isMultiView: Boolean,
@@ -347,15 +355,20 @@ internal fun IptvPlayerPool.ext_computeAudioPipelineSignature(
     config: PlayerEngineConfig,
     btActive: Boolean,
     bitstreamForceFailed: Boolean,
+    precomputedHasPassthroughCaps: Boolean? = null,
+    precomputedSkipDownmixForSpatializer: Boolean? = null,
 ): String {
-    val tvDevice = isTvDevice(context)
-    val skipDownmixForSpatializer = !isMultiView &&
-        config.stereoDownmix &&
-        DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
-    val hasPassthroughCaps = ext_hasPassthroughCaps(
+    val skipDownmixForSpatializer = precomputedSkipDownmixForSpatializer ?: run {
+        val tvDevice = isTvDevice(context)
+        !isMultiView &&
+            config.stereoDownmix &&
+            DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
+    }
+    val hasPassthroughCaps = precomputedHasPassthroughCaps ?: ext_hasPassthroughCaps(
         config = config,
         isMultiView = isMultiView,
         bitstreamForceFailed = bitstreamForceFailed,
+        btActive = btActive,
     )
     val plan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
         config = config,

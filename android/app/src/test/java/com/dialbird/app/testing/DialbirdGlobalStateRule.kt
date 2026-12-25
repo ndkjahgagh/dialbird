@@ -5,6 +5,7 @@ import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.sync.PlaybackActivityGate
+import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MediaPlaybackService
@@ -49,6 +50,7 @@ class DialbirdGlobalStateRule : ExternalResource() {
         MediaPlaybackService.resetStateForTest()
         DeviceMediaCapabilities.resetDynamicCacheForTest()
         IptvPlayerPool.resetDynamicCachesForTest()
+        AppLocaleContext.invalidateCache()
     }
 
     companion object {

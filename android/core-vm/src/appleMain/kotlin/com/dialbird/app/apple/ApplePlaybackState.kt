@@ -36,13 +36,6 @@ object ApplePlaybackState {
             GuideCombinedSearchResult(programHits = hits, liveNowHits = live)
         }
 
-    /** The channels that an auto-record rule can be made for. */
-    fun permittedChannels(store: DialbirdStore, state: MainUiState): List<ChannelEntity> =
-        state.allEnabledChannels.filter { channel ->
-            !SourceType.playsOnlyInApp(channel.sourceId) &&
-                store.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs, state.activeProfile)
-        }
-
     /** Bounded query over auto-record-eligible channels avoiding bridging 40k items on @MainActor. */
     fun searchPermittedChannels(
         store: DialbirdStore,

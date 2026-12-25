@@ -63,6 +63,12 @@ interface MultiViewHost {
     /** The profile's channel with this id, or null when it is unknown or blocked. */
     fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
         state.allEnabledChannels.firstOrNull { it.channelId == channelId }
+    /** O(1) lookup of profile-permitted channels sharing [canonicalKey] via CatalogIndex. */
+    fun enabledChannelsByFeedKey(canonicalKey: String, state: MainUiState): List<ChannelEntity> {
+        val key = canonicalKey.trim()
+        if (key.isEmpty()) return emptyList()
+        return state.allEnabledChannels.filter { it.canonicalKey.trim() == key }
+    }
     fun providerPenalty(sourceId: String): Int = 0
     fun isHostForeground(): Boolean
     fun allowsChannelWithPrefs(
@@ -123,8 +129,10 @@ class MultiViewController(
     internal fun attachStreamFormatHintCache(cache: StreamFormatHintCache) {
         streamFormatHintCache = cache
     }
-    private companion object {
+    internal companion object {
         const val RECORDING_HANDOFF_LEGACY = "Watching paused for recording. You can watch again when a connection is free."
+        /** Threshold above which [refreshProfileBudget] offloads `computeBudget` to [defaultDispatcher]. */
+        const val PROFILE_BUDGET_SYNC_THRESHOLD = 512
     }
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -142,6 +150,8 @@ class MultiViewController(
     private val tileFormatFlipAltUrl = HashMap<Int, Boolean>()
     private var budgetRefreshJob: Job? = null
     private val budgetRefreshGen = VmAtomicLong(0L)
+    private var profileBudgetJob: Job? = null
+    private val profileBudgetGen = VmAtomicLong(0L)
     private var multiViewStaggerJob: Job? = null
     private val pendingStaggerSlots = HashSet<Int>()
     /** First starts waiting for the current-programme rating check. Retries and swaps wait in [tileHydrateJobs]. */
@@ -179,6 +189,7 @@ class MultiViewController(
         super.onCleared()
         cancelHydrate()
         budgetRefreshJob?.cancel()
+        profileBudgetJob?.cancel()
         multiViewRecoveryJobs.values.forEach { it.cancel() }
         multiViewRecoveryJobs.clear()
         tileSustainedPlayJobs.values.forEach { it.cancel() }
@@ -214,9 +225,28 @@ class MultiViewController(
             recommendedDecoderCap = probedCap
             if (!platform.hasDecoderCapPref()) {
                 platform.putDecoderCap(probedCap)
+                val snap = ui.value
+                val probedBudget = MultiViewBudgetPolicy.computeBudget(
+                    snap.sources.filter { it.enabled },
+                    probedCap,
+                    snap.multiViewBudget.accountBySource,
+                    snap.allEnabledChannels,
+                    maxDistinctVisibleChannels = snap.visibleChannels.size,
+                )
                 withContext(mainImmediate) {
                     ui.update { it.copy(multiViewDecoderCap = probedCap) }
-                    refreshProfileBudget()
+                    val cur = ui.value
+                    if (cur.sources === snap.sources &&
+                        cur.allEnabledChannels === snap.allEnabledChannels &&
+                        cur.visibleChannels.size == snap.visibleChannels.size &&
+                        cur.multiViewBudget.accountBySource == snap.multiViewBudget.accountBySource
+                    ) {
+                        profileBudgetGen.incrementAndGet()
+                        profileBudgetJob?.cancel()
+                        enforceMultiViewBudgetOnActiveSlots(probedBudget)
+                    } else {
+                        refreshProfileBudget()
+                    }
                 }
             }
         }
@@ -226,31 +256,40 @@ class MultiViewController(
     fun refreshConnectionBudgetAsync(enabled: List<PlaylistSourceEntity>) {
         val bGen = budgetRefreshGen.incrementAndGet()
         budgetRefreshJob?.cancel()
+        profileBudgetGen.incrementAndGet()
+        profileBudgetJob?.cancel()
         budgetRefreshJob = scope.launch {
             val accounts = withContext(ioDispatcher) {
                 connectionBudgetAccounts(enabled)
             }
             if (budgetRefreshGen.get() == bGen) {
                 val cur = ui.value
-                val fullBudget = if (accounts != null) {
-                    MultiViewBudgetPolicy.computeBudget(
-                        cur.sources.filter { it.enabled },
-                        cur.multiViewDecoderCap,
-                        accounts,
-                        cur.allEnabledChannels,
-                        maxDistinctVisibleChannels = cur.visibleChannels.size,
-                    )
-                } else {
-                    MultiViewBudgetPolicy.computeBudget(emptyList(), cur.multiViewDecoderCap)
+                val fullBudget = withContext(defaultDispatcher) {
+                    if (accounts != null) {
+                        MultiViewBudgetPolicy.computeBudget(
+                            cur.sources.filter { it.enabled },
+                            cur.multiViewDecoderCap,
+                            accounts,
+                            cur.allEnabledChannels,
+                            maxDistinctVisibleChannels = cur.visibleChannels.size,
+                        )
+                    } else {
+                        MultiViewBudgetPolicy.computeBudget(emptyList(), cur.multiViewDecoderCap)
+                    }
                 }
-                enforceMultiViewBudgetOnActiveSlots(fullBudget)
+                if (budgetRefreshGen.get() == bGen) {
+                    enforceMultiViewBudgetOnActiveSlots(fullBudget)
+                }
             }
         }
     }
 
     /** applyParentRules: budgetRefreshJob?.cancel() */
     fun cancelBudgetRefresh() {
+        budgetRefreshGen.incrementAndGet()
         budgetRefreshJob?.cancel()
+        profileBudgetGen.incrementAndGet()
+        profileBudgetJob?.cancel()
     }
 
     private fun cancelPendingGridSelection() {
@@ -352,9 +391,20 @@ class MultiViewController(
         val st = ui.value
         if (st.activeSection == NavSection.MULTI_VIEW && st.multiView.tileChannels.isEmpty() && st.multiViewBudget.isMultiViewSupported && !st.cast.isConnectingOrConnected) {
             pendingRestoredMultiViewIds = null
-            val byId = allowedChannels.associateBy { it.channelId }
             val allows = host.compileChannelPredicate(st.effectiveParentRules, st.channelPrefs)
-            val resolved = restoredMvIds.mapNotNull { byId[it] }.filter(allows)
+            val resolved = if (allowedChannels === st.allEnabledChannels) {
+                restoredMvIds.mapNotNull { id -> host.enabledChannel(id, st)?.takeIf(allows) }
+            } else {
+                val wanted = restoredMvIds.toHashSet()
+                val found = HashMap<String, ChannelEntity>(wanted.size)
+                for (ch in allowedChannels) {
+                    if (ch.channelId in wanted) {
+                        found[ch.channelId] = ch
+                        if (found.size == wanted.size) break
+                    }
+                }
+                restoredMvIds.mapNotNull { found[it]?.takeIf(allows) }
+            }
             if (resolved.isNotEmpty()) {
                 assignMultiViewChannels(resolved)
             }
@@ -579,7 +629,12 @@ class MultiViewController(
         val playingCountry = guideCountry(previous)
         val country = guideCountry(failed) ?: playingCountry
         if (playingCountry != null && playingCountry != country) return false
-        val peers = state.allEnabledChannels.filter { ch ->
+        val standbyCandidates = when {
+            pinned.isNotEmpty() -> listOfNotNull(host.enabledChannel(pinned, state))
+            failed.canonicalKey.isNotBlank() -> host.enabledChannelsByFeedKey(failed.canonicalKey, state)
+            else -> emptyList()
+        }
+        val peers = standbyCandidates.filter { ch ->
             ch.channelId !in refusedPeerIds && ch.visibility == "standby" && ch.canonicalKey == failed.canonicalKey && ch.bucket != "Live Events" &&
                 (pinned.isEmpty() || ch.channelId == pinned) &&
                 (country == null || guideCountry(ch)?.let { it == country } != false) &&
@@ -666,14 +721,43 @@ class MultiViewController(
     }
 
     fun refreshProfileBudget() {
+        val pGen = profileBudgetGen.incrementAndGet()
+        profileBudgetJob?.cancel()
         val state = ui.value
-        enforceMultiViewBudgetOnActiveSlots(MultiViewBudgetPolicy.computeBudget(
-            state.sources.filter { it.enabled },
-            state.multiViewDecoderCap,
-            state.multiViewBudget.accountBySource,
-            state.allEnabledChannels,
-            maxDistinctVisibleChannels = state.visibleChannels.size,
-        ))
+        if (state.allEnabledChannels.size <= PROFILE_BUDGET_SYNC_THRESHOLD) {
+            enforceMultiViewBudgetOnActiveSlots(
+                MultiViewBudgetPolicy.computeBudget(
+                    state.sources.filter { it.enabled },
+                    state.multiViewDecoderCap,
+                    state.multiViewBudget.accountBySource,
+                    state.allEnabledChannels,
+                    maxDistinctVisibleChannels = state.visibleChannels.size,
+                ),
+            )
+            return
+        }
+        val connGen = budgetRefreshGen.get()
+        profileBudgetJob = scope.launch(mainImmediate) {
+            val budget = withContext(defaultDispatcher) {
+                MultiViewBudgetPolicy.computeBudget(
+                    state.sources.filter { it.enabled },
+                    state.multiViewDecoderCap,
+                    state.multiViewBudget.accountBySource,
+                    state.allEnabledChannels,
+                    maxDistinctVisibleChannels = state.visibleChannels.size,
+                )
+            }
+            val latest = ui.value
+            if (profileBudgetGen.get() == pGen &&
+                budgetRefreshGen.get() == connGen &&
+                latest.multiViewDecoderCap == state.multiViewDecoderCap &&
+                latest.sources === state.sources &&
+                latest.allEnabledChannels === state.allEnabledChannels &&
+                latest.multiViewBudget.accountBySource == state.multiViewBudget.accountBySource
+            ) {
+                enforceMultiViewBudgetOnActiveSlots(budget)
+            }
+        }
     }
 
     fun enforceMultiViewBudgetOnActiveSlots(budget: MultiViewBudget) {
@@ -1980,10 +2064,9 @@ class MultiViewController(
         val ids = runCatching { prefJson.decodeFromString<List<String>>(preset.channelIdsJson) }
             .getOrDefault(emptyList())
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
-        val byId = state.allEnabledChannels
-            .filter(allows)
-            .associateBy { it.channelId }
-        val resolved = ids.mapNotNull { byId[it] }
+        val resolved = ids.mapNotNull { id ->
+            host.enabledChannel(id, state)?.takeIf(allows)
+        }
         if (resolved.isEmpty()) {
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_PRESET_EMPTY, preset.name))
             return

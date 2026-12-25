@@ -1,8 +1,10 @@
 package com.dialbird.app.store
 
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.GameFeedOption
+import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.sports.EpgSelectionPolicy
@@ -355,20 +357,49 @@ internal class SinglePlaybackRecoveryDelegate(
     }
 
     /**
-     * Reports the next backup feed, or null when none is left. For a restricted profile the current programme of
-     * each candidate is checked first, and nothing is reported once the viewer has moved to another channel.
+     * Reports the next backup feed, or null when none is left. Runs peer selection off Main on
+     * [DialbirdStore.defaultDispatcher] (protecting against lazy failover index construction), checks
+     * [SinglePlaybackCoordinator.singlePlayerTargetSeq] on return to Main, and for restricted profiles
+     * verifies the current programme rating before reporting.
      */
     private fun selectAllowedPeer(current: ChannelEntity, onSelected: (ChannelEntity?) -> Unit) {
         val start = store.uiStateHolder.value
-        if (!start.effectiveParentRules.restricted) {
-            onSelected(findNextPeer(current))
-            return
-        }
         val sequence = playback.singlePlayerTargetSeq
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY, store.mainImmediate) {
             while (true) {
-                val rules = store.uiStateHolder.value.effectiveParentRules
-                val peer = findNextPeer(current)
+                val snap = store.uiStateHolder.value
+                val rules = snap.effectiveParentRules
+                val triedSnapshot = playback.singleSessionTriedChannelIds.toHashSet()
+                val refusedSnapshot = HashMap(playback.accountRefusals)
+                val rawById = store.catalogProjection.rawEnabledChannelsById
+                val enabledById = store.catalogProjection.enabledChannelsById
+                val sportsIndex = store.sports.catalogIndex
+                val providerPenalties = store.providerHealth.value.mapValues { it.value.penalty }
+                val healthSnapshot = store.feedHealthStore.healthSnapshot()
+                val peer = withContext(store.defaultDispatcher) {
+                    findNextPeer(
+                        current = current,
+                        state = snap,
+                        triedIds = triedSnapshot,
+                        accountRefusals = refusedSnapshot,
+                        rawById = rawById,
+                        enabledById = enabledById,
+                        sportsIndex = sportsIndex,
+                        providerPenalties = providerPenalties,
+                        healthSnapshot = healthSnapshot,
+                    )
+                }
+                ensureActive()
+                val afterSearch = store.uiStateHolder.value
+                if (sequence != playback.singlePlayerTargetSeq || start.activeProfile.id != afterSearch.activeProfile.id ||
+                    afterSearch.isProfileSelectionRequired || !afterSearch.singlePlayer.isSinglePlayerOpen ||
+                    afterSearch.singlePlayer.activeChannelId != current.channelId
+                ) return@launchKeyed
+                if (rules != afterSearch.effectiveParentRules) continue
+                if (!afterSearch.effectiveParentRules.restricted) {
+                    onSelected(peer)
+                    return@launchKeyed
+                }
                 val allowed = peer == null ||
                     runSuspendCatching { store.epgGuide.allowsCurrentBroadcast(peer) }.getOrDefault(false)
                 ensureActive()
@@ -1546,48 +1577,57 @@ internal class SinglePlaybackRecoveryDelegate(
         }
     }
 
-    private fun findNextPeer(current: ChannelEntity): ChannelEntity? {
-        val state = store.uiStateHolder.value
-        val projected = store.catalogProjection.enabledChannelsById[current.channelId] ?: current
+    private fun findNextPeer(
+        current: ChannelEntity,
+        state: MainUiState,
+        triedIds: Set<String>,
+        accountRefusals: Map<String, Boolean>,
+        rawById: Map<String, ChannelEntity>,
+        enabledById: Map<String, ChannelEntity>,
+        sportsIndex: SportsChannelMatcher.CatalogIndex?,
+        providerPenalties: Map<String, Int>,
+        healthSnapshot: Map<String, Pair<Int, Int>>,
+    ): ChannelEntity? {
+        val projected = enabledById[current.channelId] ?: current
         fun isRefused(channel: ChannelEntity) =
-            playback.accountRefusals[playback.quotaFor(state, channel.sourceId).account] == true
+            accountRefusals[playback.quotaFor(state, channel.sourceId).account] == true
         val explicitBackupIds = state.channelPrefs[current.channelId]?.effectiveBackupChannelIds().orEmpty()
         for (explicitBackupId in explicitBackupIds) {
-            if (explicitBackupId in playback.singleSessionTriedChannelIds) continue
-            val explicitMatch = (store.catalogProjection.rawEnabledChannelsById[explicitBackupId]
+            if (explicitBackupId in triedIds) continue
+            val explicitMatch = (rawById[explicitBackupId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == explicitBackupId })
-                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
+                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs, state.activeProfile) }
             if (explicitMatch != null) return explicitMatch
         }
         val sourceTypeById = state.sources.associate { it.id to it.sourceType }
         val sp = state.singlePlayer
         val sortedOpts = sp.feedOptions
-            .filter { it.channelId !in playback.singleSessionTriedChannelIds }
+            .filter { it.channelId !in triedIds }
             .sortedWith(
                 compareBy<GameFeedOption>(
-                    { store.feedHealthStore.healthTier(it.channelId).first },
-                    { sp.gameId == null && store.catalogProjection.enabledChannelsById[it.channelId]?.canonicalKey != projected.canonicalKey },
-                    { store.catalogProjection.enabledChannelsById[it.channelId]?.let { ch -> store.reliability.penalty(ch.sourceId) } ?: 0 },
+                    { healthSnapshot[it.channelId]?.first ?: 0 },
+                    { sp.gameId == null && enabledById[it.channelId]?.canonicalKey != projected.canonicalKey },
+                    { enabledById[it.channelId]?.let { ch -> providerPenalties[ch.sourceId] ?: 0 } ?: 0 },
                 ),
             )
         for (opt in sortedOpts) {
-            val match = (store.catalogProjection.rawEnabledChannelsById[opt.channelId]
+            val match = (rawById[opt.channelId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == opt.channelId })
-                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
+                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs, state.activeProfile) }
             if (match != null && ChannelGrouping.allowsAutomaticPeer(projected, match) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, match, sourceTypeById)
             ) return match
         }
-        val idx = store.sports.catalogIndex ?: return null
+        val idx = sportsIndex ?: return null
         return idx.getFailoverPeers(
             ch = projected,
-            triedIds = playback.singleSessionTriedChannelIds,
-            providerPenalties = store.providerHealth.value.mapValues { it.value.penalty },
-            healthTiers = store.feedHealthStore.healthSnapshot(),
+            triedIds = triedIds,
+            providerPenalties = providerPenalties,
+            healthTiers = healthSnapshot,
             verifiedStats = state.verifiedStreamStats,
-        ).mapNotNull { store.catalogProjection.enabledChannelsById[it.channelId] }.firstOrNull {
+        ).mapNotNull { enabledById[it.channelId] }.firstOrNull {
             !isRefused(it) && ChannelGrouping.allowsAutomaticPeer(projected, it) &&
-                store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) &&
+                store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs, state.activeProfile) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, it, sourceTypeById)
         }
     }

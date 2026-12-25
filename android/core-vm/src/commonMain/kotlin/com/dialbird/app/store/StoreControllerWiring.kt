@@ -103,6 +103,8 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
         ): (ChannelEntity) -> Boolean = parentalSession.compileChannelPredicate(rules, channelPrefs)
         override fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
             catalogProjection.enabledChannel(channelId, state)
+        override suspend fun ensureEffectiveGuideIds(state: MainUiState): Map<String, String> =
+            epgGuide.ensureEffectiveGuideIds(state)
         override fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String =
             this@createUxPersonalization.resolveDisplayChannelTitle(channel, state)
         override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
@@ -151,7 +153,7 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
         override fun activeVodCaptionScopeKey(): String? =
             singlePlayback.activeVodTrackScopeKey()
                 ?: singlePlayback.activeOfflineDownload?.let { "offline_vod:${it.downloadId}" }
-        override fun readGlobalCaptionStyle(): CaptionStylePrefs = readStoredCaptionStyle()
+        override fun readGlobalCaptionStyle(): CaptionStylePrefs = bootstrap.readStoredCaptionStyle()
         override fun republishWatchNextForPreferenceChange() {
             val snap = uiStateHolder.value
             if (snap.isProfileSelectionRequired) return
@@ -213,8 +215,8 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
         }
         applyStep { profileController.reloadProfiles() }
         applyStep { catalogProjection.reloadProfileScopedState(uiState.value.activeProfile.id) }
-        applyStep { reloadUxAndProfilePrefs(uiState.value.activeProfile.id) }
-        applyStep { applyUserSyncModuleInference() }
+        applyStep { bootstrap.reloadUxAndProfilePrefs(uiState.value.activeProfile.id) }
+        applyStep { bootstrap.applyUserSyncModuleInference() }
         applyStep { bootstrap.applySyncedModules() }
         if (failed) {
             storePlatform.recordSyncFeedbackEvent(false)
@@ -307,7 +309,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
             cancelPendingPlexDownloadResolveJobsInternal()
             catalogProjection.reloadProfileScopedState(next.id)
             if (uiStateHolder.value.activeProfile != next) return
-            reloadUxAndProfilePrefs(next.id)
+            bootstrap.reloadUxAndProfilePrefs(next.id)
             val active = activeTarget
             val curOffline = singlePlayback.activeOfflineDownload
             val curSt = uiStateHolder.value
@@ -655,6 +657,8 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
             profile: UserProfileEntity,
         ): Boolean = this@createDvr.allowsChannelWithPrefs(channel, rules, channelPrefs, profile)
         override fun catalogIndex(): CatalogIndex = catalogProjection.catalogIndex
+        override suspend fun ensureEffectiveGuideIds(state: MainUiState): Map<String, String> =
+            epgGuide.ensureEffectiveGuideIds(state)
         override fun onLocalTrashChanged() {
             uxPersonalization.refreshUnifiedContinueWatching()
             catalogProjection.scheduleTvHomeWatchNextSync(uiStateHolder.value.continueWatching)
@@ -907,6 +911,8 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
     host = object : MultiViewHost {
         override fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
             catalogProjection.enabledChannel(channelId, state)
+        override fun enabledChannelsByFeedKey(canonicalKey: String, state: MainUiState): List<ChannelEntity> =
+            catalogProjection.enabledChannelsByFeedKey(canonicalKey, state)
         override fun providerPenalty(sourceId: String) = reliability.penalty(sourceId)
         override fun isHostForeground(): Boolean = isHostForeground
         override fun allowsChannelWithPrefs(

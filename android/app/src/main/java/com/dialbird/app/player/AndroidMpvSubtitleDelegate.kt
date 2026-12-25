@@ -403,7 +403,7 @@ internal class AndroidMpvSubtitleDelegate(
     }
 
     fun buildDiagnosticsSnapshot(holder: AndroidMpvSlotHolder): StreamDiagnosticsSnapshot {
-        val thermalStatus = IptvPlayerPool.queryThermalStatus(appContext)
+        val thermalStatus = IptvPlayerPool.cachedThermalStatus(appContext)
         val vCodec = holder.cachedVideoCodec
         val vBitrateKbps = holder.cachedVideoBitrateKbps
         val aCodec = holder.cachedAudioCodec

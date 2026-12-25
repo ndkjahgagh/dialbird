@@ -61,6 +61,7 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         bitstreamForceFailed = false,
         audioAttributes = mediaAudioAttributes,
         forceLocalPcmForDsp = forceLocalPcmForDsp,
+        bluetoothAudioActiveOverride = btActive,
     )
     val hasPassthroughCaps = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
     val routingPlan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
@@ -79,12 +80,11 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         routingPlan = routingPlan,
         bluetoothAudioActive = btActive,
         syncOffsetRef = isolatedOffsetUs,
+        precomputedAudioCapabilities = effectiveAudioCaps,
     )
     val tunnelingAllowed = shouldEnableTunneling(
         config = config,
         isMultiView = false,
-        isLiveContent = false,
-        isTvDevice = isTvDevice(context),
         bluetoothAudioActive = btActive,
     )
     val trackSelector = DefaultTrackSelector(context, DialbirdMediaSourceFactory.DialbirdAdaptiveTrackSelectionFactory()).apply {

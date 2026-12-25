@@ -423,6 +423,14 @@ internal fun resolveGuideProgramActionPlan(
     )
 }
 
+internal data class GuideHoverCandidate(
+    val channelId: String,
+    val programStartSec: Long? = null,
+    val gapStartSec: Long? = null,
+    val gapEndSec: Long? = null,
+    val gapState: GuideGapState = GuideGapState.NONE,
+)
+
 @Stable
 internal class GuideSpotlightFocusState(
     initialChannelId: String? = null,
@@ -436,6 +444,7 @@ internal class GuideSpotlightFocusState(
     var focusedGapState by mutableStateOf(GuideGapState.NONE)
 
     // Pointer hover preview overlay metadata (N01): never modifies keyboard focus or tuning.
+    var pendingHover by mutableStateOf<GuideHoverCandidate?>(null)
     var hoverChannelId by mutableStateOf<String?>(null)
     var hoverProgramStart by mutableStateOf<Long?>(null)
     var hoverGapStartSec by mutableStateOf<Long?>(null)
@@ -448,6 +457,9 @@ internal class GuideSpotlightFocusState(
     var isVerticalJumping: Boolean = false
 
     fun clearHover() {
+        if (pendingHover != null) {
+            pendingHover = null
+        }
         if (hoverChannelId != null) {
             hoverChannelId = null
             hoverProgramStart = null

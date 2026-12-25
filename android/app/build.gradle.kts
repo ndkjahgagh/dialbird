@@ -108,7 +108,7 @@ val generateSharedStrings = tasks.register<GenerateSharedStrings>("generateShare
     sharedStrings.from(
         fileTree(rootProject.file("shared-ui/src/commonMain/composeResources")) { include("values*/*.xml") },
     )
-    appSources.from(fileTree("src") { include("**/*.kt", "**/*.java", "*/AndroidManifest.xml", "*/res/**/*.xml") })
+    appSources.from(fileTree("src/main") { include("**/*.kt", "**/*.java", "AndroidManifest.xml", "res/**/*.xml") })
 }
 
 val localProps = Properties().apply {
@@ -290,8 +290,9 @@ android {
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
             excludes += "DebugProbesKt.bin"
             excludes += "kotlin-tooling-metadata.json"
-            // The app ships this text once, as assets/licenses/Apache-2.0.txt.
+            // The app ships this text once, as assets/licenses/Apache-2.0.txt; Bouncy Castle's license is in THIRD-PARTY-NOTICES.txt.
             excludes += "META-INF/androidx/**/LICENSE.txt"
+            excludes += "META-INF/LICENSE.md"
             excludes += "org/bouncycastle/pqc/**"
             excludes += "org/bouncycastle/x509/CertPathReviewerMessages*"
         }
@@ -375,12 +376,12 @@ dependencies {
     testImplementation(libs.tukaani.xz)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.junit)
     androidTestImplementation(libs.androidx.lifecycle.viewmodel.compose)
     androidTestImplementation(libs.androidx.room.testing)
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }

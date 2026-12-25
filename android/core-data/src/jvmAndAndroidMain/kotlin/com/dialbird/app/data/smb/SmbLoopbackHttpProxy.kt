@@ -387,7 +387,31 @@ open class SmbLoopbackHttpProxy(
                 }
                 try {
                     val contentType = contentTypeForPath(entry.relativePath)
-                    var fileSize = lease.session.fileLength.coerceAtLeast(0L)
+                    var fileSize = if (lease.reused) {
+                        try {
+                            lease.session.refreshFileLength().coerceAtLeast(0L)
+                        } catch (_: Throwable) {
+                            lease.markBroken()
+                            if (closed.get()) {
+                                anyReadFailure.set(true)
+                                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                                return
+                            }
+                            lease.close()
+                            lease = try {
+                                sessionPool.acquireFresh(routeKey, resolvedConfig, entry.relativePath)
+                            } catch (_: Throwable) {
+                                anyReadFailure.set(true)
+                                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                                return
+                            }
+                            lease.session.fileLength.coerceAtLeast(0L)
+                        }
+                    } else {
+                        lease.session.fileLength.coerceAtLeast(0L)
+                    }
                     var startOffset = 0L
                     var endInclusive = if (fileSize > 0L) fileSize - 1L else -1L
                     var isPartial = false

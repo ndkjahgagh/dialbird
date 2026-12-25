@@ -342,16 +342,6 @@ class AssOverlayController {
         return paint
     }
 
-    /** Registers an embedded font attachment (e.g. from MKV/Plex) with the native libass engine. */
-    fun addFont(name: String, data: ByteArray): Boolean = synchronized(lock) {
-        if (released || name.isBlank() || data.isEmpty()) return false
-        val engine = ensureNativeEngineLocked() ?: return false
-        runCatching {
-            engine.addFont(name, data)
-            true
-        }.getOrDefault(false)
-    }
-
     /** Loads a full ASS/SSA subtitle script from raw UTF-8/UTF-16 bytes. */
     fun loadAssTrack(bytes: ByteArray): Boolean = synchronized(lock) {
         if (released || bytes.isEmpty()) return false

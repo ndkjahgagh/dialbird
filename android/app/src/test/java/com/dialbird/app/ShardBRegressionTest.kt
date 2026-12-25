@@ -1029,8 +1029,6 @@ class ShardBRegressionTest {
             DialbirdAudioSinkWrapper.shouldEnableTunneling(
                 config = tunneledLiveCfg,
                 isMultiView = false,
-                isLiveContent = true,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
                 playbackSpeed = 1.0f,
             ),
@@ -1039,8 +1037,6 @@ class ShardBRegressionTest {
             DialbirdAudioSinkWrapper.shouldEnableTunneling(
                 config = tunneledLiveCfg,
                 isMultiView = false,
-                isLiveContent = true,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
                 playbackSpeed = 1.5f,
             ),
@@ -1049,8 +1045,6 @@ class ShardBRegressionTest {
             DialbirdAudioSinkWrapper.shouldEnableTunneling(
                 config = tunneledLiveCfg,
                 isMultiView = false,
-                isLiveContent = true,
-                isTvDevice = true,
                 bluetoothAudioActive = false,
                 playbackSpeed = 1.0f,
             ),

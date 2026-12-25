@@ -261,6 +261,117 @@ class SmbLoopbackHttpProxyTest {
     }
 
     @Test
+    fun smbLoopbackHttpProxy_refreshesGrowingFileLengthOnReusedSessionAndRecoversOnRefreshFailure() {
+        val fullPayload = ByteArray(12 * 1024) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+        val liveFileSize = AtomicInteger(4096)
+        val openCount = AtomicInteger(0)
+        val refreshCount = AtomicInteger(0)
+        val failNextRefresh = AtomicBoolean(false)
+        val firstClosed = AtomicBoolean(false)
+
+        SmbLoopbackHttpProxy(
+            readAheadBytes = 64 * 1024,
+            writeChunkBytes = 4096,
+            sessionOpener = { _, _ ->
+                val openIdx = openCount.incrementAndGet()
+                // Mimic ReadHandle.fileLength: immutable snapshot captured once at open time.
+                val initialSnapshotLength = liveFileSize.get().toLong()
+                object : SmbReadSession {
+                    override val fileLength: Long get() = initialSnapshotLength
+
+                    override fun refreshFileLength(): Long {
+                        refreshCount.incrementAndGet()
+                        if (failNextRefresh.getAndSet(false)) {
+                            throw IOException("Simulated dead idle SMB socket on refreshFileLength")
+                        }
+                        return liveFileSize.get().toLong()
+                    }
+
+                    override fun readAt(offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int {
+                        val curLen = liveFileSize.get().toLong()
+                        if (offset >= curLen) return 0
+                        val n = minOf(length.toLong(), curLen - offset).toInt()
+                        System.arraycopy(fullPayload, offset.toInt(), dst, dstOffset, n)
+                        return n
+                    }
+
+                    override fun close() {
+                        if (openIdx == 1) firstClosed.set(true)
+                    }
+                }
+            },
+        ).use { proxy ->
+            val url = URL(proxy.registerTarget(sampleCfg, "Recordings/ActiveShow.ts")!!)
+
+            // 1) Initial read while file is 4096 bytes -> populates idle session pool.
+            val c1 = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+                connectTimeout = 2_000
+                readTimeout = 2_000
+            }
+            assertEquals(206, c1.responseCode)
+            assertEquals("bytes 0-4095/4096", c1.getHeaderField("Content-Range"))
+            assertArrayEquals(fullPayload.copyOfRange(0, 4096), c1.inputStream.use { it.readBytes() })
+            c1.disconnect()
+            awaitIdleSession(proxy)
+            assertEquals(1, openCount.get())
+            assertEquals(0, refreshCount.get())
+
+            // 2) Active recording grows to 8192 bytes while session is idle in pool.
+            liveFileSize.set(8192)
+
+            // HEAD on reused session must refresh and advertise the grown length (8192, not stale 4096).
+            val headConn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = 2_000
+                readTimeout = 2_000
+            }
+            assertEquals(200, headConn.responseCode)
+            assertEquals("8192", headConn.getHeaderField("Content-Length"))
+            headConn.disconnect()
+            awaitIdleSession(proxy)
+            assertEquals(1, openCount.get())
+            assertEquals(1, refreshCount.get())
+
+            // Chase-play Range past initial snapshot (4096..8191) must succeed with 206 instead of stale 416.
+            val c2 = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=4096-8191")
+                connectTimeout = 2_000
+                readTimeout = 2_000
+            }
+            assertEquals(206, c2.responseCode)
+            assertEquals("bytes 4096-8191/8192", c2.getHeaderField("Content-Range"))
+            assertArrayEquals(fullPayload.copyOfRange(4096, 8192), c2.inputStream.use { it.readBytes() })
+            c2.disconnect()
+            awaitIdleSession(proxy)
+            assertEquals(1, openCount.get())
+            assertEquals(2, refreshCount.get())
+
+            // 3) If refreshFileLength() throws on a dead idle socket, proxy marks stale lease broken,
+            // closes it, acquires a fresh session, and serves the grown range transparently.
+            liveFileSize.set(12 * 1024)
+            failNextRefresh.set(true)
+            val c3 = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=8192-12287")
+                connectTimeout = 2_000
+                readTimeout = 2_000
+            }
+            assertEquals(206, c3.responseCode)
+            assertEquals("bytes 8192-12287/12288", c3.getHeaderField("Content-Range"))
+            assertArrayEquals(fullPayload.copyOfRange(8192, 12288), c3.inputStream.use { it.readBytes() })
+            c3.disconnect()
+
+            assertTrue("Stale session that failed refreshFileLength must be marked broken and closed", firstClosed.get())
+            assertEquals(2, openCount.get())
+            assertEquals(3, refreshCount.get())
+            assertFalse("Transparent recovery on refreshFileLength failure must not flag failure", proxy.consumeAnyReadFailure())
+        }
+    }
+
+    @Test
     fun smbLoopbackHttpProxy_dynamicTargetValidatesTargetIdRetriesOpenAndFlagsPrematureEof() {
         val payload = ByteArray(8192) { (it * 3 and 0xFF).toByte() }
         val activeCfg = AtomicReference(sampleCfg)

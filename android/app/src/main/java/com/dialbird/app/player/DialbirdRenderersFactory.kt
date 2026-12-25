@@ -18,6 +18,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
@@ -191,6 +192,7 @@ internal object DialbirdRenderersFactory {
         assHandler: AssHandler?,
         slotIndex: Int,
         streamGenProvider: () -> Long,
+        precomputedAudioCapabilities: AudioCapabilities? = null,
     ): RenderersFactory {
         val extMode = if (routingPlan.preferFfmpegAudio) {
             DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
@@ -199,13 +201,15 @@ internal object DialbirdRenderersFactory {
         }
         // P0-07: Include isMultiView via forceLocalPcmForCapabilities so Multi-View never negotiates
         // raw AC-3/E-AC-3 passthrough while bitstreamPassthroughActive == false.
-        val effectiveAudioCapabilities = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
-            context = context,
-            config = config,
-            bitstreamForceFailed = bitstreamForceFailed,
-            audioAttributes = mediaAudioAttributes,
-            forceLocalPcmForDsp = routingPlan.forceLocalPcmForCapabilities,
-        )
+        val effectiveAudioCapabilities = precomputedAudioCapabilities
+            ?: DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+                context = context,
+                config = config,
+                bitstreamForceFailed = bitstreamForceFailed,
+                audioAttributes = mediaAudioAttributes,
+                forceLocalPcmForDsp = routingPlan.forceLocalPcmForCapabilities,
+                bluetoothAudioActiveOverride = bluetoothAudioActive,
+            )
         val baseSelector = when {
             // Honor an explicit software preference before applying the hardware-first grid
             // default. A device with a failing hardware decoder needs a usable escape hatch.

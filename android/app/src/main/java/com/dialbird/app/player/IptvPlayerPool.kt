@@ -3,7 +3,6 @@ package com.dialbird.app.player
 import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioTrack
-import android.media.MediaFormat
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Handler
@@ -27,13 +26,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
-import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioCapabilitiesReceiver
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.source.chunk.Chunk
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.session.MediaSession
@@ -451,11 +449,12 @@ class IptvPlayerPool(
         assHandler: AssHandler? = null,
         slotIndex: Int = 0,
         streamGenProvider: () -> Long = { slots[slotIndex]?.prepGen ?: 0L },
+        precomputedAudioCapabilities: AudioCapabilities? = null,
     ): RenderersFactory = ext_buildRenderersFactory(
         config, isMultiView, routingPlan, bitstreamForceFailed, bluetoothAudioActive, syncOffsetRef,
         gainPercentProvider, enableLowLatencyProvider, singleLiveTsProvider, changingChannelProvider,
         stallDetector, trackedAudioTrackRef, onLoudnessProcessorCreated, onAudioSinkCreated,
-        onAudioTrackStallRecover, assHandler, slotIndex, streamGenProvider,
+        onAudioTrackStallRecover, assHandler, slotIndex, streamGenProvider, precomputedAudioCapabilities,
     )
 
     /** Creates an ExoPlayer for saved recordings (local, SAF, SMB/NAS, or Dispatcharr HTTP) using the same FFmpeg audio/video pipeline. */
@@ -529,8 +528,22 @@ class IptvPlayerPool(
     internal fun escalateMultiViewTileToSoftwareDecoder(slot: ManagedSlot): Boolean = ext_escalateMultiViewTileToSoftwareDecoder(slot)
     internal fun buildAudioSettingKey(config: PlayerEngineConfig): String = ext_buildAudioSettingKey(config)
     internal fun computeAudioPipelineSignature(
-        isMultiView: Boolean, preferExtensionAudio: Boolean, config: PlayerEngineConfig, btActive: Boolean, bitstreamForceFailed: Boolean,
-    ): String = ext_computeAudioPipelineSignature(isMultiView, preferExtensionAudio, config, btActive, bitstreamForceFailed)
+        isMultiView: Boolean,
+        preferExtensionAudio: Boolean,
+        config: PlayerEngineConfig,
+        btActive: Boolean,
+        bitstreamForceFailed: Boolean,
+        precomputedHasPassthroughCaps: Boolean? = null,
+        precomputedSkipDownmixForSpatializer: Boolean? = null,
+    ): String = ext_computeAudioPipelineSignature(
+        isMultiView = isMultiView,
+        preferExtensionAudio = preferExtensionAudio,
+        config = config,
+        btActive = btActive,
+        bitstreamForceFailed = bitstreamForceFailed,
+        precomputedHasPassthroughCaps = precomputedHasPassthroughCaps,
+        precomputedSkipDownmixForSpatializer = precomputedSkipDownmixForSpatializer,
+    )
 
     fun applyLiveSettings(slotIndex: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode? = null) =
         ext_applyLiveSettings(slotIndex, config, aspectMode)
@@ -542,7 +555,16 @@ class IptvPlayerPool(
         enableMediaSession: Boolean = !isMultiView && slotIndex == 0,
         config: PlayerEngineConfig = PlayerEngineConfig(),
         isLiveContent: Boolean = true,
-    ): ManagedSlot = ext_getOrCreateSlot(slotIndex, isMultiView, preferExtensionAudio, enableMediaSession, config, isLiveContent)
+        aspectMode: VideoAspectMode? = null,
+    ): ManagedSlot = ext_getOrCreateSlot(
+        slotIndex = slotIndex,
+        isMultiView = isMultiView,
+        preferExtensionAudio = preferExtensionAudio,
+        enableMediaSession = enableMediaSession,
+        config = config,
+        isLiveContent = isLiveContent,
+        aspectMode = aspectMode,
+    )
 
     internal fun attachSlotListeners(slotIndex: Int, managed: ManagedSlot, player: ExoPlayer) =
         ext_attachSlotListeners(slotIndex, managed, player)
@@ -677,17 +699,14 @@ class IptvPlayerPool(
             DialbirdAudioSinkWrapper.hasTunnelingIncompatibleAudioProcessing(config)
         @JvmOverloads
         fun shouldEnableTunneling(
-            config: PlayerEngineConfig, isMultiView: Boolean, isLiveContent: Boolean, isTvDevice: Boolean,
+            config: PlayerEngineConfig, isMultiView: Boolean,
             bluetoothAudioActive: Boolean = false, hasActiveAudioDspOrOffset: Boolean = hasTunnelingIncompatibleAudioProcessing(config),
         ): Boolean = DialbirdAudioSinkWrapper.shouldEnableTunneling(
-            config, isMultiView, isLiveContent, isTvDevice, bluetoothAudioActive, hasActiveAudioDspOrOffset,
+            config, isMultiView, bluetoothAudioActive, hasActiveAudioDspOrOffset,
         )
 
-        internal fun isAmlogicOrMediaTekDecoder(codecName: String): Boolean = HdrBitstreamRewriters.isAmlogicOrMediaTekDecoder(codecName)
         internal fun evaluateCodecReuseDiscardReasons(codecName: String, oldFormat: Format, newFormat: Format): Int =
             HdrBitstreamRewriters.evaluateCodecReuseDiscardReasons(codecName, oldFormat, newFormat)
-        internal fun evaluateCodecReuseOverride(codecName: String, oldFormat: Format, newFormat: Format): DecoderReuseEvaluation? =
-            HdrBitstreamRewriters.evaluateCodecReuseOverride(codecName, oldFormat, newFormat)
         @JvmOverloads
         fun doviTransformStrategyFor(mode: DoviProfile7Mode, stripHdr10PlusSei: Boolean = false): TransformStrategy? =
             HdrBitstreamRewriters.doviTransformStrategyFor(mode, stripHdr10PlusSei)
@@ -696,7 +715,6 @@ class IptvPlayerPool(
         fun hasHdr10PlusMetadata(videoFormat: Format?): Boolean = HdrBitstreamRewriters.hasHdr10PlusMetadata(videoFormat)
         fun extractAudioObjectFormat(audioFormat: Format?, passthroughActive: Boolean = false): String =
             HdrBitstreamRewriters.extractAudioObjectFormat(audioFormat, passthroughActive)
-        fun isH264Hi10pFormat(format: Format?): Boolean = HdrBitstreamRewriters.isH264Hi10pFormat(format)
         fun isInterlaced1080Broadcast(format: Format?, streamUrl: String = "", isLive: Boolean = false): Boolean =
             HdrBitstreamRewriters.isInterlaced1080Broadcast(format, streamUrl, isLive)
         fun shouldRouteFormatToLibMpv(
@@ -707,11 +725,8 @@ class IptvPlayerPool(
         )
         internal fun parseH264SpsInterlaced(initBytes: ByteArray): Boolean? = HdrBitstreamRewriters.parseH264SpsInterlaced(initBytes)
         internal fun isFireTvStick4kMax(deviceModel: String = Build.MODEL.orEmpty()): Boolean = HdrBitstreamRewriters.isFireTvStick4kMax(deviceModel)
-        internal fun isHev1Codec(format: Format): Boolean = HdrBitstreamRewriters.isHev1Codec(format)
         internal fun shouldStripHdrStaticInfoForQuirk(deviceModel: String, format: Format): Boolean =
             HdrBitstreamRewriters.shouldStripHdrStaticInfoForQuirk(deviceModel, format)
-        internal fun applyDeviceMediaFormatQuirks(mediaFormat: MediaFormat, format: Format, deviceModel: String = Build.MODEL.orEmpty()) =
-            HdrBitstreamRewriters.applyDeviceMediaFormatQuirks(mediaFormat, format, deviceModel)
         internal fun computeGuardedCodecMaxValues(
             codecName: String, format: Format, baseWidth: Int, baseHeight: Int, baseInputSize: Int,
             deviceModel: String = Build.MODEL.orEmpty(),
@@ -742,7 +757,6 @@ class IptvPlayerPool(
             DialbirdMediaSourceFactory.verifyConfinedLocalFileTarget(context, expectedFile, requestedUrl)
         fun createLocalFileDataSourceFactory(context: Context, rawUrl: String, transferListener: TransferListener? = null): DataSource.Factory =
             DialbirdMediaSourceFactory.createLocalFileDataSourceFactory(context, rawUrl, transferListener)
-        fun hexOrBase64UrlToBase64Url(raw: String): String = DialbirdMediaSourceFactory.hexOrBase64UrlToBase64Url(raw)
         fun buildClearKeyLicenseJsonBytes(clearKeyPairs: Map<String, String>): ByteArray =
             DialbirdMediaSourceFactory.buildClearKeyLicenseJsonBytes(clearKeyPairs)
         internal fun withOriginHeaders(request: Request, origin: HttpUrl?, headers: Map<String, String>): Request =
@@ -750,7 +764,6 @@ class IptvPlayerPool(
         internal fun mergePlaylistCookieHeader(jarHeader: String?, playlistHeader: String): String =
             DialbirdMediaSourceFactory.mergePlaylistCookieHeader(jarHeader, playlistHeader)
         fun inferFormatFromUrl(url: String, isLive: Boolean): StreamFormat = DialbirdMediaSourceFactory.inferFormatFromUrl(url, isLive)
-        internal fun resolveChunkContentLengthBytes(chunk: Chunk): Long = DialbirdMediaSourceFactory.resolveChunkContentLengthBytes(chunk)
         internal fun shouldCancelAdaptiveChunkLoad(
             elapsedLoadMs: Long, bytesLoaded: Long, contentLengthBytes: Long, bufferedAheadUs: Long,
             hasLowerBitrateAlternative: Boolean, stallThresholdMs: Long = ABR_STALL_THRESHOLD_MS,
@@ -759,7 +772,6 @@ class IptvPlayerPool(
             elapsedLoadMs, bytesLoaded, contentLengthBytes, bufferedAheadUs,
             hasLowerBitrateAlternative, stallThresholdMs, maxCompletionFraction, bufferSafetyFloorUs,
         )
-        internal fun hasParserException(error: Throwable?): Boolean = DialbirdMediaSourceFactory.hasParserException(error)
 
         // --- Pool-level device, error classification & live-edge helpers ---
 

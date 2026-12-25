@@ -65,6 +65,8 @@ interface UxPersonalizationHost {
     /** The profile's channel with this id, or null when it is unknown or blocked. */
     fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
         state.allEnabledChannels.firstOrNull { it.channelId == channelId }
+    /** Memoized sparse effective guide-id overrides (VM-1). */
+    suspend fun ensureEffectiveGuideIds(state: MainUiState): Map<String, String> = state.effectiveGuideIds
     fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String
     fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity
     suspend fun scheduleFollowedProgrammeRecording(

@@ -111,7 +111,6 @@ object RecordingScheduler {
     const val AFTER_BOOT = RecordingDetailCodes.AFTER_BOOT_LEGACY_MESSAGE
     internal const val RESUME_HINT = 2802
     internal const val RESUME_CHANNEL = "dialbird_recording_resume"
-    private const val MISSED_RESTART = "The device restarted and the recording window ended before capture could resume."
     private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
     private val moduleJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     private val inFlightDeletions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>>()
@@ -242,12 +241,6 @@ object RecordingScheduler {
         AppLocaleContext.wrap(context).getString(R.string.recordings_detail_after_boot)
 
     fun isAfterBoot(item: Recording): Boolean = RecordingDetailCodes.isAfterBoot(item)
-
-    fun expiredReason(item: Recording): String = when {
-        isAfterBoot(item) -> MISSED_RESTART
-        item.status == Recording.ACTIVE -> "The recording was interrupted."
-        else -> "The recording window was missed."
-    }
 
     fun expiredReason(context: Context, item: Recording): String {
         val loc = AppLocaleContext.wrap(context)

@@ -81,8 +81,6 @@ internal class MpvSessionPlayer(
     @Volatile
     private var displaySubtitle: String = ""
 
-    fun currentSnapshot(): MpvSessionSnapshot = snapshot
-
     fun publishSnapshot(next: MpvSessionSnapshot) {
         snapshot = next
         refreshSessionState()

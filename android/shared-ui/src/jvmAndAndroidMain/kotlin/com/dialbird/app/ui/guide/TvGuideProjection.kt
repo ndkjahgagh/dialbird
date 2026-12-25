@@ -154,6 +154,22 @@ internal fun resolveGuideVerticalFocusBands(
     add(GuideFocusBand.GRID)
 }
 
+internal inline fun focusAdjacentGuideBand(
+    bands: List<GuideFocusBand>,
+    fromBand: GuideFocusBand,
+    delta: Int,
+    focusBand: (GuideFocusBand) -> Boolean,
+): Boolean {
+    val startIdx = bands.indexOf(fromBand)
+    if (startIdx < 0) return false
+    var idx = startIdx + delta
+    while (idx in bands.indices) {
+        if (focusBand(bands[idx])) return true
+        idx += delta
+    }
+    return false
+}
+
 /**
  * Synchronous O(|favorites| + |unhealthy|) fast-path for default unfiltered Live Guide entry
  * (`AND-PERF-1`), eliminating the 2–3 frame shimmer flash and `sliceCache` drop on tab/player return.

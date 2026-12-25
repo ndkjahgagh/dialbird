@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -385,9 +386,19 @@ fun TvGuideScreen(
         val isSpotlightVisible = state.tvGuideGridMode && !compactGuide && !isPhoneCompact
         val hasFocusableHealthBanner = state.guideHealth.shouldShowBanner &&
             state.guideHealth.status != GuideHealthStatus.IMPORTING_GUIDE
-        val focusBelowHealthBanner: () -> Boolean = {
-            (isSpotlightVisible && runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)) ||
-                runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+        val verticalFocusBands = remember(hasFocusableHealthBanner, isSpotlightVisible) {
+            resolveGuideVerticalFocusBands(
+                hasFocusableHealthBanner = hasFocusableHealthBanner,
+                isSpotlightVisible = isSpotlightVisible,
+            )
+        }
+        val focusGuideBand: (GuideFocusBand) -> Boolean = { band ->
+            when (band) {
+                GuideFocusBand.FILTER_BAR -> runCatching { filterBarEntryFocusRequester.requestFocus() }.getOrDefault(false)
+                GuideFocusBand.HEALTH_BANNER -> runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)
+                GuideFocusBand.SPOTLIGHT -> runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
+                GuideFocusBand.GRID -> runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+            }
         }
         CompositionLocalProvider(
             LocalDialbirdColors provides contentPalette,
@@ -408,13 +419,13 @@ fun TvGuideScreen(
                     compactGuide = compactGuide,
                     showGuideSearch = showGuideSearch,
                     showGroupsDialog = showGroupsDialog,
-                    hasFocusableHealthBanner = hasFocusableHealthBanner,
-                    healthBannerFocusRequester = healthBannerFocusRequester,
                     dateJumpFocus = dateJumpFocus,
                     searchBtnFocusRequester = searchBtnFocusRequester,
                     filterBarEntryFocusRequester = filterBarEntryFocusRequester,
                     favFilterFocusRequester = favFilterFocusRequester,
-                    onFocusBelowHealthBanner = focusBelowHealthBanner,
+                    onFocusBelowFilterBar = {
+                        focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.FILTER_BAR, +1, focusGuideBand)
+                    },
                     onJumpNow = {
                         if (showReplaysOnly) viewModel.setTvGuideReplaysOnly(false)
                         windowStep.intValue = 0
@@ -444,9 +455,11 @@ fun TvGuideScreen(
                         use24HourTime = state.use24HourTime,
                         primaryActionFocusRequester = if (hasFocusableHealthBanner) healthBannerFocusRequester else null,
                         onNavigateUp = {
-                            runCatching { filterBarEntryFocusRequester.requestFocus() }.getOrDefault(false)
+                            focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, -1, focusGuideBand)
                         },
-                        onNavigateDown = focusBelowHealthBanner,
+                        onNavigateDown = {
+                            focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, +1, focusGuideBand)
+                        },
                         onSyncAll = { viewModel.syncAllSources() },
                         onRetryGuide = { viewModel.syncEpgOnlyNow() },
                         onOpenSettings = { viewModel.selectSection(NavSection.SETTINGS) },
@@ -563,6 +576,7 @@ fun TvGuideScreen(
                         viewModel = viewModel,
                         listState = listState,
                         displayedChannels = displayedChannels,
+                        rowIndexById = rowIndexById,
                         replayFilterResult = replayFilterResult,
                         showReplaysOnly = showReplaysOnly,
                         hasResolvedProjectionKey = resolvedProjection.hasResolvedKey,
@@ -601,45 +615,17 @@ fun TvGuideScreen(
         }
     }
     detailTarget?.let { (ch, prog) ->
-        val canDirectArchive = StreamUrlResolver.isCatchupAvailable(ch, prog, nowSecState.value)
-        val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
-        val canMutate = !state.isMutationRestricted
-        val archiveCandidate = canDirectArchive && allowCatchup && canMutate && prog.endEpochSec <= nowSecState.value
-        val hasMatchingDownload = remember(state.vodDownloads, state.activeProfile.id, ch.sourceId, ch.channelId, prog.startEpochSec) {
-            state.vodDownloads.any {
-                it.profileId == state.activeProfile.id &&
-                    it.sourceId == ch.sourceId &&
-                    it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
-                    it.itemId.startsWith("${ch.channelId}:") &&
-                    it.itemId.endsWith(":${prog.startEpochSec}")
-            }
-        }
-        var canSaveArchive by remember(ch, prog, state.activeProfile.id, archiveCandidate) { mutableStateOf(false) }
-        LaunchedEffect(ch, prog, state.activeProfile.id, archiveCandidate, state.isMutationRestricted, hasMatchingDownload) {
-            canSaveArchive = archiveCandidate && viewModel.canSaveCatchup(ch, prog)
-        }
-        val syntheticCatchupEligible = allowCatchup &&
-            !canDirectArchive &&
-            prog.endEpochSec <= nowSecState.value &&
-            isProgramSyntheticCatchupEligible(ch, prog, nowSecState.value, state.catchupCapableSourceIds)
-        ProgramDetailHost(
+        TvGuideProgramDetailModalHost(
             channel = ch,
             program = prog,
             state = state,
             viewModel = viewModel,
-            nowSec = nowSecState.value,
+            nowSecState = nowSecState,
             activeTimeZone = activeTimeZone,
-            allowCatchup = allowCatchup,
             requestNotifyPermission = requestNotifyPermission,
             onRecord = { recordingTarget = ch to prog },
-            onWatchLive = {
-                viewModel.openChannelInSinglePlayer(ch, guideProgramStartSec = if (state.tvGuideGridMode) prog.startEpochSec else null)
-            },
             onOpenChannelOptions = { contextChannel = ch },
             onDismiss = { detailTarget = null },
-            showAsInspector = state.isTvDevice,
-            isSyntheticCatchupEligible = syntheticCatchupEligible,
-            canSaveCatchup = canSaveArchive,
         )
     }
 
@@ -657,84 +643,20 @@ fun TvGuideScreen(
     }
 
     if (showGuideSearch) {
-        val searchNowSec = nowSecState.value
-        GuideProgramSearchDialog(
-            catalog = state,
-            guideStore = viewModel,
-            onLibraryHit = { hit ->
-                showGuideSearch = false
-                viewModel.clearGuideSearchQuery()
-                val current = viewModel.uiState.value
-                if (canOpenGuideLibraryHit(snapshot = state, current = current, hit = hit)) {
-                    hit.open(viewModel)
-                }
-            },
-            initialQuery = state.guideSearchQuery,
-            nowSec = searchNowSec,
+        TvGuideSearchModalHost(
+            state = state,
+            viewModel = viewModel,
+            nowSecState = nowSecState,
             activeTimeZone = activeTimeZone,
-            use24Hour = state.use24HourTime,
-            channelPrefs = state.channelPrefs,
-            epgByChannelId = state.epgByChannelId,
-            onSearchChannels = { q -> viewModel.searchGuideChannels(q) },
-            onSelectChannel = { ch ->
-                detailReturnFocus = null
-                showGuideSearch = false
-                viewModel.clearGuideSearchQuery()
-                viewModel.openChannelInSinglePlayer(ch)
-            },
-            onJumpToGuideChannel = { ch ->
-                detailReturnFocus = null
-                showGuideSearch = false
-                viewModel.clearGuideSearchQuery()
-                windowStep.intValue = 0
-                viewModel.focusChannelInGuide(ch.channelId)
-            },
-            onSelectHit = { hit ->
-                showGuideSearch = false
-                viewModel.clearGuideSearchQuery()
-                val prog = hit.program
-                val isLive = searchNowSec in prog.startEpochSec until prog.endEpochSec
-                val allowCatchup = !replaysLocked
-                val syntheticEligible = isProgramSyntheticCatchupEligible(
-                    channel = hit.channel,
-                    program = prog,
-                    nowSec = searchNowSec,
-                    catchupCapableSourceIds = state.catchupCapableSourceIds,
-                )
-                val replayEligibility = resolveGuideProgramReplayEligibility(
-                    channel = hit.channel,
-                    program = prog,
-                    nowSec = searchNowSec,
-                    allowCatchup = allowCatchup,
-                    isSyntheticCatchupEligible = syntheticEligible,
-                )
-                when {
-                    isLive -> {
-                        detailReturnFocus = null
-                        modalRestoreTarget = null
-                        viewModel.openChannelInSinglePlayer(hit.channel, guideProgramStartSec = prog.startEpochSec.takeIf { state.tvGuideGridMode })
-                    }
-                    replayEligibility == GuideProgramReplayEligibility.DIRECT -> {
-                        detailReturnFocus = null
-                        modalRestoreTarget = null
-                        viewModel.openCatchupProgram(hit.channel, prog)
-                    }
-                    replayEligibility == GuideProgramReplayEligibility.SYNTHETIC -> {
-                        detailReturnFocus = null
-                        modalRestoreTarget = null
-                        viewModel.playSyntheticCatchup(hit.channel, prog)
-                    }
-                    else -> {
-                        detailReturnFocus = searchBtnFocusRequester
-                        modalRestoreTarget = null
-                        detailTarget = hit.channel to prog
-                    }
-                }
-            },
-            onDismiss = {
-                detailReturnFocus = null
-                showGuideSearch = false
-                viewModel.clearGuideSearchQuery()
+            replaysLocked = replaysLocked,
+            onCloseSearch = { showGuideSearch = false },
+            onClearReturnFocus = { detailReturnFocus = null },
+            onClearModalRestore = { modalRestoreTarget = null },
+            onResetWindowStep = { windowStep.intValue = 0 },
+            onOpenDetailFromSearch = { ch, prog ->
+                detailReturnFocus = searchBtnFocusRequester
+                modalRestoreTarget = null
+                detailTarget = ch to prog
             },
         )
     }
@@ -747,4 +669,153 @@ fun TvGuideScreen(
             onDismiss = { contextChannel = null },
         )
     }
+}
+
+@Composable
+private fun TvGuideProgramDetailModalHost(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    nowSecState: State<Long>,
+    activeTimeZone: TimeZone,
+    requestNotifyPermission: () -> Unit,
+    onRecord: () -> Unit,
+    onOpenChannelOptions: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val nowSec = nowSecState.value
+    val canDirectArchive = StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
+    val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
+    val canMutate = !state.isMutationRestricted
+    val archiveCandidate = canDirectArchive && allowCatchup && canMutate && program.endEpochSec <= nowSec
+    val hasMatchingDownload = remember(state.vodDownloads, state.activeProfile.id, channel.sourceId, channel.channelId, program.startEpochSec) {
+        state.vodDownloads.any {
+            it.profileId == state.activeProfile.id &&
+                it.sourceId == channel.sourceId &&
+                it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
+                it.itemId.startsWith("${channel.channelId}:") &&
+                it.itemId.endsWith(":${program.startEpochSec}")
+        }
+    }
+    var canSaveArchive by remember(channel, program, state.activeProfile.id, archiveCandidate) { mutableStateOf(false) }
+    LaunchedEffect(channel, program, state.activeProfile.id, archiveCandidate, state.isMutationRestricted, hasMatchingDownload) {
+        canSaveArchive = archiveCandidate && viewModel.canSaveCatchup(channel, program)
+    }
+    val syntheticCatchupEligible = allowCatchup &&
+        !canDirectArchive &&
+        program.endEpochSec <= nowSec &&
+        isProgramSyntheticCatchupEligible(channel, program, nowSec, state.catchupCapableSourceIds)
+    ProgramDetailHost(
+        channel = channel,
+        program = program,
+        state = state,
+        viewModel = viewModel,
+        nowSec = nowSec,
+        activeTimeZone = activeTimeZone,
+        allowCatchup = allowCatchup,
+        requestNotifyPermission = requestNotifyPermission,
+        onRecord = onRecord,
+        onWatchLive = {
+            viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = if (state.tvGuideGridMode) program.startEpochSec else null)
+        },
+        onOpenChannelOptions = onOpenChannelOptions,
+        onDismiss = onDismiss,
+        showAsInspector = state.isTvDevice,
+        isSyntheticCatchupEligible = syntheticCatchupEligible,
+        canSaveCatchup = canSaveArchive,
+    )
+}
+
+@Composable
+private fun TvGuideSearchModalHost(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    nowSecState: State<Long>,
+    activeTimeZone: TimeZone,
+    replaysLocked: Boolean,
+    onCloseSearch: () -> Unit,
+    onClearReturnFocus: () -> Unit,
+    onClearModalRestore: () -> Unit,
+    onResetWindowStep: () -> Unit,
+    onOpenDetailFromSearch: (ChannelEntity, EpgProgramEntity) -> Unit,
+) {
+    val searchNowSec = nowSecState.value
+    GuideProgramSearchDialog(
+        catalog = state,
+        guideStore = viewModel,
+        onLibraryHit = { hit ->
+            onCloseSearch()
+            viewModel.clearGuideSearchQuery()
+            val current = viewModel.uiState.value
+            if (canOpenGuideLibraryHit(snapshot = state, current = current, hit = hit)) {
+                hit.open(viewModel)
+            }
+        },
+        initialQuery = state.guideSearchQuery,
+        nowSec = searchNowSec,
+        activeTimeZone = activeTimeZone,
+        use24Hour = state.use24HourTime,
+        channelPrefs = state.channelPrefs,
+        epgByChannelId = state.epgByChannelId,
+        onSearchChannels = { q -> viewModel.searchGuideChannels(q) },
+        onSelectChannel = { ch ->
+            onClearReturnFocus()
+            onCloseSearch()
+            viewModel.clearGuideSearchQuery()
+            viewModel.openChannelInSinglePlayer(ch)
+        },
+        onJumpToGuideChannel = { ch ->
+            onClearReturnFocus()
+            onCloseSearch()
+            viewModel.clearGuideSearchQuery()
+            onResetWindowStep()
+            viewModel.focusChannelInGuide(ch.channelId)
+        },
+        onSelectHit = { hit ->
+            onCloseSearch()
+            viewModel.clearGuideSearchQuery()
+            val prog = hit.program
+            val isLive = searchNowSec in prog.startEpochSec until prog.endEpochSec
+            val allowCatchup = !replaysLocked
+            val syntheticEligible = isProgramSyntheticCatchupEligible(
+                channel = hit.channel,
+                program = prog,
+                nowSec = searchNowSec,
+                catchupCapableSourceIds = state.catchupCapableSourceIds,
+            )
+            val replayEligibility = resolveGuideProgramReplayEligibility(
+                channel = hit.channel,
+                program = prog,
+                nowSec = searchNowSec,
+                allowCatchup = allowCatchup,
+                isSyntheticCatchupEligible = syntheticEligible,
+            )
+            when {
+                isLive -> {
+                    onClearReturnFocus()
+                    onClearModalRestore()
+                    viewModel.openChannelInSinglePlayer(hit.channel, guideProgramStartSec = prog.startEpochSec.takeIf { state.tvGuideGridMode })
+                }
+                replayEligibility == GuideProgramReplayEligibility.DIRECT -> {
+                    onClearReturnFocus()
+                    onClearModalRestore()
+                    viewModel.openCatchupProgram(hit.channel, prog)
+                }
+                replayEligibility == GuideProgramReplayEligibility.SYNTHETIC -> {
+                    onClearReturnFocus()
+                    onClearModalRestore()
+                    viewModel.playSyntheticCatchup(hit.channel, prog)
+                }
+                else -> {
+                    onOpenDetailFromSearch(hit.channel, prog)
+                }
+            }
+        },
+        onDismiss = {
+            onClearReturnFocus()
+            onCloseSearch()
+            viewModel.clearGuideSearchQuery()
+        },
+    )
 }

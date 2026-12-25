@@ -82,8 +82,5 @@ class SmbLoopbackHttpProxy(
 
         fun parseByteRange(header: String, fileSize: Long): ByteRangeSpec? =
             CoreSmbLoopbackHttpProxy.parseByteRange(header, fileSize)
-
-        internal fun contentTypeForPath(path: String): String =
-            CoreSmbLoopbackHttpProxy.contentTypeForPath(path)
     }
 }

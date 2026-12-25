@@ -499,9 +499,6 @@ internal object MpvOptionsBuilder {
         )
     }
 
-    internal fun parseDolbyVisionProfile(vararg hints: String): Int =
-        SharedMpvHdrUtils.parseDolbyVisionProfile(*hints)
-
     internal fun classifyMpvHdrInfo(
         colormatrix: String,
         primaries: String,
