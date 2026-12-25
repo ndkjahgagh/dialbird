@@ -494,7 +494,14 @@ final class AppModel {
                 }) {
                     store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
                 } else if let item = st.jellyfin.resumeItems.first(where: { $0.id == targetId }) {
-                    store.openJellyfinPlayback(item: item, startOver: false, overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET, forceTranscode: false)
+                    store.openJellyfinPlayback(
+                        item: item,
+                        nextEpisode: nil,
+                        episodeQueue: [],
+                        startOver: false,
+                        forceTranscode: false,
+                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                    )
                 }
             }
         case "vod", "iptv_vod":

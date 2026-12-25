@@ -1693,7 +1693,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         #endif
     }
 
-    private static func bufferMilliseconds(_ seconds: Double) -> Int64 {
+    static func bufferMilliseconds(_ seconds: Double) -> Int64 {
         let ms = seconds * 1000
         guard ms.isFinite, ms > 0, ms < Double(Int64.max) else { return 0 }
         return Int64(ms)

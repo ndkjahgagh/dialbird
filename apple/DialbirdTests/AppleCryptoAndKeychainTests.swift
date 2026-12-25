@@ -186,7 +186,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
             speedTestClearedAtEpochMs: 100,
-            sourceKeys: [:], channelKeys: [:]
+            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:]
         )
         let remotePayload = UserSyncPayload(
             app: "Dialbird",
@@ -210,7 +210,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
             speedTestClearedAtEpochMs: 200,
-            sourceKeys: [:], channelKeys: [:]
+            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:]
         )
 
         let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(local: localPayload, remote: remotePayload)
