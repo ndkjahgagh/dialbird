@@ -764,7 +764,14 @@ internal class CatalogProjectionCoordinator(
         if (!store.uiStateHolder.value.isSyncing) {
             store.sync.publishSyncStatusText(store.sync.computeIdleSyncStatusText(effSources, computed.visible.channels.size))
         }
-        store.multiView.enforceMultiViewBudgetOnActiveSlots(computed.budget)
+        val latestForBudget = store.uiStateHolder.value
+        if (latestForBudget.multiViewDecoderCap == snap.multiViewDecoderCap &&
+            latestForBudget.multiViewBudget.accountBySource == snap.multiViewBudget.accountBySource
+        ) {
+            store.multiView.enforceMultiViewBudgetOnActiveSlots(computed.budget)
+        } else {
+            store.multiView.refreshProfileBudget()
+        }
         store.rehydratePendingCastTargetIfNeededInternal()
         if (recomputeConnectionBudget) {
             store.multiView.refreshConnectionBudgetAsync(enabled)

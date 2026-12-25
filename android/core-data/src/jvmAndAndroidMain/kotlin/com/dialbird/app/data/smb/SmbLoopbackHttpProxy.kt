@@ -199,7 +199,9 @@ open class SmbLoopbackHttpProxy(
 
     private fun closeRouteSocketsAndSessions(routeKey: String) {
         socketsByRoute.remove(routeKey)?.let { routeSockets ->
-            for (sock in routeSockets.toList()) {
+            // Weakly-consistent direct iteration avoids Kotlin's Collection.toList() size==1 race.
+            for (sock in routeSockets) {
+                routeSockets.remove(sock)
                 activeSockets.remove(sock)
                 runCatching { sock.close() }
             }
@@ -337,7 +339,9 @@ open class SmbLoopbackHttpProxy(
                 out.flush()
                 return
             }
-            socketsByRoute.computeIfAbsent(routeKey) { ConcurrentHashMap.newKeySet() }.add(socket)
+            socketsByRoute.compute(routeKey) { _, existing ->
+                (existing ?: ConcurrentHashMap.newKeySet()).apply { add(socket) }
+            }
             trackedRouteKey = routeKey
             // Close immediately if route was revoked or proxy closed concurrently with registration.
             val stillValid = !closed.get() && synchronized(lock) { routes.containsKey(routeKey) }
@@ -621,7 +625,9 @@ open class SmbLoopbackHttpProxy(
             onAcceptLoopStateChanged(null, acceptThread)
         }
         socketsByRoute.clear()
-        for (sock in activeSockets.toList()) {
+        // Weakly-consistent direct iteration avoids Kotlin's Collection.toList() size==1 race
+        // when a worker thread concurrently removes the last socket from activeSockets.
+        for (sock in activeSockets) {
             activeSockets.remove(sock)
             runCatching { sock.close() }
         }

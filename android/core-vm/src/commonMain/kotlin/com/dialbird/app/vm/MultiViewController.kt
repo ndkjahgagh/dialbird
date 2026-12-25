@@ -150,6 +150,8 @@ class MultiViewController(
     private val tileFormatFlipAltUrl = HashMap<Int, Boolean>()
     private var budgetRefreshJob: Job? = null
     private val budgetRefreshGen = VmAtomicLong(0L)
+    @Volatile private var pendingBudgetRefreshSources: List<PlaylistSourceEntity>? = null
+    private val decoderCapGen = VmAtomicLong(0L)
     private var profileBudgetJob: Job? = null
     private val profileBudgetGen = VmAtomicLong(0L)
     private var multiViewStaggerJob: Job? = null
@@ -188,6 +190,7 @@ class MultiViewController(
     override fun onCleared() {
         super.onCleared()
         cancelHydrate()
+        pendingBudgetRefreshSources = null
         budgetRefreshJob?.cancel()
         profileBudgetJob?.cancel()
         multiViewRecoveryJobs.values.forEach { it.cancel() }
@@ -220,33 +223,61 @@ class MultiViewController(
 
     /** The decoder-cap probe coroutine from the VM init block. */
     fun startDecoderCapProbe() {
+        val expectedCapGen = decoderCapGen.get()
+        val initialCap = ui.value.multiViewDecoderCap
         scope.launch(defaultDispatcher) {
             val probedCap = platform.probeRecommendedDecoderCap()
             recommendedDecoderCap = probedCap
-            if (!platform.hasDecoderCapPref()) {
-                platform.putDecoderCap(probedCap)
-                val snap = ui.value
-                val probedBudget = MultiViewBudgetPolicy.computeBudget(
-                    snap.sources.filter { it.enabled },
-                    probedCap,
-                    snap.multiViewBudget.accountBySource,
-                    snap.allEnabledChannels,
-                    maxDistinctVisibleChannels = snap.visibleChannels.size,
-                )
-                withContext(mainImmediate) {
-                    ui.update { it.copy(multiViewDecoderCap = probedCap) }
-                    val cur = ui.value
-                    if (cur.sources === snap.sources &&
-                        cur.allEnabledChannels === snap.allEnabledChannels &&
-                        cur.visibleChannels.size == snap.visibleChannels.size &&
-                        cur.multiViewBudget.accountBySource == snap.multiViewBudget.accountBySource
+            if (decoderCapGen.get() != expectedCapGen || platform.hasDecoderCapPref()) return@launch
+            val preComputeBudgetGen = budgetRefreshGen.get()
+            val snap = ui.value
+            if (snap.multiViewDecoderCap != initialCap) return@launch
+            val probedBudget = MultiViewBudgetPolicy.computeBudget(
+                snap.sources.filter { it.enabled },
+                probedCap,
+                snap.multiViewBudget.accountBySource,
+                snap.allEnabledChannels,
+                maxDistinctVisibleChannels = snap.visibleChannels.size,
+            )
+            withContext(mainImmediate) {
+                if (decoderCapGen.get() != expectedCapGen || platform.hasDecoderCapPref()) return@withContext
+                var applied = false
+                ui.update { cur ->
+                    if (decoderCapGen.get() != expectedCapGen ||
+                        platform.hasDecoderCapPref() ||
+                        cur.multiViewDecoderCap != initialCap
                     ) {
-                        profileBudgetGen.incrementAndGet()
-                        profileBudgetJob?.cancel()
-                        enforceMultiViewBudgetOnActiveSlots(probedBudget)
+                        applied = false
+                        cur
                     } else {
+                        applied = true
+                        cur.copy(multiViewDecoderCap = probedCap)
+                    }
+                }
+                if (!applied) return@withContext
+                decoderCapGen.incrementAndGet()
+                platform.putDecoderCap(probedCap)
+                val cur = ui.value
+                val pendingSources = pendingBudgetRefreshSources.takeIf { budgetRefreshJob?.isActive == true }
+                if (pendingSources == null &&
+                    budgetRefreshGen.get() == preComputeBudgetGen &&
+                    cur.sources === snap.sources &&
+                    cur.allEnabledChannels === snap.allEnabledChannels &&
+                    cur.visibleChannels.size == snap.visibleChannels.size &&
+                    cur.multiViewBudget.accountBySource == snap.multiViewBudget.accountBySource
+                ) {
+                    budgetRefreshGen.incrementAndGet()
+                    budgetRefreshJob?.cancel()
+                    profileBudgetGen.incrementAndGet()
+                    profileBudgetJob?.cancel()
+                    enforceMultiViewBudgetOnActiveSlots(probedBudget)
+                } else if (pendingSources != null) {
+                    if (cur.allEnabledChannels.size <= PROFILE_BUDGET_SYNC_THRESHOLD) {
                         refreshProfileBudget()
                     }
+                    refreshConnectionBudgetAsync(pendingSources)
+                } else {
+                    refreshProfileBudget()
                 }
             }
         }
@@ -254,6 +285,7 @@ class MultiViewController(
 
     /** The async full-budget recompute from the catalogue projection (recomputeConnectionBudget). */
     fun refreshConnectionBudgetAsync(enabled: List<PlaylistSourceEntity>) {
+        pendingBudgetRefreshSources = enabled
         val bGen = budgetRefreshGen.incrementAndGet()
         budgetRefreshJob?.cancel()
         profileBudgetGen.incrementAndGet()
@@ -262,7 +294,10 @@ class MultiViewController(
             val accounts = withContext(ioDispatcher) {
                 connectionBudgetAccounts(enabled)
             }
-            if (budgetRefreshGen.get() == bGen) {
+            if (budgetRefreshGen.get() != bGen) return@launch
+            var attempts = 0
+            while (budgetRefreshGen.get() == bGen && attempts < 3) {
+                attempts++
                 val cur = ui.value
                 val fullBudget = withContext(defaultDispatcher) {
                     if (accounts != null) {
@@ -277,15 +312,27 @@ class MultiViewController(
                         MultiViewBudgetPolicy.computeBudget(emptyList(), cur.multiViewDecoderCap)
                     }
                 }
-                if (budgetRefreshGen.get() == bGen) {
+                if (budgetRefreshGen.get() != bGen) return@launch
+                val latest = ui.value
+                if (latest.multiViewDecoderCap == cur.multiViewDecoderCap &&
+                    latest.sources === cur.sources &&
+                    latest.allEnabledChannels === cur.allEnabledChannels &&
+                    latest.visibleChannels.size == cur.visibleChannels.size
+                ) {
+                    pendingBudgetRefreshSources = null
                     enforceMultiViewBudgetOnActiveSlots(fullBudget)
+                    return@launch
                 }
+            }
+            if (budgetRefreshGen.get() == bGen) {
+                pendingBudgetRefreshSources = null
             }
         }
     }
 
     /** applyParentRules: budgetRefreshJob?.cancel() */
     fun cancelBudgetRefresh() {
+        pendingBudgetRefreshSources = null
         budgetRefreshGen.incrementAndGet()
         budgetRefreshJob?.cancel()
         profileBudgetGen.incrementAndGet()
@@ -721,6 +768,9 @@ class MultiViewController(
     }
 
     fun refreshProfileBudget() {
+        pendingBudgetRefreshSources = null
+        val connGen = budgetRefreshGen.incrementAndGet()
+        budgetRefreshJob?.cancel()
         val pGen = profileBudgetGen.incrementAndGet()
         profileBudgetJob?.cancel()
         val state = ui.value
@@ -736,7 +786,6 @@ class MultiViewController(
             )
             return
         }
-        val connGen = budgetRefreshGen.get()
         profileBudgetJob = scope.launch(mainImmediate) {
             val budget = withContext(defaultDispatcher) {
                 MultiViewBudgetPolicy.computeBudget(
@@ -753,6 +802,7 @@ class MultiViewController(
                 latest.multiViewDecoderCap == state.multiViewDecoderCap &&
                 latest.sources === state.sources &&
                 latest.allEnabledChannels === state.allEnabledChannels &&
+                latest.visibleChannels.size == state.visibleChannels.size &&
                 latest.multiViewBudget.accountBySource == state.multiViewBudget.accountBySource
             ) {
                 enforceMultiViewBudgetOnActiveSlots(budget)
@@ -2125,8 +2175,19 @@ class MultiViewController(
     fun setMultiViewDecoderCap(cap: Int) {
         if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return
         val safe = cap.coerceIn(1, 4)
+        val pendingSources = pendingBudgetRefreshSources.takeIf { budgetRefreshJob?.isActive == true }
+        decoderCapGen.incrementAndGet()
+        budgetRefreshGen.incrementAndGet()
+        budgetRefreshJob?.cancel()
         platform.putDecoderCap(safe)
         ui.update { it.copy(multiViewDecoderCap = safe) }
-        refreshProfileBudget()
+        if (pendingSources != null) {
+            if (ui.value.allEnabledChannels.size <= PROFILE_BUDGET_SYNC_THRESHOLD) {
+                refreshProfileBudget()
+            }
+            refreshConnectionBudgetAsync(pendingSources)
+        } else {
+            refreshProfileBudget()
+        }
     }
 }

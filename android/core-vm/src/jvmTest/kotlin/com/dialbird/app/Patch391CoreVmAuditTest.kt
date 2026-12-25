@@ -331,6 +331,56 @@ class Patch391CoreVmAuditTest {
     }
 
     @Test
+    fun vm3_setMultiViewDecoderCapNotClobberedByConcurrentBudgetRefreshOrProbe() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        val src = PlaylistSourceEntity(
+            id = "src-vm3-race",
+            name = "VM3 Race Source",
+            sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = "CURATED_PASSTHROUGH",
+            maxConnections = 4,
+            enabled = true,
+        )
+        val channels = (1..4).map { i ->
+            ChannelEntity(
+                channelId = "ch-vm3-race-$i",
+                sourceId = "src-vm3-race",
+                streamRef = "https://example.invalid/$i.ts",
+                title = "Race Channel $i",
+                rawGroup = "Sports",
+                bucket = "Sports",
+            )
+        }
+        val idx = CatalogIndex(channels)
+        store.catalogProjection.catalogIndex = idx
+        store.catalogProjection.enabledChannelsById = idx.byId
+        store.uiStateHolder.update {
+            it.copy(
+                sources = listOf(src),
+                allEnabledChannels = channels,
+                visibleChannels = channels,
+                multiViewDecoderCap = 2,
+            )
+        }
+
+        // Launch both background startup budget computations while cap is 2, then immediately raise cap to 4.
+        repeat(10) {
+            store.prefs.edit { remove("mv_decoder_cap") }
+            store.uiStateHolder.update { it.copy(multiViewDecoderCap = 2) }
+            store.multiView.refreshConnectionBudgetAsync(listOf(src))
+            store.multiView.startDecoderCapProbe()
+            store.setMultiViewDecoderCap(4)
+            assertTrue(
+                "setMultiViewDecoderCap(4) must publish maxConcurrentTiles == 4",
+                awaitCondition { store.uiState.value.multiViewBudget.maxConcurrentTiles == 4 },
+            )
+            delay(30L)
+            assertEquals(4, store.uiState.value.multiViewDecoderCap)
+            assertEquals(4, store.uiState.value.multiViewBudget.maxConcurrentTiles)
+            assertTrue("2x2" in store.uiState.value.multiViewBudget.allowedLayouts)
+        }
+    }
+
+    @Test
     fun vm4_lanEditorChannelAndGroupEditsDoNotBumpCatalogRevision() = runIsolatedStoreTest { store, db, _, _, _, _ ->
         val src = PlaylistSourceEntity(
             id = "src-vm4",

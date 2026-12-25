@@ -16,6 +16,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -555,6 +556,59 @@ class SmbLoopbackHttpProxyTest {
             assertTrue(closedFlags[1].get())
         } finally {
             pool.close()
+        }
+    }
+
+    @Test
+    fun smbLoopbackHttpProxy_closeAndRevokeDoNotThrowWhenLastSocketRemovedBetweenSizeAndIteration() {
+        val payload = ByteArray(1024) { it.toByte() }
+        SmbLoopbackHttpProxy(
+            sessionOpener = { _, _ -> CountingSmbReadSession(payload) },
+        ).use { proxy ->
+            val url = proxy.registerTarget(sampleCfg, "Recordings/Race.ts")!!
+            val routeKey = URL(url).path.trim('/').split('/').take(2).joinToString("/")
+
+            // 1) Force Kotlin's Collection.toList() size==1 race on socketsByRoute during revokeUrl().
+            Socket().use { routeSock ->
+                val adversarialRouteSet = object : ConcurrentHashMap<Socket, Boolean>() {
+                    override val size: Int
+                        get() = super.size.also {
+                            if (remove(routeSock) != null) routeSock.close()
+                        }
+                }.keySet(true)
+                adversarialRouteSet.add(routeSock)
+
+                @Suppress("UNCHECKED_CAST")
+                val socketsByRoute = SmbLoopbackHttpProxy::class.java
+                    .getDeclaredField("socketsByRoute")
+                    .apply { isAccessible = true }
+                    .get(proxy) as ConcurrentHashMap<String, MutableSet<Socket>>
+                socketsByRoute[routeKey] = adversarialRouteSet
+
+                proxy.revokeUrl(url)
+                assertTrue("Revoked route socket must be closed", routeSock.isClosed)
+                assertTrue("Adversarial route socket set must be drained", adversarialRouteSet.isEmpty())
+            }
+
+            // 2) Force Kotlin's Collection.toList() size==1 race on activeSockets during close().
+            Socket().use { activeSock ->
+                val adversarialActiveSet = object : ConcurrentHashMap<Socket, Boolean>() {
+                    override val size: Int
+                        get() = super.size.also {
+                            if (remove(activeSock) != null) activeSock.close()
+                        }
+                }.keySet(true)
+                adversarialActiveSet.add(activeSock)
+
+                SmbLoopbackHttpProxy::class.java
+                    .getDeclaredField("activeSockets")
+                    .apply { isAccessible = true }
+                    .set(proxy, adversarialActiveSet)
+
+                proxy.close()
+                assertTrue("Active socket must be closed on proxy.close()", activeSock.isClosed)
+                assertTrue("Adversarial active socket set must be drained", adversarialActiveSet.isEmpty())
+            }
         }
     }
 }

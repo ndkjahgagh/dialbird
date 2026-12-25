@@ -37,12 +37,15 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
 import com.dialbird.app.vm.core.UiStateAccess
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -244,9 +247,24 @@ class MultiViewControllerTest {
         val parent: CoroutineScope,
     )
 
+    private class QueuedDispatcher : CoroutineDispatcher() {
+        val queue = ArrayDeque<Runnable>()
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            queue.addLast(block)
+        }
+        fun drain() {
+            while (queue.isNotEmpty()) {
+                queue.removeFirst().run()
+            }
+        }
+    }
+
     private fun TestScope.env(
         initial: MainUiState = mvState(),
         platform: FakePlatform = FakePlatform(),
+        ioDispatcher: CoroutineDispatcher = dispatcher,
+        defaultDispatcher: CoroutineDispatcher = dispatcher,
+        mainImmediate: CoroutineDispatcher = dispatcher,
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
         val ui = FakeUi(initial)
@@ -270,9 +288,9 @@ class MultiViewControllerTest {
             toasts = toasts,
             strings = FakeStrings,
             initialDecoderCap = initial.multiViewDecoderCap,
-            ioDispatcher = dispatcher,
-            defaultDispatcher = dispatcher,
-            mainImmediate = dispatcher,
+            ioDispatcher = ioDispatcher,
+            defaultDispatcher = defaultDispatcher,
+            mainImmediate = mainImmediate,
             nowMs = { NOW_MS },
         )
         return Env(c, ui, host, playback, tiles, platform, store, secrets, toasts, parent)
@@ -1045,6 +1063,112 @@ class MultiViewControllerTest {
         runCurrent()
         assertEquals(0, e.host.secretsRefreshed)
         assertEquals(budget4, e.ui.value.multiViewBudget)
+    }
+
+    @Test
+    fun setMultiViewDecoderCapIsNotClobberedByInFlightConnectionBudgetRefresh() = runTest(dispatcher) {
+        val budget2 = MultiViewBudget(2, 2, 2, true, listOf("2-split"))
+        val defaultQueue = QueuedDispatcher()
+        val e = env(
+            initial = mvState(layout = "2-split", budget = budget2).copy(multiViewDecoderCap = 2),
+            defaultDispatcher = defaultQueue,
+        )
+        // Start connection budget refresh while cap == 2; pause its off-Main computeBudget call.
+        e.c.refreshConnectionBudgetAsync(listOf(source()))
+        runCurrent()
+        assertEquals(1, defaultQueue.queue.size)
+
+        // User raises decoder cap to 4 and enters 4-way 2x2 multiview before the stale compute resumes.
+        e.c.setMultiViewDecoderCap(4)
+        e.c.setMultiViewLayout("2x2")
+        e.c.assignMultiViewChannels(chans)
+        assertEquals(4, e.ui.value.multiViewDecoderCap)
+        assertEquals(4, e.ui.value.multiViewBudget.maxConcurrentTiles)
+        assertEquals(listOf("a", "b", "c", "d"), e.ui.value.multiView.tileChannels.map { it.channelId })
+
+        // Resume the stale cap-2 off-Main job and let any follow-up cap-4 refresh settle.
+        repeat(4) {
+            defaultQueue.drain()
+            runCurrent()
+        }
+        advanceUntilIdle()
+        defaultQueue.drain()
+        advanceUntilIdle()
+
+        assertEquals(4, e.ui.value.multiViewDecoderCap)
+        assertEquals(4, e.ui.value.multiViewBudget.maxConcurrentTiles)
+        assertTrue("2x2" in e.ui.value.multiViewBudget.allowedLayouts)
+        assertEquals("2x2", e.ui.value.multiView.layout)
+        assertEquals(listOf("a", "b", "c", "d"), e.ui.value.multiView.tileChannels.map { it.channelId })
+        assertTrue("src" in e.ui.value.multiViewBudget.accountBySource)
+    }
+
+    @Test
+    fun setMultiViewDecoderCapIsNotClobberedByLateDecoderCapProbe() = runTest(dispatcher) {
+        val budget2 = MultiViewBudget(2, 2, 2, true, listOf("2-split"))
+        val defaultQueue = QueuedDispatcher()
+        val mainQueue = QueuedDispatcher()
+        val platform = FakePlatform().apply {
+            probed = 2
+            hasCapPref = false
+        }
+        val e = env(
+            initial = mvState(layout = "2-split", budget = budget2).copy(multiViewDecoderCap = 2),
+            platform = platform,
+            defaultDispatcher = defaultQueue,
+            mainImmediate = mainQueue,
+        )
+
+        // Start decoder probe and run its off-Main work so the Main commit block is queued with probedCap == 2.
+        e.c.startDecoderCapProbe()
+        defaultQueue.drain()
+        assertEquals(2, e.c.recommendedDecoderCap)
+        assertEquals(1, mainQueue.queue.size)
+
+        // User explicitly sets cap 4 and opens 4-way 2x2 multiview before the probe resumes on Main.
+        e.c.setMultiViewDecoderCap(4)
+        e.c.setMultiViewLayout("2x2")
+        e.c.assignMultiViewChannels(chans)
+        assertEquals(4, platform.putCap)
+        assertEquals(4, e.ui.value.multiViewDecoderCap)
+        assertEquals(4, e.ui.value.multiViewBudget.maxConcurrentTiles)
+
+        // Now deliver the late probe commit on Main; it must NOT clobber cap 4 or saved pref 4.
+        mainQueue.drain()
+        defaultQueue.drain()
+        advanceUntilIdle()
+
+        assertEquals(4, platform.putCap)
+        assertEquals(4, e.ui.value.multiViewDecoderCap)
+        assertEquals(4, e.ui.value.multiViewBudget.maxConcurrentTiles)
+        assertEquals("2x2", e.ui.value.multiView.layout)
+        assertEquals(listOf("a", "b", "c", "d"), e.ui.value.multiView.tileChannels.map { it.channelId })
+    }
+
+    @Test
+    fun connectionBudgetRefreshRecomputesInsteadOfWritingStaleSnapshotWhenUiMutatesOffMain() = runTest(dispatcher) {
+        val budget2 = MultiViewBudget(2, 2, 2, true, listOf("2-split"))
+        val defaultQueue = QueuedDispatcher()
+        val e = env(
+            initial = mvState(layout = "2-split", budget = budget2).copy(multiViewDecoderCap = 2),
+            defaultDispatcher = defaultQueue,
+        )
+        e.c.refreshConnectionBudgetAsync(listOf(source()))
+        runCurrent()
+        assertEquals(1, defaultQueue.queue.size)
+
+        // Mutate multiViewDecoderCap directly (without bumping budgetRefreshGen) while computeBudget is in flight.
+        e.ui.update { it.copy(multiViewDecoderCap = 4) }
+
+        repeat(4) {
+            defaultQueue.drain()
+            runCurrent()
+        }
+        advanceUntilIdle()
+
+        assertEquals(4, e.ui.value.multiViewDecoderCap)
+        assertEquals(4, e.ui.value.multiViewBudget.maxConcurrentTiles)
+        assertTrue("2x2" in e.ui.value.multiViewBudget.allowedLayouts)
     }
 
     @Test
