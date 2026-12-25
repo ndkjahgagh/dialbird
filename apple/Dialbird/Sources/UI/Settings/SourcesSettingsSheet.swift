@@ -73,6 +73,7 @@ struct PortalIdentity {
 
 struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var type: SourceType = .xtream

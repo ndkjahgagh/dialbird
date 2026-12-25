@@ -1415,131 +1415,19 @@ struct PlexDetailSheet: View {
 
                         versionPicker(target)
 
-                        if !audioStreams.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(model.loc("plex_audio_tracks_title"))
-                                    .font(DialbirdTheme.font(13, weight: .semibold))
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(audioStreams, id: \.id) { stream in
-                                            Button {
-                                                selectedAudioId = stream.id
-                                                if let partId = target.primaryPart?.id {
-                                                    Task {
-                                                        _ = await model.persistSelectedPartStreams(
-                                                            partId: partId,
-                                                            audioStreamId: stream.id,
-                                                            subtitleStreamId: selectedSubId
-                                                        )
-                                                    }
-                                                }
-                                            } label: {
-                                                DialbirdPill(title: PlexBadgeHelper.streamLabel(stream), isSelected: selectedAudioId == stream.id)
-                                            }
-                                            .buttonStyle(.dialbirdPillFocus)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        audioTracksPicker(target, audioStreams: audioStreams)
 
-                        if !subtitleStreams.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(model.loc("plex_subtitle_tracks_title"))
-                                    .font(DialbirdTheme.font(13, weight: .semibold))
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        Button {
-                                            selectedSubId = nil
-                                            automaticSubtitleTarget = target.ratingKey
-                                        } label: {
-                                            DialbirdPill(title: model.loc("common_auto"), isSelected: selectedSubId == nil)
-                                        }
-                                        .buttonStyle(.dialbirdPillFocus)
-
-                                        Button {
-                                            selectedSubId = 0
-                                            automaticSubtitleTarget = nil
-                                            if let partId = target.primaryPart?.id {
-                                                Task {
-                                                    _ = await model.persistSelectedPartStreams(
-                                                        partId: partId,
-                                                        audioStreamId: selectedAudioId,
-                                                        subtitleStreamId: 0
-                                                    )
-                                                }
-                                            }
-                                        } label: {
-                                            DialbirdPill(title: model.loc("plex_subtitles_off"), isSelected: selectedSubId == 0)
-                                        }
-                                        .buttonStyle(.dialbirdPillFocus)
-
-                                        ForEach(subtitleStreams, id: \.id) { stream in
-                                            let baseLabel = PlexBadgeHelper.streamLabel(stream)
-                                            let forcedWord = model.loc("plex_track_forced")
-                                            let decoratedLabel = [
-                                                baseLabel,
-                                                (stream.forced && !baseLabel.localizedCaseInsensitiveContains(forcedWord)) ? forcedWord : nil,
-                                                (stream.hearingImpaired && !baseLabel.localizedCaseInsensitiveContains("SDH")) ? "SDH" : nil,
-                                            ].compactMap { $0 }.joined(separator: " · ")
-                                            Button {
-                                                selectedSubId = stream.id
-                                                automaticSubtitleTarget = nil
-                                                if let partId = target.primaryPart?.id {
-                                                    Task {
-                                                        _ = await model.persistSelectedPartStreams(
-                                                            partId: partId,
-                                                            audioStreamId: selectedAudioId,
-                                                            subtitleStreamId: stream.id
-                                                        )
-                                                    }
-                                                }
-                                            } label: {
-                                                DialbirdPill(title: decoratedLabel, isSelected: selectedSubId == stream.id)
-                                            }
-                                            .buttonStyle(.dialbirdPillFocus)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        subtitleTracksPicker(target, subtitleStreams: subtitleStreams)
                     }
 
                     // B5: Mark as watched / unwatched outside playableTarget block so shows/seasons work too.
                     if !st.isMutationRestricted && !plex.homeSessionLocked {
-                        let currentItem = (plex.detailItem?.ratingKey == item.ratingKey ? plex.detailItem : nil) ?? item
-                        let targetWatched = !currentItem.isWatched
-                        let needsRuleConfirm = targetWatched && existingRule?.enabled == true && existingRule?.autoDeleteWatchedAndSynced == true
-                        HStack(spacing: 8) {
-                            Button {
-                                if isShowOrSeason || needsRuleConfirm {
-                                    confirmMarkWatched = (item: currentItem, watched: targetWatched)
-                                } else {
-                                    markWatchedBusy = true
-                                    Task {
-                                        let ok = (try? await model.store.setPlexItemWatched(item: currentItem, watched: targetWatched))?.boolValue == true
-                                        markWatchedBusy = false
-                                        if !ok {
-                                            model.store.showToast(msg: model.loc("vod_mark_watched_failed"), action: nil)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                DialbirdPill(
-                                    title: model.loc(targetWatched ? "vod_mark_watched" : "vod_mark_unwatched"),
-                                    isSelected: currentItem.isWatched,
-                                    icon: targetWatched ? "checkmark.circle" : "circle"
-                                )
-                            }
-                            .buttonStyle(.dialbirdPillFocus)
-                            .disabled(markWatchedBusy)
-
-                            if isShowOrSeason && currentItem.unwatchedCount > 0 {
-                                Text(model.loc("plex_unwatched_count", Int64(currentItem.unwatchedCount)))
-                                    .font(DialbirdTheme.font(12, weight: .semibold))
-                                    .foregroundStyle(theme.accentText)
-                            }
-                        }
+                        markWatchedRow(
+                            item: item,
+                            detailItem: plex.detailItem,
+                            isShowOrSeason: isShowOrSeason,
+                            existingRule: existingRule
+                        )
                     }
 
                     // Offline Download & Smart Keep Next N
@@ -1838,6 +1726,146 @@ struct PlexDetailSheet: View {
                         Text(model.loc("vod_mark_watched_smart_rule_warning"))
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func audioTracksPicker(_ target: PlexMediaItem, audioStreams: [PlexMediaStream]) -> some View {
+        if !audioStreams.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("plex_audio_tracks_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(audioStreams, id: \.id) { stream in
+                            Button {
+                                selectedAudioId = stream.id
+                                if let partId = target.primaryPart?.id {
+                                    Task {
+                                        _ = await model.persistSelectedPartStreams(
+                                            partId: partId,
+                                            audioStreamId: stream.id,
+                                            subtitleStreamId: selectedSubId
+                                        )
+                                    }
+                                }
+                            } label: {
+                                DialbirdPill(title: PlexBadgeHelper.streamLabel(stream), isSelected: selectedAudioId == stream.id)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subtitleTracksPicker(_ target: PlexMediaItem, subtitleStreams: [PlexMediaStream]) -> some View {
+        if !subtitleStreams.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("plex_subtitle_tracks_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button {
+                            selectedSubId = nil
+                            automaticSubtitleTarget = target.ratingKey
+                        } label: {
+                            DialbirdPill(title: model.loc("common_auto"), isSelected: selectedSubId == nil)
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+
+                        Button {
+                            selectedSubId = 0
+                            automaticSubtitleTarget = nil
+                            if let partId = target.primaryPart?.id {
+                                Task {
+                                    _ = await model.persistSelectedPartStreams(
+                                        partId: partId,
+                                        audioStreamId: selectedAudioId,
+                                        subtitleStreamId: 0
+                                    )
+                                }
+                            }
+                        } label: {
+                            DialbirdPill(title: model.loc("plex_subtitles_off"), isSelected: selectedSubId == 0)
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+
+                        ForEach(subtitleStreams, id: \.id) { stream in
+                            subtitleTrackButton(target, stream: stream)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func subtitleTrackButton(_ target: PlexMediaItem, stream: PlexMediaStream) -> some View {
+        let baseLabel = PlexBadgeHelper.streamLabel(stream)
+        let forcedWord = model.loc("plex_track_forced")
+        let decoratedLabel = [
+            baseLabel,
+            (stream.forced && !baseLabel.localizedCaseInsensitiveContains(forcedWord)) ? forcedWord : nil,
+            (stream.hearingImpaired && !baseLabel.localizedCaseInsensitiveContains("SDH")) ? "SDH" : nil,
+        ].compactMap { $0 }.joined(separator: " · ")
+        return Button {
+            selectedSubId = stream.id
+            automaticSubtitleTarget = nil
+            if let partId = target.primaryPart?.id {
+                Task {
+                    _ = await model.persistSelectedPartStreams(
+                        partId: partId,
+                        audioStreamId: selectedAudioId,
+                        subtitleStreamId: stream.id
+                    )
+                }
+            }
+        } label: {
+            DialbirdPill(title: decoratedLabel, isSelected: selectedSubId == stream.id)
+        }
+        .buttonStyle(.dialbirdPillFocus)
+    }
+
+    private func markWatchedRow(
+        item: PlexMediaItem,
+        detailItem: PlexMediaItem?,
+        isShowOrSeason: Bool,
+        existingRule: PlexDownloadRuleEntity?
+    ) -> some View {
+        let currentItem = (detailItem?.ratingKey == item.ratingKey ? detailItem : nil) ?? item
+        let targetWatched = !currentItem.isWatched
+        let needsRuleConfirm = targetWatched && existingRule?.enabled == true && existingRule?.autoDeleteWatchedAndSynced == true
+        return HStack(spacing: 8) {
+            Button {
+                if isShowOrSeason || needsRuleConfirm {
+                    confirmMarkWatched = (item: currentItem, watched: targetWatched)
+                } else {
+                    markWatchedBusy = true
+                    Task {
+                        let ok = (try? await model.store.setPlexItemWatched(item: currentItem, watched: targetWatched))?.boolValue == true
+                        markWatchedBusy = false
+                        if !ok {
+                            model.store.showToast(msg: model.loc("vod_mark_watched_failed"), action: nil)
+                        }
+                    }
+                }
+            } label: {
+                DialbirdPill(
+                    title: model.loc(targetWatched ? "vod_mark_watched" : "vod_mark_unwatched"),
+                    isSelected: currentItem.isWatched,
+                    icon: targetWatched ? "checkmark.circle" : "circle"
+                )
+            }
+            .buttonStyle(.dialbirdPillFocus)
+            .disabled(markWatchedBusy)
+
+            if isShowOrSeason && currentItem.unwatchedCount > 0 {
+                Text(model.loc("plex_unwatched_count", Int64(currentItem.unwatchedCount)))
+                    .font(DialbirdTheme.font(12, weight: .semibold))
+                    .foregroundStyle(theme.accentText)
             }
         }
     }

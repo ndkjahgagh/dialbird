@@ -547,20 +547,26 @@ struct PlayerOverlayView: View {
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onExitCommand {
-            if showSubSyncBar {
-                withAnimation(.easeInOut(duration: 0.18)) { showSubSyncBar = false }
-            } else if showSideGuide {
-                withAnimation { showSideGuide = false }
-            } else if showControls {
-                withAnimation { showControls = false }
-            } else if st.canReturnToMultiView {
-                model.store.returnToMultiView()
-            } else {
-                model.store.closeSinglePlayer(resumeGuidePreview: true)
-            }
+            handleTvExitCommand(state: st)
         }
         #endif
     }
+
+    #if os(tvOS)
+    private func handleTvExitCommand(state st: MainUiState) {
+        if showSubSyncBar {
+            withAnimation(.easeInOut(duration: 0.18)) { showSubSyncBar = false }
+        } else if showSideGuide {
+            withAnimation { showSideGuide = false }
+        } else if showControls {
+            withAnimation { showControls = false }
+        } else if st.canReturnToMultiView {
+            model.store.returnToMultiView()
+        } else {
+            model.store.closeSinglePlayer(resumeGuidePreview: true)
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func controlsChrome(_ sp: ActivePlaybackState, state st: MainUiState) -> some View {
