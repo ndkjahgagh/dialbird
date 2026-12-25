@@ -56,6 +56,7 @@ internal fun StorageMaintenanceSection(
     onMeasure: suspend () -> StorageBreakdown?,
     onQuickClean: suspend () -> QuickCleanResult?,
     onCompact: suspend () -> VacuumEligibility?,
+    availableRamBytes: () -> Long = DialbirdDatabase::availableRamBytes,
 ) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -104,7 +105,7 @@ internal fun StorageMaintenanceSection(
 
     fun isCompactMemoryTight(): Boolean {
         val measured = breakdown
-        val availRam = measured?.availableRamBytes?.takeIf { it >= 0L } ?: DialbirdDatabase.availableRamBytes()
+        val availRam = measured?.availableRamBytes?.takeIf { it >= 0L } ?: availableRamBytes()
         if (availRam < 0L) return false
         if (measured == null) return availRam < LOW_RAM_CONFIRM_THRESHOLD_BYTES
         val required = StorageMaintenancePolicy.requiredVacuumMemoryBytes(measured.databaseBytes, measured.freelistBytes)

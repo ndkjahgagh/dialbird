@@ -69,6 +69,7 @@ class StorageMaintenanceSectionTest {
         onMeasure: suspend () -> StorageBreakdown? = { null },
         onQuickClean: suspend () -> QuickCleanResult? = { null },
         onCompact: suspend () -> VacuumEligibility? = { null },
+        availableRamBytes: () -> Long = { 1024L * mib },
     ) {
         setContent {
             CompositionLocalProvider(
@@ -84,6 +85,7 @@ class StorageMaintenanceSectionTest {
                                 onMeasure = onMeasure,
                                 onQuickClean = onQuickClean,
                                 onCompact = onCompact,
+                                availableRamBytes = availableRamBytes,
                             )
                         }
                     }

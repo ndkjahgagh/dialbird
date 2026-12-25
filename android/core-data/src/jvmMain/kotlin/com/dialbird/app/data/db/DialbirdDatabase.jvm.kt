@@ -12,10 +12,21 @@ internal const val DESKTOP_DEFAULT_CACHE_SIZE_KB = -64_000
 internal const val DESKTOP_MMAP_SIZE_BYTES_64BIT = 268_435_456L // 256 MiB
 private const val DESKTOP_BUSY_TIMEOUT_MS = 10_000
 
-internal actual fun platformAvailableRamBytes(): Long = runCatching {
-    val osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
-    val sunBean = osBean as? com.sun.management.OperatingSystemMXBean
-    val free = sunBean?.freeMemorySize ?: -1L
+internal fun isMacOs(osName: String = System.getProperty("os.name").orEmpty()): Boolean {
+    val norm = osName.trim().lowercase()
+    return norm.contains("mac") || norm.contains("darwin")
+}
+
+internal fun jvmAvailableRamBytes(
+    osName: String = System.getProperty("os.name").orEmpty(),
+    freePhysicalBytes: () -> Long = {
+        val osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+        (osBean as? com.sun.management.OperatingSystemMXBean)?.freeMemorySize ?: -1L
+    },
+): Long = runCatching {
+    // OpenJDK 17 on macOS reports only unallocated free_count * page_size, excluding reclaimable inactive cache pages.
+    if (isMacOs(osName)) return@runCatching -1L
+    val free = freePhysicalBytes()
     if (free > 0L) {
         free
     } else {
@@ -24,6 +35,8 @@ internal actual fun platformAvailableRamBytes(): Long = runCatching {
         if (heapHeadroom > 0L) heapHeadroom else -1L
     }
 }.getOrDefault(-1L)
+
+internal actual fun platformAvailableRamBytes(): Long = jvmAvailableRamBytes()
 
 internal actual val platformPreferTempStoreFileForVacuum: Boolean = false
 

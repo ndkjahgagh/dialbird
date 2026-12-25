@@ -10,6 +10,8 @@ import com.dialbird.app.data.db.DESKTOP_MMAP_SIZE_BYTES_64BIT
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.desktopSqliteMmapSizeBytes
 import com.dialbird.app.data.db.is64BitJvmArch
+import com.dialbird.app.data.db.isMacOs
+import com.dialbird.app.data.db.jvmAvailableRamBytes
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.MAX_REDIRECT_DRAIN_BYTES
 import com.dialbird.app.data.ingest.POSITIVE_DNS_TTL_MS
@@ -281,6 +283,13 @@ class CoreDataV359PerfTest {
 
         assertEquals(0L, desktopSqliteMmapSizeBytes("x86"))
         assertEquals(DESKTOP_MMAP_SIZE_BYTES_64BIT, desktopSqliteMmapSizeBytes("x86_64"))
+
+        assertTrue(isMacOs("Mac OS X"))
+        assertTrue(isMacOs("Darwin"))
+        assertFalse(isMacOs("Windows 11"))
+        assertFalse(isMacOs("Linux"))
+        assertEquals(-1L, jvmAvailableRamBytes(osName = "Mac OS X", freePhysicalBytes = { 32L * 1024L * 1024L }))
+        assertEquals(512L * 1024L * 1024L, jvmAvailableRamBytes(osName = "Linux", freePhysicalBytes = { 512L * 1024L * 1024L }))
 
         val withMmap = DialbirdDatabase.buildSqliteConnectionPragmas(
             cacheSizeKb = 64_000,

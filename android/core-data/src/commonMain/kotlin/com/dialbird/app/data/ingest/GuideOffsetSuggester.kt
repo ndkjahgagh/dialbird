@@ -29,7 +29,7 @@ object GuideOffsetSuggester {
             if (normTitle.length < 3 || row.tvgIdLower.isBlank()) continue
             val srcMap = bySource.getOrPut(row.sourceId) { HashMap() }
             val tvgMap = srcMap.getOrPut(row.tvgIdLower) { HashMap() }
-            tvgMap.putIfAbsent(normTitle, row.startEpochSec)
+            if (normTitle !in tvgMap) tvgMap[normTitle] = row.startEpochSec
         }
         val sourceIds = bySource.keys.sorted()
         if (sourceIds.size < 3) return emptyMap()
