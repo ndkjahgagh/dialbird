@@ -314,7 +314,11 @@ final class AppleUiStateTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(position.hostEvaluations - hostBefore, 15, "the host must follow the position")
         // The running app can still publish a few state changes of its own.
-        XCTAssertLessThanOrEqual(PlayerSideGuide.bodyEvaluations - guideBefore, 5)
+        XCTAssertLessThanOrEqual(
+            PlayerSideGuide.bodyEvaluations - guideBefore,
+            5,
+            "host=\(position.hostEvaluations - hostBefore), guide=\(PlayerSideGuide.bodyEvaluations - guideBefore)"
+        )
     }
 
     // MARK: - Repeating recording rules
@@ -544,6 +548,7 @@ private struct SideGuideHost: View {
                 HStack {
                     Spacer()
                     PlayerSideGuide(isPresented: $showSideGuide)
+                        .equatable()
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
                 }

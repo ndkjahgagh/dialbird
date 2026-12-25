@@ -292,6 +292,7 @@ struct PlayerOverlayView: View {
                 HStack {
                     Spacer()
                     PlayerSideGuide(isPresented: $showSideGuide)
+                        .equatable()
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
                 }
@@ -2439,13 +2440,17 @@ struct PlayerOverlayView: View {
 
 /// Its own view, so the player's position updates do not rebuild the channel list. It reads the
 /// state itself because passing channels or guide data in would bridge them on every update.
-struct PlayerSideGuide: View {
+struct PlayerSideGuide: View, Equatable {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Binding var isPresented: Bool
     #if os(tvOS)
     @FocusState private var tvFocus: String?
     #endif
+
+    static func == (lhs: PlayerSideGuide, rhs: PlayerSideGuide) -> Bool {
+        lhs.isPresented == rhs.isPresented
+    }
 
     /// Counts body evaluations in debug builds, so a test can show that position updates do not cause any.
     @MainActor static var bodyEvaluations = 0
