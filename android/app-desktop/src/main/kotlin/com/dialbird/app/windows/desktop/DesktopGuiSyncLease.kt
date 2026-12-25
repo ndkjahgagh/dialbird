@@ -15,7 +15,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.io.Closeable
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * GUI side of the cross-process [EpgRefreshLease]. The GUI owns the lease for its whole lifetime (it refreshes
@@ -45,6 +44,7 @@ internal class DesktopGuiSyncLease(
     private val stateLock = Any()
     private var held: Closeable? = null
     private var activeJob: Job? = null
+    private var activeReleaseGate: (() -> Unit)? = null
     private var closed = false
 
     val isHeld: Boolean
@@ -72,9 +72,15 @@ internal class DesktopGuiSyncLease(
         }
         val gated = syncMutex.tryLock(this)
         System.err.println("DialbirdDesktop: a DVR agent guide refresh is in progress; syncs wait until it finishes.")
-        val ungated = AtomicBoolean(!gated)
-        val releaseGate = {
-            if (ungated.compareAndSet(false, true)) syncMutex.unlock(this)
+        val gateLock = Any()
+        var gateHeld = gated
+        val releaseGate: () -> Unit = {
+            synchronized(gateLock) {
+                if (gateHeld) {
+                    gateHeld = false
+                    syncMutex.unlock(this)
+                }
+            }
         }
         val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             val outcome = try {
@@ -103,35 +109,47 @@ internal class DesktopGuiSyncLease(
         }
         // Also runs when the scope is cancelled before the job ever started: the gate must never stay locked.
         job.invokeOnCompletion { releaseGate() }
-        trackJob(job)
+        trackJob(job, releaseGate)
         return job
     }
 
-    private fun trackJob(job: Job) {
+    private fun trackJob(job: Job, releaseGate: (() -> Unit)? = null) {
         val shouldCancel: Boolean
         val previous: Job?
+        val previousReleaseGate: (() -> Unit)?
         synchronized(stateLock) {
             if (closed) {
                 shouldCancel = true
                 previous = null
+                previousReleaseGate = null
             } else {
                 shouldCancel = false
                 previous = activeJob
+                previousReleaseGate = activeReleaseGate
                 activeJob = job
+                activeReleaseGate = releaseGate
             }
         }
         previous?.cancel()
+        previousReleaseGate?.invoke()
         if (shouldCancel) {
             job.cancel()
+            releaseGate?.invoke()
             return
         }
         job.invokeOnCompletion {
             synchronized(stateLock) {
-                if (activeJob === job) activeJob = null
+                if (activeJob === job) {
+                    activeJob = null
+                    activeReleaseGate = null
+                }
             }
         }
         job.start()
-        if (isClosed()) job.cancel()
+        if (isClosed()) {
+            job.cancel()
+            releaseGate?.invoke()
+        }
     }
 
     private fun reportUnavailable(attempt: EpgRefreshLease.Attempt.Unavailable) {
@@ -189,12 +207,15 @@ internal class DesktopGuiSyncLease(
     override fun close() {
         val lease: Closeable?
         val jobToCancel: Job?
+        val gateToRelease: (() -> Unit)?
         synchronized(stateLock) {
             closed = true
             lease = held.also { held = null }
             jobToCancel = activeJob.also { activeJob = null }
+            gateToRelease = activeReleaseGate.also { activeReleaseGate = null }
         }
         runCatching { jobToCancel?.cancel() }
+        runCatching { gateToRelease?.invoke() }
         runCatching { lease?.close() }
     }
 
