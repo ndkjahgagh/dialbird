@@ -1587,10 +1587,10 @@ struct PlexDetailSheet: View {
 
     private func downloadModePill(_ target: PlexMediaItem, mode: PlexDownloadMode, state st: MainUiState) -> some View {
         let baseTitle: String = {
-            switch mode {
-            case .transcoded1080p8m: return model.loc("plex_download_qsv_1080p")
-            case .transcoded720p4m: return model.loc("plex_download_qsv_720p")
-            case .transcoded480p2m: return model.loc("plex_download_480p")
+            switch mode.name {
+            case "TRANSCODED_1080P_8M": return model.loc("plex_download_qsv_1080p")
+            case "TRANSCODED_720P_4M": return model.loc("plex_download_qsv_720p")
+            case "TRANSCODED_480P_2M": return model.loc("plex_download_480p")
             default: return model.loc("plex_download_original")
             }
         }()
