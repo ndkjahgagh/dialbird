@@ -174,7 +174,7 @@ internal fun ChannelFiltersSettingsCard(
                     DialbirdActionPill(
                         label = stringResource(Res.string.settings_country_filter_reset_btn),
                     ) {
-                        viewModel.setAllowedCountries(emptySet())
+                        viewModel.settings.setAllowedCountries(emptySet())
                     }
                 }
             }
@@ -184,7 +184,7 @@ internal fun ChannelFiltersSettingsCard(
                 title = stringResource(Res.string.settings_country_filter_include_untagged_title),
                 subtitle = stringResource(Res.string.settings_country_filter_include_untagged_subtitle),
                 checked = state.countryFilterIncludeUntagged,
-                onCheckedChange = viewModel::setCountryFilterIncludeUntagged,
+                onCheckedChange = viewModel.settings::setCountryFilterIncludeUntagged,
             )
         }
 
@@ -201,7 +201,7 @@ internal fun ChannelFiltersSettingsCard(
             title = stringResource(Res.string.settings_title_optimizer_title),
             subtitle = stringResource(Res.string.settings_title_optimizer_subtitle),
             checked = state.titleOptimizerEnabled,
-            onCheckedChange = viewModel::setTitleOptimizerEnabled,
+            onCheckedChange = viewModel.settings::setTitleOptimizerEnabled,
         )
         if (state.titleOptimizerEnabled) {
             Text(
@@ -214,7 +214,7 @@ internal fun ChannelFiltersSettingsCard(
                 title = stringResource(Res.string.settings_title_optimizer_strip_country_title),
                 subtitle = stringResource(Res.string.settings_title_optimizer_strip_country_subtitle),
                 checked = state.titleOptimizerStripCountryPrefixes,
-                onCheckedChange = viewModel::setTitleOptimizerStripCountryPrefixes,
+                onCheckedChange = viewModel.settings::setTitleOptimizerStripCountryPrefixes,
             )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -249,7 +249,7 @@ internal fun GuideAndMultiViewSettingsCard(
         modifier = cardModifier,
     ) {
         var showPlaceholderPrograms by remember(viewModel, state.activeProfile.id) {
-            mutableStateOf(viewModel.isDummyEpgFallbackEnabled())
+            mutableStateOf(viewModel.settings.isDummyEpgFallbackEnabled())
         }
         SettingToggleRow(
             title = stringResource(Res.string.settings_epg_fallback_title),
@@ -257,8 +257,8 @@ internal fun GuideAndMultiViewSettingsCard(
             checked = showPlaceholderPrograms,
             enabled = !state.isMutationRestricted,
             onCheckedChange = {
-                viewModel.setDummyEpgFallbackEnabled(it)
-                showPlaceholderPrograms = viewModel.isDummyEpgFallbackEnabled()
+                viewModel.settings.setDummyEpgFallbackEnabled(it)
+                showPlaceholderPrograms = viewModel.settings.isDummyEpgFallbackEnabled()
             },
         )
         SettingToggleRow(
@@ -267,14 +267,14 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_preview_in_guide_title),
             subtitle = stringResource(Res.string.settings_preview_in_guide_subtitle),
             checked = state.previewInGuide,
-            onCheckedChange = viewModel::setPreviewInGuide,
+            onCheckedChange = viewModel.settings::setPreviewInGuide,
         )
         SettingToggleRow(
             title = stringResource(Res.string.settings_auto_preview_guide_title),
             subtitle = stringResource(Res.string.settings_auto_preview_guide_subtitle),
             checked = state.autoPreviewInGuide,
             enabled = state.previewInGuide,
-            onCheckedChange = viewModel::setAutoPreviewInGuide,
+            onCheckedChange = viewModel.settings::setAutoPreviewInGuide,
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Clock],
@@ -282,7 +282,7 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_corner_clock_title),
             subtitle = stringResource(Res.string.settings_corner_clock_subtitle),
             checked = state.showCornerClock,
-            onCheckedChange = viewModel::setShowCornerClock,
+            onCheckedChange = viewModel.settings::setShowCornerClock,
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Zap],
@@ -290,7 +290,7 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_invert_zap_title),
             subtitle = stringResource(Res.string.settings_invert_zap_subtitle),
             checked = state.invertChannelUpDown,
-            onCheckedChange = viewModel::setInvertChannelUpDown,
+            onCheckedChange = viewModel.settings::setInvertChannelUpDown,
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.TimeFormat],
@@ -298,7 +298,7 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_use_24h_title),
             subtitle = stringResource(Res.string.settings_use_24h_subtitle),
             checked = state.use24HourTime,
-            onCheckedChange = viewModel::setUse24HourTime,
+            onCheckedChange = viewModel.settings::setUse24HourTime,
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.TimeZone],
@@ -313,13 +313,13 @@ internal fun GuideAndMultiViewSettingsCard(
                 )
             },
             checked = state.useDeviceLocalTimezone,
-            onCheckedChange = viewModel::setUseDeviceLocalTimezone,
+            onCheckedChange = viewModel.settings::setUseDeviceLocalTimezone,
         )
         if (!state.useDeviceLocalTimezone) {
             OptionChipGroup(title = stringResource(Res.string.settings_manual_tz_override)) {
                 SETTINGS_MANUAL_TIMEZONES.forEach { (id, lblRes) ->
                     DialbirdActionPill(stringResource(lblRes), selected = state.manualTimezoneId == id, accentTint = DialbirdGold, selectable = true) {
-                        viewModel.setManualTimezoneId(id)
+                        viewModel.settings.setManualTimezoneId(id)
                     }
                 }
             }
@@ -330,7 +330,7 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_auto_resume_title),
             subtitle = stringResource(Res.string.settings_auto_resume_subtitle),
             checked = state.autoResumeLastChannel,
-            onCheckedChange = viewModel::setAutoResumeLastChannel,
+            onCheckedChange = viewModel.settings::setAutoResumeLastChannel,
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Offline],
@@ -362,7 +362,7 @@ internal fun GuideAndMultiViewSettingsCard(
                     selected = state.multiViewDecoderCap == cap,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setMultiViewDecoderCap(cap) },
+                    onClick = { viewModel.multiView.setMultiViewDecoderCap(cap) },
                 )
             }
         }
@@ -373,7 +373,7 @@ internal fun GuideAndMultiViewSettingsCard(
             title = stringResource(Res.string.settings_mv_smart_scaling_title),
             subtitle = stringResource(Res.string.settings_mv_smart_scaling_subtitle),
             checked = state.multiViewSmartScaling,
-            onCheckedChange = viewModel::setMultiViewSmartScaling,
+            onCheckedChange = viewModel.multiView::setMultiViewSmartScaling,
         )
     }
 }
@@ -402,7 +402,7 @@ internal fun OnDemandSettingsCard(
             subtitle = stringResource(Res.string.settings_iptv_vod_subtitle),
             checked = state.enabledModules.iptvVod,
             onCheckedChange = { checked ->
-                viewModel.setEnabledAppModules(state.enabledModules.copy(iptvVod = checked))
+                viewModel.settings.setEnabledAppModules(state.enabledModules.copy(iptvVod = checked))
             },
             modifier = Modifier
                 .settingTargetAnchor(SettingTarget.Vod)
@@ -459,7 +459,7 @@ internal fun OnDemandSettingsCard(
                         selected = activePreset == preset,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setJellyfinMaxBitrateBps(preset.maxBitrateBps) },
+                        onClick = { viewModel.jellyfin.setJellyfinMaxBitrateBps(preset.maxBitrateBps) },
                     )
                 }
             }
@@ -484,7 +484,7 @@ internal fun OnDemandSettingsCard(
                             selected = state.jellyfinSkipMode == mode,
                             accentTint = DialbirdGold,
                             selectable = true,
-                            onClick = { viewModel.setJellyfinSkipSegmentMode(mode) },
+                            onClick = { viewModel.jellyfin.setSkipSegmentMode(mode) },
                         )
                     }
                 }
@@ -497,14 +497,14 @@ internal fun OnDemandSettingsCard(
             title = stringResource(Res.string.settings_introdb_title),
             subtitle = stringResource(Res.string.settings_introdb_subtitle),
             checked = state.introDbEnabled,
-            onCheckedChange = viewModel::setIntroDbEnabled,
+            onCheckedChange = viewModel.uxPersonalization::setIntroDbEnabled,
         )
 
         SettingToggleRow(
             title = stringResource(Res.string.settings_hide_episode_spoilers_title),
             subtitle = stringResource(Res.string.settings_hide_episode_spoilers_subtitle),
             checked = state.hideUnstartedEpisodeSpoilers,
-            onCheckedChange = viewModel::setHideUnstartedEpisodeSpoilers,
+            onCheckedChange = viewModel.uxPersonalization::setHideUnstartedEpisodeSpoilers,
         )
 
         // M222: Offline download storage cap (0 = Unlimited, synced with plex_offline_max_storage_gb).
@@ -524,7 +524,7 @@ internal fun OnDemandSettingsCard(
                         selected = state.offlineMaxStorageGb == gb,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setOfflineMaxStorageGb(gb) },
+                        onClick = { viewModel.settings.setOfflineMaxStorageGb(gb) },
                     )
                 }
             }

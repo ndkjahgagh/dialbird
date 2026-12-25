@@ -12,7 +12,9 @@ import com.dialbird.app.SavedGuideSearches
 import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
-import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.KeyValueSecretStore
+import com.dialbird.app.data.config.RawSecretRead
+import com.dialbird.app.data.config.SecretKeySchema
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalControlsMessageResolver
@@ -26,12 +28,10 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
-import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.TmdbSecretStore
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
@@ -356,138 +356,38 @@ class AppleUserDefaultsPreferencesStore(
 /** Fail-closed Apple Keychain-backed credential store for playlist secrets, SMB DVR, Jellyfin, Plex, TMDB, and User Sync. */
 internal class AppleSecretStore(
     private val keychain: AppleKeychainStringStore,
-) : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore, CheckedPlexSecretStore, TmdbSecretStore, UserSyncSecretStore {
+) : KeyValueSecretStore(
+    schema = SecretKeySchema.APPLE,
+    cache = null,
+    trimExtraEpgUrls = true,
+    failOnCheckedReadError = true,
+), CheckedPlexSecretStore {
     private val lock = SynchronizedObject()
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    companion object {
-        private const val SOURCE_PREFIX = "src:"
-        private const val EXTRA_EPG_PREFIX = "xepg:"
-        private const val PENDING_DEL_PREFIX = "pdel:"
-        private const val SMB_KEY = "smb_config"
-        private const val JELLYFIN_KEY = "jellyfin_config"
-        private const val PLEX_KEY = "plex_config"
-        private const val TMDB_KEY = "tmdb_config"
-        private const val USER_SYNC_KEY = "user_sync_config"
+    override fun <T> withStorageLock(block: () -> T): T = synchronized(lock) { block() }
+
+    override fun readRawLocked(key: String): String? = keychain.getString(key)
+
+    override fun readRawCheckedLocked(key: String): RawSecretRead {
+        val res = keychain.readCredential(key)
+        return RawSecretRead(value = res.value, failed = res.failed)
     }
 
-    private fun writeCredential(key: String, value: String?) {
+    override fun writeRawLocked(key: String, value: String?, errorLabel: String) {
         check(keychain.updateCredential(key, value)) { "Keychain update failed" }
     }
 
-    override fun getSecrets(sourceId: String): SourceSecrets = synchronized(lock) {
-        val raw = keychain.getString("$SOURCE_PREFIX$sourceId") ?: return@synchronized SourceSecrets()
-        runCatching { json.decodeFromString(SourceSecrets.serializer(), raw) }.getOrDefault(SourceSecrets())
-    }
-
-    override fun setSecrets(sourceId: String, secrets: SourceSecrets) = synchronized(lock) {
-        writeCredential("$SOURCE_PREFIX$sourceId", json.encodeToString(SourceSecrets.serializer(), secrets))
-    }
-
-    override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(lock) {
-        sourceIds.associateWith { id ->
-            val res = keychain.readCredential("$SOURCE_PREFIX$id")
-            check(!res.failed) { "Keychain read failed for source credentials" }
-            res.value
-        }
-    }
-
-    override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) = synchronized(lock) {
-        for ((id, raw) in snapshot) {
-            writeCredential("$SOURCE_PREFIX$id", raw)
-        }
-    }
-
-    override fun deleteSecrets(sourceId: String) = synchronized(lock) {
-        writeCredential("$SOURCE_PREFIX$sourceId", null)
-    }
-
-    override fun allSecrets(): Map<String, SourceSecrets> = synchronized(lock) {
-        val out = LinkedHashMap<String, SourceSecrets>()
-        for (k in keychain.allKeys()) {
-            if (!k.startsWith(SOURCE_PREFIX)) continue
-            val id = k.removePrefix(SOURCE_PREFIX)
-            val raw = keychain.getString(k) ?: continue
-            runCatching { json.decodeFromString(SourceSecrets.serializer(), raw) }.getOrNull()?.let {
-                out[id] = it
-            }
-        }
-        out
-    }
-
-    override fun getExtraEpgUrl(id: String): String = synchronized(lock) {
-        keychain.getString("$EXTRA_EPG_PREFIX$id").orEmpty()
-    }
-
-    override fun setExtraEpgUrl(id: String, url: String) = synchronized(lock) {
-        writeCredential("$EXTRA_EPG_PREFIX$id", url)
-    }
-
-    override fun deleteExtraEpgUrl(id: String) = synchronized(lock) {
-        writeCredential("$EXTRA_EPG_PREFIX$id", null)
-    }
-
-    override fun allExtraEpgUrls(): Map<String, String> = synchronized(lock) {
-        val out = LinkedHashMap<String, String>()
-        for (k in keychain.allKeys()) {
-            if (!k.startsWith(EXTRA_EPG_PREFIX)) continue
-            val raw = keychain.getString(k) ?: continue
-            out[k.removePrefix(EXTRA_EPG_PREFIX)] = raw
-        }
-        out
-    }
-
-    override fun markPendingDeletion(id: String) = synchronized(lock) {
-        writeCredential("$PENDING_DEL_PREFIX$id", "1")
-    }
-
-    override fun pendingDeletions(): Set<String> = synchronized(lock) {
-        keychain.allKeys()
-            .filter { it.startsWith(PENDING_DEL_PREFIX) }
-            .mapTo(HashSet()) { it.removePrefix(PENDING_DEL_PREFIX) }
-    }
-
-    override fun clearPendingDeletion(id: String) = synchronized(lock) {
-        writeCredential("$PENDING_DEL_PREFIX$id", null)
-    }
-
-    override fun getSmbDvrConfig(): SmbDvrConfig = synchronized(lock) {
-        val raw = keychain.getString(SMB_KEY) ?: return@synchronized SmbDvrConfig()
-        runCatching { json.decodeFromString(SmbDvrConfig.serializer(), raw) }.getOrDefault(SmbDvrConfig())
-    }
-
-    override fun setSmbDvrConfig(config: SmbDvrConfig) = synchronized(lock) {
-        writeCredential(SMB_KEY, json.encodeToString(SmbDvrConfig.serializer(), config))
-    }
-
-    override fun clearSmbDvrConfig() = synchronized(lock) {
-        writeCredential(SMB_KEY, null)
-    }
-
-    override fun getJellyfinConfig(): JellyfinConfig = synchronized(lock) {
-        val raw = keychain.getString(JELLYFIN_KEY) ?: return@synchronized JellyfinConfig()
-        runCatching { json.decodeFromString(JellyfinConfig.serializer(), raw) }.getOrDefault(JellyfinConfig())
-    }
-
-    override fun setJellyfinConfig(config: JellyfinConfig) = synchronized(lock) {
-        writeCredential(JELLYFIN_KEY, json.encodeToString(JellyfinConfig.serializer(), config))
-    }
-
-    override fun clearJellyfinConfig() = synchronized(lock) {
-        writeCredential(JELLYFIN_KEY, null)
-    }
+    override fun allKeysLocked(): Set<String> = keychain.allKeys().toSet()
 
     private var cachedPlexConfig: PlexConfig? = null
     private var plexReadFailed = false
 
     private fun readPlexLocked(): PlexConfig? {
         cachedPlexConfig?.let { return it }
-        val result = keychain.readCredential(PLEX_KEY)
+        val result = keychain.readCredential(schema.plexKey)
         if (result.failed) return null
         val raw = result.value
-        val config = if (raw == null) PlexConfig() else runCatching {
-            json.decodeFromString(PlexConfig.serializer(), raw)
-        }.getOrNull() ?: return null
+        val config = if (raw == null) PlexConfig() else decodeConfigOrNull(PlexConfig.serializer(), raw) ?: return null
         cachedPlexConfig = config
         return config
     }
@@ -508,51 +408,15 @@ internal class AppleSecretStore(
 
     override fun setPlexConfig(config: PlexConfig) = synchronized(lock) {
         requireReadablePlexItem()
-        val raw = json.encodeToString(PlexConfig.serializer(), config)
-        check(keychain.updateCredential(PLEX_KEY, raw)) { "Plex credential write failed" }
+        val raw = encodeConfig(PlexConfig.serializer(), config)
+        check(keychain.updateCredential(schema.plexKey, raw)) { "Plex credential write failed" }
         cachedPlexConfig = config
     }
 
     override fun clearPlexConfig() = synchronized(lock) {
         requireReadablePlexItem()
-        check(keychain.updateCredential(PLEX_KEY, null)) { "Plex credential delete failed" }
+        check(keychain.updateCredential(schema.plexKey, null)) { "Plex credential delete failed" }
         cachedPlexConfig = null
-    }
-
-    override fun getTmdbConfig(): TmdbConfig = synchronized(lock) {
-        val raw = keychain.getString(TMDB_KEY) ?: return@synchronized TmdbConfig()
-        runCatching { json.decodeFromString(TmdbConfig.serializer(), raw) }.getOrDefault(TmdbConfig())
-    }
-
-    override fun setTmdbConfig(config: TmdbConfig) = synchronized(lock) {
-        writeCredential(TMDB_KEY, json.encodeToString(TmdbConfig.serializer(), config))
-    }
-
-    override fun clearTmdbConfig() = synchronized(lock) {
-        writeCredential(TMDB_KEY, null)
-    }
-
-    override fun readBackupExtensions(): String? = synchronized(lock) {
-        val res = keychain.readCredential("backup_extensions_v9")
-        check(!res.failed) { "Keychain read failed for backup extensions" }
-        res.value
-    }
-
-    override fun writeBackupExtensions(value: String?) = synchronized(lock) {
-        writeCredential("backup_extensions_v9", value)
-    }
-
-    override fun getUserSyncConfig(): UserSyncConfig = synchronized(lock) {
-        val raw = keychain.getString(USER_SYNC_KEY) ?: return@synchronized UserSyncConfig()
-        runCatching { json.decodeFromString(UserSyncConfig.serializer(), raw) }.getOrDefault(UserSyncConfig())
-    }
-
-    override fun setUserSyncConfig(config: UserSyncConfig) = synchronized(lock) {
-        writeCredential(USER_SYNC_KEY, json.encodeToString(UserSyncConfig.serializer(), config))
-    }
-
-    override fun clearUserSyncConfig() = synchronized(lock) {
-        writeCredential(USER_SYNC_KEY, null)
     }
 }
 

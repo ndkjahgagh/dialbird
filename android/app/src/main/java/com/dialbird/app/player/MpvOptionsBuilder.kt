@@ -34,8 +34,8 @@ internal object MpvOptionsBuilder {
 
     internal const val DEFAULT_SUB_MARGIN_Y = 58
     // Match Desktop (LibMpvPlaybackEngine) & Apple (AppleMpvOptionBuilder) to avoid FFmpeg's 5 MB / 5.0 s defaults.
-    internal const val DEFAULT_DEMUXER_PROBESIZE = "1048576"
-    internal const val DEFAULT_DEMUXER_ANALYZE_DURATION = "1.2"
+    internal const val DEFAULT_DEMUXER_PROBESIZE = SharedMpvOptions.DEFAULT_DEMUXER_PROBESIZE
+    internal const val DEFAULT_DEMUXER_ANALYZE_DURATION = SharedMpvOptions.DEFAULT_DEMUXER_ANALYZE_DURATION
 
     /**
      * Structural options that require rebuilding a slot's native `MPVLib` handle when changed.
@@ -86,37 +86,12 @@ internal object MpvOptionsBuilder {
         memoryTier = memoryTier,
     )
 
-    internal val RUNTIME_NETWORK_OPTION_KEYS = listOf(
-        "user-agent",
-        "referrer",
-        "http-header-fields",
-        "stream-lavf-o",
-        "demuxer-lavf-o",
-        "tls-verify",
-        "tls-ca-file",
-    )
+    internal val RUNTIME_NETWORK_OPTION_KEYS = SharedMpvOptions.COMMON_RUNTIME_NETWORK_OPTION_KEYS
     internal val RUNTIME_NETWORK_OPTION_KEYS_SET = RUNTIME_NETWORK_OPTION_KEYS.toSet()
-
-    private val MPV_HTTP_STATUS_PATTERNS = listOf(
-        Regex("""\bHTTP\s+error\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bServer\s+returned\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bHTTP/\d(?:\.\d)?\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bhttp[_ ]?(?:status|code)\s*[:= ]\s*(\d{3})\b""", RegexOption.IGNORE_CASE),
-    )
-
-    private val DV_PROFILE_REGEX = Regex(
-        """(?:dv(?:he|h1|av|a1)|dav1)\.(\d{2})|\bp(?:rofile)?[\s._-]*(\d{1,2})(?:\.\d+)?\b""",
-        RegexOption.IGNORE_CASE,
-    )
 
     private val COOKIE_NAME_RE = Regex("""^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$""")
 
-    /**
-     * FFmpeg protocols an HTTP(S) stream's demuxer may open: HLS/DASH playlists and segments over
-     * `http`/`https` (+`tls`/`tcp`), AES-128 HLS (`crypto`) and inline `data:` URIs, never `file`/`smb`/`ftp`.
-     * Same set as the Desktop engine's direct HTTPS whitelist.
-     */
-    private val HTTP_DEMUXER_PROTOCOLS = listOf("http", "https", "tls", "tcp", "crypto", "data")
+    private val HTTP_DEMUXER_PROTOCOLS = SharedMpvStreamSecurity.HTTP_DEMUXER_PROTOCOLS
 
     internal fun resolveSubtitleValidationRequest(
         resolved: ResolvedPlaybackRequest,
@@ -236,23 +211,14 @@ internal object MpvOptionsBuilder {
         return "$host:$port"
     }
 
-    /**
-     * `protocol_whitelist=[a,b]`: mpv key/value lists split on `,`, so a value containing commas must be
-     * `[...]`-quoted (as on Desktop) or mpv either rejects the whole option or splits it into junk keys.
-     */
     internal fun protocolWhitelistLavfOption(protocols: List<String>): String =
-        "protocol_whitelist=[${protocols.joinToString(",")}]"
+        SharedMpvStreamSecurity.protocolWhitelistLavfOption(protocols)
 
-    /** Length-prefixed (`%n%value`) mpv key/value-list value, safe for any `,`, `=`, `;` or newline inside. */
     internal fun encodeMpvKeyValueListValue(value: String): String =
-        "%${value.encodeToByteArray().size}%$value"
+        SharedMpvOptions.encodeMpvKeyValueListValue(value)
 
-    /** Strips CR/LF/NUL from libmpv option values to prevent header or option injection. */
     fun sanitizeMpvOptionValue(raw: String): String =
-        raw.replace("\r", "")
-            .replace("\n", "")
-            .replace("\u0000", "")
-            .trim()
+        SharedMpvOptions.sanitizeMpvOptionValue(raw)
 
     internal fun isBluetoothAudioOutputActive(context: Context): Boolean =
         DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context)
@@ -434,25 +400,11 @@ internal object MpvOptionsBuilder {
         codecs: Set<PlexAudioPassthroughCodec>,
         forceTrueHd: Boolean = false,
         bluetoothAudioActive: Boolean = false,
-    ): String {
-        if (bluetoothAudioActive) return ""
-        val ordered = ArrayList<String>(4)
-        if (PlexAudioPassthroughCodec.AC3 in codecs) {
-            ordered.add("ac3")
-        }
-        if (PlexAudioPassthroughCodec.EAC3 in codecs || PlexAudioPassthroughCodec.EAC3_JOC in codecs) {
-            ordered.add("eac3")
-        }
-        if (PlexAudioPassthroughCodec.DTS_HD in codecs) {
-            ordered.add("dts-hd")
-        } else if (PlexAudioPassthroughCodec.DTS in codecs) {
-            ordered.add("dts")
-        }
-        if (PlexAudioPassthroughCodec.TRUEHD in codecs || forceTrueHd) {
-            ordered.add("truehd")
-        }
-        return ordered.joinToString(",")
-    }
+    ): String = SharedMpvOptions.buildAudioSpdifString(
+        codecs = codecs,
+        forceTrueHd = forceTrueHd,
+        bluetoothAudioActive = bluetoothAudioActive,
+    )
 
     /**
      * Builds the FFmpeg `lavfi` audio filter chain for broadcast loudness leveling and
@@ -494,7 +446,7 @@ internal object MpvOptionsBuilder {
     }
 
     internal fun buildVideoFilterString(deinterlaceActive: Boolean): String =
-        if (deinterlaceActive) "bwdif=mode=send_field" else ""
+        SharedMpvOptions.buildVideoFilterChain(deinterlaceActive = deinterlaceActive)
 
     internal fun isMediaTekSoc(
         hardware: String = Build.HARDWARE.orEmpty(),
@@ -547,22 +499,8 @@ internal object MpvOptionsBuilder {
         )
     }
 
-    internal fun parseDolbyVisionProfile(vararg hints: String): Int {
-        for (raw in hints) {
-            if (raw.isBlank()) continue
-            val match = DV_PROFILE_REGEX.find(raw)
-            val token = match?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
-            val parsed = token?.toIntOrNull()
-            if (parsed != null && parsed in 1..20) {
-                return parsed
-            }
-            val lower = raw.lowercase(Locale.US)
-            if ("dolby" in lower || "dovi" in lower) {
-                if ("av1" in lower || "dav1" in lower) return 10
-            }
-        }
-        return 0
-    }
+    internal fun parseDolbyVisionProfile(vararg hints: String): Int =
+        SharedMpvHdrUtils.parseDolbyVisionProfile(*hints)
 
     internal fun classifyMpvHdrInfo(
         colormatrix: String,
@@ -573,52 +511,21 @@ internal object MpvOptionsBuilder {
         dynamicHdr10Plus: String = "",
         maxCllHint: String = "",
     ): MpvHdrInfo {
-        val cm = colormatrix.lowercase(Locale.US)
-        val pr = primaries.lowercase(Locale.US)
-        val gm = gamma.lowercase(Locale.US)
-        val vc = videoCodec.lowercase(Locale.US)
-        val vf = videoFormat.lowercase(Locale.US)
-        val dyn = "$dynamicHdr10Plus $maxCllHint".lowercase(Locale.US)
-
-        val isDv = "dolbyvision" in cm ||
-            "dovi" in cm ||
-            "dvhe" in vc ||
-            "dvh1" in vc ||
-            "dvav" in vc ||
-            "dva1" in vc ||
-            "dav1" in vc ||
-            "dolby" in vc ||
-            "dovi" in vf
-        if (isDv) {
-            val profile = parseDolbyVisionProfile(vc, vf, cm)
-            return MpvHdrInfo(
-                hdrFormat = "Dolby Vision",
-                dolbyVisionProfile = profile,
-                hdr10PlusPresent = false,
-            )
-        }
-
-        val isHdr10Plus = "hdr10+" in dyn ||
-            "hdr10plus" in dyn ||
-            "2094" in dyn ||
-            "yes" in dynamicHdr10Plus.lowercase(Locale.US) ||
-            "true" in dynamicHdr10Plus.lowercase(Locale.US) ||
-            "hdr10+" in vc ||
-            "hdr10plus" in vc
-        if (isHdr10Plus) {
-            return MpvHdrInfo(
-                hdrFormat = "HDR10+",
-                dolbyVisionProfile = 0,
-                hdr10PlusPresent = true,
-            )
-        }
-
-        return when {
-            "pq" in gm || "st2084" in gm -> MpvHdrInfo("HDR10", 0, false)
-            "hlg" in gm -> MpvHdrInfo("HLG", 0, false)
-            "bt.2020" in pr -> MpvHdrInfo("HDR", 0, false)
-            else -> MpvHdrInfo("SDR", 0, false)
-        }
+        val info = SharedMpvHdrUtils.classifyHdr(
+            colormatrix = colormatrix,
+            primaries = primaries,
+            gamma = gamma,
+            videoCodec = videoCodec,
+            videoFormat = videoFormat,
+            dynamicHdr10Plus = dynamicHdr10Plus,
+            maxCllHint = maxCllHint,
+            strictTransferMode = false,
+        )
+        return MpvHdrInfo(
+            hdrFormat = info.hdrFormat,
+            dolbyVisionProfile = info.dolbyVisionProfile,
+            hdr10PlusPresent = info.hdr10PlusPresent,
+        )
     }
 
     internal fun classifyMpvAudioObjectAndImax(
@@ -627,25 +534,14 @@ internal object MpvOptionsBuilder {
         trackTitle: String = "",
         mediaTitle: String = "",
         aspectRatio: Float = 0f,
-    ): Pair<String, Boolean> {
-        val combined = "$audioCodec $audioCodecDesc $trackTitle".lowercase(Locale.US)
-        val objectFormat = when {
-            "atmos" in combined || "joc" in combined || "ec+3" in combined -> "Dolby Atmos"
-            "dtsx-p2" in combined || "dtsx_p2" in combined || "dts-uhd" in combined ||
-                ("dts" in combined && "p2" in combined) -> "DTS:X P2"
-            "dtsx" in combined || "dts-x" in combined || "dts:x" in combined -> "DTS:X"
-            "iamf" in combined || "eclipsa" in combined -> "Eclipsa Audio (IAMF)"
-            else -> ""
-        }
-        val imax = PremiumFormatFormatter.detectImaxEnhanced(
-            audioCodec = audioCodec,
-            audioObjectFormat = objectFormat,
-            title = mediaTitle,
-            editionTitle = trackTitle,
-            aspectRatio = aspectRatio,
-        )
-        return objectFormat to imax
-    }
+    ): Pair<String, Boolean> = SharedMpvHdrUtils.classifyAudioObjectAndImax(
+        audioCodec = audioCodec,
+        audioCodecDescription = audioCodecDesc,
+        audioTrackTitle = trackTitle,
+        mediaTitle = mediaTitle,
+        aspectRatio = aspectRatio,
+        detailedAtmosLabels = false,
+    )
 
     internal fun demuxerMaxBytesForProfile(
         profile: LiveBufferProfile,
@@ -701,13 +597,8 @@ internal object MpvOptionsBuilder {
         }
     }
 
-    internal fun parseHttpStatusFromMpvLog(text: String): Int? {
-        for (pattern in MPV_HTTP_STATUS_PATTERNS) {
-            val code = pattern.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            if (code != null && code in 400..599) return code
-        }
-        return null
-    }
+    internal fun parseHttpStatusFromMpvLog(text: String): Int? =
+        SharedMpvStreamSecurity.parseHttpStatusFromMpvLog(text)
 
     internal fun isAudioOutputInitFailure(prefix: String, level: Int, text: String): Boolean {
         val lowerPrefix = prefix.lowercase(Locale.US)
@@ -780,32 +671,22 @@ internal object MpvOptionsBuilder {
 
         // Dolby Vision & HDR (libplacebo / FFmpeg) + optional BWDIF deinterlacing
         val vfChain = buildVideoFilterString(deinterlaceActive)
+        opts.putAll(
+            SharedMpvHdrUtils.buildHdrToneMappingOptions(
+                doviProfile7Mode = engineCfg.doviProfile7Mode,
+                includeAutoToneMapping = false,
+                includeEmptyVfForForceHdr10 = false,
+            ),
+        )
         when (engineCfg.doviProfile7Mode) {
-            DoviProfile7Mode.FORCE_HDR10 -> {
-                opts["vf"] = vfChain
-                opts["target-colorspace-hint"] = "no"
-                opts["tone-mapping"] = "bt.2446a"
-                opts["hdr-compute-peak"] = "no"
-            }
+            DoviProfile7Mode.FORCE_HDR10 -> opts["vf"] = vfChain
             DoviProfile7Mode.CONVERT_TO_8_1,
             DoviProfile7Mode.PASS_RAW,
-            -> {
-                opts["target-colorspace-hint"] = "yes"
-                opts["hdr-compute-peak"] = "no"
-                if (vfChain.isNotEmpty()) {
-                    opts["vf"] = vfChain
-                }
-            }
+            -> if (vfChain.isNotEmpty()) opts["vf"] = vfChain
         }
 
         // Live video picture controls when non-default
-        val pic = pictureControls.clamped()
-        if (pic.contrast != 0) opts["contrast"] = pic.contrast.toString()
-        if (pic.brightness != 0) opts["brightness"] = pic.brightness.toString()
-        if (pic.saturation != 0) opts["saturation"] = pic.saturation.toString()
-        if (pic.gamma != 0) opts["gamma"] = pic.gamma.toString()
-        if (pic.hue != 0) opts["hue"] = pic.hue.toString()
-        if (pic.sharpen > 0f) opts["sharpen"] = String.format(Locale.US, "%.2f", pic.sharpen)
+        opts.putAll(SharedMpvHdrUtils.buildPictureAdjustmentOptions(pictureControls, onlyNonDefault = true))
 
         // Native libass / PGS subtitle rendering (zero Android 14 SELinux Fontconfig stall)
         opts["sub-ass"] = "yes"
@@ -816,13 +697,9 @@ internal object MpvOptionsBuilder {
         opts["osd-level"] = "0"
 
         // Stability & fast-zap probe guards (match Desktop/Apple; avoid FFmpeg 5 MB / 5.0 s defaults)
-        opts["audio-fallback-to-null"] = "yes"
-        opts["ad-lavc-downmix"] = "no"
-        opts["demuxer-mkv-probe-start-time"] = "no"
+        opts.putAll(SharedMpvOptions.PLEX_STABILITY_OPTIONS)
         opts["demuxer-lavf-probesize"] = DEFAULT_DEMUXER_PROBESIZE
         opts["demuxer-lavf-analyzeduration"] = DEFAULT_DEMUXER_ANALYZE_DURATION
-        opts["af-defaults"] = "lavrresample:o=[surround_mix_level=1]"
-        opts["audio-swresample-o"] = "surround_mix_level=1"
 
         // Carrier-then-raw ao_audiotrack passthrough + Bluetooth guard + LPCM fallback
         opts["ao"] = if (enableOpenSlesFallback) "audiotrack,opensles" else "audiotrack"
@@ -867,13 +744,13 @@ internal object MpvOptionsBuilder {
         opts["idle"] = "yes"
         opts["terminal"] = "no"
         opts["msg-level"] = "all=warn"
-        opts["ytdl"] = "no"
-        opts["load-unsafe-playlists"] = "no"
-        opts["input-default-bindings"] = "no"
-        opts["tls-verify"] = "yes"
-        if (!caBundlePath.isNullOrBlank()) {
-            opts["tls-ca-file"] = sanitizeMpvOptionValue(caBundlePath)
-        }
+        opts.putAll(
+            SharedMpvStreamSecurity.buildBaseMpvSecurityOptions(
+                caBundlePath = caBundlePath,
+                includeDefaultLavfWhitelists = false,
+                includeOrderedChapters = true,
+            ),
+        )
         opts["network-timeout"] = "15"
         opts["cache"] = "yes"
         val baseCacheSecs = cacheSecsForProfile(engineCfg.liveBufferProfile, config.isLive, memoryTier)
@@ -915,18 +792,30 @@ internal object MpvOptionsBuilder {
             streamUrl = mpvUrl,
         )?.let { "cookies=${encodeMpvKeyValueListValue(it)}" }
 
-        // Restrict FFmpeg demuxer sub-requests on HTTP(S) streams (e.g. nested HLS playlists)
-        // so a remote manifest can never invoke file://, smb://, or ftp:// protocols.
+        // Restrict FFmpeg demuxer sub-requests on HTTP(S) and native schemes (`rtsp`/`rtsps`/`rtmp`/`rtmps`/`srt`/`udp`/`rtp`)
+        // so a remote manifest or redirect can never invoke file://, smb://, or ftp:// protocols.
+        val requestScheme = SharedMpvStreamSecurity.extractScheme(request.url)
         if (MpvStreamSecurity.isHttpOrHttpsUrl(request.url)) {
             opts["demuxer-lavf-o"] = listOfNotNull(
                 protocolWhitelistLavfOption(HTTP_DEMUXER_PROTOCOLS),
                 scopedCookiesOption,
             ).joinToString(",")
+        } else if (requestScheme in SharedMpvStreamSecurity.NATIVE_NETWORK_SCHEMES) {
+            opts["demuxer-lavf-o"] = SharedMpvStreamSecurity.buildRuntimeDemuxerLavfOptions(
+                effectiveLoadUrl = request.url,
+                isVerifiedLocalFile = false,
+                includeDisableDrefs = true,
+            )
+            opts["stream-lavf-o"] = SharedMpvStreamSecurity.buildRuntimeStreamLavfOptions(
+                effectiveLoadUrl = request.url,
+                isVerifiedLocalFile = false,
+            )
         }
 
         // DNS-rebinding-safe *.plex.direct TLS hostname verification (+ the scoped cookies for the
         // non-demuxer stream open of progressive/TS URLs).
         val streamLavfOptions = listOfNotNull(
+            opts["stream-lavf-o"]?.takeIf { it.isNotBlank() },
             verifyHost?.takeIf { it.isNotBlank() }?.let { "verifyhost=${sanitizeMpvOptionValue(it)}" },
             scopedCookiesOption?.takeIf { MpvStreamSecurity.isHttpOrHttpsUrl(request.url) },
         )

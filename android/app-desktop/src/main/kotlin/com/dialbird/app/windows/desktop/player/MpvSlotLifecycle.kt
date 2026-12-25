@@ -4,7 +4,6 @@ import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.net.DialbirdIpUtils
@@ -15,25 +14,20 @@ import com.dialbird.app.player.DrmPlaybackConfig
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.SharedMpvOptions
+import com.dialbird.app.player.SharedMpvParallelShutdown
+import com.dialbird.app.player.SharedMpvSlotCommandDispatcher
+import com.dialbird.app.player.SharedMpvStreamSecurity
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.sun.jna.Pointer
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.Dns
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
-import java.util.Base64
-import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -49,45 +43,13 @@ internal class RenderTeardownHandoff(
 }
 
 /**
- * Ordered per-slot FIFO command queue backed by an unbounded [Channel] drained by a single
- * sequential worker coroutine, eliminating out-of-order races between back-to-back commands.
+ * Ordered per-slot FIFO command queue backed by [SharedMpvSlotCommandDispatcher].
  */
 internal open class MpvSlotCommandDispatcher(
     scope: CoroutineScope,
-    private val mutex: Mutex = Mutex(),
-    private val isClosed: () -> Boolean = { false },
-) {
-    private val channel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
-    private val closed = AtomicBoolean(false)
-    private val workerJob = scope.launch {
-        for (task in channel) {
-            if (closed.get() || isClosed()) continue
-            runSuspendCatching {
-                mutex.withLock {
-                    if (!closed.get() && !isClosed()) task()
-                }
-            }.onFailure { error ->
-                Logger.getLogger("DialbirdPlayer").warning("Slot command failed (" + error.javaClass.simpleName + ")")
-            }
-        }
-    }.also { job ->
-        job.invokeOnCompletion {
-            closed.set(true)
-            channel.cancel()
-        }
-    }
-
-    fun enqueue(block: suspend () -> Unit): Boolean {
-        if (closed.get() || isClosed()) return false
-        return channel.trySend(block).isSuccess
-    }
-
-    fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        channel.close()
-        workerJob.cancel()
-    }
-}
+    mutex: Mutex = Mutex(),
+    isClosed: () -> Boolean = { false },
+) : SharedMpvSlotCommandDispatcher(scope = scope, mutex = mutex, isClosed = isClosed)
 
 /**
  * Memoizes Desktop OS CA PEM bundle export & validation by `(path, mtime, size)` so repeated opens
@@ -145,42 +107,19 @@ internal class CaBundleMemoizer(
  * tiles tear down concurrently in <= 5s instead of sequentially blocking up to 40s.
  */
 internal object MpvParallelShutdown {
-    const val DEFAULT_GLOBAL_SHUTDOWN_DEADLINE_MS = 5_000L
+    const val DEFAULT_GLOBAL_SHUTDOWN_DEADLINE_MS = SharedMpvParallelShutdown.DEFAULT_GLOBAL_SHUTDOWN_DEADLINE_MS
 
     fun <T> releaseAllBounded(
         items: List<T>,
         globalDeadlineMs: Long = DEFAULT_GLOBAL_SHUTDOWN_DEADLINE_MS,
         threadNamePrefix: String = "dialbird-mpv-shutdown",
         releaseAction: (item: T, remainingBudgetMs: Long) -> Unit,
-    ): Boolean {
-        if (items.isEmpty()) return true
-        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(globalDeadlineMs.coerceAtLeast(100L))
-        // A single native teardown can also stall. Keep it off the caller's thread.
-        val latch = CountDownLatch(items.size)
-        for ((idx, item) in items.withIndex()) {
-            Thread(
-                {
-                    try {
-                        val remMs = TimeUnit.NANOSECONDS.toMillis((deadlineNanos - System.nanoTime()).coerceAtLeast(0L))
-                        releaseAction(item, remMs.coerceAtLeast(100L))
-                    } finally {
-                        latch.countDown()
-                    }
-                },
-                "$threadNamePrefix-$idx",
-            ).apply {
-                isDaemon = true
-                start()
-            }
-        }
-        val waitMs = TimeUnit.NANOSECONDS.toMillis((deadlineNanos - System.nanoTime()).coerceAtLeast(0L))
-        return try {
-            latch.await(waitMs, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-    }
+    ): Boolean = SharedMpvParallelShutdown.releaseAllBounded(
+        items = items,
+        globalDeadlineMs = globalDeadlineMs,
+        threadNamePrefix = threadNamePrefix,
+        releaseAction = releaseAction,
+    )
 }
 
 /**
@@ -194,40 +133,15 @@ internal object MpvSlotSecurity {
 
     private val SMB_FORBIDDEN_CHARS = Regex("""[*?"<>|:\u0000-\u001F]""")
     private val DRIVE_LETTER_PREFIX = Regex("""^[A-Za-z]:.*""")
-    private val SCHEME_PREFIX_RE = Regex("""^([A-Za-z][A-Za-z0-9+.\-]*):""")
     private val WINDOWS_LOCAL_PATH_RE = Regex("""^[A-Za-z]:[\\/].*""")
-    private val HEX_128_BIT_KEY_RE = Regex("^[0-9a-fA-F]{32}$")
 
-    val RUNTIME_NETWORK_OPTION_KEYS = listOf(
-        "user-agent",
-        "referrer",
-        "http-header-fields",
-        "stream-lavf-o",
-        "tls-verify",
-        "tls-ca-file",
-        "load-unsafe-playlists",
-        "ordered-chapters",
-    )
-
-    val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = setOf(
-        "http",
-        "https",
-        "smb",
-        "plexsmb",
-        "udp",
-        "rtp",
-        "rtsp",
-        "rtsps",
-        "rtmp",
-        "rtmps",
-        "srt",
-    )
-
-    internal val NATIVE_NETWORK_SCHEMES = ALLOWED_REMOTE_PLAYBACK_SCHEMES - setOf("http", "https", "smb", "plexsmb")
-    internal val NATIVE_NON_TLS_PINNABLE_SCHEMES = setOf("rtsp", "rtmp", "srt", "udp", "rtp")
-    internal val NATIVE_TLS_SCHEMES = setOf("rtsps", "rtmps")
-    internal val NATIVE_REDIRECT_CAPABLE_SCHEMES = setOf("rtsp", "rtsps", "rtmp", "rtmps")
-    private val MULTICAST_CAPABLE_SCHEMES = setOf("udp", "rtp")
+    val RUNTIME_NETWORK_OPTION_KEYS: List<String> = SharedMpvOptions.DESKTOP_RUNTIME_NETWORK_OPTION_KEYS
+    val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = SharedMpvStreamSecurity.ALLOWED_REMOTE_PLAYBACK_SCHEMES
+    internal val NATIVE_NETWORK_SCHEMES: Set<String> = SharedMpvStreamSecurity.NATIVE_NETWORK_SCHEMES
+    internal val NATIVE_NON_TLS_PINNABLE_SCHEMES: Set<String> = SharedMpvStreamSecurity.NATIVE_NON_TLS_PINNABLE_SCHEMES
+    internal val NATIVE_TLS_SCHEMES: Set<String> = SharedMpvStreamSecurity.NATIVE_TLS_SCHEMES
+    internal val NATIVE_REDIRECT_CAPABLE_SCHEMES: Set<String> = SharedMpvStreamSecurity.NATIVE_REDIRECT_CAPABLE_SCHEMES
+    private val MULTICAST_CAPABLE_SCHEMES: Set<String> = SharedMpvStreamSecurity.MULTICAST_CAPABLE_SCHEMES
 
     internal data class NativeNetworkResolution(
         val pinnedUrl: String,
@@ -249,37 +163,13 @@ internal object MpvSlotSecurity {
         dns: Dns = OriginBoundPlaybackProxy.guardedDns,
     ): NativeNetworkResolution? {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it == '\u007F' || it == '\\' }) return null
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return null
-        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.ROOT)
+        val parsed = SharedMpvStreamSecurity.parseNetworkAuthority(trimmed, rejectBackslash = true) ?: return null
+        val scheme = parsed.scheme
         if (scheme !in NATIVE_NETWORK_SCHEMES) return null
-        val afterScheme = trimmed.substring(schemeSep + 3)
-        val tailStart = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
-        val rawAuthority = if (tailStart >= 0) afterScheme.substring(0, tailStart) else afterScheme
-        val tail = if (tailStart >= 0) afterScheme.substring(tailStart) else ""
-
-        val atIdx = rawAuthority.lastIndexOf('@')
-        val userInfoPrefix = if (atIdx >= 0) rawAuthority.substring(0, atIdx + 1) else ""
-        val hostPort = if (atIdx >= 0) rawAuthority.substring(atIdx + 1) else rawAuthority
-        val host: String
-        val portText: String
-        if (hostPort.startsWith("[")) {
-            val close = hostPort.indexOf(']')
-            if (close <= 1) return null
-            host = hostPort.substring(1, close)
-            val rest = hostPort.substring(close + 1)
-            if (rest.isNotEmpty() && !rest.startsWith(":")) return null
-            portText = rest.removePrefix(":")
-        } else {
-            if (hostPort.count { it == ':' } > 1) return null
-            host = hostPort.substringBefore(':')
-            portText = hostPort.substringAfter(':', "")
-        }
-        if (host.isBlank()) return null
-        if (portText.isNotEmpty() && (portText.length > 5 || !portText.all { it in '0'..'9' } || portText.toInt() !in 1..65535)) {
-            return null
-        }
+        val userInfoPrefix = parsed.userInfoPrefix
+        val host = parsed.host
+        val portText = parsed.portText
+        val tail = parsed.tail
 
         val isTls = scheme in NATIVE_TLS_SCHEMES
         val portSuffix = if (portText.isNotEmpty()) ":$portText" else ""
@@ -355,155 +245,59 @@ internal object MpvSlotSecurity {
     fun classifyMulticastScope(address: ByteArray): MulticastScope =
         DialbirdIpUtils.classifyMulticastScope(address)
 
-    /**
-     * Determines whether `libmpv` itself performs TLS and therefore needs `tls-ca-file` exported:
-     * - `rtsps://` and `rtmps://` ALWAYS connect directly via `libmpv`/FFmpeg TLS -> `true`.
-     * - `https://` is proxied via `OriginBoundPlaybackProxy` (OkHttp handles TLS) -> `false` when proxied,
-     *   `true` only if ever loaded directly without the HTTP proxy.
-     */
-    fun requiresMpvTlsCaBundle(loadTargetUrl: String, usingHttpProxy: Boolean): Boolean {
-        val scheme = SCHEME_PREFIX_RE.find(loadTargetUrl.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
-            ?: return false
-        return when (scheme) {
-            "rtsps", "rtmps" -> true
-            "https" -> !usingHttpProxy
-            else -> false
-        }
-    }
+    fun requiresMpvTlsCaBundle(loadTargetUrl: String, usingHttpProxy: Boolean): Boolean =
+        SharedMpvStreamSecurity.requiresMpvTlsCaBundle(loadTargetUrl, usingHttpProxy)
 
-    /**
-     * Builds startup security-hardening `libmpv` options, always enforcing `tls-verify=yes`,
-     * `load-unsafe-playlists=no`, `ordered-chapters=no` (disabling external Matroska segment
-     * linking), `input-default-bindings=no`, `ytdl=no`, and fail-closed FFmpeg `protocol_whitelist`.
-     */
-    fun buildMpvSecurityOptions(caBundleFile: File? = null): Map<String, String> {
-        val opts = LinkedHashMap<String, String>(8)
-        opts["tls-verify"] = "yes"
-        opts["load-unsafe-playlists"] = "no"
-        opts["ordered-chapters"] = "no"
-        opts["input-default-bindings"] = "no"
-        opts["ytdl"] = "no"
-        val defaultWhitelist = protocolWhitelistLavfOption(PROXIED_HTTP_PROTOCOLS)
-        opts["stream-lavf-o"] = defaultWhitelist
-        opts["demuxer-lavf-o"] = defaultWhitelist
-        if (caBundleFile != null) {
-            opts["tls-ca-file"] = caBundleFile.absolutePath
-        }
-        return opts
-    }
+    fun buildMpvSecurityOptions(caBundleFile: File? = null): Map<String, String> =
+        SharedMpvStreamSecurity.buildBaseMpvSecurityOptions(
+            caBundlePath = caBundleFile?.absolutePath,
+            includeDefaultLavfWhitelists = true,
+            includeOrderedChapters = true,
+        )
 
-    private val PROXIED_HTTP_PROTOCOLS = listOf("http", "tcp", "crypto", "data")
-    private val LOCAL_FILE_PROTOCOLS = listOf("file", "crypto", "data")
-    private val LOCAL_ONLY_PROTOCOLS = setOf("file", "concat", "concatf", "subfile", "pipe", "fd")
-
-    private val NATIVE_SCHEME_PROTOCOLS: Map<String, List<String>> = mapOf(
-        "udp" to listOf("udp"),
-        "rtp" to listOf("rtp", "udp"),
-        "rtsp" to listOf("rtsp", "rtp", "udp", "tcp"),
-        "rtsps" to listOf("rtsps", "rtsp", "rtp", "srtp", "udp", "tcp", "tls"),
-        "rtmp" to listOf("rtmp", "tcp"),
-        "rtmps" to listOf("rtmps", "rtmp", "tls", "tcp"),
-        "srt" to listOf("srt"),
-        "smb" to listOf("smb"),
-    )
-
-    fun ffmpegProtocolWhitelist(loadUrl: String, isVerifiedLocalFile: Boolean): List<String> {
-        if (isVerifiedLocalFile) return LOCAL_FILE_PROTOCOLS
-        val scheme = SCHEME_PREFIX_RE.find(loadUrl.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
-        return when (scheme) {
-            "http" -> PROXIED_HTTP_PROTOCOLS
-            "https" -> listOf("https", "tls") + PROXIED_HTTP_PROTOCOLS
-            null -> emptyList()
-            else -> NATIVE_SCHEME_PROTOCOLS[scheme] ?: listOf(scheme).filter { it !in LOCAL_ONLY_PROTOCOLS }
-        }
-    }
+    fun ffmpegProtocolWhitelist(loadUrl: String, isVerifiedLocalFile: Boolean): List<String> =
+        SharedMpvStreamSecurity.ffmpegProtocolWhitelist(loadUrl, isVerifiedLocalFile)
 
     fun ffmpegStreamProtocolWhitelist(demuxerWhitelist: List<String>): List<String> =
-        (demuxerWhitelist + listOf("http", "tcp")).distinct()
+        SharedMpvStreamSecurity.ffmpegStreamProtocolWhitelist(demuxerWhitelist)
 
     fun protocolWhitelistLavfOption(protocols: List<String>): String =
-        "protocol_whitelist=[${protocols.joinToString(",")}]"
+        SharedMpvStreamSecurity.protocolWhitelistLavfOption(protocols)
 
     fun joinLavfOptions(vararg parts: String): String =
-        parts.filter { it.isNotBlank() }.joinToString(",")
+        SharedMpvStreamSecurity.joinLavfOptions(*parts)
 
-    /**
-     * Builds per-open `demuxer-lavf-o`: always pairs the target `protocol_whitelist` with
-     * `enable_drefs=0` (preventing MOV/MP4 external data references from bypassing
-     * [OriginBoundPlaybackProxy]), disables FFmpeg redirects on native redirect-capable schemes,
-     * and appends any static ClearKey CENC options.
-     */
     fun buildRuntimeDemuxerLavfOptions(
         effectiveLoadUrl: String,
         isVerifiedLocalFile: Boolean,
         drmDemuxerLavfOpts: String = "",
-    ): String {
-        val whitelist = ffmpegProtocolWhitelist(effectiveLoadUrl, isVerifiedLocalFile)
-        val scheme = if (isVerifiedLocalFile) null else {
-            SCHEME_PREFIX_RE.find(effectiveLoadUrl.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
-        }
-        val redirectGuard = if (scheme in NATIVE_REDIRECT_CAPABLE_SCHEMES) "follow_redirects=0" else ""
-        return joinLavfOptions(
-            protocolWhitelistLavfOption(whitelist),
-            "enable_drefs=0",
-            redirectGuard,
-            drmDemuxerLavfOpts,
-        )
-    }
+    ): String = SharedMpvStreamSecurity.buildRuntimeDemuxerLavfOptions(
+        effectiveLoadUrl = effectiveLoadUrl,
+        isVerifiedLocalFile = isVerifiedLocalFile,
+        includeDisableDrefs = true,
+        drmDemuxerLavfOpts = drmDemuxerLavfOpts,
+    )
 
-    /**
-     * Builds per-open `stream-lavf-o`: stream-level `protocol_whitelist` plus `follow_redirects=0`
-     * on native redirect-capable schemes.
-     */
     fun buildRuntimeStreamLavfOptions(
         effectiveLoadUrl: String,
         isVerifiedLocalFile: Boolean,
-    ): String {
-        val demuxerWhitelist = ffmpegProtocolWhitelist(effectiveLoadUrl, isVerifiedLocalFile)
-        val streamWhitelist = ffmpegStreamProtocolWhitelist(demuxerWhitelist)
-        val scheme = if (isVerifiedLocalFile) null else {
-            SCHEME_PREFIX_RE.find(effectiveLoadUrl.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
-        }
-        val redirectGuard = if (scheme in NATIVE_REDIRECT_CAPABLE_SCHEMES) "follow_redirects=0" else ""
-        return joinLavfOptions(
-            protocolWhitelistLavfOption(streamWhitelist),
-            redirectGuard,
-        )
-    }
+    ): String = SharedMpvStreamSecurity.buildRuntimeStreamLavfOptions(
+        effectiveLoadUrl = effectiveLoadUrl,
+        isVerifiedLocalFile = isVerifiedLocalFile,
+    )
 
-    fun extractSmbAuthorityHost(authority: String): String? {
-        val trimmed = authority.trim()
-        if (trimmed.isEmpty() || '@' in trimmed) return null
-        if (trimmed.startsWith("[")) {
-            val close = trimmed.indexOf(']')
-            if (close <= 1) return null
-            return trimmed.substring(1, close).trim().takeIf { it.isNotEmpty() }
-        }
-        val colon = trimmed.indexOf(':')
-        return (if (colon >= 0) trimmed.substring(0, colon) else trimmed).trim().takeIf { it.isNotEmpty() }
-    }
+    fun extractSmbAuthorityHost(authority: String): String? =
+        SharedMpvStreamSecurity.extractSmbAuthorityHost(authority)
 
-    fun parseUncHostAndShare(uncPath: String): Pair<String, String>? {
-        if (!uncPath.startsWith("\\\\")) return null
-        val body = uncPath.substring(2)
-        if (body.isEmpty() || '@' in body) return null
-        val parts = body.split('\\', '/')
-        if (parts.size < 3) return null
-        val host = parts[0].trim()
-        val share = parts[1].trim()
-        if (host.isEmpty() || share.isEmpty()) return null
-        if (parts.drop(2).all { it.isBlank() }) return null
-        if (parts.any { it == ".." }) return null
-        return host to share
-    }
+    fun parseUncHostAndShare(uncPath: String): Pair<String, String>? =
+        SharedMpvStreamSecurity.parseUncHostAndShare(uncPath)
 
     fun isAllowedPlaybackUrl(
         rawUrl: String?,
         isVerifiedLocalFile: Boolean = false,
     ): Boolean {
         val trimmed = rawUrl?.trim() ?: return false
-        if (trimmed.isEmpty()) return false
-        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return false
+        if (trimmed.isEmpty() || SharedMpvStreamSecurity.hasControlChars(trimmed)) return false
         if (trimmed.startsWith("\\\\")) {
             if (!isVerifiedLocalFile) return false
             val (host, share) = parseUncHostAndShare(trimmed) ?: return false
@@ -513,8 +307,7 @@ internal object MpvSlotSecurity {
         if (WINDOWS_LOCAL_PATH_RE.matches(trimmed) || trimmed.startsWith("/")) {
             return isVerifiedLocalFile
         }
-        val match = SCHEME_PREFIX_RE.find(trimmed) ?: return false
-        val scheme = match.groupValues[1].lowercase(Locale.ROOT)
+        val scheme = SharedMpvStreamSecurity.extractPrefixScheme(trimmed) ?: return false
         if (scheme == "file") {
             return isVerifiedLocalFile
         }
@@ -556,13 +349,7 @@ internal object MpvSlotSecurity {
             WINDOWS_LOCAL_PATH_RE.matches(trimmed) || trimmed.startsWith("/") -> File(trimmed)
             else -> return false
         }
-        val targetCanon = runCatching { file.canonicalFile }.getOrNull() ?: return false
-        val targetPath = targetCanon.path
-        return allowedRoots.any { root ->
-            val rootCanon = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
-            val rootPrefix = rootCanon.path.trimEnd(File.separatorChar) + File.separatorChar
-            targetPath == rootCanon.path || targetPath.startsWith(rootPrefix)
-        }
+        return SharedMpvStreamSecurity.isWithinAllowedRoots(file, allowedRoots)
     }
 
     /**
@@ -640,56 +427,23 @@ internal object MpvSlotSecurity {
         }
     }
 
-    fun buildClearKeyDemuxerLavfOptions(kidKeyHexPairs: List<Pair<String, String>>): String {
-        require(kidKeyHexPairs.isNotEmpty())
-        val firstKey = kidKeyHexPairs.first().second
-        val opts = mutableListOf("decryption_key=$firstKey", "cenc_decryption_key=$firstKey")
-        if (kidKeyHexPairs.size > 1) {
-            opts += "decryption_keys=" + kidKeyHexPairs.joinToString(":") { (kid, key) -> "$kid=$key" }
-        }
-        return opts.joinToString(",")
-    }
+    fun buildClearKeyDemuxerLavfOptions(kidKeyHexPairs: List<Pair<String, String>>): String =
+        SharedMpvStreamSecurity.buildClearKeyDemuxerLavfOptions(kidKeyHexPairs)
 
-    fun normalizeClearKeyHex(raw: String): String? {
-        val trimmed = raw.trim()
-        val dehyphenated = trimmed.replace("-", "")
-        if (HEX_128_BIT_KEY_RE.matches(dehyphenated)) return dehyphenated.lowercase(Locale.ROOT)
-        val b64 = trimmed.replace('-', '+').replace('_', '/').trimEnd('=')
-        if (b64.isEmpty() || b64.length > 24) return null
-        val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
-        val bytes = runCatching { Base64.getDecoder().decode(padded) }.getOrNull() ?: return null
-        if (bytes.size != 16) return null
-        return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-    }
+    fun normalizeClearKeyHex(raw: String): String? =
+        SharedMpvStreamSecurity.normalizeClearKeyHex(raw)
 
     fun isEngineLibraryLoadFailure(t: Throwable): Boolean =
-        generateSequence(t) { it.cause }.take(8).any { it is LinkageError }
+        SharedMpvOptions.isEngineLibraryLoadFailure(t)
 
-    fun describeEngineInitFailure(t: Throwable, loadDiagnostic: String?): String {
-        val detail = if (t is LinkageError && !loadDiagnostic.isNullOrBlank()) {
-            loadDiagnostic
-        } else {
-            t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-        }
-        return "Video engine (libmpv) failed to start: $detail"
-    }
+    fun describeEngineInitFailure(t: Throwable, loadDiagnostic: String?): String =
+        SharedMpvOptions.describeEngineInitFailure(t, loadDiagnostic)
 
-    fun applyCacheBufferingChange(st: PlayerSlotState, buffering: Boolean, isEdge: Boolean): PlayerSlotState {
-        val updated = st.copy(
-            isBuffering = buffering,
-            isPlaying = st.playWhenReady && !buffering && st.hasMediaItem,
-        )
-        if (!isEdge || !isCacheBufferingDispatchable(st)) return updated
-        val status = when {
-            buffering -> SlotPlaybackStatus.BUFFERING
-            st.hasMediaItem -> SlotPlaybackStatus.READY
-            else -> st.status
-        }
-        return updated.copy(status = status)
-    }
+    fun applyCacheBufferingChange(st: PlayerSlotState, buffering: Boolean, isEdge: Boolean): PlayerSlotState =
+        SharedMpvOptions.applyCacheBufferingChange(st, buffering, isEdge)
 
     fun isCacheBufferingDispatchable(st: PlayerSlotState): Boolean =
-        !st.isConnecting && (st.status == SlotPlaybackStatus.BUFFERING || st.status == SlotPlaybackStatus.READY)
+        SharedMpvOptions.isCacheBufferingDispatchable(st)
 
     fun buildDesktopCacheOptions(
         config: PlayerEngineConfig,
@@ -727,7 +481,7 @@ internal object MpvSlotSecurity {
     }
 
     fun isPlexSmbUri(uriString: String?): Boolean =
-        uriString != null && uriString.trimStart().startsWith("$PLEX_SMB_SCHEME://", ignoreCase = true)
+        SharedMpvStreamSecurity.isPlexSmbUri(uriString)
 
     internal data class ResolvedPlexSmbTarget(
         val host: String,
@@ -885,56 +639,19 @@ internal object MpvSlotSecurity {
         return SmbRecordingStorage.sanitizeShareName(trimmed)
     }
 
-    private fun decodePercentUtf8(raw: String): String? {
-        if ('%' !in raw) return raw
-        val out = ArrayList<Byte>(raw.length)
-        var i = 0
-        while (i < raw.length) {
-            val ch = raw[i]
-            if (ch == '%') {
-                if (i + 2 >= raw.length) return null
-                val hi = raw[i + 1].digitToIntOrNull(16) ?: return null
-                val lo = raw[i + 2].digitToIntOrNull(16) ?: return null
-                out.add(((hi shl 4) or lo).toByte())
-                i += 3
-            } else {
-                val utf8 = ch.toString().encodeToByteArray()
-                for (b in utf8) out.add(b)
-                i++
-            }
-        }
-        return runCatching { out.toByteArray().decodeToString(throwOnInvalidSequence = true) }.getOrNull()
-    }
+    private fun decodePercentUtf8(raw: String): String? =
+        SharedMpvStreamSecurity.decodePercentEncodedUtf8(raw)
 
     fun extractSmbFallbackHeader(headers: Map<String, String>): String? =
-        headers.entries.firstOrNull { it.key.equals(PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) }
-            ?.value
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        SharedMpvStreamSecurity.extractSmbFallbackHeader(headers)
 
     fun stripSmbFallbackHeader(headers: Map<String, String>): Map<String, String> =
-        if (headers.keys.any { it.equals(PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) }) {
-            headers.filterKeys { !it.equals(PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) }
-        } else {
-            headers
-        }
+        SharedMpvStreamSecurity.stripSmbFallbackHeader(headers)
 }
-
-private val MPV_HTTP_STATUS_PATTERNS = listOf(
-    Regex("""\bHTTP\s+error\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-    Regex("""\bServer\s+returned\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-    Regex("""\bHTTP/\d(?:\.\d)?\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
-    Regex("""\bhttp[_ ]?(?:status|code)\s*[:= ]\s*(\d{3})\b""", RegexOption.IGNORE_CASE),
-)
 
 /** Extracts an HTTP 4xx/5xx error code reported by libmpv/FFmpeg log messages. */
-internal fun parseHttpStatusFromMpvLog(text: String): Int? {
-    for (pattern in MPV_HTTP_STATUS_PATTERNS) {
-        val code = pattern.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (code != null && code in 400..599) return code
-    }
-    return null
-}
+internal fun parseHttpStatusFromMpvLog(text: String): Int? =
+    SharedMpvStreamSecurity.parseHttpStatusFromMpvLog(text)
 
 /** How an END_FILE playback error of a proxied load is reported to DialbirdStore. */
 internal data class ProxiedPlaybackErrorAttribution(

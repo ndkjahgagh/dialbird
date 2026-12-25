@@ -99,7 +99,7 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
     val integrityFailedMessage = stringResource(Res.string.parental_store_integrity_failed)
     val parentalStoreIntegrityFailed by produceState(initialValue = false, store, createMode) {
         value = !createMode && withContext(Dispatchers.IO) {
-            store.isParentalStoreIntegrityFailed()
+            store.parental.integrityFailed()
         }
     }
     val initialFocus = remember { FocusRequester() }
@@ -255,7 +255,7 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
                                 },
                                 onKeyInvalidated = {
                                     busy = false
-                                    store.handleBiometricKeyInvalidated()
+                                    store.settings.handleBiometricKeyInvalidated()
                                 },
                                 onFailure = { msg ->
                                     busy = false

@@ -333,7 +333,7 @@ fun AllChannelsScreen(
                     role = Role.Checkbox,
                     accentTint = DialbirdGold,
                     focusRequester = filterPillFocusRequester,
-                    onClick = { viewModel.setDirectoryFavoritesOnly(!state.directoryFavoritesOnly) },
+                    onClick = { viewModel.catalog.setDirectoryFavoritesOnly(!state.directoryFavoritesOnly) },
                 )
                 if (!state.isMutationRestricted) {
                     DialbirdActionPill(
@@ -602,7 +602,7 @@ fun AllChannelsScreen(
                         when {
                             hasFilter -> {
                                 viewModel.setDirectorySearchQuery("")
-                                viewModel.setDirectoryFavoritesOnly(false)
+                                viewModel.catalog.setDirectoryFavoritesOnly(false)
                             }
                             hiddenCausesEmpty && !state.isMutationRestricted -> showGroupsDialog = true
                             else -> viewModel.selectSection(NavSection.SETTINGS)

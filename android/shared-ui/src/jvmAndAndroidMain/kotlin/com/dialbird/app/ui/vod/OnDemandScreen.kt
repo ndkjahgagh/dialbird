@@ -277,12 +277,12 @@ fun OnDemandScreen(
                 }
             }
             if (restored) {
-                viewModel.consumePendingContentFocusRestore()
+                viewModel.catalog.consumePendingContentFocusRestore()
             } else {
                 // Consume after one final frame fallback only if focusable nodes haven't mounted yet.
                 withFrameNanos { }
                 runCatching { (contentEntryFocusRequester ?: refreshFocusRequester).requestFocus() }
-                viewModel.consumePendingContentFocusRestore()
+                viewModel.catalog.consumePendingContentFocusRestore()
             }
         }
     }

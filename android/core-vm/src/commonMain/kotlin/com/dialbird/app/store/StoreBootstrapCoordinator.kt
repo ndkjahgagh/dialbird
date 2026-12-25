@@ -2,26 +2,53 @@ package com.dialbird.app.store
 
 import com.dialbird.app.*
 import com.dialbird.app.data.config.BackgroundSyncPolicy
+import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CatchupTemplateEngine
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CommercialSkipPolicy
+import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.LiveTimeshiftPolicy
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ModuleUpgradeSignals
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.UserAgentPresets
+import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.mapping.ChannelGrouping
+import com.dialbird.app.data.mapping.CountryChannelFilter
+import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
+import com.dialbird.app.player.AbrPolicy
+import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.AfrScope
+import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.core.SyncPreferenceKeys
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.update
@@ -36,6 +63,16 @@ import kotlinx.serialization.decodeFromString
 internal class StoreBootstrapCoordinator(
     private val store: DialbirdStore,
 ) {
+    fun buildInitialUiState(
+        autoStartStartupLoads: Boolean,
+        initialCustomSeedPresent: Boolean,
+        hasCustomSeedBootstrap: Boolean,
+    ): MainUiState = store.bootstrap_buildInitialUiState(
+        autoStartStartupLoads = autoStartStartupLoads,
+        initialCustomSeedPresent = initialCustomSeedPresent,
+        hasCustomSeedBootstrap = hasCustomSeedBootstrap,
+    )
+
     fun readStoredRemoteKeyBindings(): RemoteKeyBindings = store.bootstrap_readStoredRemoteKeyBindings()
     fun readStoredCaptionStyle(): CaptionStylePrefs = store.bootstrap_readStoredCaptionStyle()
     fun readStoredSourceCatchupOffsets(): Map<String, Int> = store.bootstrap_readStoredSourceCatchupOffsets()
@@ -98,6 +135,163 @@ internal class StoreBootstrapCoordinator(
             return true
         }
     }
+}
+
+internal fun DialbirdStore.bootstrap_buildInitialUiState(
+    autoStartStartupLoads: Boolean,
+    initialCustomSeedPresent: Boolean,
+    hasCustomSeedBootstrap: Boolean,
+): MainUiState {
+    val isTv = storePlatform.isTvDevice()
+    val savedCap = prefs.getInt("mv_decoder_cap", 2).coerceIn(1, 4)
+    val onboardingDone = prefs.getBoolean("onboarding_completed", false)
+    val modulesConfiguredPref = prefs.getBoolean("modules_configured", false)
+    val initialModules = readStoredEnabledAppModules()
+    val restoredSectionRaw = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_NAV_SECTION)
+        ?.let { saved -> NavSection.entries.firstOrNull { it.name == saved } }
+        ?: if (modulesConfiguredPref && initialModules.isPlexOnly) NavSection.VOD_LIBRARY else NavSection.TV_GUIDE
+    val restoredSection = if (modulesConfiguredPref) {
+        DialbirdStore.resolveEnabledSection(restoredSectionRaw, initialModules, showOnDemandTab = initialModules.hasAnyVod)
+    } else {
+        restoredSectionRaw
+    }
+    val restoredBucket = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET)
+    val restoredSearch = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH).orEmpty()
+    val initialUx = UxPreferencesStore.readUxSettings(prefs)
+    val initialWatchlist = if (autoStartStartupLoads) emptyList() else
+        UxPreferencesStore.readVodWatchlist(prefs, profileId = UserProfileEntity.DEFAULT_ID)
+    val initialFollowed = if (autoStartStartupLoads) emptyList() else
+        UxPreferencesStore.readFollowedProgrammes(prefs, profileId = UserProfileEntity.DEFAULT_ID)
+    val initialSpeedHistory = if (autoStartStartupLoads) emptyList() else UxPreferencesStore.readSpeedTestHistory(prefs)
+    val pendingCustomSeed = initialCustomSeedPresent && hasCustomSeedBootstrap
+    val initialState = MainUiState(
+        parent = parental.rules(),
+        activeSection = restoredSection,
+        selectedBucket = restoredBucket,
+        directorySearchQuery = restoredSearch,
+        tvGuideGridMode = prefs.getBoolean("tv_guide_grid_mode", true),
+        isTvDevice = isTv,
+        supportsHandheldPip = storePlatform.supportsHandheldPip(),
+        onboardingCompleted = onboardingDone,
+        showOnboardingOverlay = !onboardingDone || pendingCustomSeed,
+        customSeedImportPending = pendingCustomSeed,
+        customSeedImportError = null,
+        onboardingCanDismiss = onboardingDone,
+        selectedRegions = prefs.getStringSet("selected_regions", emptySet()).orEmpty().toSet(),
+        selectedMetros = prefs.getStringSet("selected_metros", emptySet()).orEmpty().toSet(),
+        enabledLeagues = prefs.getStringSet("enabled_leagues", emptySet()).orEmpty().toSet(),
+        useDeviceLocalTimezone = prefs.getBoolean("use_device_local_timezone", true),
+        manualTimezoneId = prefs.getString("manual_timezone_id", "").orEmpty(),
+        use24HourTime = prefs.getBoolean("use_24h_time", false),
+        autoResumeLastChannel = prefs.getBoolean("auto_resume_last_channel", false),
+        defaultUserAgent = UserAgentPresets.normalizeUpgradedUserAgent(
+            prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                ?: StreamUrlResolver.DEFAULT_USER_AGENT,
+        ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
+        multiViewDecoderCap = savedCap,
+        bgSyncEnabled = prefs.getBoolean(SyncPreferenceKeys.PREF_BG_SYNC_ENABLED, true),
+        bgSyncScope = BackgroundSyncScope.fromString(prefs.getString(SyncPreferenceKeys.PREF_BG_SYNC_SCOPE, null)),
+        syncOnLaunch = prefs.getBoolean("sync_on_launch", true),
+        syncOnMetered = prefs.getBoolean("sync_on_metered", false),
+        epgRefreshIntervalHours = BackgroundSyncPolicy.clampIntervalHours(prefs.getInt("epg_refresh_hours", 12)),
+        startupCatalogCacheEnabled = prefs.getBoolean(StartupCatalogCache.PREF_ENABLED, true),
+        showUnhealthyFeeds = prefs.getBoolean("show_unhealthy_feeds", true),
+        afrMode = AfrMode.fromString(prefs.getString("afr_mode", AfrMode.SEAMLESS_ONLY.name)),
+        afrSwitchDelayMs = prefs.getInt("afr_switch_delay_ms", 0).coerceIn(0, 3000),
+        liveBufferProfile = LiveBufferProfile.fromString(prefs.getString("live_buffer_profile", LiveBufferProfile.NORMAL.name)),
+        audioOutputMode = AudioOutputMode.fromString(prefs.getString("audio_output_mode", AudioOutputMode.AUTO.name)),
+        videoDecoderMode = VideoDecoderMode.fromString(prefs.getString("video_decoder_mode", VideoDecoderMode.HARDWARE.name)),
+        abrPolicy = AbrPolicy.fromString(prefs.getString("abr_policy", AbrPolicy.AUTO_ABR.name)),
+        tunneledPlayback = prefs.getBoolean("tunneled_playback", false),
+        audioSyncOffsetMs = prefs.getInt("audio_sync_offset_ms", 0).coerceIn(-1000, 1000),
+        stereoDownmix = prefs.getBoolean("stereo_downmix", false),
+        previewInGuide = prefs.getBoolean("preview_in_guide", false),
+        showCornerClock = prefs.getBoolean("show_corner_clock", false),
+        invertChannelUpDown = prefs.getBoolean("invert_ch_up_down", false),
+        themeMode = AppThemeMode.fromPref(prefs.getString("theme_mode", null), isTvDefault = isTv),
+        themeLightStartMin = prefs.getInt("theme_light_start_min", 7 * 60).coerceIn(0, 1439),
+        themeDarkStartMin = prefs.getInt("theme_dark_start_min", 20 * 60).coerceIn(0, 1439),
+        lastChannelId = null,
+        appLanguageTag = localeHost.readEffectiveLanguageTag(),
+        dvrSafTreeUri = resolvedDvrPlatform.readConfiguredSafTreeUri(),
+        dvrPrePaddingMin = DvrPaddingPolicy.clampPre(prefs.getInt("dvr_pre_padding_min", 0)),
+        dvrPostPaddingMin = DvrPaddingPolicy.clampPost(prefs.getInt("dvr_post_padding_min", 15)),
+        liveTimeshiftSec = LiveTimeshiftPolicy.clamp(prefs.getInt("live_timeshift_sec", 0)),
+        remoteKeyBindings = readStoredRemoteKeyBindings(),
+        captionStyle = readStoredCaptionStyle(),
+        bgAudioEnabled = prefs.getBoolean("bg_audio_enabled", false),
+        biometricParentalEnabled = prefs.getBoolean("biometric_parental_enabled", false),
+        parentalIdleRelockMinutes = ParentalIdleRelockPolicy.clamp(
+            prefs.getInt(ParentalIdleRelockPolicy.PREF_KEY, ParentalIdleRelockPolicy.DEFAULT_MINUTES),
+        ),
+        commercialSkipMode = CommercialSkipMode.fromString(prefs.getString("commercial_skip_mode", CommercialSkipMode.PROMPT.name)),
+        commercialJumpSec = CommercialSkipPolicy.clampJumpSec(prefs.getInt("commercial_jump_sec", CommercialSkipPolicy.DEFAULT_JUMP_SEC)),
+        strictHttpsCredentials = storePlatform.hydrateStrictHttpsPref().also {
+            CatchupTemplateEngine.hydrateXtreamTimeshiftFormats(prefs)
+        },
+        allowedCountries = CountryChannelFilter.normalizeAllowedSet(
+            prefs.getStringSet("allowed_countries", emptySet()).orEmpty(),
+        ),
+        countryFilterIncludeUntagged = prefs.getBoolean("country_filter_include_untagged", true),
+        countryFilterMode = CountryFilterMode.fromString(
+            prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
+        ),
+        titleOptimizerEnabled = prefs.getBoolean("title_optimizer_enabled", TitleOptimizer.DEFAULT_ENABLED),
+        titleOptimizerStripCountryPrefixes = prefs.getBoolean("title_optimizer_strip_country", true),
+        titleOptimizerWords = readStoredTitleOptimizerWords(),
+        iptvVodEnabled = prefs.getBoolean("iptv_vod_enabled", false),
+        multiViewSmartScaling = prefs.getBoolean("mv_smart_scaling", true),
+        sourceCatchupOffsets = readStoredSourceCatchupOffsets(),
+        scoreAlertsEnabled = prefs.getBoolean("score_alerts_enabled", false),
+        scoreAlertsSpoilerSafe = prefs.getBoolean("score_alerts_spoiler_safe", false),
+        autoPreviewInGuide = prefs.getBoolean("auto_preview_in_guide", false),
+        afrScope = AfrScope.fromString(prefs.getString("afr_scope", AfrScope.ALL.name)),
+        broadcastLoudnessMode = BroadcastLoudnessMode.fromString(
+            prefs.getString("broadcast_loudness_mode", BroadcastLoudnessMode.OFF.name),
+        ),
+        autoPlayNextEpisode = prefs.getBoolean("auto_play_next_episode", true),
+        preferredVodAudioLang = VodTrackMatcher.normalizeLanguageCode(prefs.getString("preferred_vod_audio_lang", "")),
+        preferredVodSubtitleLang = VodTrackMatcher.normalizeLanguageCode(prefs.getString("preferred_vod_subtitle_lang", "")),
+        audioGainPercent = PlaybackConstants.clampAudioGainPercent(
+            prefs.getInt("audio_gain_percent", PlaybackConstants.MIN_AUDIO_GAIN_PERCENT),
+        ),
+        playbackEnginePreference = PlaybackEnginePreference.fromString(
+            prefs.getString("playback_engine_preference", PlaybackEnginePreference.AUTO.name),
+        ),
+        enabledModules = initialModules,
+        modulesConfigured = modulesConfiguredPref,
+        doviProfile7Mode = DoviProfile7Mode.fromString(
+            prefs.getString("dovi_profile7_mode", DoviProfile7Mode.CONVERT_TO_8_1.name),
+        ),
+        pgsHdrBrightnessPercent = prefs.getInt("pgs_hdr_brightness_percent", 70)
+            .coerceIn(PlayerEngineConfig.MIN_PGS_HDR_BRIGHTNESS_PERCENT, PlayerEngineConfig.MAX_PGS_HDR_BRIGHTNESS_PERCENT),
+        useLibassForAss = prefs.getBoolean("use_libass_for_ass", true),
+        forceTrueHdPassthrough = prefs.getBoolean("force_truehd_passthrough", false),
+        plexAudioPassthroughCodecs = readStoredPlexPassthroughCodecs(),
+        plexSubtitlePolicy = PlexSubtitlePolicy.fromString(
+            prefs.getString("plex_subtitle_policy", PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN.name),
+        ),
+        showFormatBadges = initialUx.showFormatBadges,
+        subUseMargins = initialUx.subUseMargins,
+        simpleTvMode = initialUx.simpleTvMode,
+        rewindOnResumeSec = initialUx.rewindOnResumeSec,
+        watchedThresholdPercent = initialUx.watchedThresholdPercent,
+        dohEnabled = initialUx.dohEnabled,
+        dohProvider = DohProvider.fromId(initialUx.dohProvider),
+        vodWatchlist = initialWatchlist,
+        followedProgrammes = initialFollowed,
+        introDbEnabled = prefs.getBoolean("introdb_enabled", false),
+        hideUnstartedEpisodeSpoilers = prefs.getBoolean("hide_unstarted_episode_spoilers", false),
+        jellyfinSkipMode = prefs.getString("jellyfin_skip_mode", null)?.let { raw ->
+            JellyfinSkipSegmentMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+        } ?: JellyfinSkipSegmentMode.PROMPT,
+        offlineMaxStorageGb = DialbirdStore.readStoredOfflineMaxStorageGb(prefs),
+        speedTest = SpeedTestUiState(
+            lastResult = initialSpeedHistory.firstOrNull(),
+            history = initialSpeedHistory,
+        ),
+    )
+    return initialState.copy(vodWatchlist = parentalSession.filterVodWatchlistForState(initialWatchlist, initialState))
 }
 
 internal fun DialbirdStore.bootstrap_readStoredRemoteKeyBindings(): RemoteKeyBindings {

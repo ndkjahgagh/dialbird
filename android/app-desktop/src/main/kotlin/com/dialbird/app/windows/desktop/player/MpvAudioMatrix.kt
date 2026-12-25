@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.SharedMpvOptions
 import java.util.Locale
 
 data class DesktopAudioMatrixConfig(
@@ -27,13 +28,7 @@ internal object MpvAudioMatrix {
 
     val DEFAULT_CHANNEL_STEP_DOWN: List<String> = listOf("7.1", "5.1", "stereo")
 
-    val PLEX_STABILITY_OPTIONS: Map<String, String> = linkedMapOf(
-        "audio-fallback-to-null" to "yes",
-        "ad-lavc-downmix" to "no",
-        "demuxer-mkv-probe-start-time" to "no",
-        "af-defaults" to "lavrresample:o=[surround_mix_level=1]",
-        "audio-swresample-o" to "surround_mix_level=1",
-    )
+    val PLEX_STABILITY_OPTIONS: Map<String, String> = SharedMpvOptions.PLEX_STABILITY_OPTIONS
 
     /** mpv's effective-mute rule: a multi-view tile is only heard while it owns the focused audio slot. */
     fun isAudibleSlot(
@@ -85,24 +80,11 @@ internal object MpvAudioMatrix {
     fun buildAudioSpdifString(
         codecs: Set<PlexAudioPassthroughCodec>,
         forceTrueHd: Boolean = false,
-    ): String {
-        val ordered = ArrayList<String>(4)
-        if (PlexAudioPassthroughCodec.AC3 in codecs) {
-            ordered.add("ac3")
-        }
-        if (PlexAudioPassthroughCodec.EAC3 in codecs || PlexAudioPassthroughCodec.EAC3_JOC in codecs) {
-            ordered.add("eac3")
-        }
-        if (PlexAudioPassthroughCodec.DTS_HD in codecs) {
-            ordered.add("dts-hd")
-        } else if (PlexAudioPassthroughCodec.DTS in codecs) {
-            ordered.add("dts")
-        }
-        if (PlexAudioPassthroughCodec.TRUEHD in codecs || forceTrueHd) {
-            ordered.add("truehd")
-        }
-        return ordered.joinToString(",")
-    }
+    ): String = SharedMpvOptions.buildAudioSpdifString(
+        codecs = codecs,
+        forceTrueHd = forceTrueHd,
+        bluetoothAudioActive = false,
+    )
 
     fun effectiveAudioMatrixConfig(
         config: PlayerEngineConfig,

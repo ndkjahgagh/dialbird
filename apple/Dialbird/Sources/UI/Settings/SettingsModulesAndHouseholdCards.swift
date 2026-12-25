@@ -193,7 +193,7 @@ extension SettingsView {
 
             actionRow(
                 title: model.loc("settings_licenses_title"),
-                subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.1") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.9.0") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                 button: model.loc("settings_licenses_view_text")
             ) { activeSheet = .licenses }
         }

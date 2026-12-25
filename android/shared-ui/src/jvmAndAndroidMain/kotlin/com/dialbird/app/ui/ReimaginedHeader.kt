@@ -246,7 +246,7 @@ internal fun ReimaginedHeader(
                     when {
                         selected == NavSection.VOD_LIBRARY -> searchLibrary?.invoke()
                         state.enabledModules.iptvLive && !state.effectiveParentRules.restricted -> {
-                            store.openGuideSearchModal()
+                            store.epg.openGuideSearchModal()
                         }
                         state.enabledModules.iptvLive -> {
                             store.selectSection(NavSection.ALL_CHANNELS)

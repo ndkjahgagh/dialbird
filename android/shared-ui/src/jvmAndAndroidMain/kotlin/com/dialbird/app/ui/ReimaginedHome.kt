@@ -201,7 +201,7 @@ internal fun LazyListScope.reimaginedHomeItems(
             .take(8)
         sourceRecordings.map { rec ->
             HomeTile("rec:${rec.id}", rec.title, rec.channelTitle, recording = rec) {
-                store.openRecording(rec.id)
+                store.playback.openRecording(rec.id)
             }
         }
     } else emptyList()

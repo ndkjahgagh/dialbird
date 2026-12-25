@@ -1,11 +1,11 @@
 package com.dialbird.app.windows.desktop.player
 
-import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.player.MpvSceneMaxLatch
 import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlayerEngineConfig
-import com.dialbird.app.player.PremiumFormatFormatter
+import com.dialbird.app.player.SharedMpvHdrUtils
+import com.dialbird.app.player.SharedMpvOptions
 import com.sun.jna.Pointer
-import java.util.Locale
 
 typealias DesktopPictureSettings = PictureAdjustments
 
@@ -31,8 +31,6 @@ data class ClassifiedStreamFormats(
  * and video filter / tone-mapping options from `libmpv` stream parameters.
  */
 internal object MpvHdrMetadataExtractor {
-    private val DV_CODEC_RE = Regex("""(?:dvhe|dvh1|dvav|dva1|dav1)(?:\.(\d{2})(?:\.\d{2})?)?""")
-
     val OBSERVED_MPV_PROPERTIES: List<Pair<String, Int>> = listOf(
         "pause" to LibMpvNative.MPV_FORMAT_FLAG,
         "core-idle" to LibMpvNative.MPV_FORMAT_FLAG,
@@ -82,90 +80,26 @@ internal object MpvHdrMetadataExtractor {
         "audio-params/channel-count",
     )
 
-    internal val SCENE_MAX_PROPERTIES: Set<String> = setOf(
-        "video-params/scene-max-r",
-        "video-params/scene-max-g",
-        "video-params/scene-max-b",
-    )
+    internal val SCENE_MAX_PROPERTIES: Set<String> = SharedMpvHdrUtils.SCENE_MAX_PROPERTIES
 
-    /**
-     * Latches HDR10+ per-frame `video-params/scene-max-{r,g,b}` positivity per `openGeneration`
-     * so `syncVideoDimensions()` only fires on `false <-> true` edge transitions instead of on
-     * every dynamic HDR10+ frame update.
-     */
-    internal class SceneMaxLatch {
-        private var latchedGen: Long = -1L
-        private var rPositive: Boolean = false
-        private var gPositive: Boolean = false
-        private var bPositive: Boolean = false
-
-        @Volatile
-        var hasPositiveSceneMax: Boolean = false
-            private set
-
-        @Synchronized
-        fun reset(gen: Long = -1L) {
-            latchedGen = gen
-            rPositive = false
-            gPositive = false
-            bPositive = false
-            hasPositiveSceneMax = false
-        }
-
-        @Synchronized
-        fun onComponentUpdate(propName: String, value: Double?, gen: Long): Boolean {
-            if (latchedGen != gen) {
-                latchedGen = gen
-                rPositive = false
-                gPositive = false
-                bPositive = false
-                hasPositiveSceneMax = false
-            }
-            val positive = value != null && value.isFinite() && value > 0.0
-            when (propName) {
-                "video-params/scene-max-r" -> rPositive = positive
-                "video-params/scene-max-g" -> gPositive = positive
-                "video-params/scene-max-b" -> bPositive = positive
-                else -> return false
-            }
-            val nowPositive = rPositive || gPositive || bPositive
-            if (nowPositive == hasPositiveSceneMax) return false
-            hasPositiveSceneMax = nowPositive
-            return true
-        }
-    }
+    internal class SceneMaxLatch : MpvSceneMaxLatch()
 
     fun buildDesktopVideoFilterChain(
         d3d11VsrEnabled: Boolean,
         useD3d11Api: Boolean,
         deinterlaceActive: Boolean,
-    ): String {
-        val filters = ArrayList<String>(2)
-        if (deinterlaceActive) {
-            // H18: Only deinterlace interlaced frames so progressive frames pass through untouched once latched.
-            filters.add("bwdif=mode=send_field:deint=interlaced")
-        }
-        if (d3d11VsrEnabled && useD3d11Api) {
-            filters.add("d3d11vpp")
-        }
-        return filters.joinToString(",")
-    }
+    ): String = SharedMpvOptions.buildVideoFilterChain(
+        deinterlaceActive = deinterlaceActive,
+        deintInterlacedOnly = true,
+        extraFilters = if (d3d11VsrEnabled && useD3d11Api) listOf("d3d11vpp") else emptyList(),
+    )
 
-    fun buildDesktopVideoHdrOptions(config: PlayerEngineConfig): Map<String, String> = when (config.doviProfile7Mode) {
-        DoviProfile7Mode.FORCE_HDR10 -> linkedMapOf(
-            "vf" to "",
-            "target-colorspace-hint" to "no",
-            "tone-mapping" to "bt.2446a",
-            "hdr-compute-peak" to "no",
+    fun buildDesktopVideoHdrOptions(config: PlayerEngineConfig): Map<String, String> =
+        SharedMpvHdrUtils.buildHdrToneMappingOptions(
+            doviProfile7Mode = config.doviProfile7Mode,
+            includeAutoToneMapping = true,
+            includeEmptyVfForForceHdr10 = true,
         )
-        DoviProfile7Mode.CONVERT_TO_8_1,
-        DoviProfile7Mode.PASS_RAW,
-        -> linkedMapOf(
-            "target-colorspace-hint" to "yes",
-            "tone-mapping" to "auto",
-            "hdr-compute-peak" to "no",
-        )
-    }
 
     fun buildDesktopVideoHdrOptions(
         config: PlayerEngineConfig,
@@ -235,62 +169,29 @@ internal object MpvHdrMetadataExtractor {
         metadataJson: String = "",
         aspectRatio: Float = 0f,
     ): ClassifiedStreamFormats {
-        val cm = colormatrix.trim().lowercase(Locale.ROOT)
-        val gm = gamma.trim().lowercase(Locale.ROOT).replace("-", "").replace(".", "")
-        val vc = videoCodec.trim().lowercase(Locale.ROOT)
-        val meta = metadataJson.trim().lowercase(Locale.ROOT)
-        val dolbyCodec = DV_CODEC_RE.matchEntire(vc)
-        val detectedDvProfile = doviProfileProp.takeIf { it > 0 }
-            ?: dolbyCodec?.groupValues?.get(1)?.toIntOrNull()
-            ?: 0
-        val isDolbyVision = detectedDvProfile > 0 || dolbyCodec != null ||
-            vc == "dovi" || cm in setOf("dolbyvision", "dolby-vision", "dolby vision")
-        val isPqTransfer = gm in setOf("pq", "st2084", "smpte2084", "smptest2084")
-        val isHlgTransfer = gm == "hlg" || gm == "aribstdb67"
-        val effectiveHdr10Plus = !isDolbyVision && isPqTransfer && hasHdr10PlusSceneMetadata
-
-        val hdrFormat = when {
-            isDolbyVision -> "Dolby Vision"
-            effectiveHdr10Plus -> "HDR10+"
-            isHlgTransfer -> "HLG"
-            isPqTransfer -> "HDR10"
-            else -> "SDR"
-        }
-
-        val ac = audioCodec.trim().lowercase(Locale.ROOT)
-        val acDesc = audioCodecDescription.trim().lowercase(Locale.ROOT)
-        val atTitle = audioTrackTitle.trim().lowercase(Locale.ROOT)
-        val audioCombined = "$ac $acDesc $atTitle $meta"
-
-        val audioObjectFormat = when {
-            ("truehd" in audioCombined || "mlp" in audioCombined) &&
-                ("atmos" in audioCombined || "joc" in audioCombined) -> "Dolby Atmos (TrueHD)"
-            ("eac3" in audioCombined || "ec+3" in audioCombined || "e-ac-3" in audioCombined) &&
-                ("joc" in audioCombined || "atmos" in audioCombined || "eac3_joc" in audioCombined) -> "Dolby Atmos (E-AC-3 JOC)"
-            "atmos" in audioCombined -> "Dolby Atmos"
-            "dts-uhd" in audioCombined || "dtsx-p2" in audioCombined || "dtsx_p2" in audioCombined -> "DTS:X P2"
-            "dtsx" in audioCombined || "dts-x" in audioCombined || "dts:x" in audioCombined -> "DTS:X"
-            "iamf" in audioCombined || "eclipsa" in audioCombined -> "Eclipsa Audio (IAMF)"
-            "mha1" in audioCombined || "mhm1" in audioCombined || "mpeg-h" in audioCombined -> "MPEG-H 3D Audio"
-            else -> ""
-        }
-
-        val isImaxEnhanced = PremiumFormatFormatter.detectImaxEnhanced(
-            audioCodec = ac,
-            audioObjectFormat = audioObjectFormat,
-            title = mediaTitle,
-            editionTitle = metadataJson,
+        val classified = SharedMpvHdrUtils.classifyStreamFormats(
+            colormatrix = colormatrix,
+            primaries = primaries,
+            gamma = gamma,
+            doviProfileProp = doviProfileProp,
+            hasHdr10PlusSceneMetadata = hasHdr10PlusSceneMetadata,
+            videoCodec = videoCodec,
+            audioCodec = audioCodec,
+            audioCodecDescription = audioCodecDescription,
+            audioTrackTitle = audioTrackTitle,
+            mediaTitle = mediaTitle,
+            metadataJson = metadataJson,
             aspectRatio = aspectRatio,
-            hasImaxMetadataFlag = "imax" in meta || "imax" in atTitle,
+            strictTransferMode = true,
+            detailedAtmosLabels = true,
         )
-
         return ClassifiedStreamFormats(
-            hdrFormat = hdrFormat,
-            dolbyVisionProfile = detectedDvProfile,
-            hdr10PlusPresent = effectiveHdr10Plus,
-            audioObjectFormat = audioObjectFormat,
-            isImaxEnhanced = isImaxEnhanced,
-            transferKnown = gamma.isNotBlank(),
+            hdrFormat = classified.hdrFormat,
+            dolbyVisionProfile = classified.dolbyVisionProfile,
+            hdr10PlusPresent = classified.hdr10PlusPresent,
+            audioObjectFormat = classified.audioObjectFormat,
+            isImaxEnhanced = classified.isImaxEnhanced,
+            transferKnown = classified.transferKnown,
         )
     }
 }

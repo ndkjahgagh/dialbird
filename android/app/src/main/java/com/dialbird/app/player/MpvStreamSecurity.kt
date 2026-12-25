@@ -33,26 +33,11 @@ internal object MpvStreamSecurity {
     internal const val REDIRECT_DRAIN_TIMEOUT_MS = 100L
 
     // Mirrors MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN without triggering MPVLib native library load.
-    private const val MPV_LOG_LEVEL_WARN = 30
+    private const val MPV_LOG_LEVEL_WARN = SharedMpvStreamSecurity.MPV_LOG_LEVEL_WARN
 
-    val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = setOf(
-        "http",
-        "https",
-        "smb",
-        "plexsmb",
-        "udp",
-        "rtp",
-        "rtsp",
-        "rtmp",
-        "srt",
-    )
-
-    val LOCAL_PLAYBACK_SCHEMES: Set<String> = setOf(
-        "content",
-        "file",
-    )
-
-    private val HTTP_SCHEMES: Set<String> = setOf("http", "https")
+    val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = SharedMpvStreamSecurity.ALLOWED_REMOTE_PLAYBACK_SCHEMES
+    val LOCAL_PLAYBACK_SCHEMES: Set<String> = SharedMpvStreamSecurity.LOCAL_PLAYBACK_SCHEMES
+    private val HTTP_SCHEMES: Set<String> = SharedMpvStreamSecurity.HTTP_SCHEMES
     private val REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
 
     internal fun hasNonSafeRedirectHeaders(headers: Map<String, String>): Boolean =
@@ -66,38 +51,10 @@ internal object MpvStreamSecurity {
                 low != "referer" &&
                 low != "referrer" &&
                 low != "cookie" &&
-                !rawKey.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
+                !rawKey.equals(PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
         }
 
-    val SENSITIVE_AUTH_HEADER_NAMES: Set<String> = setOf(
-        "authorization",
-        "proxy-authorization",
-        "x-plex-token",
-        "x-emby-token",
-        "x-emby-authorization",
-        "x-mediabrowser-token",
-        "cookie",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-    )
-
-    private val TLS_ERROR_MARKERS = listOf(
-        "mbedtls",
-        "tls:",
-        "tls_",
-        "certificate verify failed",
-        "self signed certificate",
-        "self-signed certificate",
-        "unable to get local issuer certificate",
-        "bad certificate",
-        "certificate has expired",
-        "hostname mismatch",
-        "tls handshake",
-        "ssl handshake",
-        "x509",
-    )
+    val SENSITIVE_AUTH_HEADER_NAMES: Set<String> = SharedMpvStreamSecurity.SENSITIVE_AUTH_HEADER_NAMES
 
     val defaultRedirectProbeClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -147,22 +104,18 @@ internal object MpvStreamSecurity {
         rawUrl: String,
         isVerifiedLocalFile: Boolean = false,
     ): Boolean {
+        if (SharedMpvStreamSecurity.isAllowedRemotePlaybackUrl(rawUrl)) return true
+        if (!isVerifiedLocalFile) return false
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return false
-        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return false
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return false
-        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.US)
-        if (scheme in ALLOWED_REMOTE_PLAYBACK_SCHEMES) return true
-        return isVerifiedLocalFile && scheme in LOCAL_PLAYBACK_SCHEMES
+        if (trimmed.isEmpty() || SharedMpvStreamSecurity.hasControlChars(trimmed)) return false
+        return SharedMpvStreamSecurity.isLocalFileOrContentUrl(trimmed)
     }
 
-    fun isLocalFileOrContentUrl(rawUrl: String): Boolean {
-        val trimmed = rawUrl.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return false
-        return trimmed.substring(0, schemeSep).lowercase(Locale.US) in LOCAL_PLAYBACK_SCHEMES
-    }
+    fun isLocalFileOrContentUrl(rawUrl: String): Boolean =
+        SharedMpvStreamSecurity.isLocalFileOrContentUrl(rawUrl)
+
+    fun requiresMpvTlsCaBundle(rawUrl: String, usingHttpProxy: Boolean = false): Boolean =
+        SharedMpvStreamSecurity.requiresMpvTlsCaBundle(rawUrl, usingHttpProxy)
 
     private data class ParsedLocalUriParts(
         val scheme: String,
@@ -170,33 +123,8 @@ internal object MpvStreamSecurity {
         val path: String?,
     )
 
-    private fun decodePercentEncodedUtf8(raw: String): String? {
-        if ('%' !in raw) return raw
-        val bytes = java.io.ByteArrayOutputStream(raw.length)
-        var i = 0
-        while (i < raw.length) {
-            val ch = raw[i]
-            if (ch == '%') {
-                if (i + 2 >= raw.length) return null
-                val hi = Character.digit(raw[i + 1], 16)
-                val lo = Character.digit(raw[i + 2], 16)
-                if (hi < 0 || lo < 0) return null
-                bytes.write((hi shl 4) or lo)
-                i += 3
-            } else {
-                val end = raw.indexOf('%', startIndex = i).let { if (it < 0) raw.length else it }
-                val chunk = raw.substring(i, end).toByteArray(Charsets.UTF_8)
-                bytes.write(chunk, 0, chunk.size)
-                i = end
-            }
-        }
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-        return runCatching {
-            decoder.decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
-        }.getOrNull()
-    }
+    private fun decodePercentEncodedUtf8(raw: String): String? =
+        SharedMpvStreamSecurity.decodePercentEncodedUtf8(raw)
 
     private fun parseLocalUriParts(trimmed: String): ParsedLocalUriParts? {
         if (trimmed.isEmpty()) return null
@@ -274,12 +202,7 @@ internal object MpvStreamSecurity {
             add(File(context.filesDir, "downloads"))
             runCatching { context.getExternalFilesDir("downloads") }.getOrNull()?.let(::add)
         }
-        val insideRoot = allowedRoots.any { root ->
-            val rootCanon = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
-            val rootPath = rootCanon.path.trimEnd(File.separatorChar) + File.separatorChar
-            targetCanonical.path == rootCanon.path || targetCanonical.path.startsWith(rootPath)
-        }
-        return if (insideRoot) targetCanonical else null
+        return if (SharedMpvStreamSecurity.isWithinAllowedRoots(targetCanonical, allowedRoots)) targetCanonical else null
     }
 
     fun isVerifiedLocalFileUrl(context: Context, rawUrl: String): Boolean {
@@ -296,24 +219,12 @@ internal object MpvStreamSecurity {
         }
     }
 
-    fun isHttpsUrl(rawUrl: String): Boolean {
-        val trimmed = rawUrl.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return false
-        return trimmed.substring(0, schemeSep).equals("https", ignoreCase = true)
-    }
+    fun isHttpsUrl(rawUrl: String): Boolean = SharedMpvStreamSecurity.isHttpsUrl(rawUrl)
 
-    fun isHttpOrHttpsUrl(rawUrl: String): Boolean {
-        val trimmed = rawUrl.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return false
-        return trimmed.substring(0, schemeSep).lowercase(Locale.US) in HTTP_SCHEMES
-    }
+    fun isHttpOrHttpsUrl(rawUrl: String): Boolean = SharedMpvStreamSecurity.isHttpOrHttpsUrl(rawUrl)
 
     fun hasSensitiveAuthHeaders(headers: Map<String, String>): Boolean =
-        headers.entries.any { (key, value) ->
-            value.isNotBlank() && key.trim().lowercase(Locale.US) in SENSITIVE_AUTH_HEADER_NAMES
-        }
+        SharedMpvStreamSecurity.hasSensitiveAuthHeaders(headers)
 
     fun stripSensitiveAuthHeaders(headers: Map<String, String>): Map<String, String> {
         if (headers.isEmpty()) return headers
@@ -394,16 +305,11 @@ internal object MpvStreamSecurity {
         }
         if (!isHttpOrHttpsUrl(request.url)) {
             if (!isLocalFileOrContentUrl(request.url)) {
-                val parsedScheme = request.url.trim().substringBefore("://").lowercase(Locale.US)
-                val authority = request.url.trim().substringAfter("://")
-                    .substringBefore('/').substringBefore('?').substringBefore('#')
-                val hostPort = authority.substringAfterLast('@')
-                val rawHost = Regex("""^(?:\[([0-9a-fA-F:.]+)]|([A-Za-z0-9_.-]+))(?::[0-9]+)?$""")
-                    .matchEntire(hostPort)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
-                if (rawHost.isBlank()) {
-                    return RedirectResolutionResult.Blocked("Blocked network playback URL missing host")
-                }
-                val isMulticastScheme = parsedScheme == "udp" || parsedScheme == "rtp"
+                val parsedAuthority = SharedMpvStreamSecurity.parseNetworkAuthority(request.url, rejectBackslash = true)
+                    ?: return RedirectResolutionResult.Blocked("Blocked network playback URL missing host")
+                val parsedScheme = parsedAuthority.scheme
+                val rawHost = parsedAuthority.host
+                val isMulticastScheme = parsedScheme in SharedMpvStreamSecurity.MULTICAST_CAPABLE_SCHEMES
                 val literalAddr = runCatching {
                     DialbirdIpUtils.parseIpLiteralBytes(rawHost)?.let { InetAddress.getByAddress(it) }
                 }.getOrNull()
@@ -791,23 +697,11 @@ internal object MpvStreamSecurity {
         return builder.build()
     }
 
-    fun parseTlsErrorFromMpvLog(prefix: String, level: Int, text: String): String? {
-        val lowerPrefix = prefix.lowercase(Locale.US)
-        val lowerText = text.lowercase(Locale.US)
-        val isRelevantPrefix = lowerPrefix == "tls" ||
-            lowerPrefix == "mbedtls" ||
-            lowerPrefix.startsWith("ffmpeg") ||
-            lowerPrefix == "stream"
-        if (!isRelevantPrefix && level > MPV_LOG_LEVEL_WARN) {
-            return null
-        }
-        val matched = TLS_ERROR_MARKERS.any { marker -> marker in lowerText }
-        if (!matched) return null
-        val sanitized = text.replace("\r", " ")
-            .replace("\n", " ")
-            .replace("\u0000", "")
-            .trim()
-            .take(160)
-        return sanitized.ifEmpty { "TLS/mbedtls handshake error" }
-    }
+    fun parseTlsErrorFromMpvLog(prefix: String, level: Int, text: String): String? =
+        SharedMpvStreamSecurity.parseTlsErrorFromMpvLog(
+            prefix = prefix,
+            level = level,
+            text = text,
+            warnLogLevel = MPV_LOG_LEVEL_WARN,
+        )
 }

@@ -100,7 +100,7 @@ internal fun AppearanceSettingsCard(
                 selected = state.appLanguageTag.isEmpty(),
                 accentTint = DialbirdGold,
                 selectable = true,
-                onClick = { viewModel.setAppLanguage(DialbirdLocales.SYSTEM_TAG) },
+                onClick = { viewModel.settings.setAppLanguage(DialbirdLocales.SYSTEM_TAG) },
             )
             DialbirdLocales.SUPPORTED.forEach { loc ->
                 DialbirdActionPill(
@@ -108,7 +108,7 @@ internal fun AppearanceSettingsCard(
                     selected = state.appLanguageTag == loc.tag,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setAppLanguage(loc.tag) },
+                    onClick = { viewModel.settings.setAppLanguage(loc.tag) },
                 )
             }
         }
@@ -127,14 +127,14 @@ internal fun AppearanceSettingsCard(
                 selected = state.themeMode == AppThemeMode.LIGHT,
                 accentTint = DialbirdGold,
                 selectable = true,
-                onClick = { viewModel.setThemeMode(AppThemeMode.LIGHT) },
+                onClick = { viewModel.settings.setThemeMode(AppThemeMode.LIGHT) },
             )
             DialbirdActionPill(
                 label = stringResource(Res.string.settings_theme_oled_dark),
                 selected = state.themeMode == AppThemeMode.DARK_OLED,
                 accentTint = DialbirdGold,
                 selectable = true,
-                onClick = { viewModel.setThemeMode(AppThemeMode.DARK_OLED) },
+                onClick = { viewModel.settings.setThemeMode(AppThemeMode.DARK_OLED) },
             )
             DialbirdActionPill(
                 label = stringResource(Res.string.common_auto),
@@ -142,7 +142,7 @@ internal fun AppearanceSettingsCard(
                 accentTint = DialbirdGold,
                 selectable = true,
                 onClick = {
-                    if (!isAutoMode) viewModel.setThemeMode(AppThemeMode.SYSTEM)
+                    if (!isAutoMode) viewModel.settings.setThemeMode(AppThemeMode.SYSTEM)
                 },
             )
         }
@@ -155,14 +155,14 @@ internal fun AppearanceSettingsCard(
                     selected = state.themeMode == AppThemeMode.SYSTEM,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setThemeMode(AppThemeMode.SYSTEM) },
+                    onClick = { viewModel.settings.setThemeMode(AppThemeMode.SYSTEM) },
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.theme_scheduled),
                     selected = state.themeMode == AppThemeMode.SCHEDULED,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setThemeMode(AppThemeMode.SCHEDULED) },
+                    onClick = { viewModel.settings.setThemeMode(AppThemeMode.SCHEDULED) },
                 )
             }
         }
@@ -190,7 +190,7 @@ internal fun AppearanceSettingsCard(
                     locale = activeLocale,
                     onChange = { next ->
                         showEqualTimeHint = false
-                        viewModel.setThemeLightStartMin(next)
+                        viewModel.settings.setThemeLightStartMin(next)
                     },
                     onEqualRejected = { showEqualTimeHint = true },
                 )
@@ -203,7 +203,7 @@ internal fun AppearanceSettingsCard(
                     locale = activeLocale,
                     onChange = { next ->
                         showEqualTimeHint = false
-                        viewModel.setThemeDarkStartMin(next)
+                        viewModel.settings.setThemeDarkStartMin(next)
                     },
                     onEqualRejected = { showEqualTimeHint = true },
                 )
@@ -341,7 +341,7 @@ internal fun DvrSettingsCard(
             }
             if (isExternal) {
                 DialbirdActionPill(stringResource(Res.string.settings_dvr_reset_internal)) {
-                    viewModel.setDvrSafTreeUri(null)
+                    viewModel.dvr.setDvrSafTreeUri(null)
                 }
             }
         }
@@ -406,7 +406,7 @@ internal fun DvrSettingsCard(
                     selected = state.commercialSkipMode == mode,
                     accentTint = DialbirdGold,
                     selectable = true,
-                ) { viewModel.setCommercialSkipMode(mode) }
+                ) { viewModel.dvr.setCommercialSkipMode(mode) }
             }
         }
         OptionChipGroup(
@@ -422,7 +422,7 @@ internal fun DvrSettingsCard(
                     stringResource(Res.string.common_minutes_short, sec / 60)
                 }
                 DialbirdActionPill(lbl, selected = state.commercialJumpSec == sec, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setCommercialJumpSeconds(sec)
+                    viewModel.dvr.setCommercialJumpSeconds(sec)
                 }
             }
         }
@@ -435,7 +435,7 @@ internal fun DvrSettingsCard(
             DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
                 val lbl = stringResource(Res.string.common_minutes_short, mins)
                 DialbirdActionPill(lbl, selected = state.dvrPrePaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setDvrPadding(mins, state.dvrPostPaddingMin)
+                    viewModel.dvr.setDvrPadding(mins, state.dvrPostPaddingMin)
                 }
             }
         }
@@ -448,7 +448,7 @@ internal fun DvrSettingsCard(
             DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
                 val lbl = if (mins == 0) stringResource(Res.string.common_minutes_short, 0) else stringResource(Res.string.common_minutes_plus_short, mins)
                 DialbirdActionPill(lbl, selected = state.dvrPostPaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setDvrPadding(state.dvrPrePaddingMin, mins)
+                    viewModel.dvr.setDvrPadding(state.dvrPrePaddingMin, mins)
                 }
             }
         }
@@ -531,7 +531,7 @@ internal fun ParentalSettingsCard(
                         accentTint = DialbirdGold,
                         selectable = true,
                     ) {
-                        viewModel.setParentalIdleRelockMinutes(mins)
+                        viewModel.settings.setParentalIdleRelockMinutes(mins)
                     }
                 }
             }
@@ -767,7 +767,7 @@ internal fun HelpPrivacySettingsCard(
             title = stringResource(Res.string.settings_strict_https_title),
             subtitle = stringResource(Res.string.settings_strict_https_subtitle),
             checked = state.strictHttpsCredentials,
-            onCheckedChange = viewModel::setStrictHttpsCredentials,
+            onCheckedChange = viewModel.settings::setStrictHttpsCredentials,
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             DialbirdActionPill(

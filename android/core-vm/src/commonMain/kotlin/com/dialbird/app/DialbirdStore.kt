@@ -1,19 +1,15 @@
 package com.dialbird.app
 
 import com.dialbird.app.cast.CastPlaybackProgress
-import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
-import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.CommercialSkipMode
-import com.dialbird.app.data.config.CommercialSkipPolicy
+import com.dialbird.app.data.config.DialbirdBackupPayload
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DoviProfile7Mode
-import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.LiveTimeshiftPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
@@ -31,28 +27,26 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.SpeedTestHistoryEntry
-import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.TmdbSecretStore
-import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.data.config.UserSyncSecretStore
-import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.WebDavSyncTransport
-import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.db.StorageMaintenancePolicy
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.VodMetadataCacheEntity
@@ -66,14 +60,10 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.SyncRepository
-import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.ChannelGrouping
-import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterMode
-import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.net.ParsedHttpUrl
-import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -86,17 +76,14 @@ import com.dialbird.app.player.FailoverCircuitBreaker
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MultiViewBudget
-import com.dialbird.app.player.MultiViewBudgetPolicy
-import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
-import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
 import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
@@ -109,19 +96,7 @@ import com.dialbird.app.sports.FeedHealthStore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.UserMarketPrefs
-import com.dialbird.app.store.BackupRestoreService
 import com.dialbird.app.store.*
-import com.dialbird.app.store.CatalogProjectionCoordinator
-import com.dialbird.app.store.CompositeJobRegistry
-import com.dialbird.app.store.DeepLinkCoordinator
-import com.dialbird.app.store.EpgGuideCoordinator
-import com.dialbird.app.store.HostLifecycleCoordinator
-import com.dialbird.app.store.LanEditorCoordinator
-import com.dialbird.app.store.ParentalSessionCoordinator
-import com.dialbird.app.store.SettingsCoordinator
-import com.dialbird.app.store.SinglePlaybackCoordinator
-import com.dialbird.app.store.StreamFormatHintCache
-import com.dialbird.app.store.UiStateHolder
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.app.vm.DvrController
@@ -129,8 +104,6 @@ import com.dialbird.app.vm.IptvVodController
 import com.dialbird.app.vm.JellyfinController
 import com.dialbird.app.vm.LanOnboardingController
 import com.dialbird.app.vm.MultiViewController
-import com.dialbird.app.vm.OfflineDownloadPolicy
-import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.PlexController
 import com.dialbird.app.vm.ProfileController
@@ -183,7 +156,6 @@ import com.dialbird.app.vm.core.SportsPrefs
 import com.dialbird.app.vm.core.SportsTeamStore
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.SyncPreferenceKeys
 import com.dialbird.app.vm.core.SyncPrefs
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TvHomeHook
@@ -194,7 +166,6 @@ import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vod.IntroDbClient
 import com.dialbird.app.vod.IntroDbSegment
-import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
@@ -339,159 +310,11 @@ class DialbirdStore(
     internal val parentalSession = ParentalSessionCoordinator(this)
 
     internal val uiStateHolder: UiStateHolder = UiStateHolder(
-        run {
-            val isTv = storePlatform.isTvDevice()
-            val savedCap = prefs.getInt("mv_decoder_cap", 2).coerceIn(1, 4)
-            val onboardingDone = prefs.getBoolean("onboarding_completed", false)
-            val modulesConfiguredPref = prefs.getBoolean("modules_configured", false)
-            val initialModules = readStoredEnabledAppModules()
-            val restoredSectionRaw = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_NAV_SECTION)
-                ?.let { saved -> NavSection.entries.firstOrNull { it.name == saved } }
-                ?: if (modulesConfiguredPref && initialModules.isPlexOnly) NavSection.VOD_LIBRARY else NavSection.TV_GUIDE
-            val restoredSection = if (modulesConfiguredPref) {
-                resolveEnabledSection(restoredSectionRaw, initialModules, showOnDemandTab = initialModules.hasAnyVod)
-            } else {
-                restoredSectionRaw
-            }
-            val restoredBucket = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET)
-            val restoredSearch = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH).orEmpty()
-            val initialUx = UxPreferencesStore.readUxSettings(prefs)
-            val initialWatchlist = if (autoStartStartupLoads) emptyList() else
-                UxPreferencesStore.readVodWatchlist(prefs, profileId = UserProfileEntity.DEFAULT_ID)
-            val initialFollowed = if (autoStartStartupLoads) emptyList() else
-                UxPreferencesStore.readFollowedProgrammes(prefs, profileId = UserProfileEntity.DEFAULT_ID)
-            val initialSpeedHistory = if (autoStartStartupLoads) emptyList() else UxPreferencesStore.readSpeedTestHistory(prefs)
-            val pendingCustomSeed = initialCustomSeedPresent && runCustomSeedBootstrap != null
-            MainUiState(
-                parent = parental.rules(),
-                activeSection = restoredSection,
-                selectedBucket = restoredBucket,
-                directorySearchQuery = restoredSearch,
-                tvGuideGridMode = prefs.getBoolean("tv_guide_grid_mode", true),
-                isTvDevice = isTv,
-                supportsHandheldPip = storePlatform.supportsHandheldPip(),
-                onboardingCompleted = onboardingDone,
-                showOnboardingOverlay = !onboardingDone || pendingCustomSeed,
-                customSeedImportPending = pendingCustomSeed,
-                customSeedImportError = null,
-                onboardingCanDismiss = onboardingDone,
-                selectedRegions = prefs.getStringSet("selected_regions", emptySet()).orEmpty().toSet(),
-                selectedMetros = prefs.getStringSet("selected_metros", emptySet()).orEmpty().toSet(),
-                enabledLeagues = prefs.getStringSet("enabled_leagues", emptySet()).orEmpty().toSet(),
-                useDeviceLocalTimezone = prefs.getBoolean("use_device_local_timezone", true),
-                manualTimezoneId = prefs.getString("manual_timezone_id", "").orEmpty(),
-                use24HourTime = prefs.getBoolean("use_24h_time", false),
-                autoResumeLastChannel = prefs.getBoolean("auto_resume_last_channel", false),
-                defaultUserAgent = UserAgentPresets.normalizeUpgradedUserAgent(
-                    prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                        ?: StreamUrlResolver.DEFAULT_USER_AGENT,
-                ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
-                multiViewDecoderCap = savedCap,
-                bgSyncEnabled = prefs.getBoolean(SyncPreferenceKeys.PREF_BG_SYNC_ENABLED, true),
-                bgSyncScope = BackgroundSyncScope.fromString(prefs.getString(SyncPreferenceKeys.PREF_BG_SYNC_SCOPE, null)),
-                syncOnLaunch = prefs.getBoolean("sync_on_launch", true),
-                syncOnMetered = prefs.getBoolean("sync_on_metered", false),
-                epgRefreshIntervalHours = BackgroundSyncPolicy.clampIntervalHours(prefs.getInt("epg_refresh_hours", 12)),
-                startupCatalogCacheEnabled = prefs.getBoolean(StartupCatalogCache.PREF_ENABLED, true),
-                showUnhealthyFeeds = prefs.getBoolean("show_unhealthy_feeds", true),
-                afrMode = AfrMode.fromString(prefs.getString("afr_mode", AfrMode.SEAMLESS_ONLY.name)),
-                afrSwitchDelayMs = prefs.getInt("afr_switch_delay_ms", 0).coerceIn(0, 3000),
-                liveBufferProfile = LiveBufferProfile.fromString(prefs.getString("live_buffer_profile", LiveBufferProfile.NORMAL.name)),
-                audioOutputMode = AudioOutputMode.fromString(prefs.getString("audio_output_mode", AudioOutputMode.AUTO.name)),
-                videoDecoderMode = VideoDecoderMode.fromString(prefs.getString("video_decoder_mode", VideoDecoderMode.HARDWARE.name)),
-                abrPolicy = AbrPolicy.fromString(prefs.getString("abr_policy", AbrPolicy.AUTO_ABR.name)),
-                tunneledPlayback = prefs.getBoolean("tunneled_playback", false),
-                audioSyncOffsetMs = prefs.getInt("audio_sync_offset_ms", 0).coerceIn(-1000, 1000),
-                stereoDownmix = prefs.getBoolean("stereo_downmix", false),
-                previewInGuide = prefs.getBoolean("preview_in_guide", false),
-                showCornerClock = prefs.getBoolean("show_corner_clock", false),
-                invertChannelUpDown = prefs.getBoolean("invert_ch_up_down", false),
-                themeMode = AppThemeMode.fromPref(prefs.getString("theme_mode", null), isTvDefault = isTv),
-                themeLightStartMin = prefs.getInt("theme_light_start_min", 7 * 60).coerceIn(0, 1439),
-                themeDarkStartMin = prefs.getInt("theme_dark_start_min", 20 * 60).coerceIn(0, 1439),
-                lastChannelId = null,
-                appLanguageTag = localeHost.readEffectiveLanguageTag(),
-                dvrSafTreeUri = resolvedDvrPlatform.readConfiguredSafTreeUri(),
-                dvrPrePaddingMin = DvrPaddingPolicy.clampPre(prefs.getInt("dvr_pre_padding_min", 0)),
-                dvrPostPaddingMin = DvrPaddingPolicy.clampPost(prefs.getInt("dvr_post_padding_min", 15)),
-                liveTimeshiftSec = LiveTimeshiftPolicy.clamp(prefs.getInt("live_timeshift_sec", 0)),
-                remoteKeyBindings = readStoredRemoteKeyBindings(),
-                captionStyle = readStoredCaptionStyle(),
-                bgAudioEnabled = prefs.getBoolean("bg_audio_enabled", false),
-                biometricParentalEnabled = prefs.getBoolean("biometric_parental_enabled", false),
-                parentalIdleRelockMinutes = ParentalIdleRelockPolicy.clamp(
-                    prefs.getInt(ParentalIdleRelockPolicy.PREF_KEY, ParentalIdleRelockPolicy.DEFAULT_MINUTES),
-                ),
-                commercialSkipMode = CommercialSkipMode.fromString(prefs.getString("commercial_skip_mode", CommercialSkipMode.PROMPT.name)),
-                commercialJumpSec = CommercialSkipPolicy.clampJumpSec(prefs.getInt("commercial_jump_sec", CommercialSkipPolicy.DEFAULT_JUMP_SEC)),
-                strictHttpsCredentials = storePlatform.hydrateStrictHttpsPref().also {
-                    CatchupTemplateEngine.hydrateXtreamTimeshiftFormats(prefs)
-                },
-                allowedCountries = CountryChannelFilter.normalizeAllowedSet(
-                    prefs.getStringSet("allowed_countries", emptySet()).orEmpty(),
-                ),
-                countryFilterIncludeUntagged = prefs.getBoolean("country_filter_include_untagged", true),
-                countryFilterMode = CountryFilterMode.fromString(
-                    prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
-                ),
-                titleOptimizerEnabled = prefs.getBoolean("title_optimizer_enabled", TitleOptimizer.DEFAULT_ENABLED),
-                titleOptimizerStripCountryPrefixes = prefs.getBoolean("title_optimizer_strip_country", true),
-                titleOptimizerWords = readStoredTitleOptimizerWords(),
-                iptvVodEnabled = prefs.getBoolean("iptv_vod_enabled", false),
-                multiViewSmartScaling = prefs.getBoolean("mv_smart_scaling", true),
-                sourceCatchupOffsets = readStoredSourceCatchupOffsets(),
-                scoreAlertsEnabled = prefs.getBoolean("score_alerts_enabled", false),
-                scoreAlertsSpoilerSafe = prefs.getBoolean("score_alerts_spoiler_safe", false),
-                autoPreviewInGuide = prefs.getBoolean("auto_preview_in_guide", false),
-                afrScope = AfrScope.fromString(prefs.getString("afr_scope", AfrScope.ALL.name)),
-                broadcastLoudnessMode = BroadcastLoudnessMode.fromString(
-                    prefs.getString("broadcast_loudness_mode", BroadcastLoudnessMode.OFF.name),
-                ),
-                autoPlayNextEpisode = prefs.getBoolean("auto_play_next_episode", true),
-                preferredVodAudioLang = VodTrackMatcher.normalizeLanguageCode(prefs.getString("preferred_vod_audio_lang", "")),
-                preferredVodSubtitleLang = VodTrackMatcher.normalizeLanguageCode(prefs.getString("preferred_vod_subtitle_lang", "")),
-                audioGainPercent = PlaybackConstants.clampAudioGainPercent(
-                    prefs.getInt("audio_gain_percent", PlaybackConstants.MIN_AUDIO_GAIN_PERCENT),
-                ),
-                playbackEnginePreference = PlaybackEnginePreference.fromString(
-                    prefs.getString("playback_engine_preference", PlaybackEnginePreference.AUTO.name),
-                ),
-                enabledModules = initialModules,
-                modulesConfigured = modulesConfiguredPref,
-                doviProfile7Mode = DoviProfile7Mode.fromString(
-                    prefs.getString("dovi_profile7_mode", DoviProfile7Mode.CONVERT_TO_8_1.name),
-                ),
-                pgsHdrBrightnessPercent = prefs.getInt("pgs_hdr_brightness_percent", 70)
-                    .coerceIn(PlayerEngineConfig.MIN_PGS_HDR_BRIGHTNESS_PERCENT, PlayerEngineConfig.MAX_PGS_HDR_BRIGHTNESS_PERCENT),
-                useLibassForAss = prefs.getBoolean("use_libass_for_ass", true),
-                forceTrueHdPassthrough = prefs.getBoolean("force_truehd_passthrough", false),
-                plexAudioPassthroughCodecs = readStoredPlexPassthroughCodecs(),
-                plexSubtitlePolicy = PlexSubtitlePolicy.fromString(
-                    prefs.getString("plex_subtitle_policy", PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN.name),
-                ),
-                showFormatBadges = initialUx.showFormatBadges,
-                subUseMargins = initialUx.subUseMargins,
-                simpleTvMode = initialUx.simpleTvMode,
-                rewindOnResumeSec = initialUx.rewindOnResumeSec,
-                watchedThresholdPercent = initialUx.watchedThresholdPercent,
-                dohEnabled = initialUx.dohEnabled,
-                dohProvider = DohProvider.fromId(initialUx.dohProvider),
-                vodWatchlist = initialWatchlist,
-                followedProgrammes = initialFollowed,
-                introDbEnabled = prefs.getBoolean("introdb_enabled", false),
-                hideUnstartedEpisodeSpoilers = prefs.getBoolean("hide_unstarted_episode_spoilers", false),
-                jellyfinSkipMode = prefs.getString("jellyfin_skip_mode", null)?.let { raw ->
-                    JellyfinSkipSegmentMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
-                } ?: JellyfinSkipSegmentMode.PROMPT,
-                offlineMaxStorageGb = readStoredOfflineMaxStorageGb(prefs),
-                speedTest = SpeedTestUiState(
-                    lastResult = initialSpeedHistory.firstOrNull(),
-                    history = initialSpeedHistory,
-                ),
-            ).let { initialState ->
-                initialState.copy(vodWatchlist = parentalSession.filterVodWatchlistForState(initialWatchlist, initialState))
-            }
-        },
+        bootstrap.buildInitialUiState(
+            autoStartStartupLoads = autoStartStartupLoads,
+            initialCustomSeedPresent = initialCustomSeedPresent,
+            hasCustomSeedBootstrap = runCustomSeedBootstrap != null,
+        ),
     )
 
     /** Exposed for instrumentation reflection compatibility via `MainViewModel._uiState`. */
@@ -513,13 +336,21 @@ class DialbirdStore(
     val isHostForeground: Boolean get() = hostLifecycle.isHostForeground
     val isBackgroundInitActive: Boolean get() = jobs.isActive(HostLifecycleCoordinator.JOB_BACKGROUND_INIT)
 
-    internal val settings = SettingsCoordinator(this)
+    val settings: SettingsCoordinator = SettingsCoordinator(this)
     internal val catalogProjection = CatalogProjectionCoordinator(this)
     internal val epgGuide = EpgGuideCoordinator(this)
     internal val deepLinks = DeepLinkCoordinator(this)
     internal val lanEditor = LanEditorCoordinator(this)
     internal val backupRestore = BackupRestoreService(this)
     internal val singlePlayback = SinglePlaybackCoordinator(this)
+    internal val navigation = StoreNavigationCoordinator(this)
+    internal val watchlist = StoreWatchlistCoordinator(this)
+
+    // ==================== PUBLIC DOMAIN FACADES ====================
+    val catalog: StoreCatalogFacade = StoreCatalogFacade(this)
+    val epg: StoreEpgFacade = StoreEpgFacade(this)
+    val playback: StorePlaybackFacade = StorePlaybackFacade(this)
+    val plex: StorePlexFacade = StorePlexFacade(this)
 
     val savedGuideSearches: SavedGuideSearches get() = epgGuide.savedGuideSearches
 
@@ -637,91 +468,18 @@ class DialbirdStore(
     fun recordingAvailability(sourceId: String) =
         StreamCapacity.device.recordingAvailability(singlePlayback.quotaFor(uiStateHolder.value, sourceId))
 
-    fun currentEngineConfig(channelId: String? = null): PlayerEngineConfig {
-        val st = uiStateHolder.value
-        val chPref = channelId?.let { st.channelPrefs[it] }
-        val spOverride = if (channelId == st.singlePlayer.activeChannelId) st.singlePlayer.videoDecoderOverride else null
-        val prefDec = spOverride
-            ?: chPref?.preferredVideoDecoder?.takeIf { it != "AUTO" }?.let { VideoDecoderMode.fromString(it) }
-            ?: st.videoDecoderMode
-        val prefAudio = chPref?.preferredAudioMode?.takeIf { it != "AUTO" }?.let { AudioOutputMode.fromString(it) }
-            ?: st.audioOutputMode
-        val audioOffset = (chPref?.audioOffsetMs?.takeIf { it != 0 } ?: st.audioSyncOffsetMs).coerceIn(-1000, 1000)
-        val audioGain = settings.resolveEffectiveAudioGainPercent(channelId, st)
-        val enginePref = settings.resolveChannelPreferredEngine(channelId, st)
-        return PlayerEngineConfig(
-            liveBufferProfile = st.liveBufferProfile,
-            audioOutputMode = prefAudio,
-            videoDecoderMode = prefDec,
-            abrPolicy = st.abrPolicy,
-            tunneledPlayback = st.tunneledPlayback,
-            stereoDownmix = st.stereoDownmix,
-            afrMode = st.afrMode,
-            audioSyncOffsetMs = audioOffset,
-            multiViewTileCount = st.multiView.tileChannels.size.coerceAtLeast(1),
-            liveBackBufferMs = if (st.liveTimeshiftSec > 0) minOf(st.liveTimeshiftSec, LiveTimeshiftPolicy.RAM_MAX_SEC) * 1000 else 0,
-            liveTimeshiftSec = st.liveTimeshiftSec,
-            broadcastLoudnessMode = st.broadcastLoudnessMode,
-            audioGainPercent = audioGain,
-            playbackEnginePreference = enginePref,
-            doviProfile7Mode = st.doviProfile7Mode,
-            pgsHdrBrightnessPercent = st.pgsHdrBrightnessPercent,
-            useLibassForAss = st.useLibassForAss,
-            forceTrueHdPassthrough = st.forceTrueHdPassthrough,
-            plexAudioPassthroughCodecs = st.plexAudioPassthroughCodecs,
-            plexSubtitlePolicy = st.plexSubtitlePolicy,
-        )
-    }
+    fun currentEngineConfig(channelId: String? = null): PlayerEngineConfig = playback.currentEngineConfig(channelId)
 
-    fun buildUserMarketPrefs(): UserMarketPrefs {
-        val st = uiStateHolder.value
-        return UserMarketPrefs(
+    fun buildUserMarketPrefs(): UserMarketPrefs = uiStateHolder.value.let { st ->
+        UserMarketPrefs(
             primaryMetroKeys = st.selectedMetros,
             enabledRegions = st.selectedRegions,
             allMetros = st.availableMetros,
         )
     }
 
-    fun canOfferSoftwareDecodingForCurrentError(): Boolean {
-        val st = uiStateHolder.value
-        val sp = st.singlePlayer
-        if (!sp.isSinglePlayerOpen || sp.errorMessage == null) return false
-        val category = PlaybackRecoveryPolicy.classifyFailure(
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            isDecoderFailure = sp.isDecoderFailure,
-        )
-        return PlaybackRecoveryPolicy.shouldOfferSoftwareDecoding(
-            category = category,
-            currentDecoderOverride = sp.videoDecoderOverride,
-            defaultDecoderMode = st.videoDecoderMode,
-            supportsSoftwareDecoding = playbackEngine.supportsSoftwareVideoOrAudioDecoding(),
-        )
-    }
-
-    fun buildRedactedPlaybackDetailsText(): String {
-        val st = uiStateHolder.value
-        val sp = st.singlePlayer
-        val diag = captureCurrentDiagnostics(0)
-        val category = PlaybackRecoveryPolicy.classifyFailure(
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            isDecoderFailure = sp.isDecoderFailure,
-        )
-        val effDecMode = (sp.videoDecoderOverride ?: st.videoDecoderMode).name
-        return PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
-            appVersion = storePlatform.appVersionName(),
-            category = category,
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            errorSummary = sp.errorMessage,
-            diag = diag,
-            fallbackDecoderMode = effDecMode,
-            audioOutputMode = st.audioOutputMode.name,
-            loudnessMode = st.broadcastLoudnessMode.name,
-            redactor = storePlatform::redactDiagnosticText,
-        )
-    }
+    fun canOfferSoftwareDecodingForCurrentError(): Boolean = playback.canOfferSoftwareDecodingForCurrentError()
+    fun buildRedactedPlaybackDetailsText(): String = playback.buildRedactedPlaybackDetailsText()
 
     // ==================== REMINDERS, DEEP LINKS & FORM FACTOR ====================
 
@@ -759,239 +517,32 @@ class DialbirdStore(
     fun handleDeepLinkChannel(channelId: String) = deepLinks.handleDeepLinkChannel(channelId)
     fun handleDeepLinkReplay(replayId: String) = deepLinks.handleDeepLinkReplay(replayId)
     fun handleDeepLinkRecording(recordingId: String) = deepLinks.handleDeepLinkRecording(recordingId)
-    fun openRecording(recordingId: String) = deepLinks.openRecording(recordingId)
     fun handleDeepLinkCatchup(channelId: String, startEpochSec: Long) = deepLinks.handleDeepLinkCatchup(channelId, startEpochSec)
     fun openPlexDeepLink(serverMachineId: String, ratingKey: String) = deepLinks.openPlexDeepLink(serverMachineId, ratingKey)
     fun handleDeepLinkOfflineVod(downloadId: String) = deepLinks.handleDeepLinkOfflineVod(downloadId)
-    fun consumePendingOpenRecordingId() = deepLinks.consumePendingOpenRecordingId()
 
-    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean) {
-        val defaultMode = AppThemeMode.fromPref(prefs.getString("theme_mode", null), isTvDefault = isTv)
-        val savedNav = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_NAV_SECTION)
-        uiStateHolder.update { cur ->
-            val rawSection = when {
-                isTv && savedNav == null && cur.activeSection == NavSection.TV_GUIDE -> NavSection.HOME
-                !isTv && cur.activeSection == NavSection.HOME -> NavSection.TV_GUIDE
-                else -> cur.activeSection
-            }
-            val effectiveSection = if (cur.modulesConfigured) {
-                resolveEnabledSection(rawSection, cur.enabledModules, showOnDemandTab = cur.showOnDemandTab)
-            } else {
-                rawSection
-            }
-            cur.copy(
-                isTvDevice = isTv,
-                activeSection = effectiveSection,
-                supportsHandheldPip = pipSupported,
-                themeMode = defaultMode,
-            )
-        }
-        castBridge.onDeviceFormFactorConfigured(isTv)
-    }
+    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean) = navigation.configureDeviceFormFactor(isTv, pipSupported)
 
     // ==================== NAVIGATION, ONBOARDING & PARENTAL SESSION ====================
 
-    fun selectSection(section: NavSection) = selectSection(section, multiViewChannels = null)
+    fun selectSection(section: NavSection) = navigation.selectSection(section, multiViewChannels = null)
+    internal fun selectSection(section: NavSection, multiViewChannels: List<ChannelEntity>?) =
+        navigation.selectSection(section, multiViewChannels)
+    fun selectSportsSubTab(tab: SportsSubTab) = navigation.selectSportsSubTab(tab)
+    fun selectBucket(bucket: String?) = navigation.selectBucket(bucket)
+    fun setTvGuideGridMode(gridMode: Boolean) = navigation.setTvGuideGridMode(gridMode)
+    fun setTvGuideFavoritesOnly(favOnly: Boolean) = navigation.setTvGuideFavoritesOnly(favOnly)
+    fun setShowUnhealthyFeeds(show: Boolean) = navigation.setShowUnhealthyFeeds(show)
+    fun consumePendingDirectoryFocusRestore() = navigation.consumePendingDirectoryFocusRestore()
+    fun openOnboardingWizard(startStep: Int = 0) = navigation.openOnboardingWizard(startStep)
+    fun openOnboardingWizard(step: OnboardingStepKind) = navigation.openOnboardingWizard(step)
+    fun openChannelSearch(query: String) = navigation.openChannelSearch(query)
+    fun clearGuideSearchQuery() = navigation.clearGuideSearchQuery()
+    fun consumeGuideSearchRequest() = navigation.consumeGuideSearchRequest()
+    fun focusChannelInGuide(channelId: String) = navigation.focusChannelInGuide(channelId)
+    fun finishOnboarding() = navigation.finishOnboarding()
 
-    internal fun selectSection(section: NavSection, multiViewChannels: List<ChannelEntity>?) {
-        if (section != NavSection.RECORDINGS) jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_RECORDING)
-        val snap = uiStateHolder.value
-        val effectiveSection = if (snap.modulesConfigured) {
-            resolveEnabledSection(section, snap.enabledModules, showOnDemandTab = snap.showOnDemandTab)
-        } else if (section == NavSection.VOD_LIBRARY && !snap.showOnDemandTab) {
-            NavSection.TV_GUIDE
-        } else {
-            section
-        }
-        storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_NAV_SECTION, effectiveSection.name)
-        val prev = uiStateHolder.value.activeSection
-        if (effectiveSection != NavSection.SETTINGS && uiStateHolder.value.lanSetup.isActive) {
-            lan.stopLanOnboarding()
-        }
-        if (prev == NavSection.MULTI_VIEW && effectiveSection != NavSection.MULTI_VIEW) {
-            multiView.releaseMultiViewSlotsOnly()
-        }
-        if (prev != effectiveSection) {
-            stopGuidePreview()
-        }
-        uiStateHolder.update {
-            it.copy(
-                activeSection = effectiveSection,
-                pendingDirectoryFocusRestore = false,
-                pendingContentFocusRestore = false,
-                pendingOpenSources = false,
-            )
-        }
-        if (effectiveSection == NavSection.MULTI_VIEW) {
-            val requested = multiViewChannels ?: uiStateHolder.value.multiView.tileChannels
-            if (requested.isNotEmpty()) assignMultiViewChannels(requested)
-        }
-        if (effectiveSection == NavSection.VOD_LIBRARY) {
-            ensureOnDemandTabLoaded()
-        }
-        if (effectiveSection == NavSection.SPORTS) {
-            refreshSportsData(force = false)
-            sports.startLiveSportsTicker()
-        } else {
-            sports.stopLiveTicker()
-        }
-    }
-
-    fun openSourcesInSettings() {
-        selectSection(NavSection.SETTINGS)
-        uiStateHolder.update { it.copy(pendingOpenSources = true) }
-    }
-
-    fun consumePendingOpenSources() {
-        uiStateHolder.update { it.copy(pendingOpenSources = false) }
-    }
-
-    fun selectSportsSubTab(tab: SportsSubTab) {
-        uiStateHolder.update { it.copy(activeSportsTab = tab) }
-        if (tab == SportsSubTab.GAME_HUB || tab == SportsSubTab.MY_TEAMS) {
-            refreshSportsData(force = false)
-        }
-    }
-
-    fun selectBucket(bucket: String?) {
-        storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET, bucket)
-        uiStateHolder.update { it.copy(selectedBucket = bucket) }
-    }
-
-    fun setTvGuideGridMode(gridMode: Boolean) {
-        prefs.edit { putBoolean("tv_guide_grid_mode", gridMode) }
-        uiStateHolder.update { it.copy(tvGuideGridMode = gridMode) }
-    }
-
-    fun setTvGuideFavoritesOnly(favOnly: Boolean) {
-        uiStateHolder.update { it.copy(tvGuideFavoritesOnly = favOnly) }
-    }
-
-    fun setDirectoryFavoritesOnly(favOnly: Boolean) {
-        uiStateHolder.update { it.copy(directoryFavoritesOnly = favOnly) }
-    }
-
-    fun setShowUnhealthyFeeds(show: Boolean) {
-        prefs.edit { putBoolean("show_unhealthy_feeds", show) }
-        uiStateHolder.update { it.copy(showUnhealthyFeeds = show) }
-    }
-
-    fun consumePendingDirectoryFocusRestore() {
-        uiStateHolder.update { it.copy(pendingDirectoryFocusRestore = false) }
-    }
-
-    fun consumePendingContentFocusRestore() {
-        uiStateHolder.update { it.copy(pendingContentFocusRestore = false) }
-    }
-
-    fun openOnboardingWizard(startStep: Int = 0) {
-        if (uiStateHolder.value.isMutationRestricted) return selectSection(NavSection.SETTINGS)
-        stopGuidePreview()
-        uiStateHolder.update {
-            it.copy(
-                showOnboardingOverlay = true,
-                onboardingInitialStep = startStep.coerceIn(0, 7),
-                onboardingInitialStepKind = null,
-                onboardingCanDismiss = true,
-            )
-        }
-    }
-
-    fun openOnboardingWizard(step: OnboardingStepKind) {
-        val st = uiStateHolder.value
-        if (st.isMutationRestricted) return selectSection(NavSection.SETTINGS)
-        stopGuidePreview()
-        val steps = resolveOnboardingSteps(st.enabledModules)
-        val resolvedIdx = steps.indexOf(step).let { if (it >= 0) it else 0 }
-        uiStateHolder.update {
-            it.copy(
-                showOnboardingOverlay = true,
-                onboardingInitialStep = resolvedIdx,
-                onboardingInitialStepKind = step,
-                onboardingCanDismiss = true,
-            )
-        }
-    }
-
-    fun openChannelSearch(query: String) {
-        val trimmed = query.trim()
-        setDirectorySearchQuery(trimmed)
-        uiStateHolder.update {
-            it.copy(
-                guideSearchQuery = trimmed,
-                guideSearchRequestSeq = it.guideSearchRequestSeq + 1L,
-            )
-        }
-        selectSection(NavSection.TV_GUIDE)
-    }
-
-    /** VP1-01: Opens TV Guide search modal unconditionally even when the query is blank. */
-    fun openGuideSearchModal() {
-        val seed = uiStateHolder.value.guideSearchQuery.ifBlank { uiStateHolder.value.directorySearchQuery }
-        openChannelSearch(seed)
-    }
-
-    fun clearGuideSearchQuery() {
-        if (uiStateHolder.value.guideSearchQuery.isNotEmpty()) {
-            uiStateHolder.update { it.copy(guideSearchQuery = "") }
-        }
-    }
-
-    /** H58: Marks the current guide-search open request as consumed so re-entering Guide does not reopen the modal. */
-    fun consumeGuideSearchRequest() {
-        val st = uiStateHolder.value
-        if (st.guideSearchConsumedSeq < st.guideSearchRequestSeq) {
-            uiStateHolder.update { it.copy(guideSearchConsumedSeq = it.guideSearchRequestSeq) }
-        }
-    }
-
-    fun focusChannelInGuide(channelId: String) {
-        val cleanId = channelId.trim()
-        if (cleanId.isEmpty()) return
-        uiStateHolder.update { cur ->
-            val target = catalogProjection.visibleChannel(cleanId, cur) ?: return@update cur
-            val effBucket = cur.channelPrefs[cleanId]?.customGroup?.takeIf { it.isNotBlank() } ?: target.bucket
-            val clearBucket = cur.selectedBucket != null && cur.selectedBucket != effBucket
-            val clearFavs = cur.tvGuideFavoritesOnly && cleanId !in cur.favoriteChannelIds
-            cur.copy(
-                selectedBucket = if (clearBucket) null else cur.selectedBucket,
-                tvGuideFavoritesOnly = if (clearFavs) false else cur.tvGuideFavoritesOnly,
-                tvGuideReplaysOnly = false,
-                replayWindowProgramsByChannelId = if (cur.tvGuideReplaysOnly) emptyMap() else cur.replayWindowProgramsByChannelId,
-                lastReturnedChannelId = cleanId,
-                lastReturnedProgramStartSec = null,
-                pendingDirectoryFocusRestore = true,
-                returnToDirectoryFocusSeq = cur.returnToDirectoryFocusSeq + 1,
-            )
-        }
-    }
-
-    fun finishOnboarding() {
-        lan.stopLanOnboarding()
-        prefs.edit { putBoolean("onboarding_completed", true) }
-        uiStateHolder.update { cur ->
-            val nextSection = resolveEnabledSection(cur.activeSection, cur.enabledModules, showOnDemandTab = cur.showOnDemandTab)
-            cur.copy(
-                onboardingCompleted = true,
-                showOnboardingOverlay = false,
-                onboardingCanDismiss = true,
-                activeSection = nextSection,
-            )
-        }
-        val mods = uiStateHolder.value.enabledModules
-        if (mods.iptvLive) {
-            catalogProjection.reclassifyLocalChannelsAsync()
-        }
-        if (mods.effectiveSports) {
-            refreshSportsData(force = false)
-        }
-        deepLinks.maybeExecutePendingDeepLink()
-    }
-
-    fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
-        catalogProjection.rawEnabledChannelsById[channel.channelId]
-            ?: catalogProjection.enabledChannelsById[channel.channelId]
-            ?: channel
+    fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity = catalog.resolveAuthoritativeChannel(channel)
 
     internal fun canAccessOfflineDownload(
         entry: VodDownloadEntity,
@@ -1023,7 +574,6 @@ class DialbirdStore(
 
     @Throws(Exception::class)
     suspend fun submitParentPin(pin: String, create: Boolean): String? = parentalSession.submitParentPin(pin, create)
-    fun isParentalStoreIntegrityFailed(): Boolean = parental.integrityFailed()
     fun unlockParentalWithBiometric() = parentalSession.unlockParentalWithBiometric()
     fun changeParentRules(rules: ParentRules) = parentalSession.changeParentRules(rules)
     fun disableParentalControls() = parentalSession.disableParentalControls()
@@ -1037,9 +587,6 @@ class DialbirdStore(
         windowStartSec: Long,
         windowEndSec: Long,
     ): Map<String, List<EpgProgramEntity>> = epgGuide.loadProgramsForWindow(channels, windowStartSec, windowEndSec)
-
-    suspend fun loadChannelCatchupPrograms(channel: ChannelEntity): List<EpgProgramEntity> =
-        epgGuide.loadChannelCatchupPrograms(channel)
 
     fun refreshGuideHealth() = epgGuide.refreshGuideHealth()
     fun setTvGuideReplaysOnly(replaysOnly: Boolean) = epgGuide.setTvGuideReplaysOnly(replaysOnly)
@@ -1105,101 +652,14 @@ class DialbirdStore(
         catalogProjection.editChannelGrouping(profileId, edit)
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) =
         catalogProjection.setChannelBackupChannelId(channelId, backupChannelId)
-    suspend fun previewFuzzyEpgRemap(
-        sourceId: String? = null,
-        minScore: Double = 0.7,
-        channelId: String? = null,
-    ): List<com.dialbird.app.data.mapping.EffectiveGuideIdResolver.ProposedMapping> =
-        epgGuide.previewFuzzyEpgRemap(sourceId, minScore, channelId)
     fun getSourceFilterDsl(sourceId: String): String = sync.sourceFilterExpression(sourceId)
-    fun getUdpxyBaseUrl(): String = prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()
-    fun setUdpxyBaseUrl(rawUrl: String): Boolean {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return false
-        val clean = rawUrl.trim().trimEnd('/')
-        if (clean == getUdpxyBaseUrl()) return true
-        if (clean.isEmpty()) {
-            prefs.edit(commit = false) { remove(SyncRepository.PREF_UDPXY_BASE_URL) }
-            sync.resyncPlaylistsForRelayChange()
-            return true
-        }
-        if (!StreamUrlResolver.isSafeHttpUrl(clean) || '?' in clean || '#' in clean) return false
-        val parsed = clean.toParsedHttpUrlOrNull() ?: return false
-        if ((parsed.scheme.lowercase() != "http" && parsed.scheme.lowercase() != "https") ||
-            !com.dialbird.app.data.config.UrlSecurityPolicy.isPrivateLanHostString(parsed.host) ||
-            '@' in clean.substringAfter("://").substringBefore('/')
-        ) return false
-        prefs.edit(commit = false) { putString(SyncRepository.PREF_UDPXY_BASE_URL, clean) }
-        sync.resyncPlaylistsForRelayChange()
-        return true
-    }
-    fun isDummyEpgFallbackEnabled(): Boolean =
-        prefs.getBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, false)
-    fun setDummyEpgFallbackEnabled(enabled: Boolean) {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return
-        prefs.edit(commit = false) { putBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, enabled) }
-    }
-    fun loadFreshLiveHandoff(): com.dialbird.app.data.config.LiveHandoffBookmark? =
-        singlePlayback.loadFreshLiveHandoff()
-    fun resumeLiveHandoff(): Boolean = singlePlayback.resumeLiveHandoff()
-    fun dismissLiveHandoff() = singlePlayback.dismissLiveHandoff()
-
-    /** Sizes every app-managed directory on [ioDispatcher]. Returns null while settings are locked. */
-    suspend fun measureStorageBreakdown(): com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown? {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
-        return withContext(ioDispatcher) {
-            val (dbBytes, freeBytes) = DialbirdDatabase.measureSqlitePageStats(db)
-            val dirs = storePlatform.measureStorageDirSizes()
-            com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown(
-                databaseBytes = dbBytes,
-                walBytes = dirs.walBytes,
-                freelistBytes = freeBytes,
-                artworkCacheBytes = dirs.artworkCacheBytes,
-                playbackCacheBytes = dirs.playbackCacheBytes,
-                offlineDownloadsBytes = dirs.offlineDownloadsBytes,
-                recordingsBytes = dirs.recordingsBytes,
-                usableDiskBytes = storePlatform.usableDiskBytes(),
-                availableRamBytes = DialbirdDatabase.availableRamBytes(),
-            )
-        }
-    }
-
-    /**
-     * Clears only data the app recreates: artwork, the startup snapshot and temporary playback files. Playback files
-     * stay while any player has media open, paused included. Returns null while settings are locked.
-     */
-    suspend fun quickCleanCaches(): com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult? {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
-        sync.clearStartupCacheSilently()
-        return withContext(ioDispatcher) {
-            storePlatform.clearArtworkCache()
-            val mediaOpen = hostLifecycle.savedRecordingOpen || playbackEngine.slots.value.values.any {
-                it.status == com.dialbird.app.player.api.SlotPlaybackStatus.BUFFERING ||
-                    it.status == com.dialbird.app.player.api.SlotPlaybackStatus.READY
-            }
-            if (mediaOpen) {
-                com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult.PLAYBACK_FILES_KEPT
-            } else {
-                storePlatform.clearPlaybackCache()
-                com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult.CLEARED
-            }
-        }
-    }
-
-    suspend fun runSafeVacuum(force: Boolean = false): com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility? {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
-        if (SyncRepository.hasRunningRecordingsHook()) return null
-        if (!SyncRepository.globalSyncMutex.tryLock()) return null
-        return try {
-            DialbirdDatabase.runSafeVacuum(
-                db = db,
-                usableDiskBytes = storePlatform.usableDiskBytes(),
-                force = force,
-                availableRamBytes = DialbirdDatabase.availableRamBytes(),
-            )
-        } finally {
-            SyncRepository.globalSyncMutex.unlock()
-        }
-    }
+    fun getUdpxyBaseUrl(): String = settings.getUdpxyBaseUrl()
+    fun setUdpxyBaseUrl(rawUrl: String): Boolean = settings.setUdpxyBaseUrl(rawUrl)
+    fun isDummyEpgFallbackEnabled(): Boolean = settings.isDummyEpgFallbackEnabled()
+    fun setDummyEpgFallbackEnabled(enabled: Boolean) = settings.setDummyEpgFallbackEnabled(enabled)
+    suspend fun measureStorageBreakdown(): StorageMaintenancePolicy.StorageBreakdown? = settings.measureStorageBreakdown()
+    suspend fun quickCleanCaches(): StorageMaintenancePolicy.QuickCleanResult? = settings.quickCleanCaches()
+    suspend fun runSafeVacuum(force: Boolean = false): StorageMaintenancePolicy.VacuumEligibility? = settings.runSafeVacuum(force)
     fun moveChannelOrder(channelId: String, delta: Int) = catalogProjection.moveChannelOrder(channelId, delta)
 
     // ==================== SOURCES, SYNC & SPORTS ====================
@@ -1213,15 +673,8 @@ class DialbirdStore(
         apiUsername: String = "",
         apiPassword: String = "",
         apiToken: String = "",
-    ): DispatcharrProbeResult = sync.testDispatcharrConnection(
-        rawUrl = rawUrl,
-        profile = profile,
-        username = username,
-        password = password,
-        apiUsername = apiUsername,
-        apiPassword = apiPassword,
-        apiToken = apiToken,
-    )
+    ): DispatcharrProbeResult =
+        sync.testDispatcharrConnection(rawUrl, profile, username, password, apiUsername, apiPassword, apiToken)
     suspend fun discoverDispatcharrServers(): List<DiscoveredDispatcharr> = sync.discoverDispatcharrServers()
     suspend fun probeHdHomeRunBase(rawBase: String): HdHomeRunDiscoverInfo? = sync.probeHdHomeRunBase(rawBase)
     @Throws(Exception::class)
@@ -1251,7 +704,6 @@ class DialbirdStore(
     fun deleteExtraEpgSource(id: String) = sync.deleteExtraEpgSource(id)
     fun syncExtraEpgSourcesNow() = sync.syncExtraEpgSourcesNow()
     fun syncEpgOnlyNow() = sync.syncEpgOnlyNow()
-    fun retryGuideForSource(id: String) = sync.retryGuideForSource(id)
     fun setSourceCatchupOffsetMinutes(sourceId: String, offsetMinutes: Int) =
         sync.setSourceCatchupOffsetMinutes(sourceId, offsetMinutes)
     fun syncAllSources() = sync.syncAllSources()
@@ -1311,16 +763,6 @@ class DialbirdStore(
 
     fun canRecordAndWatch(channel: ChannelEntity, desktop: Boolean): Boolean =
         singlePlayback.canRecordAndWatch(channel, desktop)
-
-    fun recordAndWatch(
-        channel: ChannelEntity,
-        title: String,
-        startMs: Long,
-        endMs: Long,
-        postPadding: Int,
-        desktop: Boolean,
-        unavailableMessage: String,
-    ) = singlePlayback.recordAndWatch(channel, title, startMs, endMs, postPadding, desktop, unavailableMessage)
 
     fun setDvrSafTreeUri(uri: String?) = dvr.setDvrSafTreeUri(uri)
     fun setDvrPadding(preMin: Int, postMin: Int) = dvr.setDvrPadding(preMin, postMin)
@@ -1431,17 +873,7 @@ class DialbirdStore(
         keepExistingPassword: Boolean,
         domain: String = "",
         allowUnencryptedSmb2Fallback: Boolean = false,
-    ) = dvr.saveSmbDvrConfig(
-        enabled = enabled,
-        host = host,
-        share = share,
-        subdir = subdir,
-        username = username,
-        password = password,
-        keepExistingPassword = keepExistingPassword,
-        domain = domain,
-        allowUnencryptedSmb2Fallback = allowUnencryptedSmb2Fallback,
-    )
+    ) = dvr.saveSmbDvrConfig(enabled, host, share, subdir, username, password, keepExistingPassword, domain, allowUnencryptedSmb2Fallback)
     fun testSmbDvrConnection(
         host: String = uiStateHolder.value.smbDvr.host,
         share: String = uiStateHolder.value.smbDvr.share,
@@ -1451,16 +883,7 @@ class DialbirdStore(
         keepExistingPassword: Boolean = true,
         domain: String = uiStateHolder.value.smbDvr.domain,
         allowUnencryptedSmb2Fallback: Boolean = uiStateHolder.value.smbDvr.allowUnencryptedSmb2Fallback,
-    ) = dvr.testSmbDvrConnection(
-        host = host,
-        share = share,
-        subdir = subdir,
-        username = username,
-        password = password,
-        keepExistingPassword = keepExistingPassword,
-        domain = domain,
-        allowUnencryptedSmb2Fallback = allowUnencryptedSmb2Fallback,
-    )
+    ) = dvr.testSmbDvrConnection(host, share, subdir, username, password, keepExistingPassword, domain, allowUnencryptedSmb2Fallback)
     fun clearSmbDvrConfig(onCleared: (Boolean) -> Unit = {}) = dvr.clearSmbDvrConfig(onCleared)
 
     // ==================== SINGLE PLAYER, PREVIEW & WATCH PROGRESS ====================
@@ -1474,11 +897,6 @@ class DialbirdStore(
         preferredDnsIndex: Int = 0,
         preparingSinglePlayer: Boolean = false,
     ): List<ResolvedPlaybackRequest> = singlePlayback.liveRequestCandidates(channel, preferredDnsIndex, preparingSinglePlayer)
-    fun liveRequestAtDnsIndex(
-        channel: ChannelEntity,
-        backupDnsIndex: Int = 0,
-        preparingSinglePlayer: Boolean = false,
-    ): ResolvedPlaybackRequest? = singlePlayback.liveRequestAtDnsIndex(channel, backupDnsIndex, preparingSinglePlayer)
 
     fun previewChannelInGuide(channel: ChannelEntity) = singlePlayback.previewChannelInGuide(channel)
     fun stopGuidePreview() = singlePlayback.stopGuidePreview(restoreDirectoryFocus = false)
@@ -1577,7 +995,6 @@ class DialbirdStore(
     fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? =
         singlePlayback.mediaPipelines.findResidentIptvVodMatch(st, itemId)
 
-    fun canPromoteHomeResume(item: PlaybackProgressEntity): Boolean = singlePlayback.canPromoteHomeResume(item)
     fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean = false) =
         singlePlayback.openContinueWatchingItem(item, startOver)
 
@@ -1598,7 +1015,6 @@ class DialbirdStore(
     fun seekToSinglePlayer(positionMs: Long) = singlePlayback.seekToSinglePlayer(positionMs)
     fun seekRelativeSinglePlayer(deltaMs: Long) = singlePlayback.seekRelativeSinglePlayer(deltaMs)
     fun jumpToLiveEdge() = singlePlayback.jumpToLiveEdge()
-    fun getLiveBehindOffsetMs(): Long = singlePlayback.getLiveBehindOffsetMs()
     fun jumpToLiveEdgeSinglePlayer() = singlePlayback.jumpToLiveEdgeSinglePlayer()
     fun shouldContinueBackgroundLiveAudio(): Boolean = singlePlayback.shouldContinueBackgroundLiveAudio()
     fun toggleBackgroundLiveAudioPause(): Boolean = singlePlayback.toggleBackgroundLiveAudioPause()
@@ -1606,8 +1022,6 @@ class DialbirdStore(
     fun cycleAspectMode() = singlePlayback.cycleAspectMode()
     fun refreshTrackOptions(slotIndex: Int = 0) = singlePlayback.refreshTrackOptions(slotIndex)
     fun selectAudioTrack(option: MediaTrackOption) = singlePlayback.selectAudioTrack(option)
-    fun activateAddedPlexSubtitle(item: PlexMediaItem, streamId: Long, session: String) =
-        singlePlayback.activateAddedPlexSubtitle(item, streamId, session)
     fun selectSubtitleTrack(option: MediaTrackOption?) = singlePlayback.selectSubtitleTrack(option)
     fun switchSinglePlayerDecoder(mode: VideoDecoderMode) = singlePlayback.switchSinglePlayerDecoder(mode)
     fun retryCurrentStream(forceSoftwareDecoder: Boolean = false, resumePlayback: Boolean = true) =
@@ -1654,11 +1068,6 @@ class DialbirdStore(
         durationMinutes: Int = 60,
     ) = singlePlayback.playSyntheticCatchup(channel, program, startEpochSec, durationMinutes)
 
-    fun buildChannelStreamVariants(
-        channel: ChannelEntity,
-        state: MainUiState = uiStateHolder.value,
-    ): List<StreamVariantOption> = singlePlayback.buildChannelStreamVariants(channel, state)
-
     fun switchActiveChannelStreamVariant(variantKeyOrUrl: String): Boolean =
         singlePlayback.switchActiveChannelStreamVariant(variantKeyOrUrl)
 
@@ -1672,7 +1081,6 @@ class DialbirdStore(
 
     fun confirmUpNextNow() = singlePlayback.confirmUpNextNow()
     fun cancelUpNextCountdown() = singlePlayback.cancelUpNextCountdown()
-    fun playNextEpisode() = singlePlayback.playNextEpisode()
 
     fun activeSkipSegment(positionMs: Long): JellyfinMediaSegment? = jellyfin.activeSkipSegment(positionMs)
     fun skipActiveMediaSegment() = singlePlayback.skipActiveMediaSegment()
@@ -1709,32 +1117,7 @@ class DialbirdStore(
     fun autoFillMultiView() = multiView.autoFillMultiView()
     fun assignMultiViewChannels(requested: List<ChannelEntity>) = multiView.assignMultiViewChannels(requested)
 
-    fun addGameToMultiView(game: GameEventItem, feedIndex: Int) {
-        val state = uiStateHolder.value
-        if (!game.isLive || !state.multiViewBudget.isMultiViewSupported || state.cast.isConnectingOrConnected) return
-        val channelId = game.feeds.getOrNull(feedIndex)?.channelId ?: return
-        val channel = catalogProjection.enabledChannel(channelId, state) ?: return
-        if (channelId in state.unhealthyChannelIds || !allowsChannelWithPrefs(channel)) return
-        val tiles = state.multiView.tileChannels
-        if (tiles.any { it.channelId == channelId }) {
-            selectSection(NavSection.MULTI_VIEW)
-            return
-        }
-        val maxTiles = state.multiViewBudget.maxTilesForLayout(state.multiView.layout)
-        if (tiles.size >= maxTiles) return showToast(str(VmStringKey.SPORTS_MULTIVIEW_FULL))
-        val requested = tiles + channel
-        val allows = parentalSession.compileChannelPredicate(state.parent, state.channelPrefs, state.activeProfile, state.sources)
-        val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
-            requestedChannels = requested,
-            allEnabledChannels = state.allEnabledChannels,
-            peerAllowed = { it.channelId !in state.unhealthyChannelIds && allows(it) },
-            sourcesById = state.sources.filter { it.enabled }.associateBy { it.id },
-            maxTiles = maxTiles,
-            accountBySource = state.multiViewBudget.accountBySource,
-        )
-        if (assigned.size != requested.size) return showToast(str(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC))
-        selectSection(NavSection.MULTI_VIEW, assigned)
-    }
+    fun addGameToMultiView(game: GameEventItem, feedIndex: Int) = playback.addGameToMultiView(game, feedIndex)
 
     fun retryMultiViewTile(
         tileIndex: Int,
@@ -1795,7 +1178,6 @@ class DialbirdStore(
     fun setAudioOutputMode(mode: AudioOutputMode) = settings.setAudioOutputMode(mode)
     fun setVideoDecoderMode(mode: VideoDecoderMode) = settings.setVideoDecoderMode(mode)
     fun setAbrPolicy(policy: AbrPolicy) = settings.setAbrPolicy(policy)
-    fun setTunneledPlayback(enabled: Boolean) = settings.setTunneledPlayback(enabled)
     fun setAudioSyncOffsetMs(offsetMs: Int) = settings.setAudioSyncOffsetMs(offsetMs)
     fun setStereoDownmix(enabled: Boolean) = settings.setStereoDownmix(enabled)
     fun setBroadcastLoudnessMode(mode: BroadcastLoudnessMode) = settings.setBroadcastLoudnessMode(mode)
@@ -1821,16 +1203,14 @@ class DialbirdStore(
     fun setAppLanguage(tag: String) = settings.setAppLanguage(tag)
     fun setLiveTimeshiftSeconds(sec: Int) = settings.setLiveTimeshiftSeconds(sec)
     fun setRemoteKeyBindings(bindings: RemoteKeyBindings) = settings.setRemoteKeyBindings(bindings)
-    fun resetRemoteKeyBindings() = setRemoteKeyBindings(RemoteKeyBindings())
     fun setCaptionStyle(style: CaptionStylePrefs) = uxPersonalization.setCaptionStyle(style)
     fun setVodCaptionOffsetMs(offsetMs: Long) = uxPersonalization.setVodCaptionOffsetMs(offsetMs)
     fun resetCaptionStyle() = uxPersonalization.resetCaptionStyle()
-    fun setShowStatsForNerds(show: Boolean) { uiStateHolder.update { it.copy(showStatsForNerds = show) } }
-    fun toggleStatsForNerds() { uiStateHolder.update { it.copy(showStatsForNerds = !it.showStatsForNerds) } }
+    fun setShowStatsForNerds(show: Boolean) = settings.setShowStatsForNerds(show)
+    fun toggleStatsForNerds() = settings.toggleStatsForNerds()
     fun setBgAudioEnabled(enabled: Boolean) = settings.setBgAudioEnabled(enabled)
     fun setParentalIdleRelockMinutes(minutes: Int) = settings.setParentalIdleRelockMinutes(minutes)
     fun setBiometricParentalEnabled(enabled: Boolean) = settings.setBiometricParentalEnabled(enabled)
-    fun handleBiometricKeyInvalidated() = settings.handleBiometricKeyInvalidated()
     fun setStrictHttpsCredentials(enabled: Boolean) = settings.setStrictHttpsCredentials(enabled)
     fun setAllowedCountries(codes: Set<String>) = settings.setAllowedCountries(codes)
     fun toggleAllowedCountry(code: String) = settings.toggleAllowedCountry(code)
@@ -1883,7 +1263,7 @@ class DialbirdStore(
 
     @Throws(Exception::class)
     suspend fun importDecodedBackup(
-        decoded: com.dialbird.app.data.config.DialbirdBackupPayload,
+        decoded: DialbirdBackupPayload,
         allowPlaintextCredentials: Boolean = false,
     ): String = backupRestore.importDecodedBackup(decoded, allowPlaintextCredentials)
 
@@ -1919,7 +1299,6 @@ class DialbirdStore(
     fun onHostWindowShownFromTray() = hostLifecycle.onHostWindowShownFromTray()
     suspend fun runInProcessPeriodicRefresh(allowWhileBusy: Boolean): PeriodicRefreshOutcome =
         hostLifecycle.runInProcessPeriodicRefresh(allowWhileBusy)
-    fun onBackgroundFgsPromotionFailed(failedAttemptId: Long) = hostLifecycle.onBackgroundFgsPromotionFailed(failedAttemptId)
     suspend fun flushShutdownWatchProgress(timeoutMs: Long = 1_500L) {
         withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
             singlePlayback.persistActiveNonLiveProgress()
@@ -2007,26 +1386,13 @@ class DialbirdStore(
         item, nextEpisode, episodeQueue, startOver, forceTranscode, overrideStartPositionMs,
     )
 
-    fun startPlexPinAuth() {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.startPinAuth()
-    }
-    fun cancelPlexAuth() = plexController.cancelAuth()
-    fun loadPlexHomeUsers() {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.loadHomeUsers()
-    }
+    fun startPlexPinAuth() = plex.startPinAuth()
+    fun cancelPlexAuth() = plex.cancelAuth()
+    fun loadPlexHomeUsers() = plex.loadHomeUsers()
 
     @Throws(Exception::class)
-    suspend fun switchPlexHomeUser(userUuid: String, pin: String? = null): Boolean {
-        val st = uiStateHolder.value
-        if (!st.enabledModules.plex) return false
-        if (!st.allowsPlexHomeSwitchTo(userUuid)) {
-            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return false
-        }
-        return plexController.switchHomeUser(userUuid, pin)
-    }
+    suspend fun switchPlexHomeUser(userUuid: String, pin: String? = null): Boolean =
+        plex.switchHomeUser(userUuid, pin)
 
     @Throws(Exception::class)
     suspend fun configurePlexServerManually(
@@ -2036,34 +1402,10 @@ class DialbirdStore(
         machineId: String = "",
         allowSmbDirectPath: Boolean? = null,
         smbHostOverride: String? = null,
-    ): Boolean = plexController.configurePlexServerManually(
-        serverUrl = baseUrl,
-        token = token,
-        serverName = serverName,
-        serverMachineId = machineId,
-        allowSmbDirectPath = allowSmbDirectPath,
-        smbHostOverride = smbHostOverride,
-    )
+    ): Boolean = plex.configureServerManually(baseUrl, token, serverName, machineId, allowSmbDirectPath, smbHostOverride)
 
-    fun upsertPlexSmbMapping(mapping: PlexSmbPathMapping) = plexController.upsertSmbMapping(mapping)
-    fun removePlexSmbMapping(mappingIdOrPrefix: String) = plexController.removeSmbMapping(mappingIdOrPrefix)
-    fun updatePlexSmbCredentials(
-        allowSmbDirectPath: Boolean,
-        smbHostOverride: String = "",
-        smbUsername: String = "",
-        smbPassword: String = "",
-        keepExistingPassword: Boolean = true,
-        smbDomain: String = "",
-        smbAllowUnencryptedSmb2Fallback: Boolean = false,
-    ) = plexController.updateSmbCredentials(
-        allowSmbDirectPath = allowSmbDirectPath,
-        smbHostOverride = smbHostOverride,
-        smbUsername = smbUsername,
-        smbPassword = smbPassword,
-        keepExistingPassword = keepExistingPassword,
-        smbDomain = smbDomain,
-        smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
-    )
+    fun upsertPlexSmbMapping(mapping: PlexSmbPathMapping) = plex.upsertSmbMapping(mapping)
+    fun removePlexSmbMapping(mappingIdOrPrefix: String) = plex.removeSmbMapping(mappingIdOrPrefix)
 
     @Throws(Exception::class)
     suspend fun updatePlexSmbCredentialsAndGet(
@@ -2074,62 +1416,32 @@ class DialbirdStore(
         keepExistingPassword: Boolean = true,
         smbDomain: String = "",
         smbAllowUnencryptedSmb2Fallback: Boolean = false,
-    ): PlexConfig? = plexController.updateSmbCredentialsAndGet(
-        allowSmbDirectPath = allowSmbDirectPath,
-        smbHostOverride = smbHostOverride,
-        smbUsername = smbUsername,
-        smbPassword = smbPassword,
-        keepExistingPassword = keepExistingPassword,
-        smbDomain = smbDomain,
-        smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
+    ): PlexConfig? = plex.updateSmbCredentialsAndGet(
+        allowSmbDirectPath, smbHostOverride, smbUsername, smbPassword,
+        keepExistingPassword, smbDomain, smbAllowUnencryptedSmb2Fallback,
     )
 
-    fun setPlexPreferredPlaybackMode(mode: PlexPlaybackMode) = plexController.setPreferredPlaybackMode(mode)
-    fun setPlexRemoteMaxBitrateKbps(kbps: Int) = plexController.setRemoteMaxBitrateKbps(kbps)
-    fun setPlexTranscodeMaxBitrateKbps(kbps: Int) = plexController.setTranscodeMaxBitrateKbps(kbps)
-    fun disconnectPlex() {
-        if (!parentalSession.requireUnlockedMutation()) return
-        plexController.disconnectPlex()
-    }
+    fun setPlexPreferredPlaybackMode(mode: PlexPlaybackMode) = plex.setPreferredPlaybackMode(mode)
+    fun setPlexRemoteMaxBitrateKbps(kbps: Int) = plex.setRemoteMaxBitrateKbps(kbps)
+    fun setPlexTranscodeMaxBitrateKbps(kbps: Int) = plex.setTranscodeMaxBitrateKbps(kbps)
+    fun disconnectPlex() = plex.disconnect()
     fun generateQrMatrix(url: String, sizePx: Int = 240): QrMatrix? =
         resolvedLanPlatform.generateQrMatrix(url, sizePx)
-    fun racePlexEndpoints(forceRefresh: Boolean = false) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.raceEndpointsAsync(forceRefresh)
-    }
+    fun racePlexEndpoints(forceRefresh: Boolean = false) = plex.raceEndpoints(forceRefresh)
     fun onNetworkConnectivityChanged() {
         IptvHttpClient.clearDnsCaches()
         jellyfin.flushOfflineProgress()
         if (!uiStateHolder.value.enabledModules.plex) return
         plexController.onNetworkConnectivityChanged()
     }
-    suspend fun observeVisiblePlexHome() = plexController.observeVisibleHome()
-    fun loadPlexHomeHubs(forceRefresh: Boolean = false) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        if (!forceRefresh && uiStateHolder.value.plex.hubs.isNotEmpty() && !plexController.plexHomeStale) return
-        plexController.loadHomeHubs(forceRefresh)
-    }
-    fun selectPlexSection(sectionKey: String?) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.selectSection(sectionKey)
-    }
-    fun loadPlexSectionItems(sectionKey: String, limit: Int = 60, offset: Int = 0) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.loadSectionItems(sectionKey, limit, offset)
-    }
-    fun loadPlexChildren(ratingKey: String) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.loadChildren(ratingKey)
-    }
-    fun openPlexItemDetail(item: PlexMediaItem) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.openItemDetail(item)
-    }
-    fun dismissPlexDetail() = plexController.dismissDetail()
-    fun searchPlex(query: String) {
-        if (!uiStateHolder.value.enabledModules.plex) return
-        plexController.search(query)
-    }
+    suspend fun observeVisiblePlexHome() = plex.observeVisibleHome()
+    fun loadPlexHomeHubs(forceRefresh: Boolean = false) = plex.loadHomeHubs(forceRefresh)
+    fun selectPlexSection(sectionKey: String?) = plex.selectSection(sectionKey)
+    fun loadPlexSectionItems(sectionKey: String, limit: Int = 60, offset: Int = 0) = plex.loadSectionItems(sectionKey, limit, offset)
+    fun loadPlexChildren(ratingKey: String) = plex.loadChildren(ratingKey)
+    fun openPlexItemDetail(item: PlexMediaItem) = plex.openItemDetail(item)
+    fun dismissPlexDetail() = plex.dismissDetail()
+    fun searchPlex(query: String) = plex.search(query)
 
     @Throws(Exception::class)
     suspend fun setJellyfinItemWatched(item: JellyfinItem, watched: Boolean): Boolean =
@@ -2137,35 +1449,25 @@ class DialbirdStore(
 
     @Throws(Exception::class)
     suspend fun setPlexItemWatched(item: PlexMediaItem, watched: Boolean): Boolean =
-        plexController.setItemWatched(item, watched)
+        plex.setItemWatched(item, watched)
 
     fun enqueuePlexDownload(
         item: PlexMediaItem,
         mode: PlexDownloadMode = PlexDownloadMode.ORIGINAL,
         onSettled: () -> Unit = {},
-    ) = singlePlayback.mediaPipelines.enqueuePlexDownload(item, mode, onSettled)
+    ) = plex.enqueueDownload(item, mode, onSettled)
 
     @Throws(Exception::class)
-    suspend fun upsertPlexSmartRule(rule: PlexDownloadRuleEntity) = vodDownloadController.upsertPlexSmartRule(rule)
+    suspend fun upsertPlexSmartRule(rule: PlexDownloadRuleEntity) = plex.upsertSmartRule(rule)
 
     @Throws(Exception::class)
     suspend fun deletePlexSmartRule(
         profileId: String = uiStateHolder.value.activeProfile.id,
         serverMachineId: String,
         seriesRatingKey: String,
-    ) = vodDownloadController.deletePlexSmartRule(profileId, serverMachineId, seriesRatingKey)
+    ) = plex.deleteSmartRule(profileId, serverMachineId, seriesRatingKey)
 
-    fun changeActivePlexPlaybackMode(mode: PlexPlaybackMode) {
-        val target = activeTarget as? ActivePlaybackTarget.PlexItemTarget ?: return
-        val position = if (playbackEngine.hasSlot(0)) slot0HandleInternal().currentPositionMs() else null
-        val titleMs = position?.takeIf { it >= 0L }?.let(singlePlayback::playerTitlePosition)
-            ?: singlePlayback.rememberedNonLivePositionMs() ?: target.plan.partSpan?.startMs ?: 0L
-        singlePlayback.mediaPipelines.planPlexPlayback(
-            item = target.item, nextEpisode = target.nextEpisode, episodeQueue = target.episodeQueue,
-            startOver = false, modeOverride = mode, overrideStartPositionMs = titleMs,
-            selectedAudioStreamId = null, selectedSubtitleStreamId = null, replacingSession = target,
-        )
-    }
+    fun changeActivePlexPlaybackMode(mode: PlexPlaybackMode) = plex.changeActivePlaybackMode(mode)
 
     fun openPlexPlayback(
         item: PlexMediaItem,
@@ -2177,16 +1479,9 @@ class DialbirdStore(
         selectedAudioStreamId: Long? = null,
         selectedSubtitleStreamId: Long? = null,
         automaticSubtitles: Boolean = false,
-    ) = singlePlayback.mediaPipelines.openPlexPlayback(
-        item = item,
-        nextEpisode = nextEpisode,
-        episodeQueue = episodeQueue,
-        startOver = startOver,
-        modeOverride = modeOverride,
-        overrideStartPositionMs = overrideStartPositionMs,
-        selectedAudioStreamId = selectedAudioStreamId,
-        selectedSubtitleStreamId = selectedSubtitleStreamId,
-        automaticSubtitles = automaticSubtitles,
+    ) = plex.openPlayback(
+        item, nextEpisode, episodeQueue, startOver, modeOverride,
+        overrideStartPositionMs, selectedAudioStreamId, selectedSubtitleStreamId, automaticSubtitles,
     )
 
     internal fun buildPlexPlaybackRequest(plan: PlexPlaybackPlan, ratingKey: String): ResolvedPlaybackRequest =
@@ -2222,10 +1517,6 @@ class DialbirdStore(
         return handover.await()
     }
 
-    fun switchProfileAsync(profileId: String, pinInput: String? = null, targetPinInput: String? = null) {
-        jobs.launchTracked(parentScope) { switchProfile(profileId, pinInput, targetPinInput) }
-    }
-
     suspend fun createProfile(
         name: String,
         avatarColor: String = "#38BDF8",
@@ -2234,15 +1525,8 @@ class DialbirdStore(
         countryFilterJson: String? = null,
         pin: String? = null,
         plexHomeUserUuid: String? = null,
-    ): UserProfileEntity = profileController.createProfile(
-        name = name,
-        avatarColor = avatarColor,
-        isKidsProfile = isKidsProfile,
-        allowedGroupsJson = allowedGroupsJson,
-        countryFilterJson = countryFilterJson,
-        pin = pin,
-        plexHomeUserUuid = plexHomeUserUuid,
-    )
+    ): UserProfileEntity =
+        profileController.createProfile(name, avatarColor, isKidsProfile, allowedGroupsJson, countryFilterJson, pin, plexHomeUserUuid)
 
     suspend fun updateProfile(
         profileId: String,
@@ -2310,17 +1594,7 @@ class DialbirdStore(
         episodeNumber: Int = 0,
         containerExt: String = "mp4",
     ): String = vodDownloadController.enqueueVodDownload(
-        sourceId = sourceId,
-        itemKind = itemKind,
-        itemId = itemId,
-        title = title,
-        streamRef = streamRef,
-        subtitle = subtitle,
-        posterUrl = posterUrl,
-        seriesId = seriesId,
-        seasonNumber = seasonNumber,
-        episodeNumber = episodeNumber,
-        containerExt = containerExt,
+        sourceId, itemKind, itemId, title, streamRef, subtitle, posterUrl, seriesId, seasonNumber, episodeNumber, containerExt,
     )
     fun enqueueIptvVodDownload(item: VodCatalogItem, episode: VodEpisodeItem? = null): String =
         singlePlayback.mediaPipelines.enqueueIptvVodDownload(item, episode)
@@ -2335,7 +1609,6 @@ class DialbirdStore(
     fun playOfflineDownload(downloadId: String) = vodDownloadController.playOfflineDownload(downloadId)
 
     fun setTmdbReadToken(token: String) = uxPersonalization.setTmdbReadToken(token)
-    suspend fun setTmdbReadTokenOnIo(token: String) = withContext(ioDispatcher) { uxPersonalization.setTmdbReadToken(token) }
     fun enrichVodMetadata(kind: VodKind, title: String, year: String = "") =
         uxPersonalization.enrichVodMetadata(kind, title, year)
     suspend fun enrichVodMetadataNow(
@@ -2360,8 +1633,6 @@ class DialbirdStore(
         passphrase: String? = null,
     ): Boolean = withContext(ioDispatcher) { userSync.saveUserSyncConfig(config, passwordOrToken, passphrase) }
     fun clearUserSyncConfig() = userSync.clearUserSyncConfig()
-    suspend fun clearUserSyncConfigOnIo() = withContext(ioDispatcher) { userSync.clearUserSyncConfig() }
-    fun testUserSyncConnection() = userSync.testUserSyncConnection()
     suspend fun testUserSyncConnectionNow(): Boolean = userSync.testUserSyncConnectionNow()
     fun syncNowWithUserRemote() = userSync.syncNowWithUserRemote()
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = userSync.syncNowWithUserRemoteAsync()
@@ -2380,46 +1651,10 @@ class DialbirdStore(
     fun setDohSettings(enabled: Boolean, provider: DohProvider) = uxPersonalization.setDohSettings(enabled, provider)
     fun setDohSettings(enabled: Boolean, providerId: String) = uxPersonalization.setDohSettings(enabled, providerId)
     fun setIntroDbEnabled(enabled: Boolean) = uxPersonalization.setIntroDbEnabled(enabled)
-
-    fun setOfflineMaxStorageGb(gb: Int) {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) {
-            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return
-        }
-        val clamped = gb.coerceIn(0, 1024)
-        prefs.edit(commit = false) {
-            putInt(PREF_OFFLINE_MAX_STORAGE_GB, clamped)
-            remove(PREF_OFFLINE_MAX_STORAGE_BYTES)
-        }
-        uiStateHolder.update { it.copy(offlineMaxStorageGb = clamped) }
-    }
-
-    fun setPictureAdjustments(adjustments: com.dialbird.app.player.PictureAdjustments) {
-        val norm = adjustments.normalized()
-        uiStateHolder.update { it.copy(pictureAdjustments = norm) }
-        val effective = if (uiStateHolder.value.pictureCompareOriginal) {
-            com.dialbird.app.player.PictureAdjustments.DEFAULT
-        } else {
-            norm
-        }
-        playbackEngine.updatePictureAdjustments(0, effective)
-    }
-
-    fun setPictureCompareOriginal(compare: Boolean) {
-        uiStateHolder.update { it.copy(pictureCompareOriginal = compare) }
-        val effective = if (compare) {
-            com.dialbird.app.player.PictureAdjustments.DEFAULT
-        } else {
-            uiStateHolder.value.pictureAdjustments.normalized()
-        }
-        playbackEngine.updatePictureAdjustments(0, effective)
-    }
-
-    fun resetPictureAdjustments() {
-        val def = com.dialbird.app.player.PictureAdjustments.DEFAULT
-        uiStateHolder.update { it.copy(pictureAdjustments = def, pictureCompareOriginal = false) }
-        playbackEngine.updatePictureAdjustments(0, def)
-    }
+    fun setOfflineMaxStorageGb(gb: Int) = settings.setOfflineMaxStorageGb(gb)
+    fun setPictureAdjustments(adjustments: PictureAdjustments) = settings.setPictureAdjustments(adjustments)
+    fun setPictureCompareOriginal(compare: Boolean) = settings.setPictureCompareOriginal(compare)
+    fun resetPictureAdjustments() = settings.resetPictureAdjustments()
     fun runCatchupDiagnostics(channel: ChannelEntity) = uxPersonalization.runCatchupDiagnostics(channel)
     fun dismissCatchupDiagnostics() = uxPersonalization.dismissCatchupDiagnostics()
     fun runNetworkSpeedTest(targetUrl: String? = null, targetLabel: String? = null): Job =
@@ -2442,138 +1677,12 @@ class DialbirdStore(
 
     // ---- Watchlist, Follow-a-Programme & Unified Continue Watching ----
 
-    fun buildVodWatchlistKey(itemId: String, kind: String, sourceId: String = ""): String =
-        uxPersonalization.buildVodWatchlistKey(itemId, kind, sourceId)
     fun isInVodWatchlist(itemId: String, kind: String, sourceId: String = ""): Boolean =
         uxPersonalization.isInVodWatchlist(itemId, kind, sourceId)
     fun isInVodWatchlist(itemKey: String): Boolean = uxPersonalization.isInVodWatchlist(itemKey)
-
-    fun toggleVodWatchlist(item: VodWatchlistItem): Boolean {
-        val st = uiStateHolder.value
-        val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
-        if (effRules.restricted && effRules.lockReplays) {
-            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return false
-        }
-        val alreadyListed = isInVodWatchlist(item.itemKey) || isInVodWatchlist(item.itemId, item.itemKind, item.sourceId)
-        val enriched = enrichWatchlistItem(item, st)
-        if (!alreadyListed &&
-            (enriched.categoryName.isNotBlank() || enriched.contentRating.isNotBlank() ||
-                (effRules.restricted && (!effRules.maxRating.isNullOrBlank() || effRules.groups.isNotEmpty())) ||
-                !st.activeProfile.allowedGroupsJson.isNullOrBlank()) &&
-            !OfflineDownloadPolicy.allowsEnqueue(enriched.categoryName, enriched.contentRating, st)
-        ) {
-            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return false
-        }
-        val toggled = uxPersonalization.toggleVodWatchlist(enriched)
-        uiStateHolder.update { cur ->
-            val filtered = parentalSession.filterVodWatchlistForState(cur.vodWatchlist, cur)
-            if (filtered.size == cur.vodWatchlist.size) cur else cur.copy(vodWatchlist = filtered)
-        }
-        return toggled
-    }
-
-    /** An episode is saved as its series, so all its episodes and the series page share one entry. */
-    private fun jellyfinWatchlistId(item: JellyfinItem): String =
-        if (item.type.equals("Episode", ignoreCase = true)) item.seriesId.trim().ifEmpty { item.id } else item.id
-
-    private fun jellyfinWatchlistKind(item: JellyfinItem): String =
-        if (item.type.equals("Series", ignoreCase = true) || item.type.equals("Episode", ignoreCase = true)) {
-            "jellyfin_series"
-        } else {
-            "jellyfin_movie"
-        }
-
-    fun isInJellyfinWatchlist(item: JellyfinItem): Boolean {
-        val kind = jellyfinWatchlistKind(item)
-        // Earlier versions saved the episode's own id. Those entries still count as listed.
-        return isInVodWatchlist(jellyfinWatchlistId(item), kind, "jellyfin") || isInVodWatchlist(item.id, kind, "jellyfin")
-    }
-
-    fun toggleJellyfinWatchlist(item: JellyfinItem, posterUrl: String): Boolean {
-        val st = uiStateHolder.value
-        val kind = jellyfinWatchlistKind(item)
-        val watchlistId = jellyfinWatchlistId(item)
-        if (watchlistId != item.id && isInVodWatchlist(item.id, kind, "jellyfin")) {
-            toggleVodWatchlist(item.id, kind, "jellyfin")
-            if (!isInVodWatchlist(watchlistId, kind, "jellyfin")) return false
-        }
-        val series = if (watchlistId == item.id) {
-            null
-        } else {
-            (sequenceOf(st.jellyfin.selectedDetailItem).filterNotNull() +
-                st.jellyfin.browseItems + st.jellyfin.latestItems + st.jellyfin.resumeItems + st.jellyfin.nextUpItems)
-                .firstOrNull { it.id == watchlistId }
-        }
-        // The series is often not loaded, so take the rating and library from the episode in hand.
-        val rating = series?.let { singlePlayback.jellyfinParentalRating(it, st) }.orEmpty()
-            .ifBlank { singlePlayback.jellyfinParentalRating(item, st) }
-        return toggleVodWatchlist(
-            VodWatchlistItem(
-                profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID },
-                itemKey = buildVodWatchlistKey(watchlistId, kind, "jellyfin"),
-                itemKind = kind,
-                itemId = watchlistId,
-                sourceId = "jellyfin",
-                title = item.seriesName.ifBlank { item.name },
-                posterUrl = posterUrl,
-                year = (series ?: item).productionYear?.toString().orEmpty(),
-                contentRating = rating,
-                categoryName = resolveJellyfinViewName(item, st),
-            ),
-        )
-    }
-
-    private fun enrichWatchlistItem(item: VodWatchlistItem, st: MainUiState): VodWatchlistItem {
-        val kindLower = item.itemKind.lowercase()
-        val isPlex = "plex" in kindLower || item.sourceId == "plex"
-        val isJellyfin = !isPlex && ("jellyfin" in kindLower || item.sourceId == "jellyfin")
-        return when {
-            isPlex -> {
-                val plexItem = (sequenceOf(st.plex.detailItem).filterNotNull() +
-                    st.plex.detailChildren +
-                    st.plex.hubs.asSequence().flatMap { it.items } +
-                    st.plex.sectionItems +
-                    st.plex.searchResults).firstOrNull { it.ratingKey == item.itemId }
-                item.copy(
-                    serverIdentity = item.serverIdentity.ifBlank { st.plex.serverMachineId.trim() },
-                    userIdentity = item.userIdentity.ifBlank { st.plex.activeHomeUserUuid.trim() },
-                    contentRating = item.contentRating.ifBlank { plexItem?.let { singlePlayback.plexParentalRating(it, st) }.orEmpty() },
-                    categoryName = item.categoryName.ifBlank { plexItem?.librarySectionTitle.orEmpty() },
-                )
-            }
-            isJellyfin -> {
-                val jfItem = (sequenceOf(st.jellyfin.selectedDetailItem).filterNotNull() +
-                    st.jellyfin.browseItems +
-                    st.jellyfin.resumeItems +
-                    st.jellyfin.nextUpItems +
-                    st.jellyfin.latestItems +
-                    st.jellyfin.detailEpisodes).firstOrNull { it.id == item.itemId }
-                item.copy(
-                    serverIdentity = item.serverIdentity.ifBlank {
-                        OfflineDownloadMetadataCodec.canonicalizeServerUrl(st.jellyfin.serverUrl)
-                    },
-                    userIdentity = item.userIdentity.ifBlank { st.jellyfin.userId.trim() },
-                    contentRating = item.contentRating.ifBlank { jfItem?.let { singlePlayback.jellyfinParentalRating(it, st) }.orEmpty() },
-                    categoryName = item.categoryName.ifBlank { jfItem?.let { resolveJellyfinViewName(it, st) }.orEmpty() },
-                )
-            }
-            else -> {
-                val vodMatch = findResidentIptvVodMatch(st, item.itemId)?.first
-                    ?: (sequenceOf(st.iptvVod.selectedDetail?.item).filterNotNull() + st.iptvVod.items)
-                        .firstOrNull {
-                            (it.id == item.itemId || it.providerItemId == item.itemId) &&
-                                (item.sourceId.isBlank() || it.sourceId == item.sourceId)
-                        }
-                item.copy(
-                    contentRating = item.contentRating.ifBlank { vodMatch?.let { singlePlayback.iptvVodParentalRating(it, st) }.orEmpty() },
-                    categoryName = item.categoryName.ifBlank { vodMatch?.let { resolveVodCategoryName(it, st) }.orEmpty() },
-                )
-            }
-        }
-    }
-
+    fun toggleVodWatchlist(item: VodWatchlistItem): Boolean = watchlist.toggleVodWatchlist(item)
+    fun isInJellyfinWatchlist(item: JellyfinItem): Boolean = watchlist.isInJellyfinWatchlist(item)
+    fun toggleJellyfinWatchlist(item: JellyfinItem, posterUrl: String): Boolean = watchlist.toggleJellyfinWatchlist(item, posterUrl)
     fun toggleVodWatchlist(
         itemId: String,
         itemKind: String,
@@ -2581,35 +1690,7 @@ class DialbirdStore(
         title: String = "",
         posterUrl: String = "",
         year: String = "",
-    ): Boolean {
-        val st = uiStateHolder.value
-        val resolvedPoster = posterUrl.ifBlank {
-            if (itemKind.contains("jellyfin", ignoreCase = true) && st.jellyfin.serverUrl.isNotBlank()) {
-                val jf = (st.jellyfin.browseItems.asSequence() + st.jellyfin.resumeItems + st.jellyfin.nextUpItems + st.jellyfin.latestItems + st.jellyfin.detailEpisodes)
-                    .firstOrNull { it.id == itemId }
-                if (jf != null) {
-                    JellyfinClient.buildItemImageUrl(
-                        serverUrl = st.jellyfin.serverUrl,
-                        itemId = jf.primaryImageItemId.ifBlank { jf.id },
-                        imageType = jf.primaryImageType.ifBlank { "Primary" },
-                        tag = jf.primaryImageTag,
-                    )
-                } else ""
-            } else ""
-        }
-        return toggleVodWatchlist(
-            VodWatchlistItem(
-                profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID },
-                itemKey = buildVodWatchlistKey(itemId, itemKind, sourceId),
-                itemKind = itemKind,
-                itemId = itemId,
-                sourceId = sourceId,
-                title = title,
-                posterUrl = resolvedPoster,
-                year = year,
-            ),
-        )
-    }
+    ): Boolean = watchlist.toggleVodWatchlist(itemId, itemKind, sourceId, title, posterUrl, year)
 
     fun toggleFollowProgramme(
         title: String,
@@ -2618,14 +1699,8 @@ class DialbirdStore(
         notifyBeforeMinutes: Int = 10,
         notifyEnabled: Boolean = true,
         autoRecord: Boolean = false,
-    ): FollowedProgrammeRule? = uxPersonalization.toggleFollowProgramme(
-        title = title,
-        channelId = channelId,
-        channelName = channelName,
-        notifyBeforeMinutes = notifyBeforeMinutes,
-        notifyEnabled = notifyEnabled,
-        autoRecord = autoRecord,
-    )
+    ): FollowedProgrammeRule? =
+        uxPersonalization.toggleFollowProgramme(title, channelId, channelName, notifyBeforeMinutes, notifyEnabled, autoRecord)
     fun removeFollowedProgramme(id: String) = uxPersonalization.removeFollowedProgramme(id)
 
     fun computeUnifiedContinueWatching(state: MainUiState = uiStateHolder.value): List<UnifiedContinueWatchingItem> =

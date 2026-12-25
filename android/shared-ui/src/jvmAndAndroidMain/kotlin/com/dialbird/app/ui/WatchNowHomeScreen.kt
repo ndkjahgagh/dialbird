@@ -327,11 +327,11 @@ fun WatchNowHomeScreen(
             showPlex = showPlex,
             showJellyfin = showJellyfin,
             visibleChannel = { viewModel.visibleChannel(it, state) },
-            canPromote = viewModel::canPromoteHomeResume,
+            canPromote = viewModel.playback::canPromoteHomeResume,
         )
     }
     val localResume = if (plexResume == null && resume == null) {
-        otherProgress.firstOrNull(viewModel::canPromoteHomeResume)
+        otherProgress.firstOrNull(viewModel.playback::canPromoteHomeResume)
     } else null
     val featuredChannel = if (showIptv && plexResume == null && resume == null && localResume == null) {
         favorites.firstOrNull()
@@ -391,7 +391,7 @@ fun WatchNowHomeScreen(
                 }
                 entryFocus.requestFocusSafely()
             }
-            viewModel.consumePendingContentFocusRestore()
+            viewModel.catalog.consumePendingContentFocusRestore()
         }
     }
     fun Modifier.homeFocus(key: String): Modifier =
@@ -552,7 +552,7 @@ fun WatchNowHomeScreen(
     ) {
         mutableStateOf(
             if (showIptv && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
-                viewModel.loadFreshLiveHandoff()
+                viewModel.playback.loadFreshLiveHandoff()
             } else null,
         )
     }
@@ -579,7 +579,7 @@ fun WatchNowHomeScreen(
                         label = stringResource(Res.string.common_resume) + " · " + bookmark.programTitle,
                         modifier = Modifier.weight(1f, fill = false).homeFocus("resume_live_handoff"),
                         onClick = {
-                            viewModel.resumeLiveHandoff()
+                            viewModel.playback.resumeLiveHandoff()
                             liveHandoff = null
                         },
                     )
@@ -587,7 +587,7 @@ fun WatchNowHomeScreen(
                         label = stringResource(Res.string.common_dismiss),
                         modifier = Modifier.homeFocus("dismiss_live_handoff"),
                         onClick = {
-                            viewModel.dismissLiveHandoff()
+                            viewModel.playback.dismissLiveHandoff()
                             liveHandoff = null
                         },
                     )
@@ -943,7 +943,7 @@ fun WatchNowHomeScreen(
                     DialbirdActionPill(
                         label = stringResource(if (hasEnabledSource) Res.string.nav_tv_guide else Res.string.guide_add_source),
                         modifier = Modifier.assignEntryFocusIfFirst("guide"),
-                        onClick = { if (hasEnabledSource) viewModel.selectSection(NavSection.TV_GUIDE) else viewModel.openSourcesInSettings() },
+                        onClick = { if (hasEnabledSource) viewModel.selectSection(NavSection.TV_GUIDE) else viewModel.settings.openSourcesInSettings() },
                     )
                 }
             }

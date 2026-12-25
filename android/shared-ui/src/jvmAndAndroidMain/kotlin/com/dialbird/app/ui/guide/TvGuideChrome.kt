@@ -1,0 +1,791 @@
+package com.dialbird.app.ui.guide
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.GuideHealthStatus
+import com.dialbird.app.data.ingest.GuideHealthSummary
+import com.dialbird.app.data.mapping.CatalogSortPolicy
+import com.dialbird.app.i18n.DialbirdStringMappers
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.ui.browse.BindLazyListScrollPreviewEffect
+import com.dialbird.app.ui.browse.ChannelListPreviewController
+import com.dialbird.app.ui.browse.ChannelListPreviewSection
+import com.dialbird.app.ui.browse.DialbirdPullToRefreshBox
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaTokens
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.stringResource
+import java.util.TimeZone
+
+@Composable
+internal fun TvGuideFilterBar(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    allChannelsCount: Int,
+    favoriteChannelsCount: Int,
+    offlineCount: Int,
+    distinctBuckets: List<String>,
+    showFavoritesOnly: Boolean,
+    showReplaysOnly: Boolean,
+    replaysLocked: Boolean,
+    canChooseDensity: Boolean,
+    compactGuide: Boolean,
+    showGuideSearch: Boolean,
+    showGroupsDialog: Boolean,
+    hasFocusableHealthBanner: Boolean,
+    healthBannerFocusRequester: FocusRequester,
+    dateJumpFocus: FocusRequester,
+    searchBtnFocusRequester: FocusRequester,
+    filterBarEntryFocusRequester: FocusRequester,
+    favFilterFocusRequester: FocusRequester,
+    onFocusBelowHealthBanner: () -> Boolean,
+    onJumpNow: () -> Unit,
+    onOpenDateJump: () -> Unit,
+    onToggleCompactGuide: () -> Unit,
+    onToggleViewMode: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenGroups: () -> Unit,
+) {
+    // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar + Desktop mouse-wheel scroll & edge fades.
+    val filterBarState = rememberLazyListState()
+    val filterScrollScope = rememberCoroutineScope()
+    val palette = LocalDialbirdColors.current
+    val filterFadeBg = palette.canvas
+    val filterIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(GuideBarShape),
+    ) {
+        LazyRow(
+            state = filterBarState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusGroup()
+                .selectableGroup()
+                .onPreviewKeyEvent { ev ->
+                    if (!state.isTvDevice || ev.type != KeyEventType.KeyDown || !ev.isDpadDownKey()) {
+                        return@onPreviewKeyEvent false
+                    }
+                    if (hasFocusableHealthBanner && runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)) {
+                        return@onPreviewKeyEvent true
+                    }
+                    onFocusBelowHealthBanner()
+                }
+                .pointerInput(filterIsRtl) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.type == PointerEventType.Scroll) {
+                                val delta = event.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                                val raw = when {
+                                    kotlin.math.abs(delta.x) > 0.01f -> delta.x
+                                    kotlin.math.abs(delta.y) > 0.01f -> delta.y
+                                    else -> 0f
+                                }
+                                if (raw != 0f) {
+                                    event.changes.forEach { it.consume() }
+                                    val px = raw * 48.dp.toPx() * (if (filterIsRtl) -1f else 1f)
+                                    filterScrollScope.launch { filterBarState.scrollBy(px) }
+                                }
+                            }
+                        }
+                    }
+                },
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (state.isTvDevice && state.tvGuideGridMode) {
+                item(key = "act_now") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_now),
+                        onClick = onJumpNow,
+                    )
+                }
+                item(key = "act_date_jump") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_date_time),
+                        focusRequester = dateJumpFocus,
+                        onClick = onOpenDateJump,
+                    )
+                }
+            }
+            if (canChooseDensity) {
+                item(key = "act_guide_density") {
+                    DialbirdActionPill(
+                        label = stringResource(if (compactGuide) Res.string.guide_show_preview else Res.string.guide_hide_preview),
+                        selected = !compactGuide,
+                        selectable = true,
+                        role = Role.Switch,
+                        maxLines = 1,
+                        onClick = onToggleCompactGuide,
+                    )
+                }
+            }
+            item(key = "act_view_mode") {
+                DialbirdActionPill(
+                    label = stringResource(if (state.tvGuideGridMode) Res.string.guide_list_view else Res.string.guide_timeline_view),
+                    maxLines = 1,
+                    onClick = {
+                        // The Now and Date actions enter or leave the start of this row.
+                        // Re-anchor on the next measure so the focused mode label stays visible.
+                        if (state.isTvDevice) filterBarState.requestScrollToItem(0)
+                        onToggleViewMode()
+                    },
+                )
+            }
+            item(key = "act_search") {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_search),
+                    selected = showGuideSearch,
+                    focusRequester = searchBtnFocusRequester,
+                    maxLines = 1,
+                    onClick = onOpenSearch,
+                )
+            }
+            item(key = "div_guide_actions") {
+                Spacer(Modifier.width(1.dp).height(22.dp).background(DialbirdCardDivider))
+            }
+            if (!state.isMutationRestricted && state.allEnabledChannels.isNotEmpty()) {
+                item(key = "act_groups") {
+                    DialbirdActionPill(
+                        label = if (state.hiddenGroups.isEmpty()) {
+                            stringResource(Res.string.browse_groups)
+                        } else {
+                            stringResource(Res.string.browse_groups_hidden_count, state.hiddenGroups.size)
+                        },
+                        selected = showGroupsDialog,
+                        maxLines = 1,
+                        onClick = onOpenGroups,
+                    )
+                }
+            }
+            item(key = "flt_all") {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.guide_all_count, allChannelsCount),
+                    selected = !showFavoritesOnly && !showReplaysOnly && state.selectedBucket == null,
+                    selectable = true,
+                    focusRequester = filterBarEntryFocusRequester,
+                    maxLines = 1,
+                    onClick = {
+                        viewModel.setTvGuideFavoritesOnly(false)
+                        viewModel.setTvGuideReplaysOnly(false)
+                        viewModel.selectBucket(null)
+                    },
+                )
+            }
+            item(key = "flt_fav") {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.guide_favorites_count, favoriteChannelsCount),
+                    selected = showFavoritesOnly,
+                    selectable = true,
+                    role = Role.Checkbox,
+                    focusRequester = favFilterFocusRequester,
+                    maxLines = 1,
+                    onClick = { viewModel.setTvGuideFavoritesOnly(!showFavoritesOnly) },
+                )
+            }
+            if (!replaysLocked) {
+                item(key = "flt_replays") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_replays_filter),
+                        selected = showReplaysOnly,
+                        selectable = true,
+                        role = Role.Checkbox,
+                        maxLines = 1,
+                        onClick = { viewModel.setTvGuideReplaysOnly(!showReplaysOnly) },
+                    )
+                }
+            }
+            // VP2-10: Only render the red Offline filter chip when offline channels actually exist.
+            if (offlineCount > 0) {
+                item(key = "flt_offline") {
+                    DialbirdActionPill(
+                        label = stringResource(
+                            if (state.showUnhealthyFeeds) Res.string.guide_offline_shown else Res.string.guide_offline_hidden,
+                            offlineCount,
+                        ),
+                        selected = state.showUnhealthyFeeds,
+                        selectable = true,
+                        role = Role.Checkbox,
+                        accentTint = DialbirdRose,
+                        maxLines = 1,
+                        onClick = { viewModel.setShowUnhealthyFeeds(!state.showUnhealthyFeeds) },
+                    )
+                }
+            }
+            items(distinctBuckets, key = { "bkt_$it" }) { bucket ->
+                DialbirdActionPill(
+                    label = DialbirdStringMappers.localizedBucketLabel(bucket),
+                    selected = !showFavoritesOnly && !showReplaysOnly && state.selectedBucket == bucket,
+                    selectable = true,
+                    maxLines = 1,
+                    onClick = {
+                        viewModel.setTvGuideFavoritesOnly(false)
+                        viewModel.setTvGuideReplaysOnly(false)
+                        viewModel.selectBucket(bucket)
+                    },
+                )
+            }
+        }
+        if (filterBarState.canScrollBackward) {
+            val startFadeColors = if (filterIsRtl) listOf(Color.Transparent, filterFadeBg) else listOf(filterFadeBg, Color.Transparent)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(20.dp)
+                    .height(48.dp)
+                    .background(Brush.horizontalGradient(startFadeColors)),
+            )
+        }
+        if (filterBarState.canScrollForward) {
+            val endFadeColors = if (filterIsRtl) listOf(filterFadeBg, Color.Transparent) else listOf(Color.Transparent, filterFadeBg)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(20.dp)
+                    .height(48.dp)
+                    .background(Brush.horizontalGradient(endFadeColors)),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TvGuideEmptyChannelsState(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    isProjectionReady: Boolean,
+    showFavoritesOnly: Boolean,
+    showReplaysOnly: Boolean,
+    onOpenGroups: () -> Unit,
+) {
+    if (!isProjectionReady) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            GuideLoadingRows(rows = 5)
+        }
+        return
+    }
+    val resetFilter = showFavoritesOnly || showReplaysOnly || state.selectedBucket != null
+    if (state.isSyncing && !resetFilter) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(Res.string.guide_syncing_tv_guide), color = DialbirdTextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            GuideLoadingRows(rows = 5)
+        }
+        return
+    }
+    val palette = LocalDialbirdColors.current
+    val hiddenCausesEmpty = CatalogSortPolicy.hiddenCausesEmpty(state.hiddenGroups, state.allEnabledChannels)
+    val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
+    val hasZeroChannelErrors = !resetFilter && !state.isSyncing && !hiddenCausesEmpty && failingSources.isNotEmpty()
+    if (hasZeroChannelErrors) {
+        val retryZeroChannelFocus = remember { FocusRequester() }
+        val primaryCause = failingSources.first().lastSyncError.lineSequence().firstOrNull()?.trim().orEmpty()
+        val summaryText = if (failingSources.size > 1) {
+            stringResource(Res.string.a11y_sync_status_error, "${failingSources.size} · $primaryCause")
+        } else {
+            stringResource(Res.string.a11y_sync_status_error, primaryCause)
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(DialbirdShapeCard)
+                .background(DialbirdCardSurface)
+                .border(CinemaTokens.BorderWidthHairline, DialbirdCardDivider, DialbirdShapeCard)
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(Res.string.guide_no_channels_title),
+                color = DialbirdWhite,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = summaryText,
+                color = DialbirdRose,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .clip(GuideTimeHeaderShape)
+                    .background(palette.canvas)
+                    .border(CinemaTokens.BorderWidthHairline, palette.cardDivider, GuideTimeHeaderShape)
+                    .verticalScroll(rememberScrollState())
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                failingSources.forEach { src ->
+                    Text(
+                        text = "${src.name}: ${src.lastSyncError}",
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_retry),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                    focusRequester = retryZeroChannelFocus,
+                    onClick = { viewModel.syncAllSources() },
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.guide_health_settings_btn),
+                    onClick = { viewModel.selectSection(NavSection.SETTINGS) },
+                )
+            }
+        }
+        return
+    }
+    val cardBody = stringResource(
+        when {
+            state.isSyncing -> Res.string.guide_loading_channels_title
+            showReplaysOnly -> Res.string.guide_no_replays_body
+            showFavoritesOnly -> Res.string.guide_no_favorites_body
+            resetFilter -> Res.string.guide_no_group_channels_body
+            hiddenCausesEmpty -> Res.string.browse_choose_groups_body
+            else -> Res.string.guide_no_channels_body
+        },
+    )
+    DialbirdInfoCard(
+        title = stringResource(
+            when {
+                state.isSyncing -> Res.string.guide_loading_channels_title
+                showReplaysOnly -> Res.string.guide_no_replays_title
+                showFavoritesOnly -> Res.string.guide_no_favorites_title
+                resetFilter -> Res.string.guide_no_group_channels_title
+                hiddenCausesEmpty -> Res.string.browse_no_visible_groups
+                else -> Res.string.guide_no_channels_title
+            },
+        ),
+        body = cardBody,
+        actionLabel = when {
+            resetFilter -> stringResource(Res.string.guide_show_all_channels)
+            state.isSyncing -> null
+            hiddenCausesEmpty && !state.isMutationRestricted -> stringResource(Res.string.browse_choose_groups)
+            else -> stringResource(Res.string.common_sync_now_lower)
+        },
+        onAction = {
+            when {
+                resetFilter -> {
+                    viewModel.setTvGuideFavoritesOnly(false)
+                    viewModel.setTvGuideReplaysOnly(false)
+                    viewModel.selectBucket(null)
+                }
+                hiddenCausesEmpty && !state.isMutationRestricted -> onOpenGroups()
+                else -> viewModel.syncAllSources()
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun ColumnScope.TvGuideChannelListBody(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    listState: LazyListState,
+    displayedChannels: List<ChannelEntity>,
+    replayFilterResult: ReplayFilterResult?,
+    showReplaysOnly: Boolean,
+    hasResolvedProjectionKey: Boolean,
+    targetChannelId: String?,
+    playingPreviewChannelId: String?,
+    currentlyPlayingChannelId: String?,
+    nowSecState: State<Long>,
+    activeTimeZone: TimeZone,
+    isPhoneCompact: Boolean,
+    isCompactKeyboardOpen: Boolean,
+    hasOpenedChannelOptions: Boolean,
+    targetFocusRequester: FocusRequester,
+    favFilterFocusRequester: FocusRequester,
+    onToggleFavorite: (ChannelEntity) -> Unit,
+    onOpenChannelContext: (ChannelEntity) -> Unit,
+) {
+    val listPreviewController = remember { ChannelListPreviewController() }
+    val canShowListPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+        previewInGuideEnabled = state.previewInGuide,
+        surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isCastActive = state.cast.isConnectingOrConnected,
+    )
+    BindLazyListScrollPreviewEffect(
+        listState = listState,
+        channels = displayedChannels,
+        canShowPreview = canShowListPreview,
+        autoPreviewEnabled = state.autoPreviewInGuide,
+        isTvDevice = state.isTvDevice,
+        controller = listPreviewController,
+    )
+    // Until the first list is ready, a running preview would look like a channel that is not listed.
+    if (hasResolvedProjectionKey) ChannelListPreviewSection(
+        state = state,
+        viewModel = viewModel,
+        previewableChannels = displayedChannels,
+        targetChannelId = targetChannelId,
+        nowSecState = nowSecState,
+        activeTimeZone = activeTimeZone,
+        isPhoneCompact = isPhoneCompact,
+        controller = listPreviewController,
+        onToggleFavorite = onToggleFavorite,
+        onRestoreFocusAfterStop = {
+            restoreChannelOrFallbackFocus(targetFocusRequester, favFilterFocusRequester)
+        },
+        modifier = Modifier.padding(bottom = 8.dp),
+    )
+    val rowLabels = rememberChannelGuideRowLabels()
+    val listContent: @Composable () -> Unit = {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().focusRestorer(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
+            items(displayedChannels, key = { it.channelId }, contentType = { "channel_guide_row" }) { ch ->
+                val progs = if (showReplaysOnly) {
+                    replayFilterResult?.programsByChannelId?.get(ch.channelId).orEmpty()
+                } else {
+                    state.epgByChannelId[ch.channelId].orEmpty()
+                }
+                val verifiedBadge = state.verifiedStreamStats[ch.channelId]
+                    ?.let(VerifiedStreamStatsFormatter::formatBadge)
+                ChannelGuideRow(
+                    channel = ch,
+                    // UI-P1-16: Consistent TV options pattern (Hold OK / MENU) across Grid and List.
+                    showOptions = !state.isTvDevice,
+                    programs = progs,
+                    nowSecState = nowSecState,
+                    activeTimeZone = activeTimeZone,
+                    use24Hour = state.use24HourTime,
+                    isPhoneCompact = isPhoneCompact,
+                    isFavorite = ch.channelId in state.favoriteChannelIds,
+                    isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                    isPreviewing = playingPreviewChannelId == ch.channelId,
+                    isNowPlaying = ch.channelId == currentlyPlayingChannelId,
+                    verifiedBadge = verifiedBadge,
+                    labels = rowLabels,
+                    cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
+                    onFocused = { listPreviewController.onChannelFocused(ch.channelId) },
+                    onPointerEnter = {
+                        listPreviewController.onChannelPointerEnter(
+                            channelId = ch.channelId,
+                            autoPreviewEnabled = state.autoPreviewInGuide,
+                            isTvDevice = state.isTvDevice,
+                            isScrollInProgress = listState.isScrollInProgress,
+                        )
+                    },
+                    onToggleFavorite = { onToggleFavorite(ch) },
+                    onLongClick = { onOpenChannelContext(ch) },
+                    onClick = {
+                        listPreviewController.activateChannel(
+                            channel = ch,
+                            canShowPreview = canShowListPreview,
+                            autoPreviewEnabled = state.autoPreviewInGuide,
+                            currentPreviewChannelId = state.guidePreviewChannelId,
+                            viewModel = viewModel,
+                        )
+                    },
+                )
+            }
+        }
+    }
+    DialbirdPullToRefreshBox(
+        isTvDevice = state.isTvDevice,
+        sources = state.sources,
+        isRefreshing = state.isSyncing,
+        onRefresh = { viewModel.syncAllSources() },
+        modifier = Modifier.weight(1f).fillMaxWidth(),
+    ) { listContent() }
+    if (state.isTvDevice && !hasOpenedChannelOptions) {
+        Text(
+            text = stringResource(Res.string.guide_tv_options_hint),
+            color = DialbirdTextSubtle,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
+@Composable
+internal fun BoxScope.TvGuideKeypadOverlay(
+    keypadBuffer: String,
+    isOverflow: Boolean,
+) {
+    if (keypadBuffer.isEmpty()) return
+    val overlayColors = CinemaGlassDarkPalette
+    Column(
+        modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(18.dp)
+            .clip(GuideBarShape)
+            .background(overlayColors.overlayPanel)
+            .border(CinemaTokens.BorderWidthSemantic, overlayColors.focusRing, GuideBarShape)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = keypadBuffer,
+            color = if (isOverflow) overlayColors.overlayWarningText else overlayColors.overlayText,
+            style = TabularTextStyle,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = stringResource(Res.string.guide_keypad_hint),
+            color = overlayColors.overlayTextMuted,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GuideHealthBanner(
+    health: GuideHealthSummary,
+    isSyncing: Boolean,
+    isTvDevice: Boolean,
+    activeTimeZone: TimeZone,
+    use24HourTime: Boolean,
+    primaryActionFocusRequester: FocusRequester?,
+    onNavigateUp: () -> Boolean,
+    onNavigateDown: () -> Boolean,
+    onSyncAll: () -> Unit,
+    onRetryGuide: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val activeLocale = rememberActiveDialbirdLocale()
+    val borderColor = when (health.status) {
+        GuideHealthStatus.GUIDE_STALE -> DialbirdRose.copy(alpha = 0.7f)
+        GuideHealthStatus.NO_CHANNELS_MATCHED,
+        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText.copy(alpha = 0.7f)
+        else -> DialbirdBorderSubtle
+    }
+    val titleColor = when (health.status) {
+        GuideHealthStatus.GUIDE_STALE -> DialbirdRose
+        GuideHealthStatus.NO_CHANNELS_MATCHED,
+        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText
+        else -> DialbirdAccentText
+    }
+    val sourcesText = health.affectedSourceNames.joinToString(", ").ifBlank { "-" }
+    val titleText = stringResource(
+        when (health.status) {
+            GuideHealthStatus.IMPORTING_GUIDE -> Res.string.guide_health_importing_title
+            GuideHealthStatus.NO_GUIDE_CONFIGURED -> Res.string.guide_health_none_title
+            GuideHealthStatus.GUIDE_STALE -> Res.string.guide_health_stale_title
+            GuideHealthStatus.NO_CHANNELS_MATCHED -> Res.string.guide_health_unmatched_title
+            GuideHealthStatus.HEALTHY -> Res.string.guide_health_importing_title
+        },
+    )
+    val displayErrorText = when {
+        health.sourceErrorLines.isNotEmpty() -> health.sourceErrorLines.joinToString("\n")
+        health.errorSummary.isNotBlank() -> health.errorSummary
+        else -> ""
+    }
+    val bodyText = when (health.status) {
+        GuideHealthStatus.IMPORTING_GUIDE ->
+            stringResource(Res.string.guide_health_importing_body)
+        GuideHealthStatus.NO_GUIDE_CONFIGURED ->
+            stringResource(Res.string.guide_health_none_body)
+        GuideHealthStatus.GUIDE_STALE ->
+            when {
+                health.horizonFrozen -> stringResource(Res.string.guide_health_frozen_body, sourcesText)
+                health.hasPlaylistSyncError && displayErrorText.isNotEmpty() -> displayErrorText
+                health.totalGuideProgramsKept == 0 && displayErrorText.isNotEmpty() -> displayErrorText
+                health.totalGuideProgramsKept == 0 -> stringResource(Res.string.guide_health_none_body)
+                displayErrorText.isNotEmpty() -> stringResource(Res.string.guide_health_stale_body, displayErrorText)
+                else -> stringResource(Res.string.guide_health_stale_body_generic)
+            }
+        GuideHealthStatus.NO_CHANNELS_MATCHED ->
+            stringResource(Res.string.guide_health_unmatched_body, sourcesText)
+        GuideHealthStatus.HEALTHY -> ""
+    }
+    val neverLabel = stringResource(Res.string.guide_health_never)
+    val zoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
+    val playlistTimeLabel = if (health.latestPlaylistSyncEpochSec > 0L) {
+        LocaleFormatters.formatDateTimeWithZone(
+            health.latestPlaylistSyncEpochSec * 1000L,
+            zoneId,
+            use24HourTime,
+            activeLocale,
+        )
+    } else {
+        neverLabel
+    }
+    val guideTimeLabel = if (health.latestGuideSyncEpochSec > 0L) {
+        LocaleFormatters.formatDateTimeWithZone(
+            health.latestGuideSyncEpochSec * 1000L,
+            zoneId,
+            use24HourTime,
+            activeLocale,
+        )
+    } else {
+        neverLabel
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(GuideBarShape)
+            .background(DialbirdCardSurface)
+            .border(1.dp, borderColor, GuideBarShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(titleText, color = titleColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            if (bodyText.isNotEmpty()) {
+                Text(
+                    text = bodyText,
+                    color = if (health.hasPlaylistSyncError) DialbirdRose else DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (health.latestPlaylistSyncEpochSec > 0L || health.latestGuideSyncEpochSec > 0L) {
+                Text(
+                    text = stringResource(Res.string.guide_health_times, playlistTimeLabel, guideTimeLabel),
+                    color = DialbirdTextSubtle,
+                    style = TabularTextStyle,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        FlowRow(
+            modifier = Modifier
+                .focusGroup()
+                .onPreviewKeyEvent { ev ->
+                    if (!isTvDevice || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when {
+                        ev.isDpadUpKey() -> onNavigateUp()
+                        ev.isDpadDownKey() -> onNavigateDown()
+                        else -> false
+                    }
+                },
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.guide_health_settings_btn),
+                    accentTint = DialbirdGold,
+                    focusRequester = primaryActionFocusRequester,
+                    onClick = onOpenSettings,
+                )
+            } else if (health.status != GuideHealthStatus.IMPORTING_GUIDE) {
+                if (health.hasPlaylistSyncError) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.settings_user_sync_now_btn),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        enabled = !isSyncing,
+                        focusRequester = if (!isSyncing) primaryActionFocusRequester else null,
+                        onClick = onSyncAll,
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_health_settings_btn),
+                        focusRequester = if (isSyncing) primaryActionFocusRequester else null,
+                        onClick = onOpenSettings,
+                    )
+                } else {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_health_retry_btn),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        enabled = !isSyncing,
+                        focusRequester = primaryActionFocusRequester,
+                        onClick = onRetryGuide,
+                    )
+                }
+            }
+        }
+    }
+}

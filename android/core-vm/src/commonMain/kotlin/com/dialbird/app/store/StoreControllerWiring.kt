@@ -925,7 +925,7 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
         override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? =
             this@createMultiView.liveRequest(channel)
         override fun liveRequestAtDnsIndex(channel: ChannelEntity, backupDnsIndex: Int): ResolvedPlaybackRequest? =
-            this@createMultiView.liveRequestAtDnsIndex(channel, backupDnsIndex)
+            singlePlayback.liveRequestAtDnsIndex(channel, backupDnsIndex)
         override fun xtreamDnsCandidateCount(sourceId: String): Int =
             (singlePlayback.withPlaybackSecrets(sourceId) { StreamUrlResolver.resolveXtreamBaseCandidates(it).size } ?: 1)
                 .coerceAtLeast(1)

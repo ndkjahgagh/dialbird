@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.data.db.DialbirdDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -440,8 +441,8 @@ class DialbirdMigrationTest {
     }
 
     @Test
-    fun migrateAll_1To12_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
-        val dbName = "dialbird_migration_v1_to_v12_e2e.db"
+    fun migrateAll_1To20_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
+        val dbName = "dialbird_migration_v1_to_v20_e2e.db"
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.deleteDatabase(dbName)
         try {
@@ -478,15 +479,23 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                15,
+                20,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->
                 DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggers(migrated, -8000)
-                migrated.query("SELECT id, name FROM playlist_sources WHERE id = 'src_e2e'").use { c ->
+                migrated.query("SELECT id, name, rawLineupDigest FROM playlist_sources WHERE id = 'src_e2e'").use { c ->
                     assertTrue(c.moveToFirst())
                     assertEquals("E2E M3U", c.getString(1))
+                    assertEquals("", c.getString(2))
                 }
+                val epgIndexes = HashSet<String>()
+                migrated.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) epgIndexes.add(c.getString(0))
+                }
+                assertFalse("index_epg_programs_tvgIdLower_startEpochSec_endEpochSec" in epgIndexes)
+                assertTrue("index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId" in epgIndexes)
+                assertTrue("index_epg_programs_sourceId_endEpochSec_tvgIdLower" in epgIndexes)
                 migrated.query(
                     "SELECT e.title, e.feedKey FROM epg_programs e WHERE e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH 'world*')",
                 ).use { c ->
@@ -496,17 +505,17 @@ class DialbirdMigrationTest {
                 }
             }
 
-            // Open the fully migrated v12 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
+            // Open the fully migrated v20 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
             val roomDb = Room.databaseBuilder(context, DialbirdDatabase::class.java, dbName)
                 .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
                 .build()
             try {
                 runBlocking {
                     val sources = roomDb.playlistSourceDao().getAll()
-                    assertTrue(sources.any { it.id == "src_e2e" })
+                    assertTrue(sources.any { it.id == "src_e2e" && it.rawLineupDigest == "" })
                     val defaultProfile = roomDb.userProfileDao().getById("default")
                     assertEquals("default", defaultProfile?.id)
-                    // Insert a new v12 EPG row and verify FTS index triggers index it cleanly.
+                    // Insert a new v20 EPG row and verify FTS index triggers index it cleanly.
                     roomDb.epgProgramDao().insertBatch(
                         listOf(
                             com.dialbird.app.data.db.EpgProgramEntity(
@@ -526,7 +535,7 @@ class DialbirdMigrationTest {
                         windowEndSec = 1700010000L,
                         limit = 10,
                     )
-                    assertTrue("Expected FTS trigger to index newly inserted v12 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
+                    assertTrue("Expected FTS trigger to index newly inserted v20 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
                 }
             } finally {
                 roomDb.close()
@@ -737,6 +746,100 @@ class DialbirdMigrationTest {
                 assertTrue(c.moveToFirst())
                 assertEquals("Evening News", c.getString(0))
                 assertEquals(0, c.getInt(1))
+            }
+        }
+    }
+
+    @Test
+    fun migrate19To20ReplacesEpgIndexesAddsRawLineupDigestAndKeepsRows() {
+        val dbName = "dialbird_migration_v19_v20_test.db"
+        helper.createDatabase(dbName, 19).use { db ->
+            val v19Indexes = HashSet<String>()
+            db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                while (c.moveToNext()) v19Indexes.add(c.getString(0))
+            }
+            assertTrue("index_epg_programs_tvgIdLower_startEpochSec_endEpochSec" in v19Indexes)
+
+            db.execSQL(
+                """
+                INSERT INTO playlist_sources (
+                    id, name, sourceType, classificationMode, priority, maxConnections,
+                    includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                    enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                    lastSyncError, playlistEtag, playlistLastModified, epgEtag,
+                    epgLastModified, serverTimezone, lineupDigest
+                ) VALUES (
+                    'src_v19', 'Primary M3U', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2,
+                    0, 0, 'Dialbird/3.8.1', 0,
+                    1, 1700000000, 15, 40,
+                    '', 'etag-p', 'lm-p', 'etag-e',
+                    'lm-e', 'UTC', '1:abc'
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                    "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                    "('src_v19', 'espn.us', 1700000000, 1700003600, 'SportsCenter', 'Live', 'Highlights', 'Sports', 1, 0, '', 'sportscenter', 0, 7), " +
+                    "('src_v19', 'nbc.us', 1700003600, 1700007200, 'Nightly News', '', 'Top stories', 'News', 0, 1, '', 'nightly news', 0, 12)",
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            20,
+            true,
+            DialbirdDatabase.MIGRATION_19_20,
+        ).use { dbV20 ->
+            val v20Indexes = HashSet<String>()
+            dbV20.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                while (c.moveToNext()) v20Indexes.add(c.getString(0))
+            }
+            assertFalse("index_epg_programs_tvgIdLower_startEpochSec_endEpochSec" in v20Indexes)
+            assertTrue("index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId" in v20Indexes)
+            assertTrue("index_epg_programs_sourceId_endEpochSec_tvgIdLower" in v20Indexes)
+            assertEquals(
+                setOf(
+                    "index_epg_programs_endEpochSec_startEpochSec",
+                    "index_epg_programs_tvgIdLower_endEpochSec_startEpochSec_sourceId",
+                    "index_epg_programs_sourceId_endEpochSec_tvgIdLower",
+                    "index_epg_programs_sourceId_feedKey_startEpochSec_endEpochSec",
+                ),
+                v20Indexes,
+            )
+
+            dbV20.query(
+                "SELECT id, name, lineupDigest, rawLineupDigest, playlistEtag, epgEtag FROM playlist_sources WHERE id = 'src_v19'",
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("src_v19", c.getString(0))
+                assertEquals("Primary M3U", c.getString(1))
+                assertEquals("1:abc", c.getString(2))
+                assertEquals("", c.getString(3))
+                assertEquals("etag-p", c.getString(4))
+                assertEquals("etag-e", c.getString(5))
+                assertFalse(c.moveToNext())
+            }
+
+            dbV20.query(
+                "SELECT sourceId, tvgIdLower, startEpochSec, endEpochSec, title, feedKey FROM epg_programs ORDER BY startEpochSec",
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("src_v19", c.getString(0))
+                assertEquals("espn.us", c.getString(1))
+                assertEquals(1700000000L, c.getLong(2))
+                assertEquals(1700003600L, c.getLong(3))
+                assertEquals("SportsCenter", c.getString(4))
+                assertEquals(7L, c.getLong(5))
+
+                assertTrue(c.moveToNext())
+                assertEquals("src_v19", c.getString(0))
+                assertEquals("nbc.us", c.getString(1))
+                assertEquals(1700003600L, c.getLong(2))
+                assertEquals(1700007200L, c.getLong(3))
+                assertEquals("Nightly News", c.getString(4))
+                assertEquals(12L, c.getLong(5))
+                assertFalse(c.moveToNext())
             }
         }
     }

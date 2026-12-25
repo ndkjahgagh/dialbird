@@ -473,7 +473,7 @@ fun SettingsScreen(
 
             LaunchedEffect(state.pendingOpenSources) {
                 if (state.pendingOpenSources) {
-                    viewModel.consumePendingOpenSources()
+                    viewModel.settings.consumePendingOpenSources()
                     jumpToCategory(SettingsCardId.SOURCES)
                 }
             }
@@ -609,7 +609,7 @@ fun SettingsScreen(
                                 if (requiresPinForProfileSwitch(state, profile)) {
                                     activeModal = SettingsModal.SwitchPinProfile(profile)
                                 } else {
-                                    viewModel.switchProfileAsync(profile.id, null)
+                                    viewModel.settings.switchProfileAsync(profile.id, null)
                                 }
                             },
                             onOpenProfilePicker = {
@@ -662,7 +662,7 @@ fun SettingsScreen(
                             onSaveSyncConfig = { cfg, pass, phrase ->
                                 viewModel.saveUserSyncConfig(cfg, pass, phrase)
                             },
-                            onTestConnection = viewModel::testUserSyncConnection,
+                            onTestConnection = viewModel.userSync::testUserSyncConnection,
                             onSyncNow = viewModel::syncNowWithUserRemote,
                             syncPinOwner = ProfileController.syncPinOwner(
                                 state.profiles, state.userSyncStatus.pendingParentalRelaxations,
@@ -672,7 +672,7 @@ fun SettingsScreen(
                             },
                             onConfirmProfileSync = viewModel::confirmPendingParentalRelaxationSync,
                             onDismissProfileSync = viewModel::dismissPendingParentalRelaxationSync,
-                            onClearSync = { jumpScope.launch { viewModel.clearUserSyncConfigOnIo() } },
+                            onClearSync = { jumpScope.launch { viewModel.settings.clearUserSyncConfigOnIo() } },
                         )
                     }
                     item(key = SettingsCardId.HELP_PRIVACY.gridKey) {
@@ -734,7 +734,7 @@ fun SettingsScreen(
                             onMarkFocus = ::markFocus,
                             onOpenJellyfinModal = { activeModal = SettingsModal.Jellyfin },
                             onConfirmDisconnectJellyfin = { activeModal = SettingsModal.ConfirmDisconnectJellyfin },
-                            onSaveTmdbToken = { token -> jumpScope.launch { viewModel.setTmdbReadTokenOnIo(token) } },
+                            onSaveTmdbToken = { token -> jumpScope.launch { viewModel.settings.setTmdbReadTokenOnIo(token) } },
                         )
                     }
                     item(key = SettingsCardId.PLEX_AV.gridKey) {
@@ -929,7 +929,7 @@ fun SettingsScreen(
         SettingsModal.RemoteKeys -> RemoteKeyMappingDialog(
             bindings = state.remoteKeyBindings,
             onSave = viewModel::setRemoteKeyBindings,
-            onReset = viewModel::resetRemoteKeyBindings,
+            onReset = viewModel.settings::resetRemoteKeyBindings,
             onDismiss = { activeModal = null },
         )
 

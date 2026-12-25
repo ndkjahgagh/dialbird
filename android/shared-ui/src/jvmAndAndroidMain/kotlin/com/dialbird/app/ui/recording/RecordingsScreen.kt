@@ -275,12 +275,12 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     LaunchedEffect(state.pendingOpenRecordingId, allowed, hiddenIds) {
         val pendingId = state.pendingOpenRecordingId ?: return@LaunchedEffect
         if (pendingId in hiddenIds.orEmpty()) {
-            viewModel.consumePendingOpenRecordingId()
+            viewModel.playback.consumePendingOpenRecordingId()
             return@LaunchedEffect
         }
         val match = allowed.firstOrNull { it.id == pendingId }
         if (match != null && !replaysLocked && viewModel.canAccessRecording(match)) {
-            viewModel.consumePendingOpenRecordingId()
+            viewModel.playback.consumePendingOpenRecordingId()
             playFromStart = false
             playing = match
         }

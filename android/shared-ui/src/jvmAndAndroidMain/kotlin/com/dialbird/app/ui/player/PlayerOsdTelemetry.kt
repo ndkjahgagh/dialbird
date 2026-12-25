@@ -1,0 +1,362 @@
+package com.dialbird.app.ui.player
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.player.PremiumFormatFormatter
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.VerifiedStreamStats
+import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.PlatformRepeatWhileStarted
+import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.player_radio_station_badge
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import org.jetbrains.compose.resources.stringResource
+import kotlin.math.roundToInt
+
+private val PLAYER_RESOLUTION_PILLS = setOf("8K", "4K", "1440p", "1080p", "720p")
+
+@Stable
+internal class PlayerDiagnosticsState {
+    var lockDiag by mutableStateOf<StreamDiagnosticsSnapshot?>(null)
+    var popupPills by mutableStateOf<List<String>>(emptyList())
+    var showStreamLockPopup by mutableStateOf(false)
+    var outputReady by mutableStateOf(false)
+    var isRadioStation by mutableStateOf(false)
+}
+
+private data class TelemetrySlotProjection(
+    val prepGen: Long = 0L,
+    val activeEngineBackend: String = "",
+    val firstFrameRendered: Boolean = false,
+    val isRadio: Boolean = false,
+    val channelId: String = "",
+    val status: SlotPlaybackStatus = SlotPlaybackStatus.IDLE,
+    val isPlaying: Boolean = false,
+    val selectedAudioKey: String = "",
+)
+
+/**
+ * UI-PB-P1-1: Dedicated leaf composable that collects only the minimal slot-0 projection needed
+ * for diagnostics/format badges (via `.map { ... }.distinctUntilChanged()`) and runs the 1 Hz
+ * `captureCurrentDiagnostics(0)` poller. `PlayerScreen` never reads `diagnosticsState` fields, so
+ * root composition never recomposes per-frame or at 1 Hz.
+ */
+@Composable
+internal fun PlayerTelemetryCollectorLeaf(
+    viewModel: DialbirdStore,
+    playbackSessionKey: String,
+    activeChannelId: String,
+    isLiveStream: Boolean,
+    errorMessage: String?,
+    decodedWidth: Int,
+    isCasting: Boolean,
+    showOsd: Boolean,
+    showStatsForNerds: Boolean,
+    showFormatBadges: Boolean,
+    diagnosticsState: PlayerDiagnosticsState,
+) {
+    val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateMultiplatform()
+    val slotProj by remember(viewModel) {
+        viewModel.playbackEngine.slots
+            .map { slots ->
+                val s = slots[0]
+                if (s == null) {
+                    TelemetrySlotProjection()
+                } else {
+                    val selectedAudio = s.audioTracks.firstOrNull { it.isSelected }
+                    TelemetrySlotProjection(
+                        prepGen = s.prepGen,
+                        activeEngineBackend = s.activeEngineBackend,
+                        firstFrameRendered = s.firstFrameRendered,
+                        isRadio = s.isRadio,
+                        channelId = s.channelId,
+                        status = s.status,
+                        isPlaying = s.isPlaying,
+                        selectedAudioKey = selectedAudio?.let {
+                            "${it.groupIndex}:${it.trackIndex}:${it.trackId}:${it.label}"
+                        }.orEmpty(),
+                    )
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsStateMultiplatform(initial = TelemetrySlotProjection())
+
+    val isRadioStation = !isCasting && isLiveStream && errorMessage == null &&
+        slotProj.isRadio && slotProj.channelId == activeChannelId && !slotProj.firstFrameRendered
+    val outputReady = slotProj.firstFrameRendered || isRadioStation
+    val streamLockKey = "$playbackSessionKey|${slotProj.prepGen}|${slotProj.activeEngineBackend}"
+    var streamLockPopupShown by remember(streamLockKey) { mutableStateOf(false) }
+
+    LaunchedEffect(outputReady, isRadioStation) {
+        diagnosticsState.outputReady = outputReady
+        diagnosticsState.isRadioStation = isRadioStation
+    }
+
+    LaunchedEffect(streamLockKey) {
+        diagnosticsState.lockDiag = null
+        diagnosticsState.popupPills = emptyList()
+        diagnosticsState.showStreamLockPopup = false
+    }
+
+    val needSnapshot = !isCasting && (
+        showStatsForNerds ||
+            (showFormatBadges && (showOsd || diagnosticsState.showStreamLockPopup || !streamLockPopupShown))
+        )
+
+    val telemetryPollKey = remember(
+        streamLockKey,
+        slotProj.selectedAudioKey,
+        outputReady,
+        playerPoolRevision,
+        needSnapshot,
+        showStatsForNerds,
+        slotProj.status,
+        slotProj.isPlaying,
+    ) {
+        listOf(
+            streamLockKey,
+            slotProj.selectedAudioKey,
+            outputReady,
+            playerPoolRevision,
+            needSnapshot,
+            showStatsForNerds,
+            slotProj.status,
+            slotProj.isPlaying,
+        )
+    }
+
+    // AND-BUG-7: Never clear lockDiag/popupPills on pause/resume/OSD toggle (only streamLockKey clears them),
+    // and suspend 1 Hz polling while backgrounded via PlatformRepeatWhileStarted.
+    PlatformRepeatWhileStarted(key1 = telemetryPollKey) {
+        if (!needSnapshot || (!outputReady && !showStatsForNerds)) return@PlatformRepeatWhileStarted
+        while (true) {
+            val snap = viewModel.captureCurrentDiagnostics(0)
+            diagnosticsState.lockDiag = snap
+            diagnosticsState.popupPills = if (snap == null) {
+                emptyList()
+            } else {
+                PremiumFormatFormatter.buildPopupBadgePills(
+                    hdrFormat = snap.hdrFormat,
+                    dolbyVisionProfile = snap.dolbyVisionProfile,
+                    audioMime = snap.audioMime,
+                    audioCodec = snap.audioMime.substringAfter('/'),
+                    audioObjectFormat = snap.audioObjectFormat,
+                    isImaxEnhanced = snap.isImaxEnhanced,
+                    width = snap.videoWidth,
+                    height = snap.videoHeight,
+                    audioOutput = snap.audioOutput,
+                )
+            }
+            delay(1_000L)
+        }
+    }
+
+    val currentPopupPills = diagnosticsState.popupPills
+    LaunchedEffect(
+        streamLockKey,
+        showFormatBadges,
+        showStatsForNerds,
+        slotProj.firstFrameRendered,
+        outputReady,
+        decodedWidth,
+        currentPopupPills,
+    ) {
+        if (showFormatBadges && !showStatsForNerds && !streamLockPopupShown &&
+            outputReady && currentPopupPills.isNotEmpty()
+        ) {
+            streamLockPopupShown = true
+            diagnosticsState.showStreamLockPopup = true
+        }
+    }
+
+    val popupVisible = diagnosticsState.showStreamLockPopup
+    LaunchedEffect(popupVisible, streamLockKey) {
+        if (popupVisible) {
+            delay(3_500L)
+            diagnosticsState.showStreamLockPopup = false
+        }
+    }
+}
+
+@Composable
+internal fun PlayerStatsOverlayHost(
+    viewModel: DialbirdStore,
+    diagnosticsState: PlayerDiagnosticsState,
+    sp: ActivePlaybackState,
+    pgsHdrBrightnessPercent: Int,
+    useLibassForAss: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateMultiplatform()
+    StatsForNerdsOverlay(
+        diag = diagnosticsState.lockDiag,
+        sp = sp,
+        pgsHdrBrightnessPercent = pgsHdrBrightnessPercent,
+        useLibassForAss = useLibassForAss,
+        playerPoolRevision = playerPoolRevision,
+        modifier = modifier,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlayerStreamLockPopupHost(
+    diagnosticsState: PlayerDiagnosticsState,
+    showFormatBadges: Boolean,
+    showStatsForNerds: Boolean,
+    touchLocked: Boolean,
+    hasModalOpen: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val pills = diagnosticsState.popupPills
+    AnimatedVisibility(
+        visible = diagnosticsState.showStreamLockPopup && showFormatBadges && !showStatsForNerds &&
+            !touchLocked && !hasModalOpen && pills.isNotEmpty(),
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier.focusProperties { canFocus = false },
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .clip(PlayerHudCardShape)
+                .background(CinemaGlassDarkPalette.overlayScrim)
+                .border(1.dp, PlayerBorderSubtle, PlayerHudCardShape)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            pills.forEach { pill ->
+                DialbirdMetadataTag(
+                    text = pill,
+                    tint = PlayerAccent,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayerOsdFormatBadgesHost(
+    diagnosticsState: PlayerDiagnosticsState,
+    showFormatBadges: Boolean,
+) {
+    if (!showFormatBadges) return
+    val snap = diagnosticsState.lockDiag
+    val popupPills = diagnosticsState.popupPills
+    val liveVerifiedBadge = snap?.takeIf { it.videoWidth > 0 && it.videoHeight > 0 }?.let {
+        VerifiedStreamStatsFormatter.formatBadge(
+            VerifiedStreamStats(
+                width = it.videoWidth,
+                height = it.videoHeight,
+                fps = it.frameRate.roundToInt(),
+                // The shared HDR pill below carries the current detected format.
+                hdrFormat = "SDR",
+                titleHash = 0,
+                observedAtMs = 0L,
+            ),
+        )
+    }
+    if (!diagnosticsState.isRadioStation && diagnosticsState.outputReady && !liveVerifiedBadge.isNullOrBlank()) {
+        DialbirdMetadataTag(liveVerifiedBadge, PlayerLiveGreen)
+    }
+    if (popupPills.isNotEmpty()) {
+        val hudPills = if (!liveVerifiedBadge.isNullOrBlank()) {
+            popupPills.dropWhile { it in PLAYER_RESOLUTION_PILLS || it.endsWith("p") }
+        } else {
+            popupPills
+        }
+        hudPills.forEach { pill ->
+            DialbirdMetadataTag(
+                text = pill,
+                tint = PlayerAccent,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PlayerRadioStationOverlay(
+    viewModel: DialbirdStore,
+    activeChannel: ChannelEntity?,
+    isCasting: Boolean,
+    isLiveStream: Boolean,
+    errorMessage: String?,
+    currentProgramTitle: String,
+    subtitle: String,
+    isTvDevice: Boolean,
+) {
+    val activeChannelId = activeChannel?.channelId ?: return
+    val showRadio by remember(viewModel, isCasting, isLiveStream, errorMessage, activeChannelId) {
+        viewModel.playbackEngine.slots
+            .map { slots ->
+                val s = slots[0]
+                !isCasting && isLiveStream && errorMessage == null && s?.isRadio == true &&
+                    s.channelId == activeChannelId && !s.firstFrameRendered
+            }
+            .distinctUntilChanged()
+    }.collectAsStateMultiplatform(initial = false)
+    if (!showRadio) return
+    Box(Modifier.fillMaxSize().background(Color(0xFF0A1016)), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.widthIn(max = 480.dp).padding(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ChannelBadgeOrLogo(activeChannel, size = if (isTvDevice) 96.dp else 64.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                DialbirdMetadataTag(stringResource(Res.string.player_radio_station_badge), PlayerAccent)
+                Text(
+                    activeChannel.title,
+                    color = PlayerWhite,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val title = currentProgramTitle.ifBlank { subtitle }
+                if (title.isNotBlank() && title != activeChannel.title) {
+                    Text(title, color = PlayerTextMuted, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}

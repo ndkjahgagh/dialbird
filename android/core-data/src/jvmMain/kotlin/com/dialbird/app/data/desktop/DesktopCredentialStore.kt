@@ -1,21 +1,9 @@
 package com.dialbird.app.data.desktop
 
-import com.dialbird.app.data.config.JellyfinConfig
-import com.dialbird.app.data.config.JellyfinSecretStore
+import com.dialbird.app.data.config.DocumentSecretStore
 import com.dialbird.app.data.config.PlatformCrypto
-import com.dialbird.app.data.config.PlexConfig
-import com.dialbird.app.data.config.PlexSecretStore
-import com.dialbird.app.data.config.SmbDvrConfig
-import com.dialbird.app.data.config.SmbDvrSecretStore
-import com.dialbird.app.data.config.SourceSecretProvider
-import com.dialbird.app.data.config.SourceSecrets
-import com.dialbird.app.data.config.TmdbConfig
-import com.dialbird.app.data.config.TmdbSecretStore
-import com.dialbird.app.data.config.UserSyncConfig
-import com.dialbird.app.data.config.UserSyncSecretStore
+import com.dialbird.app.data.config.SecretVaultPayload
 import com.dialbird.app.data.windows.WindowsDpapi
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -36,29 +24,13 @@ class DesktopCredentialStore internal constructor(
     val secretsFile: File,
     val os: DesktopOs = detectDesktopOs(),
     private val keyProviderOverride: AesVaultKeyProvider? = null,
-) : SourceSecretProvider,
-    SmbDvrSecretStore,
-    JellyfinSecretStore,
-    PlexSecretStore,
-    TmdbSecretStore,
-    UserSyncSecretStore {
+) : DocumentSecretStore(
+    trimExtraEpgUrls = false,
+    strictRestoreSnapshot = true,
+) {
 
     constructor(secretsFile: File) : this(secretsFile = secretsFile, os = detectDesktopOs(), keyProviderOverride = null)
     constructor(paths: DesktopPlatformPaths) : this(secretsFile = paths.secretsFile, os = paths.os, keyProviderOverride = null)
-
-    @Serializable
-    private data class VaultPayload(
-        val version: Int = 1,
-        val sourceSecrets: Map<String, SourceSecrets> = emptyMap(),
-        val extraEpgUrls: Map<String, String> = emptyMap(),
-        val smbDvrConfig: SmbDvrConfig? = null,
-        val jellyfinConfig: JellyfinConfig? = null,
-        val plexConfig: PlexConfig? = null,
-        val tmdbConfig: TmdbConfig? = null,
-        val userSyncConfig: UserSyncConfig? = null,
-        val backupExtensions: String? = null,
-        val pendingDeletions: List<String> = emptyList(),
-    )
 
     internal interface AesVaultKeyProvider {
         fun readExistingKey(): ByteArray? = getOrCreateKey()
@@ -88,11 +60,6 @@ class DesktopCredentialStore internal constructor(
         data class Failure(val reason: String, val cause: Throwable? = null) : VaultKeyLookupResult
     }
 
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
-
     private data class VaultFileStamp(
         val lastModifiedNs: Long,
         val length: Long,
@@ -100,7 +67,7 @@ class DesktopCredentialStore internal constructor(
 
     private val cacheLock = Any()
     private var cachedStamp: VaultFileStamp? = null
-    private var cachedVault: VaultPayload? = null
+    private var cachedVault: SecretVaultPayload? = null
 
     private fun currentVaultStamp(): VaultFileStamp? = try {
         val attrs = Files.readAttributes(secretsFile.toPath(), BasicFileAttributes::class.java)
@@ -138,8 +105,8 @@ class DesktopCredentialStore internal constructor(
         )
     }
 
-    private fun readVaultLocked(): VaultPayload {
-        if (!secretsFile.exists()) return VaultPayload()
+    private fun readVaultLocked(): SecretVaultPayload {
+        if (!secretsFile.exists()) return SecretVaultPayload()
         val plainBytes = DesktopEncryptedVaultCodec.readDecryptedBytesLocked(
             file = secretsFile,
             os = os,
@@ -151,14 +118,14 @@ class DesktopCredentialStore internal constructor(
             onDecryptFailure = { invalidateCache() },
         )
         return try {
-            json.decodeFromString(VaultPayload.serializer(), plainBytes.toString(Charsets.UTF_8))
+            decodeVaultPayload(plainBytes.toString(Charsets.UTF_8))
         } catch (e: Throwable) {
             throw IllegalStateException("Decrypted desktop credential payload is corrupted", e)
         }
     }
 
-    private fun writeVaultLocked(vault: VaultPayload) {
-        val plainBytes = json.encodeToString(VaultPayload.serializer(), vault).toByteArray(Charsets.UTF_8)
+    private fun writeVaultLocked(vault: SecretVaultPayload) {
+        val plainBytes = encodeVaultPayload(vault).toByteArray(Charsets.UTF_8)
         DesktopEncryptedVaultCodec.writeEncryptedBytesLocked(
             file = secretsFile,
             plainBytes = plainBytes,
@@ -171,11 +138,11 @@ class DesktopCredentialStore internal constructor(
         )
     }
 
-    private fun <T> readVault(block: (VaultPayload) -> T): T {
+    override fun <T> readPayload(block: (SecretVaultPayload) -> T): T {
         val stamp = currentVaultStamp()
         if (stamp == null) {
             invalidateCache()
-            return block(VaultPayload())
+            return block(SecretVaultPayload())
         }
         synchronized(cacheLock) {
             val cached = cachedVault
@@ -187,7 +154,7 @@ class DesktopCredentialStore internal constructor(
             val lockedStamp = currentVaultStamp()
             if (lockedStamp == null) {
                 invalidateCache()
-                VaultPayload()
+                SecretVaultPayload()
             } else {
                 val hit = synchronized(cacheLock) {
                     val cached = cachedVault
@@ -209,7 +176,7 @@ class DesktopCredentialStore internal constructor(
         return block(payload)
     }
 
-    private fun mutateVault(transform: (VaultPayload) -> VaultPayload) {
+    override fun mutatePayload(transform: (SecretVaultPayload) -> SecretVaultPayload) {
         WindowsDpapi.withLockedFile(secretsFile) {
             val current = readVaultLocked()
             val next = transform(current)
@@ -221,174 +188,6 @@ class DesktopCredentialStore internal constructor(
                 cachedStamp = postStamp
                 cachedVault = next
             }
-        }
-    }
-
-    override fun getSecrets(sourceId: String): SourceSecrets = readVault { vault ->
-        vault.sourceSecrets[sourceId] ?: SourceSecrets()
-    }
-
-    override fun setSecrets(sourceId: String, secrets: SourceSecrets) {
-        setSecretsBatch(mapOf(sourceId to secrets))
-    }
-
-    override fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
-        if (updates.isEmpty()) return
-        mutateVault { vault ->
-            val next = vault.sourceSecrets.toMutableMap()
-            updates.forEach { (id, update) ->
-                val oldKey = next[id]?.streamStorageKey.orEmpty()
-                val effectiveKey = update.streamStorageKey.takeIf { it.isNotBlank() } ?: oldKey
-                next[id] = if (effectiveKey == update.streamStorageKey) {
-                    update
-                } else {
-                    update.copy(streamStorageKey = effectiveKey)
-                }
-            }
-            vault.copy(sourceSecrets = next)
-        }
-    }
-
-    override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = readVault { vault ->
-        sourceIds.associateWith { id ->
-            vault.sourceSecrets[id]?.let { json.encodeToString(SourceSecrets.serializer(), it) }
-        }
-    }
-
-    override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {
-        if (snapshot.isEmpty()) return
-        mutateVault { vault ->
-            val next = vault.sourceSecrets.toMutableMap()
-            snapshot.forEach { (id, raw) ->
-                if (raw == null) {
-                    next.remove(id)
-                } else {
-                    next[id] = json.decodeFromString(SourceSecrets.serializer(), raw)
-                }
-            }
-            vault.copy(sourceSecrets = next)
-        }
-    }
-
-    override fun deleteSecrets(sourceId: String) {
-        mutateVault { vault ->
-            vault.copy(sourceSecrets = vault.sourceSecrets - sourceId, pendingDeletions = vault.pendingDeletions - sourceId)
-        }
-    }
-
-    override fun allSecrets(): Map<String, SourceSecrets> = readVault { vault -> vault.sourceSecrets }
-
-    override fun getExtraEpgUrl(id: String): String = readVault { vault ->
-        vault.extraEpgUrls[id] ?: ""
-    }
-
-    override fun setExtraEpgUrl(id: String, url: String) {
-        mutateVault { vault ->
-            val next = vault.extraEpgUrls.toMutableMap()
-            if (url.isBlank()) next.remove(id) else next[id] = url
-            vault.copy(extraEpgUrls = next)
-        }
-    }
-
-    override fun setExtraEpgUrlsBatch(updates: Map<String, String>) {
-        if (updates.isEmpty()) return
-        mutateVault { vault ->
-            val next = vault.extraEpgUrls.toMutableMap()
-            updates.forEach { (id, url) ->
-                if (url.isBlank()) next.remove(id) else next[id] = url
-            }
-            vault.copy(extraEpgUrls = next)
-        }
-    }
-
-    override fun deleteExtraEpgUrl(id: String) {
-        mutateVault { vault ->
-            vault.copy(extraEpgUrls = vault.extraEpgUrls - id)
-        }
-    }
-
-    override fun allExtraEpgUrls(): Map<String, String> = readVault { vault -> vault.extraEpgUrls }
-
-    override fun getSmbDvrConfig(): SmbDvrConfig = readVault { vault ->
-        vault.smbDvrConfig ?: SmbDvrConfig()
-    }
-
-    override fun setSmbDvrConfig(config: SmbDvrConfig) {
-        mutateVault { vault -> vault.copy(smbDvrConfig = config) }
-    }
-
-    override fun clearSmbDvrConfig() {
-        mutateVault { vault -> vault.copy(smbDvrConfig = null) }
-    }
-
-    override fun getJellyfinConfig(): JellyfinConfig = readVault { vault ->
-        vault.jellyfinConfig ?: JellyfinConfig()
-    }
-
-    override fun setJellyfinConfig(config: JellyfinConfig) {
-        mutateVault { vault -> vault.copy(jellyfinConfig = config) }
-    }
-
-    override fun clearJellyfinConfig() {
-        mutateVault { vault -> vault.copy(jellyfinConfig = null) }
-    }
-
-    override fun getPlexConfig(): PlexConfig = readVault { vault ->
-        vault.plexConfig ?: PlexConfig()
-    }
-
-    override fun setPlexConfig(config: PlexConfig) {
-        mutateVault { vault -> vault.copy(plexConfig = config) }
-    }
-
-    override fun clearPlexConfig() {
-        mutateVault { vault -> vault.copy(plexConfig = null) }
-    }
-
-    override fun getTmdbConfig(): TmdbConfig = readVault { vault ->
-        vault.tmdbConfig ?: TmdbConfig()
-    }
-
-    override fun setTmdbConfig(config: TmdbConfig) {
-        mutateVault { vault -> vault.copy(tmdbConfig = config) }
-    }
-
-    override fun clearTmdbConfig() {
-        mutateVault { vault -> vault.copy(tmdbConfig = null) }
-    }
-
-    override fun readBackupExtensions(): String? = readVault { it.backupExtensions }
-
-    override fun writeBackupExtensions(value: String?) {
-        mutateVault { it.copy(backupExtensions = value) }
-    }
-
-    override fun getUserSyncConfig(): UserSyncConfig = readVault { vault ->
-        vault.userSyncConfig ?: UserSyncConfig()
-    }
-
-    override fun setUserSyncConfig(config: UserSyncConfig) {
-        mutateVault { vault -> vault.copy(userSyncConfig = config) }
-    }
-
-    override fun clearUserSyncConfig() {
-        mutateVault { vault -> vault.copy(userSyncConfig = null) }
-    }
-
-    override fun markPendingDeletion(id: String) {
-        mutateVault { vault ->
-            val next = (vault.pendingDeletions + id).distinct()
-            vault.copy(pendingDeletions = next)
-        }
-    }
-
-    override fun pendingDeletions(): Set<String> = readVault { vault ->
-        vault.pendingDeletions.toSet()
-    }
-
-    override fun clearPendingDeletion(id: String) {
-        mutateVault { vault ->
-            vault.copy(pendingDeletions = vault.pendingDeletions.filterNot { it == id })
         }
     }
 

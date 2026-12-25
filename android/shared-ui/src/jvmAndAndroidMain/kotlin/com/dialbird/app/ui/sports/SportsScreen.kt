@@ -137,7 +137,7 @@ internal fun restoredSportsFocus(restore: Boolean, viewModel: DialbirdStore): Mo
         if (!restore) return@LaunchedEffect
         withFrameNanos { }
         runCatching { requester.requestFocus() }
-        viewModel.consumePendingContentFocusRestore()
+        viewModel.catalog.consumePendingContentFocusRestore()
     }
     return if (restore) Modifier.focusRequester(requester) else Modifier
 }

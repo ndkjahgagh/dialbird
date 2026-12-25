@@ -116,7 +116,7 @@ internal fun PlaybackSettingsCard(
                         accentTint = DialbirdGold,
                         selectable = true,
                     ) {
-                        viewModel.setPlaybackEnginePreference(pref)
+                        viewModel.settings.setPlaybackEnginePreference(pref)
                     }
                 }
             }
@@ -133,7 +133,7 @@ internal fun PlaybackSettingsCard(
             ) {
                 AfrMode.entries.forEach { mode ->
                     DialbirdActionPill(stringResource(mode.labelRes()), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
-                        viewModel.setAfrMode(mode)
+                        viewModel.settings.setAfrMode(mode)
                     }
                 }
             }
@@ -150,7 +150,7 @@ internal fun PlaybackSettingsCard(
                             accentTint = DialbirdGold,
                             selectable = true,
                         ) {
-                            viewModel.setAfrScope(scope)
+                            viewModel.settings.setAfrScope(scope)
                         }
                     }
                 }
@@ -165,7 +165,7 @@ internal fun PlaybackSettingsCard(
                 SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
                     val label = if (ms == 0) stringResource(Res.string.common_auto) else stringResource(Res.string.common_seconds_short, ms / 1000)
                     DialbirdActionPill(label, selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
-                        viewModel.setAfrSwitchDelayMs(ms)
+                        viewModel.settings.setAfrSwitchDelayMs(ms)
                     }
                 }
             }
@@ -178,7 +178,7 @@ internal fun PlaybackSettingsCard(
         ) {
             LiveBufferProfile.entries.forEach { prof ->
                 DialbirdActionPill(stringResource(prof.labelRes()), selected = state.liveBufferProfile == prof, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setLiveBufferProfile(prof)
+                    viewModel.settings.setLiveBufferProfile(prof)
                 }
             }
         }
@@ -196,7 +196,7 @@ internal fun PlaybackSettingsCard(
                     else -> stringResource(Res.string.common_minutes_label, sec / 60)
                 }
                 DialbirdActionPill(lbl, selected = state.liveTimeshiftSec == sec, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setLiveTimeshiftSeconds(sec)
+                    viewModel.settings.setLiveTimeshiftSeconds(sec)
                 }
             }
         }
@@ -208,7 +208,7 @@ internal fun PlaybackSettingsCard(
         ) {
             VideoDecoderMode.entries.forEach { mode ->
                 DialbirdActionPill(stringResource(mode.labelRes()), selected = state.videoDecoderMode == mode, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setVideoDecoderMode(mode)
+                    viewModel.settings.setVideoDecoderMode(mode)
                 }
             }
         }
@@ -220,7 +220,7 @@ internal fun PlaybackSettingsCard(
         ) {
             AbrPolicy.entries.forEach { pol ->
                 DialbirdActionPill(stringResource(pol.labelRes()), selected = state.abrPolicy == pol, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setAbrPolicy(pol)
+                    viewModel.settings.setAbrPolicy(pol)
                 }
             }
         }
@@ -230,7 +230,7 @@ internal fun PlaybackSettingsCard(
                 title = stringResource(Res.string.settings_tunneled_title),
                 subtitle = stringResource(Res.string.settings_tunneled_subtitle),
                 checked = state.tunneledPlayback,
-                onCheckedChange = viewModel::setTunneledPlayback,
+                onCheckedChange = viewModel.settings::setTunneledPlayback,
             )
         }
 
@@ -240,7 +240,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.settings_auto_play_next_title),
             subtitle = stringResource(Res.string.settings_auto_play_next_subtitle),
             checked = state.autoPlayNextEpisode,
-            onCheckedChange = viewModel::setAutoPlayNextEpisode,
+            onCheckedChange = viewModel.settings::setAutoPlayNextEpisode,
         )
 
         SettingToggleRow(
@@ -249,7 +249,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.player_stats_for_nerds),
             subtitle = stringResource(Res.string.settings_stats_subtitle),
             checked = state.showStatsForNerds,
-            onCheckedChange = viewModel::setShowStatsForNerds,
+            onCheckedChange = viewModel.settings::setShowStatsForNerds,
         )
 
         SettingToggleRow(
@@ -258,7 +258,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.player_format_badges_title),
             subtitle = stringResource(Res.string.player_format_badges_subtitle),
             checked = state.showFormatBadges,
-            onCheckedChange = viewModel::setShowFormatBadges,
+            onCheckedChange = viewModel.uxPersonalization::setShowFormatBadges,
         )
 
         SettingToggleRow(
@@ -267,7 +267,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.player_sub_use_margins_title),
             subtitle = stringResource(Res.string.player_sub_use_margins_subtitle),
             checked = state.subUseMargins,
-            onCheckedChange = viewModel::setSubUseMargins,
+            onCheckedChange = viewModel.uxPersonalization::setSubUseMargins,
         )
 
         SettingToggleRow(
@@ -276,7 +276,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.settings_simple_tv_title),
             subtitle = stringResource(Res.string.settings_simple_tv_subtitle),
             checked = state.simpleTvMode,
-            onCheckedChange = viewModel::setSimpleTvMode,
+            onCheckedChange = viewModel.uxPersonalization::setSimpleTvMode,
         )
 
         OptionChipGroup(
@@ -292,7 +292,7 @@ internal fun PlaybackSettingsCard(
                     accentTint = DialbirdGold,
                     selectable = true,
                 ) {
-                    viewModel.setRewindOnResumeSec(sec)
+                    viewModel.uxPersonalization.setRewindOnResumeSec(sec)
                 }
             }
         }
@@ -310,7 +310,7 @@ internal fun PlaybackSettingsCard(
                     accentTint = DialbirdGold,
                     selectable = true,
                 ) {
-                    viewModel.setWatchedThresholdPercent(pct)
+                    viewModel.uxPersonalization.setWatchedThresholdPercent(pct)
                 }
             }
         }
@@ -321,7 +321,7 @@ internal fun PlaybackSettingsCard(
             title = stringResource(Res.string.settings_score_alerts_title),
             subtitle = stringResource(Res.string.settings_score_alerts_subtitle),
             checked = state.scoreAlertsEnabled,
-            onCheckedChange = viewModel::setScoreAlertsEnabled,
+            onCheckedChange = viewModel.sports::setScoreAlertsEnabled,
         )
 
         if (state.scoreAlertsEnabled) {
@@ -329,7 +329,7 @@ internal fun PlaybackSettingsCard(
                 title = stringResource(Res.string.settings_score_alerts_spoiler_safe_title),
                 subtitle = stringResource(Res.string.settings_score_alerts_spoiler_safe_subtitle),
                 checked = state.scoreAlertsSpoilerSafe,
-                onCheckedChange = viewModel::setScoreAlertsSpoilerSafe,
+                onCheckedChange = viewModel.sports::setScoreAlertsSpoilerSafe,
             )
         }
 
@@ -341,7 +341,7 @@ internal fun PlaybackSettingsCard(
                     else Res.string.settings_bg_audio_subtitle_desktop,
                 ),
                 checked = state.bgAudioEnabled,
-                onCheckedChange = viewModel::setBgAudioEnabled,
+                onCheckedChange = viewModel.settings::setBgAudioEnabled,
             )
         }
 
@@ -393,7 +393,7 @@ internal fun AudioSettingsCard(
         ) {
             AudioOutputMode.entries.forEach { mode ->
                 DialbirdActionPill(stringResource(mode.labelRes()), selected = state.audioOutputMode == mode, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setAudioOutputMode(mode)
+                    viewModel.settings.setAudioOutputMode(mode)
                 }
             }
         }
@@ -403,7 +403,7 @@ internal fun AudioSettingsCard(
             title = stringResource(Res.string.settings_stereo_downmix_title),
             subtitle = stringResource(Res.string.settings_stereo_downmix_subtitle),
             checked = state.stereoDownmix,
-            onCheckedChange = viewModel::setStereoDownmix,
+            onCheckedChange = viewModel.settings::setStereoDownmix,
         )
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Loudness],
@@ -425,7 +425,7 @@ internal fun AudioSettingsCard(
                     enabled = state.audioOutputMode != AudioOutputMode.HDMI_PASSTHROUGH,
                     selectable = true,
                 ) {
-                    viewModel.setBroadcastLoudnessMode(mode)
+                    viewModel.settings.setBroadcastLoudnessMode(mode)
                 }
             }
         }
@@ -433,7 +433,7 @@ internal fun AudioSettingsCard(
             SETTINGS_AUDIO_OFFSET_OPTIONS_MS.forEach { ms ->
                 val lbl = if (ms > 0) stringResource(Res.string.common_ms_plus_short, ms) else stringResource(Res.string.common_ms_short, ms)
                 DialbirdActionPill(lbl, selected = state.audioSyncOffsetMs == ms, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setAudioSyncOffsetMs(ms)
+                    viewModel.settings.setAudioSyncOffsetMs(ms)
                 }
             }
         }
@@ -445,7 +445,7 @@ internal fun AudioSettingsCard(
                     accentTint = DialbirdGold,
                     selectable = true,
                 ) {
-                    viewModel.setAudioGainPercent(pct)
+                    viewModel.settings.setAudioGainPercent(pct)
                 }
             }
         }
@@ -462,7 +462,7 @@ internal fun AudioSettingsCard(
                     accentTint = DialbirdGold,
                     selectable = true,
                 ) {
-                    viewModel.setPreferredVodAudioLang(code)
+                    viewModel.settings.setPreferredVodAudioLang(code)
                 }
             }
         }
@@ -485,7 +485,7 @@ internal fun AudioSettingsCard(
                     accentTint = DialbirdGold,
                     selectable = true,
                 ) {
-                    viewModel.setPreferredVodSubtitleLang(code)
+                    viewModel.settings.setPreferredVodSubtitleLang(code)
                 }
             }
         }

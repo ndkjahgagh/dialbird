@@ -102,7 +102,7 @@ internal fun EnabledModulesSettingsCard(
             title = stringResource(Res.string.onboarding_modules_plex_title),
             subtitle = stringResource(Res.string.onboarding_modules_plex_subtitle),
             checked = mods.plex,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(plex = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(plex = checked)) },
             modifier = Modifier.settingTargetAnchor(SettingTarget.PlexModule),
         )
         SettingToggleRow(
@@ -110,7 +110,7 @@ internal fun EnabledModulesSettingsCard(
             title = stringResource(Res.string.jellyfin_label),
             subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
             checked = mods.jellyfin,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(jellyfin = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(jellyfin = checked)) },
             modifier = Modifier.settingTargetAnchor(SettingTarget.JellyfinModule),
         )
         SettingToggleRow(
@@ -118,7 +118,7 @@ internal fun EnabledModulesSettingsCard(
             title = stringResource(Res.string.onboarding_modules_iptv_live_title),
             subtitle = stringResource(Res.string.onboarding_modules_iptv_live_subtitle),
             checked = mods.iptvLive,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(iptvLive = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(iptvLive = checked)) },
             modifier = Modifier.settingTargetAnchor(SettingTarget.LiveModule),
         )
         SettingToggleRow(
@@ -126,7 +126,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_sports_subtitle),
             checked = mods.sportsHub,
             enabled = mods.iptvLive,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(sportsHub = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(sportsHub = checked)) },
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.DvrModule],
@@ -134,7 +134,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_dvr_subtitle),
             checked = mods.dvrRecordings,
             enabled = mods.iptvLive,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(dvrRecordings = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(dvrRecordings = checked)) },
             modifier = Modifier.settingTargetAnchor(SettingTarget.DvrModule),
         )
         SettingToggleRow(
@@ -142,7 +142,7 @@ internal fun EnabledModulesSettingsCard(
             title = stringResource(Res.string.onboarding_modules_iptv_vod_title),
             subtitle = stringResource(Res.string.onboarding_modules_iptv_vod_subtitle),
             checked = mods.iptvVod,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(iptvVod = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(iptvVod = checked)) },
             modifier = Modifier.settingTargetAnchor(SettingTarget.VodModule),
         )
         SettingToggleRow(
@@ -150,7 +150,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.settings_modules_pin_plex_subtitle),
             checked = mods.pinPlexRail,
             enabled = mods.plex,
-            onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(pinPlexRail = checked)) },
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(pinPlexRail = checked)) },
         )
     }
 }
@@ -288,7 +288,7 @@ internal fun PlexAvSettingsCard(
                 }
                 DialbirdActionPill(
                     label = stringResource(Res.string.plex_race_route_btn),
-                    onClick = { viewModel.racePlexEndpoints(forceRefresh = true) },
+                    onClick = { viewModel.plex.raceEndpoints(forceRefresh = true) },
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_plex_disconnect_btn),
@@ -339,7 +339,7 @@ internal fun PlexAvSettingsCard(
                     smbDirty = next
                     smbError = null
                     if (!next) {
-                        viewModel.updatePlexSmbCredentials(
+                        viewModel.plex.updateSmbCredentials(
                             allowSmbDirectPath = false,
                             smbHostOverride = plex.smbHostOverride,
                             smbUsername = plex.smbUsername,
@@ -467,7 +467,7 @@ internal fun PlexAvSettingsCard(
                                     smbError = errNonLan
                                     return@launch
                                 }
-                                viewModel.updatePlexSmbCredentials(
+                                viewModel.plex.updateSmbCredentials(
                                     allowSmbDirectPath = allowSnapshot,
                                     smbHostOverride = cleanHost,
                                     smbUsername = cleanUser,
@@ -513,7 +513,7 @@ internal fun PlexAvSettingsCard(
                             label = stringResource(Res.string.common_delete),
                             accentTint = DialbirdRose,
                             onClick = {
-                                viewModel.removePlexSmbMapping(mapping.id.ifBlank { mapping.serverPathPrefix })
+                                viewModel.plex.removeSmbMapping(mapping.id.ifBlank { mapping.serverPathPrefix })
                             },
                         )
                     }
@@ -576,7 +576,7 @@ internal fun PlexAvSettingsCard(
                             return@DialbirdActionPill
                         }
                         mappingError = null
-                        viewModel.upsertPlexSmbMapping(
+                        viewModel.plex.upsertSmbMapping(
                             PlexSmbPathMapping(
                                 serverPathPrefix = newPrefix.trim(),
                                 smbShare = sanitizedShare,
@@ -603,7 +603,7 @@ internal fun PlexAvSettingsCard(
                     selected = plex.preferredPlaybackMode == mode,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setPlexPreferredPlaybackMode(mode) },
+                    onClick = { viewModel.plex.setPreferredPlaybackMode(mode) },
                 )
             }
         }
@@ -624,7 +624,7 @@ internal fun PlexAvSettingsCard(
                     selected = plex.remoteMaxBitrateKbps == kbps,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setPlexRemoteMaxBitrateKbps(kbps) },
+                    onClick = { viewModel.plex.setRemoteMaxBitrateKbps(kbps) },
                 )
             }
         }
@@ -641,7 +641,7 @@ internal fun PlexAvSettingsCard(
                     selected = plex.transcodeMaxBitrateKbps == kbps,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setPlexTranscodeMaxBitrateKbps(kbps) },
+                    onClick = { viewModel.plex.setTranscodeMaxBitrateKbps(kbps) },
                 )
             }
         }
@@ -666,7 +666,7 @@ internal fun PlexAvSettingsCard(
                         selected = state.doviProfile7Mode == mode,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setDoviProfile7Mode(mode) },
+                        onClick = { viewModel.settings.setDoviProfile7Mode(mode) },
                     )
                 }
             }
@@ -698,7 +698,7 @@ internal fun PlexAvSettingsCard(
                         val next = state.plexAudioPassthroughCodecs.toMutableSet().apply {
                             if (active) remove(codec) else add(codec)
                         }
-                        viewModel.setPlexAudioPassthroughCodecs(next)
+                        viewModel.settings.setPlexAudioPassthroughCodecs(next)
                     },
                 )
             }
@@ -711,7 +711,7 @@ internal fun PlexAvSettingsCard(
                 title = stringResource(Res.string.settings_av_force_truehd_title),
                 subtitle = stringResource(Res.string.settings_av_force_truehd_subtitle),
                 checked = state.forceTrueHdPassthrough,
-                onCheckedChange = viewModel::setForceTrueHdPassthrough,
+                onCheckedChange = viewModel.settings::setForceTrueHdPassthrough,
             )
         }
 
@@ -744,7 +744,7 @@ internal fun PlexAvSettingsCard(
                 Slider(
                     value = sliderPct,
                     onValueChange = { sliderPct = it },
-                    onValueChangeFinished = { viewModel.setPgsHdrBrightnessPercent(sliderPct.roundToInt()) },
+                    onValueChangeFinished = { viewModel.settings.setPgsHdrBrightnessPercent(sliderPct.roundToInt()) },
                     valueRange = 30f..100f,
                     steps = 13,
                     colors = SliderDefaults.colors(
@@ -765,7 +765,7 @@ internal fun PlexAvSettingsCard(
                         selectable = true,
                         onClick = {
                             sliderPct = pct.toFloat()
-                            viewModel.setPgsHdrBrightnessPercent(pct)
+                            viewModel.settings.setPgsHdrBrightnessPercent(pct)
                         },
                     )
                 }
@@ -778,7 +778,7 @@ internal fun PlexAvSettingsCard(
             title = stringResource(Res.string.settings_av_libass_title),
             subtitle = stringResource(Res.string.settings_av_libass_subtitle),
             checked = state.useLibassForAss,
-            onCheckedChange = viewModel::setUseLibassForAss,
+            onCheckedChange = viewModel.settings::setUseLibassForAss,
         )
 
         if (state.enabledModules.plex) {
@@ -798,7 +798,7 @@ internal fun PlexAvSettingsCard(
                         selected = state.plexSubtitlePolicy == policy,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setPlexSubtitlePolicy(policy) },
+                        onClick = { viewModel.settings.setPlexSubtitlePolicy(policy) },
                     )
                 }
             }
@@ -851,11 +851,11 @@ internal fun PlexSignInSettingsDialog(
             PlexQuickSignInCard(
                 plex = state.plex,
                 qrMatrixProvider = { url -> if (url == state.plex.pinLinkUrl) qrMatrix else null },
-                onStartPinAuth = viewModel::startPlexPinAuth,
-                onCancelPinAuth = viewModel::cancelPlexAuth,
+                onStartPinAuth = viewModel.plex::startPinAuth,
+                onCancelPinAuth = viewModel.plex::cancelAuth,
                 onConfigureManualServer = { url, token, name, machineId ->
                     scope.launch {
-                        val ok = viewModel.configurePlexServerManually(url, token, name, machineId)
+                        val ok = viewModel.plex.configureServerManually(url, token, name, machineId)
                         if (ok) onDismiss()
                     }
                 },

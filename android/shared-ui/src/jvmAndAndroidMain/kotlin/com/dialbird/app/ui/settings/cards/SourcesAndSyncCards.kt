@@ -164,7 +164,7 @@ internal fun SourcesSettingsCard(
             DialbirdActionPill(
                 stringResource(if (state.isSyncing) Res.string.common_syncing else Res.string.settings_sync_all),
                 enabled = !state.isSyncing && state.sources.any { it.enabled },
-                onClick = { viewModel.syncAllSources() },
+                onClick = { viewModel.sync.syncAllSources() },
             )
         }
         val errorSummary = remember(state.sources, state.extraEpgSources) {
@@ -204,14 +204,14 @@ internal fun SourcesSettingsCard(
                             isSyncing = state.isSyncing,
                             isActiveSyncSource = activeSyncSourceId == src.id,
                             isQueuedSyncSource = src.id in queuedSyncSourceIds,
-                            onApplySuggestedOffset = { mins -> viewModel.acceptSuggestedEpgOffset(src.id, mins) },
-                            onDismissSuggestedOffset = { viewModel.dismissSuggestedEpgOffset(src.id) },
+                            onApplySuggestedOffset = { mins -> viewModel.sync.acceptSuggestedEpgOffset(src.id, mins) },
+                            onDismissSuggestedOffset = { viewModel.sync.dismissSuggestedEpgOffset(src.id) },
                             editFocusRequester = focusRestore.rememberRequester(srcEditKey),
                             filterFocusRequester = focusRestore.rememberRequester(srcFilterKey),
                             deleteFocusRequester = focusRestore.rememberRequester(srcDelKey),
-                            onToggleEnabled = { en -> viewModel.toggleSourceEnabled(src, en) },
-                            onSync = { viewModel.syncSingleSource(src.id) },
-                            onRetryGuide = { viewModel.retryGuideForSource(src.id) },
+                            onToggleEnabled = { en -> viewModel.sync.toggleSourceEnabled(src, en) },
+                            onSync = { viewModel.sync.syncSingleSource(src.id) },
+                            onRetryGuide = { viewModel.sync.retryGuideForSource(src.id) },
                             onEdit = {
                                 onOpenSourceEditor(SourceEditorTarget(src, SourceType.fromString(src.sourceType)), srcEditKey)
                             },
@@ -264,7 +264,7 @@ internal fun ExtraEpgSettingsCard(
                 DialbirdActionPill(
                     label = stringResource(if (state.isSyncing) Res.string.common_syncing else Res.string.settings_sync_extra_epg),
                     enabled = !state.isSyncing,
-                    onClick = { viewModel.syncExtraEpgSourcesNow() },
+                    onClick = { viewModel.sync.syncExtraEpgSourcesNow() },
                 )
             }
         }
@@ -277,7 +277,7 @@ internal fun ExtraEpgSettingsCard(
                             source = epgSrc,
                             displayOrigin = state.extraEpgDisplayHosts[epgSrc.id].orEmpty(),
                             deleteFocusRequester = focusRestore.rememberRequester(delKey),
-                            onToggleEnabled = { viewModel.toggleExtraEpgSource(epgSrc.id) },
+                            onToggleEnabled = { viewModel.sync.toggleExtraEpgSource(epgSrc.id) },
                             onDelete = {
                                 onMarkFocus(delKey, SettingsCardId.EXTRA_EPG)
                                 onRequestDeleteExtraEpg(epgSrc)
@@ -313,7 +313,7 @@ internal fun BackgroundSyncSettingsCard(
                 else Res.string.settings_bg_sync_enable_subtitle,
             ),
             checked = state.bgSyncEnabled,
-            onCheckedChange = viewModel::setBgSyncEnabled,
+            onCheckedChange = viewModel.sync::setBgSyncEnabled,
         )
         if (state.bgSyncEnabled) {
             OptionChipGroup(
@@ -325,14 +325,14 @@ internal fun BackgroundSyncSettingsCard(
                     selected = state.bgSyncScope == BackgroundSyncScope.FULL_CATALOG_AND_EPG,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG) },
+                    onClick = { viewModel.sync.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG) },
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_bg_sync_scope_epg_only),
                     selected = state.bgSyncScope == BackgroundSyncScope.EPG_ONLY,
                     accentTint = DialbirdGold,
                     selectable = true,
-                    onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.EPG_ONLY) },
+                    onClick = { viewModel.sync.setBgSyncScope(BackgroundSyncScope.EPG_ONLY) },
                 )
             }
             OptionChipGroup(
@@ -345,7 +345,7 @@ internal fun BackgroundSyncSettingsCard(
                         selected = state.epgRefreshIntervalHours == hrs,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setEpgRefreshIntervalHours(hrs) },
+                        onClick = { viewModel.sync.setEpgRefreshIntervalHours(hrs) },
                     )
                 }
             }
@@ -356,7 +356,7 @@ internal fun BackgroundSyncSettingsCard(
             title = stringResource(Res.string.settings_sync_on_launch_title),
             subtitle = stringResource(Res.string.settings_sync_on_launch_subtitle),
             checked = state.syncOnLaunch,
-            onCheckedChange = viewModel::setSyncOnLaunch,
+            onCheckedChange = viewModel.sync::setSyncOnLaunch,
         )
         val cacheStats = state.startupCacheStats
         if (supportsBackgroundSync) {
@@ -364,7 +364,7 @@ internal fun BackgroundSyncSettingsCard(
                 title = stringResource(Res.string.settings_sync_metered_title),
                 subtitle = stringResource(Res.string.settings_sync_metered_subtitle),
                 checked = state.syncOnMetered,
-                onCheckedChange = viewModel::setSyncOnMetered,
+                onCheckedChange = viewModel.sync::setSyncOnMetered,
             )
         }
         val cacheSubtitle = when {
@@ -393,7 +393,7 @@ internal fun BackgroundSyncSettingsCard(
             title = stringResource(Res.string.settings_startup_cache_title),
             subtitle = cacheSubtitle,
             checked = state.startupCatalogCacheEnabled,
-            onCheckedChange = viewModel::setStartupCatalogCacheEnabled,
+            onCheckedChange = viewModel.sync::setStartupCatalogCacheEnabled,
         )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -405,30 +405,30 @@ internal fun BackgroundSyncSettingsCard(
                     selected = true,
                     accentTint = DialbirdGold,
                     enabled = !state.isSyncing,
-                    onClick = { viewModel.syncEpgOnlyNow() },
+                    onClick = { viewModel.sync.syncEpgOnlyNow() },
                 )
             }
             if (cacheStats.exists) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_startup_cache_clear_btn),
-                    onClick = { viewModel.clearStartupCatalogCache() },
+                    onClick = { viewModel.sync.clearStartupCatalogCache() },
                 )
             }
         }
         StorageMaintenanceSection(
             allowed = !state.isMutationRestricted && !state.isProfileSelectionRequired,
             syncing = state.isSyncing,
-            onMeasure = viewModel::measureStorageBreakdown,
-            onQuickClean = viewModel::quickCleanCaches,
-            onCompact = { withContext(Dispatchers.IO) { viewModel.runSafeVacuum() } },
+            onMeasure = viewModel.settings::measureStorageBreakdown,
+            onQuickClean = viewModel.settings::quickCleanCaches,
+            onCompact = { withContext(Dispatchers.IO) { viewModel.settings.runSafeVacuum() } },
         )
         DefaultUserAgentSection(
             defaultUserAgent = state.defaultUserAgent,
-            onSaveUserAgent = viewModel::setDefaultUserAgent,
+            onSaveUserAgent = viewModel.settings::setDefaultUserAgent,
         )
         UdpxyRelaySection(
-            loadAddress = viewModel::getUdpxyBaseUrl,
-            onSaveAddress = viewModel::setUdpxyBaseUrl,
+            loadAddress = viewModel.settings::getUdpxyBaseUrl,
+            onSaveAddress = viewModel.settings::setUdpxyBaseUrl,
             enabled = !state.isMutationRestricted && !state.isProfileSelectionRequired,
         )
     }

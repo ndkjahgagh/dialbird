@@ -15,20 +15,27 @@ import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UrlSecurityPolicy
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.StorageMaintenancePolicy
+import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.config.UserAgentPresets
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VodTrackMatcher
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.core.VmStringKey
@@ -44,7 +51,7 @@ import kotlinx.serialization.encodeToString
  *   without breaking legacy Room `defaultValue = "100"` (= inherit global).
  * - Stops matching `activeOfflineDownload` and active Cast sessions in `applyModuleTransitionEffects`.
  */
-internal class SettingsCoordinator(
+class SettingsCoordinator internal constructor(
     private val store: DialbirdStore,
 ) {
     private fun requireUnlocked(): Boolean = store.parentalSession.requireUnlockedMutationSilent()
@@ -177,7 +184,7 @@ internal class SettingsCoordinator(
         store.uiStateHolder.update { it.copy(preferredVodSubtitleLang = norm) }
     }
 
-    fun persistEnabledAppModules(modules: EnabledAppModules, configured: Boolean = true, commit: Boolean = true) {
+    internal fun persistEnabledAppModules(modules: EnabledAppModules, configured: Boolean = true, commit: Boolean = true) {
         ModuleGatingPolicy.persistModules(store.prefs, modules, configured, commit = commit)
     }
 
@@ -221,7 +228,7 @@ internal class SettingsCoordinator(
         applyModuleTransitionEffects(prev = prev, normalized = normalized)
     }
 
-    fun applyModuleTransitionEffects(
+    internal fun applyModuleTransitionEffects(
         prev: EnabledAppModules,
         normalized: EnabledAppModules,
     ) {
@@ -354,7 +361,7 @@ internal class SettingsCoordinator(
         store.sync.reschedulePeriodicSyncAsync(forceUpdate = true)
     }
 
-    fun applyLiveAvEngineSettingsIfOpen() {
+    internal fun applyLiveAvEngineSettingsIfOpen() {
         val st = store.uiStateHolder.value
         val slot0 = store.playbackEngine.slots.value[0]
         if (store.playbackEngine.hasSlot(0) && slot0?.isMultiView != true) {
@@ -549,7 +556,7 @@ internal class SettingsCoordinator(
         store.uiStateHolder.update { it.copy(strictHttpsCredentials = enabled) }
     }
 
-    fun reprojectForDisplaySettings() {
+    internal fun reprojectForDisplaySettings() {
         val st = store.uiStateHolder.value
         val raw = store.catalogProjection.catalogIndex.channels.ifEmpty { st.allEnabledChannels }
         store.jobs.launchTracked(store.parentScope) {
@@ -621,7 +628,7 @@ internal class SettingsCoordinator(
         reprojectForDisplaySettings()
     }
 
-    fun resolveEffectiveAudioGainPercent(channelId: String? = null, state: MainUiState = store.uiStateHolder.value): Int {
+    internal fun resolveEffectiveAudioGainPercent(channelId: String? = null, state: MainUiState = store.uiStateHolder.value): Int {
         val raw = channelId?.let { state.channelPrefs[it]?.audioGainPercent }
         val chGain = when {
             raw == null -> null
@@ -632,7 +639,7 @@ internal class SettingsCoordinator(
         return PlaybackConstants.clampAudioGainPercent(chGain ?: state.audioGainPercent)
     }
 
-    fun resolveChannelPreferredEngine(
+    internal fun resolveChannelPreferredEngine(
         channelId: String? = null,
         state: MainUiState = store.uiStateHolder.value,
     ): PlaybackEnginePreference {
@@ -700,6 +707,138 @@ internal class SettingsCoordinator(
         }
         store.prefs.edit { putString("playback_engine_preference", pref.name) }
         store.uiStateHolder.update { it.copy(playbackEnginePreference = pref) }
+    }
+
+    fun resetRemoteKeyBindings() = setRemoteKeyBindings(RemoteKeyBindings())
+    fun setShowStatsForNerds(show: Boolean) { store.uiStateHolder.update { it.copy(showStatsForNerds = show) } }
+    fun toggleStatsForNerds() { store.uiStateHolder.update { it.copy(showStatsForNerds = !it.showStatsForNerds) } }
+    fun openSourcesInSettings() = store.navigation.openSourcesInSettings()
+    fun consumePendingOpenSources() = store.navigation.consumePendingOpenSources()
+    suspend fun setTmdbReadTokenOnIo(token: String) =
+        withContext(store.ioDispatcher) { store.uxPersonalization.setTmdbReadToken(token) }
+    suspend fun clearUserSyncConfigOnIo() =
+        withContext(store.ioDispatcher) { store.userSync.clearUserSyncConfig() }
+    fun switchProfileAsync(profileId: String, pinInput: String? = null, targetPinInput: String? = null) {
+        store.jobs.launchTracked(store.parentScope) { store.switchProfile(profileId, pinInput, targetPinInput) }
+    }
+
+    fun getUdpxyBaseUrl(): String = store.prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()
+
+    fun setUdpxyBaseUrl(rawUrl: String): Boolean {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return false
+        val clean = rawUrl.trim().trimEnd('/')
+        if (clean == getUdpxyBaseUrl()) return true
+        if (clean.isEmpty()) {
+            store.prefs.edit(commit = false) { remove(SyncRepository.PREF_UDPXY_BASE_URL) }
+            store.sync.resyncPlaylistsForRelayChange()
+            return true
+        }
+        if (!StreamUrlResolver.isSafeHttpUrl(clean) || '?' in clean || '#' in clean) return false
+        val parsed = clean.toParsedHttpUrlOrNull() ?: return false
+        if ((parsed.scheme.lowercase() != "http" && parsed.scheme.lowercase() != "https") ||
+            !UrlSecurityPolicy.isPrivateLanHostString(parsed.host) ||
+            '@' in clean.substringAfter("://").substringBefore('/')
+        ) return false
+        store.prefs.edit(commit = false) { putString(SyncRepository.PREF_UDPXY_BASE_URL, clean) }
+        store.sync.resyncPlaylistsForRelayChange()
+        return true
+    }
+
+    fun isDummyEpgFallbackEnabled(): Boolean =
+        store.prefs.getBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, false)
+
+    fun setDummyEpgFallbackEnabled(enabled: Boolean) {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return
+        store.prefs.edit(commit = false) { putBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, enabled) }
+    }
+
+    /** Sizes every app-managed directory on [DialbirdStore.ioDispatcher]. Returns null while settings are locked. */
+    suspend fun measureStorageBreakdown(): StorageMaintenancePolicy.StorageBreakdown? {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return null
+        return withContext(store.ioDispatcher) {
+            val (dbBytes, freeBytes) = DialbirdDatabase.measureSqlitePageStats(store.db)
+            val dirs = store.storePlatform.measureStorageDirSizes()
+            StorageMaintenancePolicy.StorageBreakdown(
+                databaseBytes = dbBytes,
+                walBytes = dirs.walBytes,
+                freelistBytes = freeBytes,
+                artworkCacheBytes = dirs.artworkCacheBytes,
+                playbackCacheBytes = dirs.playbackCacheBytes,
+                offlineDownloadsBytes = dirs.offlineDownloadsBytes,
+                recordingsBytes = dirs.recordingsBytes,
+                usableDiskBytes = store.storePlatform.usableDiskBytes(),
+                availableRamBytes = DialbirdDatabase.availableRamBytes(),
+            )
+        }
+    }
+
+    /**
+     * Clears only data the app recreates: artwork, the startup snapshot and temporary playback files. Playback files
+     * stay while any player has media open, paused included. Returns null while settings are locked.
+     */
+    suspend fun quickCleanCaches(): StorageMaintenancePolicy.QuickCleanResult? {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return null
+        store.sync.clearStartupCacheSilently()
+        return withContext(store.ioDispatcher) {
+            store.storePlatform.clearArtworkCache()
+            val mediaOpen = store.hostLifecycle.savedRecordingOpen || store.playbackEngine.slots.value.values.any {
+                it.status == SlotPlaybackStatus.BUFFERING || it.status == SlotPlaybackStatus.READY
+            }
+            if (mediaOpen) {
+                StorageMaintenancePolicy.QuickCleanResult.PLAYBACK_FILES_KEPT
+            } else {
+                store.storePlatform.clearPlaybackCache()
+                StorageMaintenancePolicy.QuickCleanResult.CLEARED
+            }
+        }
+    }
+
+    suspend fun runSafeVacuum(force: Boolean = false): StorageMaintenancePolicy.VacuumEligibility? {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return null
+        if (SyncRepository.hasRunningRecordingsHook()) return null
+        if (!SyncRepository.globalSyncMutex.tryLock()) return null
+        return try {
+            DialbirdDatabase.runSafeVacuum(
+                db = store.db,
+                usableDiskBytes = store.storePlatform.usableDiskBytes(),
+                force = force,
+                availableRamBytes = DialbirdDatabase.availableRamBytes(),
+            )
+        } finally {
+            SyncRepository.globalSyncMutex.unlock()
+        }
+    }
+
+    fun setOfflineMaxStorageGb(gb: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) {
+            store.showToast(store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val clamped = gb.coerceIn(0, 1024)
+        store.prefs.edit(commit = false) {
+            putInt(DialbirdStore.PREF_OFFLINE_MAX_STORAGE_GB, clamped)
+            remove(DialbirdStore.PREF_OFFLINE_MAX_STORAGE_BYTES)
+        }
+        store.uiStateHolder.update { it.copy(offlineMaxStorageGb = clamped) }
+    }
+
+    fun setPictureAdjustments(adjustments: PictureAdjustments) {
+        val norm = adjustments.normalized()
+        store.uiStateHolder.update { it.copy(pictureAdjustments = norm) }
+        val effective = if (store.uiStateHolder.value.pictureCompareOriginal) PictureAdjustments.DEFAULT else norm
+        store.playbackEngine.updatePictureAdjustments(0, effective)
+    }
+
+    fun setPictureCompareOriginal(compare: Boolean) {
+        store.uiStateHolder.update { it.copy(pictureCompareOriginal = compare) }
+        val effective = if (compare) PictureAdjustments.DEFAULT else store.uiStateHolder.value.pictureAdjustments.normalized()
+        store.playbackEngine.updatePictureAdjustments(0, effective)
+    }
+
+    fun resetPictureAdjustments() {
+        val def = PictureAdjustments.DEFAULT
+        store.uiStateHolder.update { it.copy(pictureAdjustments = def, pictureCompareOriginal = false) }
+        store.playbackEngine.updatePictureAdjustments(0, def)
     }
 
     companion object {

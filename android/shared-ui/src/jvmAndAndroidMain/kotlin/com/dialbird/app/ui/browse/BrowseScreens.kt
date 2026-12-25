@@ -99,7 +99,7 @@ internal fun BrowseChannelContextMenuHost(
         onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(channel.channelId, customGroup) }),
         onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
         onSuggestEpgChannel = if (restricted) null else ({
-            viewModel.previewFuzzyEpgRemap(sourceId = channel.sourceId, channelId = channel.channelId)
+            viewModel.epg.previewFuzzyEpgRemap(sourceId = channel.sourceId, channelId = channel.channelId)
                 .singleOrNull()?.suggestedTvgId
         }),
         backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,

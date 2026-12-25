@@ -365,7 +365,7 @@ fun RecordDialog(
                                 val failure = try {
                                     val priorToast = viewModel.toastState.value
                                     val priorRecIds = viewModel.uiState.value.recordings.mapTo(HashSet()) { it.id }
-                                    viewModel.recordAndWatch(
+                                    viewModel.playback.recordAndWatch(
                                         channel = channel,
                                         title = title.trim(),
                                         startMs = ms,

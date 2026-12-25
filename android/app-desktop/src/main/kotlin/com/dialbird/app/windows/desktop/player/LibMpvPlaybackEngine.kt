@@ -20,6 +20,7 @@ import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.RadioProgress
+import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
@@ -3049,37 +3050,10 @@ class LibMpvPlaybackEngine(
         internal fun buildMpvCaptionStyleOptions(
             style: CaptionStylePrefs,
             bt2408: Bt2408WhiteLevelMetadata = Bt2408WhiteLevelMetadata.SDR_DEFAULT,
-        ): Map<String, String> {
-            val norm = style.normalized()
-            val argb = norm.textColorArgb
-            val a = ((argb ushr 24) and 0xFF) / 255f
-            val dim = bt2408.subtitleDimmingFactor.coerceIn(0.1f, 1.0f)
-            val r = (((argb ushr 16) and 0xFF) / 255f) * dim
-            val g = (((argb ushr 8) and 0xFF) / 255f) * dim
-            val b = ((argb and 0xFF) / 255f) * dim
-            val subColor = String.format(Locale.US, "%.3f/%.3f/%.3f/%.3f", r, g, b, a)
-            val scale = String.format(Locale.US, "%.3f", norm.textScalePercent / 100.0)
-            val bgAlpha = norm.bgAlphaPercent / 100f
-            val borderStyle = if (bgAlpha > 0f) "background-box" else "outline-and-shadow"
-            val backColor = String.format(Locale.US, "0.000/0.000/0.000/%.3f", bgAlpha)
-            val borderSize = when (norm.edgeType) {
-                0 -> "0"
-                1 -> "2.5"
-                else -> "1.0"
-            }
-            val shadowOffset = when (norm.edgeType) {
-                2 -> "2.0"
-                else -> "0"
-            }
-            return linkedMapOf(
-                "sub-scale" to scale,
-                "sub-color" to subColor,
-                "sub-border-style" to borderStyle,
-                "sub-back-color" to backColor,
-                "sub-border-size" to borderSize,
-                "sub-shadow-offset" to shadowOffset,
-            )
-        }
+        ): Map<String, String> = SharedMpvOptions.buildMpvCaptionStyleOptions(
+            style = style,
+            subtitleDimmingFactor = bt2408.subtitleDimmingFactor,
+        )
 
         internal fun computeRenderTargetSize(
             viewportW: Int,
@@ -3108,19 +3082,8 @@ class LibMpvPlaybackEngine(
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
             LanHostAddressPolicy.rewritePlexDirectForMpv(url)
 
-        internal fun guessStreamFormat(url: String, isLive: Boolean = false): StreamFormat {
-            val path = url.substringBefore('#').substringBefore('?').lowercase(Locale.ROOT)
-            val lastSegment = path.substringAfterLast('/')
-            val isExtensionless = lastSegment.isNotEmpty() && '.' !in lastSegment
-            return when {
-                path.endsWith(".m3u8") || path.contains(".m3u8/") -> StreamFormat.HLS
-                path.endsWith(".mpd") || path.contains(".mpd/") -> StreamFormat.DASH
-                path.endsWith(".ts") || path.contains(".ts/") -> StreamFormat.PROGRESSIVE_TS
-                isLive && isExtensionless &&
-                    (path.contains("/proxy/ts/stream/") || path.contains("/live/")) -> StreamFormat.PROGRESSIVE_TS
-                else -> StreamFormat.PROGRESSIVE_GENERIC
-            }
-        }
+        internal fun guessStreamFormat(url: String, isLive: Boolean = false): StreamFormat =
+            SharedMpvOptions.guessStreamFormat(url, isLive)
 
         fun isPlexSmbUri(uriString: String?): Boolean =
             MpvSlotSecurity.isPlexSmbUri(uriString)
