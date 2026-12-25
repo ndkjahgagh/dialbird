@@ -41,8 +41,42 @@ struct UncheckedSendable<Value>: @unchecked Sendable {
 
 /// Shared `NWPathMonitor` broadcaster invalidating DNS caches, pinned SOCKS5 routes, and
 /// pooled `URLSession`s whenever active network interfaces, gateways, or path status change.
+/// Also serves as the single consolidated `NWPathMonitor` for `AppModel` and `AppleVodDownloadManager` (`A-BUG-3`).
 final class AppleNetworkPathObserver: @unchecked Sendable {
     static let shared = AppleNetworkPathObserver()
+
+    struct PathSnapshot: Equatable, Sendable {
+        let status: NWPath.Status
+        let usesWifi: Bool
+        let usesEthernet: Bool
+        let usesCellular: Bool
+        let isExpensive: Bool
+        let isConstrained: Bool
+
+        var isOnline: Bool { status != .unsatisfied }
+
+        var isUnmeteredWifiOrEthernet: Bool {
+            status == .satisfied && (usesWifi || usesEthernet) && !isExpensive && !isConstrained
+        }
+
+        var appSignature: String {
+            let iface: String
+            if usesWifi { iface = "wifi" }
+            else if usesEthernet { iface = "eth" }
+            else if usesCellular { iface = "cell" }
+            else { iface = "other" }
+            return "\(status)|\(iface)|\(isExpensive)|\(isConstrained)"
+        }
+
+        init(path: NWPath) {
+            self.status = path.status
+            self.usesWifi = path.usesInterfaceType(.wifi)
+            self.usesEthernet = path.usesInterfaceType(.wiredEthernet)
+            self.usesCellular = path.usesInterfaceType(.cellular)
+            self.isExpensive = path.isExpensive
+            self.isConstrained = path.isConstrained
+        }
+    }
 
     private struct PathSignature: Equatable {
         let status: NWPath.Status
@@ -68,56 +102,126 @@ final class AppleNetworkPathObserver: @unchecked Sendable {
         }
     }
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private let queue = DispatchQueue(label: "com.dialbird.network.path-monitor", qos: .utility)
     private var monitor: NWPathMonitor?
     private var hasInitialSignature = false
     private var lastSignature: PathSignature?
+    private var lastSnapshot: PathSnapshot?
     private var observers: [UUID: () -> Void] = [:]
+    private var pathObservers: [UUID: @Sendable (PathSnapshot, Bool) -> Void] = [:]
+
+    private func ensureMonitorStartedLocked() {
+        guard monitor == nil else { return }
+        let newMonitor = NWPathMonitor()
+        newMonitor.pathUpdateHandler = { [weak self] path in
+            self?.handlePathUpdate(path)
+        }
+        monitor = newMonitor
+        newMonitor.start(queue: queue)
+    }
 
     func addObserver(_ handler: @escaping () -> Void) -> UUID {
         let id = UUID()
-        lock.lock()
+        condition.lock()
         observers[id] = handler
-        let shouldStart = (monitor == nil)
-        if shouldStart {
-            let newMonitor = NWPathMonitor()
-            newMonitor.pathUpdateHandler = { [weak self] path in
-                self?.handlePathUpdate(path)
-            }
-            monitor = newMonitor
-            lock.unlock()
-            newMonitor.start(queue: queue)
-            return id
+        ensureMonitorStartedLocked()
+        condition.unlock()
+        return id
+    }
+
+    /// Registers a path observer that optionally receives the current/initial `PathSnapshot`
+    /// (`isInitial == true`) as well as subsequent transitions (`isInitial == false`).
+    func addPathObserver(
+        deliverInitial: Bool = true,
+        _ handler: @escaping @Sendable (PathSnapshot, Bool) -> Void
+    ) -> UUID {
+        let id = UUID()
+        condition.lock()
+        pathObservers[id] = handler
+        ensureMonitorStartedLocked()
+        let existing = deliverInitial ? lastSnapshot : nil
+        condition.unlock()
+        if let existing {
+            handler(existing, true)
         }
-        lock.unlock()
         return id
     }
 
     func removeObserver(_ id: UUID) {
-        lock.lock()
+        condition.lock()
         observers.removeValue(forKey: id)
-        lock.unlock()
+        pathObservers.removeValue(forKey: id)
+        condition.unlock()
+    }
+
+    func currentSnapshot() -> PathSnapshot? {
+        condition.lock()
+        ensureMonitorStartedLocked()
+        let snap = lastSnapshot
+        condition.unlock()
+        return snap
+    }
+
+    /// Waits briefly off-main for the initial `NWPathMonitor` callback so cold-start checks never race
+    /// against an uninitialized default. Never blocks the main thread.
+    func awaitInitialSnapshot(timeoutSec: TimeInterval = 0.15) -> PathSnapshot? {
+        condition.lock()
+        ensureMonitorStartedLocked()
+        if let snap = lastSnapshot {
+            condition.unlock()
+            return snap
+        }
+        if Thread.isMainThread || timeoutSec <= 0 {
+            condition.unlock()
+            return nil
+        }
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while lastSnapshot == nil {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        let snap = lastSnapshot
+        condition.unlock()
+        return snap
     }
 
     private func handlePathUpdate(_ path: NWPath) {
         let signature = PathSignature(path: path)
-        var callbacks: [() -> Void] = []
-        lock.lock()
+        let snapshot = PathSnapshot(path: path)
+        var changeCallbacks: [() -> Void] = []
+        var snapshotCallbacks: [@Sendable (PathSnapshot, Bool) -> Void] = []
+        let isInitial: Bool
+
+        condition.lock()
+        let prevSnapshot = lastSnapshot
+        lastSnapshot = snapshot
         if !hasInitialSignature {
             hasInitialSignature = true
             lastSignature = signature
-            lock.unlock()
+            isInitial = true
+            snapshotCallbacks = Array(pathObservers.values)
+            condition.broadcast()
+            condition.unlock()
+            snapshotCallbacks.forEach { $0(snapshot, true) }
             return
         }
-        guard signature != lastSignature else {
-            lock.unlock()
-            return
+        isInitial = false
+        let signatureChanged = (signature != lastSignature)
+        let snapshotChanged = (snapshot != prevSnapshot)
+        if signatureChanged {
+            lastSignature = signature
+            changeCallbacks = Array(observers.values)
         }
-        lastSignature = signature
-        callbacks = Array(observers.values)
-        lock.unlock()
-        callbacks.forEach { $0() }
+        if signatureChanged || snapshotChanged {
+            snapshotCallbacks = Array(pathObservers.values)
+        }
+        condition.broadcast()
+        condition.unlock()
+
+        changeCallbacks.forEach { $0() }
+        snapshotCallbacks.forEach { $0(snapshot, isInitial) }
     }
 }
 
@@ -811,8 +915,47 @@ enum OriginScopedRedirectDelegate {
 /// initial requests nor redirect hops perform unpinned `URLSession` DNS lookups (preventing
 /// TTL=0 DNS rebinding TOCTOU).
 enum ApplePinnedHttpFetcher {
-    private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        static let shared = RedirectBlockingDelegate()
+    private static func lanPortKey(_ port: Int) -> Int {
+        (port == 80 || port == 443) ? 0 : port
+    }
+
+    private final class PooledFetchSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private final class TaskState {
+            let maxBytes: Int
+            var response: HTTPURLResponse?
+            var buffer = Data()
+            var overflowed = false
+            var continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>?
+
+            init(maxBytes: Int, continuation: CheckedContinuation<(Data?, HTTPURLResponse?), Never>) {
+                self.maxBytes = maxBytes
+                self.continuation = continuation
+            }
+        }
+
+        private let lock = NSLock()
+        private var states: [Int: TaskState] = [:]
+
+        func run(
+            session: URLSession,
+            request: URLRequest,
+            maxBytes: Int
+        ) async -> (Data?, HTTPURLResponse?) {
+            let task = session.dataTask(with: request)
+            let taskId = task.taskIdentifier
+            let taskBox = UncheckedSendable(value: task)
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    states[taskId] = TaskState(maxBytes: maxBytes, continuation: continuation)
+                    lock.unlock()
+                    task.resume()
+                }
+            } onCancel: {
+                taskBox.value.cancel()
+            }
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -822,10 +965,224 @@ enum ApplePinnedHttpFetcher {
         ) {
             completionHandler(nil)
         }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            guard let state = states[dataTask.taskIdentifier] else {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            state.response = http
+            if [301, 302, 303, 307, 308].contains(http.statusCode) {
+                let cont = state.continuation
+                state.continuation = nil
+                states.removeValue(forKey: dataTask.taskIdentifier)
+                lock.unlock()
+                completionHandler(.cancel)
+                cont?.resume(returning: (nil, http))
+                return
+            }
+            if !(200...299).contains(http.statusCode) || http.expectedContentLength > Int64(state.maxBytes) {
+                state.overflowed = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            if http.expectedContentLength > 0 {
+                state.buffer.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
+            }
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            guard let state = states[dataTask.taskIdentifier] else {
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            if state.buffer.count + data.count > state.maxBytes {
+                state.overflowed = true
+                state.buffer.removeAll(keepingCapacity: false)
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            state.buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let state = states.removeValue(forKey: task.taskIdentifier)
+            lock.unlock()
+            guard let state, let cont = state.continuation else { return }
+            state.continuation = nil
+            if error != nil || state.overflowed || state.buffer.isEmpty {
+                cont.resume(returning: (nil, state.response))
+            } else {
+                cont.resume(returning: (state.buffer, state.response))
+            }
+        }
     }
 
-    private static func lanPortKey(_ port: Int) -> Int {
-        (port == 80 || port == 443) ? 0 : port
+    private final class PinnedFetchSessionPool: @unchecked Sendable {
+        static let shared = PinnedFetchSessionPool()
+
+        private struct Key: Hashable {
+            let providerId: ObjectIdentifier
+            let host: String
+            let port: Int32
+            let ips: [String]
+            let timeoutSec: Int
+        }
+
+        private struct Entry {
+            let route: ApplePinnedHttpRouteHandle
+            let session: URLSession
+            let delegate: PooledFetchSessionDelegate
+            var lastUsedUptime: TimeInterval
+            var lastUsedSeq: UInt64
+        }
+
+        private static let maxEntries = 16
+        private static let idleTtlSeconds: TimeInterval = 60.0
+
+        private let lock = NSLock()
+        private var entries: [Key: Entry] = [:]
+        private var nextSeq: UInt64 = 0
+        private var pathObserverToken: UUID?
+
+        private init() {
+            pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
+                self?.invalidateAll()
+            }
+        }
+
+        func acquire(
+            provider: ApplePinnedHttpProvider,
+            host: String,
+            port: Int32,
+            approvedIps: [String],
+            timeoutInterval: TimeInterval
+        ) -> (session: URLSession, delegate: PooledFetchSessionDelegate, ephemeralRoute: ApplePinnedHttpRouteHandle?)? {
+            let now = ProcessInfo.processInfo.systemUptime
+            let isDefaultProvider = (provider === ApplePinnedHttpProvider.shared)
+            let key = Key(
+                providerId: ObjectIdentifier(provider),
+                host: host.lowercased(),
+                port: port,
+                ips: approvedIps,
+                timeoutSec: Int(timeoutInterval.rounded())
+            )
+
+            var evicted: [Entry] = []
+            if isDefaultProvider {
+                lock.lock()
+                for (k, v) in entries where (now - v.lastUsedUptime) > Self.idleTtlSeconds {
+                    if let removed = entries.removeValue(forKey: k) {
+                        evicted.append(removed)
+                    }
+                }
+                if var hit = entries[key] {
+                    nextSeq &+= 1
+                    hit.lastUsedUptime = now
+                    hit.lastUsedSeq = nextSeq
+                    entries[key] = hit
+                    lock.unlock()
+                    evicted.forEach {
+                        $0.session.finishTasksAndInvalidate()
+                        $0.route.close()
+                    }
+                    return (hit.session, hit.delegate, nil)
+                }
+                lock.unlock()
+            }
+            evicted.forEach {
+                $0.session.finishTasksAndInvalidate()
+                $0.route.close()
+            }
+
+            guard let route = provider.createRoute(
+                host: host,
+                port: port,
+                approvedAddressLiterals: approvedIps
+            ) else {
+                return nil
+            }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = nil
+            cfg.httpShouldSetCookies = false
+            cfg.urlCredentialStorage = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.timeoutIntervalForRequest = timeoutInterval
+            cfg.timeoutIntervalForResource = max(timeoutInterval, 24)
+            cfg.httpMaximumConnectionsPerHost = 6
+            guard route.configure(configuration: cfg) else {
+                route.close()
+                return nil
+            }
+            let delegate = PooledFetchSessionDelegate()
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+
+            guard isDefaultProvider else {
+                return (session, delegate, route)
+            }
+
+            var toRelease: [Entry] = []
+            lock.lock()
+            if let existing = entries[key] {
+                lock.unlock()
+                session.invalidateAndCancel()
+                route.close()
+                return (existing.session, existing.delegate, nil)
+            }
+            nextSeq &+= 1
+            entries[key] = Entry(
+                route: route,
+                session: session,
+                delegate: delegate,
+                lastUsedUptime: now,
+                lastUsedSeq: nextSeq
+            )
+            while entries.count > Self.maxEntries {
+                if let eldestKey = entries.min(by: { $0.value.lastUsedSeq < $1.value.lastUsedSeq })?.key,
+                   let removed = entries.removeValue(forKey: eldestKey) {
+                    toRelease.append(removed)
+                } else {
+                    break
+                }
+            }
+            lock.unlock()
+            toRelease.forEach {
+                $0.session.finishTasksAndInvalidate()
+                $0.route.close()
+            }
+            return (session, delegate, nil)
+        }
+
+        func invalidateAll() {
+            lock.lock()
+            let drained = Array(entries.values)
+            entries.removeAll()
+            lock.unlock()
+            drained.forEach {
+                $0.session.invalidateAndCancel()
+                $0.route.close()
+            }
+        }
     }
 
     static func fetch(
@@ -916,132 +1273,62 @@ enum ApplePinnedHttpFetcher {
             }
 
             let routeHost = AppleNetworkAddressPolicy.stripBrackets(hopOrigin.host)
-            guard let route = provider.createRoute(
+            guard let handle = PinnedFetchSessionPool.shared.acquire(
+                provider: provider,
                 host: routeHost,
                 port: Int32(hopOrigin.port),
-                approvedAddressLiterals: Array(approvedIps.prefix(4))
+                approvedIps: Array(approvedIps.prefix(4)),
+                timeoutInterval: timeoutInterval
             ) else {
                 return nil
             }
 
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.urlCache = nil
-            cfg.httpCookieStorage = nil
-            cfg.httpShouldSetCookies = false
-            cfg.urlCredentialStorage = nil
-            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.timeoutIntervalForRequest = timeoutInterval
-            cfg.timeoutIntervalForResource = max(timeoutInterval, 24)
-            guard route.configure(configuration: cfg) else {
-                route.close()
+            let (dataOpt, respOpt) = await handle.delegate.run(
+                session: handle.session,
+                request: currentRequest,
+                maxBytes: maxBytes
+            )
+            if let ephemeralRoute = handle.ephemeralRoute {
+                handle.session.invalidateAndCancel()
+                ephemeralRoute.close()
+            }
+
+            guard !Task.isCancelled, let http = respOpt else {
                 return nil
             }
-            let session = URLSession(configuration: cfg, delegate: RedirectBlockingDelegate.shared, delegateQueue: nil)
 
-            enum HopOutcome {
-                case redirect(URLRequest)
-                case success(Data, HTTPURLResponse)
-                case stop
-            }
-
-            let outcome: HopOutcome
-            do {
-                let (asyncBytes, resp) = try await session.bytes(for: currentRequest)
-                guard !Task.isCancelled, let http = resp as? HTTPURLResponse else {
-                    asyncBytes.task.cancel()
-                    session.invalidateAndCancel()
-                    route.close()
+            if [301, 302, 303, 307, 308].contains(http.statusCode),
+               let locationRaw = http.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !locationRaw.isEmpty {
+                guard redirectCount < maxRedirects,
+                      let nextUrl = URL(string: locationRaw, relativeTo: hopUrl)?.absoluteURL else {
                     return nil
                 }
-
-                if [301, 302, 303, 307, 308].contains(http.statusCode),
-                   let locationRaw = http.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !locationRaw.isEmpty {
-                    asyncBytes.task.cancel()
-                    session.invalidateAndCancel()
-                    route.close()
-
-                    guard redirectCount < maxRedirects,
-                          let nextUrl = URL(string: locationRaw, relativeTo: hopUrl)?.absoluteURL else {
-                        return nil
-                    }
-                    var candidateReq = currentRequest
-                    candidateReq.url = nextUrl
-                    if http.statusCode == 303 && candidateReq.httpMethod?.uppercased() != "HEAD" {
-                        candidateReq.httpMethod = "GET"
-                    }
-                    let eval = OriginScopedRedirectDelegate.evaluateRedirect(
-                        from: http.url ?? hopUrl,
-                        initialOrigin: initialOrigin,
-                        initialTargetIsLan: effectiveInitialTargetIsLan ?? false,
-                        stillSameOrigin: stillSameOrigin,
-                        leftLanZone: leftLanZone,
-                        newRequest: candidateReq,
-                        customAuthHeaderNames: customAuthHeaderNames,
-                        blockHttpsDowngrade: true
-                    )
-                    guard let sanitizedNext = eval.request else {
-                        return nil
-                    }
-                    stillSameOrigin = eval.nextSameOrigin
-                    leftLanZone = eval.nextLeftLanZone
-                    outcome = .redirect(sanitizedNext)
-                } else if (200...299).contains(http.statusCode),
-                          http.expectedContentLength <= Int64(maxBytes) {
-                    let taskBox = UncheckedSendable(value: asyncBytes.task)
-                    let dataOpt = try await withTaskCancellationHandler {
-                        var buf = Data()
-                        if http.expectedContentLength > 0 {
-                            buf.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
-                        }
-                        var chunk = [UInt8]()
-                        chunk.reserveCapacity(16_384)
-                        for try await byte in asyncBytes {
-                            if Task.isCancelled { return Data?.none }
-                            chunk.append(byte)
-                            if chunk.count >= 16_384 {
-                                buf.append(contentsOf: chunk)
-                                chunk.removeAll(keepingCapacity: true)
-                                if buf.count > maxBytes { return Data?.none }
-                            }
-                        }
-                        if !chunk.isEmpty {
-                            buf.append(contentsOf: chunk)
-                        }
-                        if Task.isCancelled || buf.isEmpty || buf.count > maxBytes {
-                            return Data?.none
-                        }
-                        return buf
-                    } onCancel: {
-                        taskBox.value.cancel()
-                    }
-                    asyncBytes.task.cancel()
-                    session.invalidateAndCancel()
-                    route.close()
-                    if let data = dataOpt {
-                        outcome = .success(data, http)
-                    } else {
-                        outcome = .stop
-                    }
-                } else {
-                    asyncBytes.task.cancel()
-                    session.invalidateAndCancel()
-                    route.close()
-                    outcome = .stop
+                var candidateReq = currentRequest
+                candidateReq.url = nextUrl
+                if http.statusCode == 303 && candidateReq.httpMethod?.uppercased() != "HEAD" {
+                    candidateReq.httpMethod = "GET"
                 }
-            } catch {
-                session.invalidateAndCancel()
-                route.close()
-                return nil
-            }
-
-            switch outcome {
-            case .redirect(let nextReq):
-                currentRequest = nextReq
+                let eval = OriginScopedRedirectDelegate.evaluateRedirect(
+                    from: http.url ?? hopUrl,
+                    initialOrigin: initialOrigin,
+                    initialTargetIsLan: effectiveInitialTargetIsLan ?? false,
+                    stillSameOrigin: stillSameOrigin,
+                    leftLanZone: leftLanZone,
+                    newRequest: candidateReq,
+                    customAuthHeaderNames: customAuthHeaderNames,
+                    blockHttpsDowngrade: true
+                )
+                guard let sanitizedNext = eval.request else {
+                    return nil
+                }
+                stillSameOrigin = eval.nextSameOrigin
+                leftLanZone = eval.nextLeftLanZone
+                currentRequest = sanitizedNext
                 redirectCount += 1
-            case .success(let data, let http):
+            } else if (200...299).contains(http.statusCode), let data = dataOpt {
                 return (data, http)
-            case .stop:
+            } else {
                 return nil
             }
         }

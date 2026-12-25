@@ -77,13 +77,13 @@ It writes these files to `dist/`:
 
 ### Desktop packages
 
-- **Windows:** [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) writes the portable ZIP and the MSIX to `windows/dist/`. It can sign with a `.pfx` file, a certificate from the Windows store or a USB token (`-CertThumbprint`), or Azure Artifact Signing.
-- **Linux:** on Linux, run `./gradlew :app-desktop:packageDeb :app-desktop:packageRpm`. The packages are written under `android/app-desktop/build/compose/binaries/`.
-- **macOS:** build with JDK 17 and an LGPL-only `libmpv` and FFmpeg, then run `./gradlew :app-desktop:packageDmg`. Homebrew's `mpv` links GPL libraries and is refused.
+- **Windows:** run [`windows/scripts/Provision-PinnedLibMpv.ps1`](../windows/scripts/Provision-PinnedLibMpv.ps1) to fetch and SHA-256-verify the pinned LGPL `libmpv-2.dll` (works locally using `$env:TEMP` and auto-discovered `7z.exe`, short-circuiting when already cached). Then run [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1), which writes the Portable ZIP and MSIX to `windows/dist/`, stages only Windows-applicable licenses (never foreign-OS source offers or duplicate `app/licenses/` copies), and verifies both the Portable ZIP and MSIX with [`windows/scripts/verify_windows_lgpl_release.py`](../windows/scripts/verify_windows_lgpl_release.py). It can sign with a `.pfx` file, a certificate from the Windows store or a USB token (`-CertThumbprint`), or Azure Artifact Signing.
+- **Linux:** provision the pinned LGPL `libmpv.so.2` closure via [`linux/scripts/provision_pinned_linux_libmpv.py`](../linux/scripts/provision_pinned_linux_libmpv.py) (or rebuild from scratch with [`linux/scripts/build_linux_lgpl_mpv.sh`](../linux/scripts/build_linux_lgpl_mpv.sh) and restamp companion source archives with [`linux/scripts/restamp_linux_lgpl_sources.py`](../linux/scripts/restamp_linux_lgpl_sources.py)). Package `.deb`, `.rpm`, and portable `.tar.gz` bundles with `./gradlew :app-desktop:packageDeb :app-desktop:packageRpm :app-desktop:packageLinuxPortableTarGz` (each includes the `-Xmx384m` headless `dialbird-dvr-agent` launcher and omits Windows-only `jdk.accessibility`/`jdk.crypto.mscapi` from jlink). Verify native teardown under Xvfb with `./gradlew :app-desktop:linuxDesktopExitGate`. Packages are written under `android/app-desktop/build/compose/binaries/`.
+- **macOS:** build with JDK 17 and an LGPL-only `libmpv.2.dylib` + FFmpeg (Homebrew's `mpv` links GPL libraries and is refused), then run `./gradlew :app-desktop:packageDmg` (or `:app-desktop:packagePkg`). Packaging bundles `DialbirdDesktop.icns`, `macos-entitlements.plist`, `Info.plist` LAN/Bonjour declarations (`NSLocalNetworkUsageDescription`, `NSBonjourServices`), the `-Xmx384m` headless `dialbird-dvr-agent` launcher (`-Dapple.awt.UIElement=true`), and macOS LGPL notices/offers configured via `-Pdialbird.macos.*`.
 
 ### Inspecting the signed media payloads
 
-Both [`android/build-local.ps1`](../android/build-local.ps1) and [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) verify staged archives, nested JARs, Compose `.cvr`, licenses, and seed exclusion before publishing. Both scripts require Python 3 and run the static and media verifiers. You can run the Python verifier independently from the repository root after either package build:
+Both [`android/build-local.ps1`](../android/build-local.ps1) and [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) verify staged archives, nested JARs, Compose `.cvr`, licenses, and seed exclusion before publishing. All LGPL scanners (`app-desktop` Gradle & runtime `LibMpvNative`, `build-msix.ps1`, `verify_windows_lgpl_release.py`, `ci_guards.py`, `verify-release-media.py`, and `provision_pinned_linux_libmpv.py`) share the canonical GPL/nonfree marker table in [`android/scripts/gpl-prohibited-markers.json`](../android/scripts/gpl-prohibited-markers.json). You can run the Python verifier independently from the repository root after either package build:
 
 ```text
 python android/scripts/verify-release-media.py dist/dialbird-release.apk dist/dialbird-release-arm64-v8a.apk dist/dialbird-release-armeabi-v7a.apk dist/dialbird-release.aab windows/dist/DialbirdDesktop.msix
@@ -96,7 +96,7 @@ A new codec string, or a known string in an unexpected library, fails the check.
 Every public Windows release publishes a companion LGPL corresponding-source archive (`DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip`) alongside `DialbirdDesktop-<version>-windows-x86_64-portable.zip` / `DialbirdDesktop.msix` on `https://github.com/ndkjahgagh/dialbird/releases`.
 
 - [`WINDOWS-NATIVE-INVENTORY.json`](../android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json) pins the exact `libmpv-2.dll` size and SHA-256 digest, the `zhongfly/mpv-winbuild` LGPL build tag (`-Dgpl=false`), and the 11 embedded LGPL component versions/revisions (`libmpv`, `ffmpeg`, `libplacebo`, `libbluray`, `libudfread`, `fribidi`, `lame`, `libssh`, `libsoxr`, `openal-soft`, `libiconv`), and all 16 required companion `MANIFEST.json` source archives.
-- When building a public Windows MSIX or Portable ZIP release, pass `-RequireReleaseSourceMaterials` together with `-ReleaseSourceMaterialsZip`, `-ReleaseSourceMaterialsSha256`, and `-ReleaseSourceUrl` to [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1). Before `makeappx.exe` packs the layout, `build-msix.ps1` runs [`windows/scripts/verify_windows_lgpl_release.py`](../windows/scripts/verify_windows_lgpl_release.py) (`--verify-local` and `--verify-materials`) to verify `libmpv-2.dll`, `THIRD-PARTY-NOTICES.txt`, and every source tarball in `MANIFEST.json`, writes `licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt` into the layout, and re-verifies the signed MSIX (`--msix` + `--require-msix-offer`) before atomic promotion:
+- When building a public Windows MSIX or Portable ZIP release, pass `-RequireReleaseSourceMaterials` together with `-ReleaseSourceMaterialsZip`, `-ReleaseSourceMaterialsSha256`, and `-ReleaseSourceUrl` to [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1). Before `makeappx.exe` packs the layout, `build-msix.ps1` runs [`windows/scripts/verify_windows_lgpl_release.py`](../windows/scripts/verify_windows_lgpl_release.py) (`--verify-local` and `--verify-materials`) to verify `libmpv-2.dll`, `THIRD-PARTY-NOTICES.txt`, and every source tarball in `MANIFEST.json`, writes `licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt` into the layout, rejects any foreign-OS offer files (`LINUX-NATIVE-SOURCE-OFFER.txt`, `MACOS-NATIVE-SOURCE-OFFER.txt`), and verifies **both** the Portable ZIP and signed MSIX (`--msix` + `--require-msix-offer`) before atomic promotion:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\scripts\build-msix.ps1 `
@@ -117,12 +117,14 @@ python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows
 
 ### Continuous Integration
 
-[`.github/workflows/android.yml`](../.github/workflows/android.yml) runs on every push, pull request, and manual dispatch.
-- The `build` job uses Ubuntu, Temurin JDK 17, SDK 37.2 and `gradle/actions/setup-gradle` (pinned by commit SHA, which also validates `gradle-wrapper.jar`).
-- It runs [`ci_guards.py`](../android/scripts/ci_guards.py) (credential leaks, LGPL compliance, translation parity), every module's unit tests and lint, a debug build and an R8 release build.
-- The `windows-desktop-test` job runs `:core-data:jvmTest`, `:core-vm:jvmTest`, `:dvr-agent:test`, and `:app-desktop:test` on `windows-latest`.
-- No signing secrets are required.
-- Test and lint reports are uploaded as an artifact when a job fails.
+[`.github/workflows/android.yml`](../.github/workflows/android.yml) runs on every push, pull request, and manual dispatch, and shares [`.github/actions/setup-dialbird-jdk/action.yml`](../.github/actions/setup-dialbird-jdk/action.yml) (Amazon Corretto JDK 17 default with automatic Eclipse Temurin fallback) with [`.github/workflows/windows-signpath-release.yml`](../.github/workflows/windows-signpath-release.yml).
+- The `build` job uses Ubuntu, SDK 37.2, and `gradle/actions/setup-gradle` (pinned by commit SHA, which also validates `gradle-wrapper.jar`).
+- It runs [`ci_guards.py`](../android/scripts/ci_guards.py) (credential leaks, LGPL compliance, translation parity), `android/scripts`, `linux/scripts`, and `windows/scripts` Python tests, every module's unit tests and lint, a debug build, and an R8 release build. It also caches and provisions the pinned Linux LGPL `libmpv.so.2` closure and runs `:app-desktop:linuxDesktopExitGate` under `xvfb-run` when provisioned.
+- The `windows-desktop-test` job caches `windows/.tools/mpv-lgpl` keyed by `WINDOWS-NATIVE-INVENTORY.json`, verifies `libmpv-2.dll`, and runs `:core-data:jvmTest`, `:core-vm:jvmTest`, `:dvr-agent:test`, and `:app-desktop:test` on `windows-latest`.
+- The `macos-desktop-test` job runs JVM/desktop/DVR tests on `macos-15`, builds an unsigned `.dmg` smoke package (`-Pdialbird.requireBundledMpv=false :app-desktop:packageDmg`), and uploads test reports on failure.
+- In [`windows-signpath-release.yml`](../.github/workflows/windows-signpath-release.yml), if `SIGNPATH_ORGANIZATION_ID` is empty on a `release` event, the workflow emits an explicit warning and job summary notice explaining that `sign-and-publish` is skipped.
+- No signing secrets are required for CI (`android.yml`).
+- Test and lint reports are uploaded as artifacts when a job fails.
 
 ### Optional live Dispatcharr smoke test
 

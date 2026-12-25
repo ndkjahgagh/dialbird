@@ -19,7 +19,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,7 +60,8 @@ import coil3.request.crossfade
 import coil3.size.Precision
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.ui.PlatformLogging
-import com.dialbird.app.ui.configureSoftwareArgb8888
+import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.configureVodPosterBitmapPolicy
 import com.dialbird.app.ui.extractBadgeCode
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.settings.FeedbackEvents
@@ -352,6 +352,8 @@ internal fun VodPosterArtwork(
     modifier: Modifier = Modifier,
     rawOriginalUrl: String = "",
     forceJpgUrl: String = "",
+    rawOriginalUrlProvider: (() -> String)? = null,
+    forceJpgUrlProvider: (() -> String)? = null,
     retryGeneration: Int = 0,
     itemKey: String? = null,
     onTerminalLoadResult: ((itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) -> Unit)? = null,
@@ -361,14 +363,15 @@ internal fun VodPosterArtwork(
     val artworkHost = rememberPlatformArtworkHost()
     // 0 = primary, 1 = rawOriginal (on HTTP 500), 2 = forceJpg (on decode failure); max 1 automatic fallback step per card.
     var fallbackMode by remember(posterUrl, retryGeneration) { mutableIntStateOf(0) }
+    var resolvedFallbackUrl by remember(posterUrl, retryGeneration) { mutableStateOf("") }
     val latestItemKey by rememberUpdatedState(itemKey)
     val latestOnTerminalResult by rememberUpdatedState(onTerminalLoadResult)
     val latestIsJellyfin by rememberUpdatedState(isJellyfinArtwork)
-    val activeUrl = when (fallbackMode) {
-        1 -> rawOriginalUrl.ifBlank { posterUrl }
-        2 -> forceJpgUrl.ifBlank { posterUrl }
-        else -> posterUrl
-    }
+    val latestRawOriginalUrl by rememberUpdatedState(rawOriginalUrl)
+    val latestForceJpgUrl by rememberUpdatedState(forceJpgUrl)
+    val latestRawOriginalProvider by rememberUpdatedState(rawOriginalUrlProvider)
+    val latestForceJpgProvider by rememberUpdatedState(forceJpgUrlProvider)
+    val activeUrl = if (fallbackMode == 0) posterUrl else resolvedFallbackUrl.ifBlank { posterUrl }
     val activeCacheKey = remember(cacheKey, fallbackMode) {
         if (cacheKey.isNullOrBlank()) {
             null
@@ -389,7 +392,7 @@ internal fun VodPosterArtwork(
                     .data(activeUrl)
                     .size(decodeWidthPx, decodeHeightPx)
                     .precision(Precision.INEXACT)
-                    .configureSoftwareArgb8888()
+                    .configureVodPosterBitmapPolicy()
                     .apply {
                         extras[RETRY_EXTRA_KEY] = retryGeneration
                         if (!activeCacheKey.isNullOrBlank()) {
@@ -419,13 +422,20 @@ internal fun VodPosterArtwork(
                         if (isDecodeFailure && latestIsJellyfin && !failedKey.isNullOrBlank()) {
                             artworkHost.evictJellyfinDiskCacheKeysAsync(listOf(failedKey))
                         }
-                        val canFallbackRaw = fallbackMode == 0 && httpCode == 500 && rawOriginalUrl.isNotBlank() && rawOriginalUrl != activeUrl
-                        val canFallbackJpg = fallbackMode == 0 && isDecodeFailure && forceJpgUrl.isNotBlank() && forceJpgUrl != activeUrl
-                        if (canFallbackRaw) {
+                        // AND-PERF-5: Compute fallback URLs lazily only on failure instead of eagerly per card.
+                        val rawCandidate = if (fallbackMode == 0 && httpCode == 500) {
+                            latestRawOriginalUrl.ifBlank { latestRawOriginalProvider?.invoke().orEmpty() }
+                        } else ""
+                        val jpgCandidate = if (fallbackMode == 0 && isDecodeFailure && rawCandidate.isBlank()) {
+                            latestForceJpgUrl.ifBlank { latestForceJpgProvider?.invoke().orEmpty() }
+                        } else ""
+                        if (rawCandidate.isNotBlank() && rawCandidate != activeUrl) {
                             PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying raw original")
+                            resolvedFallbackUrl = rawCandidate
                             fallbackMode = 1
-                        } else if (canFallbackJpg) {
+                        } else if (jpgCandidate.isNotBlank() && jpgCandidate != activeUrl) {
                             PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying jpg fallback")
+                            resolvedFallbackUrl = jpgCandidate
                             fallbackMode = 2
                         } else {
                             PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code)")
@@ -435,7 +445,7 @@ internal fun VodPosterArtwork(
                         }
                     },
                 )
-                val painterState by painter.state.collectAsState()
+                val painterState by painter.state.collectAsStateMultiplatform()
                 if (painterState is AsyncImagePainter.State.Success) {
                     Image(
                         painter = painter,
@@ -490,6 +500,8 @@ internal fun VodPosterCardBase(
     cacheKey: String? = null,
     rawOriginalUrl: String = "",
     forceJpgUrl: String = "",
+    rawOriginalUrlProvider: (() -> String)? = null,
+    forceJpgUrlProvider: (() -> String)? = null,
     retryGeneration: Int = 0,
     itemKey: String? = null,
     isInWatchlist: Boolean = false,
@@ -550,6 +562,8 @@ internal fun VodPosterCardBase(
                     posterUrl = posterUrl,
                     rawOriginalUrl = rawOriginalUrl,
                     forceJpgUrl = forceJpgUrl,
+                    rawOriginalUrlProvider = rawOriginalUrlProvider,
+                    forceJpgUrlProvider = forceJpgUrlProvider,
                     imageLoader = imageLoader,
                     retryGeneration = retryGeneration,
                     decodeWidthPx = decodeWidthPx,

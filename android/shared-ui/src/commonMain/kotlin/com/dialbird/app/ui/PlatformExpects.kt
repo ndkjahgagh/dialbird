@@ -119,3 +119,5 @@ expect fun rememberPlatformExactAlarmSettingsLauncher(
 ): () -> Unit
 
 expect fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder
+
+expect fun ImageRequest.Builder.configureVodPosterBitmapPolicy(): ImageRequest.Builder

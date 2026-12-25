@@ -65,11 +65,29 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.TimeZone
+
+private data class RecordingTimeStepperSpec(
+    val labelRes: StringResource,
+    val adjust: (ZonedDateTime) -> ZonedDateTime,
+)
+
+private val RECORDING_TIME_STEPPERS: List<RecordingTimeStepperSpec> = listOf(
+    RecordingTimeStepperSpec(Res.string.recordings_step_minus_1d) { it.minusDays(1) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_plus_1d) { it.plusDays(1) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_minus_1h) { it.minusHours(1) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_plus_1h) { it.plusHours(1) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_minus_15m) { it.minusMinutes(15) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_plus_15m) { it.plusMinutes(15) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_minus_5m) { it.minusMinutes(5) },
+    RecordingTimeStepperSpec(Res.string.recordings_step_plus_5m) { it.plusMinutes(5) },
+)
 
 internal sealed interface RecordWindowResult {
     data class Valid(val startMs: Long, val endMs: Long) : RecordWindowResult
@@ -484,45 +502,15 @@ fun RecordDialog(
                             fontWeight = FontWeight.SemiBold,
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_minus_1d), focusRequester = firstStepperFocus) {
-                                startMs = selectedZoned.minusDays(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_plus_1d)) {
-                                startMs = selectedZoned.plusDays(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_minus_1h)) {
-                                startMs = selectedZoned.minusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_plus_1h)) {
-                                startMs = selectedZoned.plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_minus_15m)) {
-                                startMs = selectedZoned.minusMinutes(15).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_plus_15m)) {
-                                startMs = selectedZoned.plusMinutes(15).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_minus_5m)) {
-                                startMs = selectedZoned.minusMinutes(5).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
-                            }
-                            DialbirdActionPill(stringResource(Res.string.recordings_step_plus_5m)) {
-                                startMs = selectedZoned.plusMinutes(5).withSecond(0).withNano(0).toInstant().toEpochMilli()
-                                userChoseTargetLocation = true
-                                error = null
+                            RECORDING_TIME_STEPPERS.forEachIndexed { idx, spec ->
+                                DialbirdActionPill(
+                                    label = stringResource(spec.labelRes),
+                                    focusRequester = if (idx == 0) firstStepperFocus else null,
+                                ) {
+                                    startMs = spec.adjust(selectedZoned).withSecond(0).withNano(0).toInstant().toEpochMilli()
+                                    userChoseTargetLocation = true
+                                    error = null
+                                }
                             }
                         }
                     } else {

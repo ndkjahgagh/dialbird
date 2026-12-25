@@ -43,6 +43,29 @@ object ApplePlaybackState {
                 store.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs, state.activeProfile)
         }
 
+    /** Bounded query over auto-record-eligible channels avoiding bridging 40k items on @MainActor. */
+    fun searchPermittedChannels(
+        store: DialbirdStore,
+        state: MainUiState,
+        query: String,
+        limit: Int = 120,
+    ): List<ChannelEntity> {
+        val cap = limit.coerceAtLeast(1)
+        val q = query.trim()
+        val out = ArrayList<ChannelEntity>(minOf(cap, 120))
+        for (channel in state.allEnabledChannels) {
+            if (SourceType.playsOnlyInApp(channel.sourceId)) continue
+            if (q.isNotEmpty() &&
+                !channel.title.contains(q, ignoreCase = true) &&
+                !channel.bucket.contains(q, ignoreCase = true)
+            ) continue
+            if (!store.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs, state.activeProfile)) continue
+            out.add(channel)
+            if (out.size >= cap) break
+        }
+        return out
+    }
+
     suspend fun groupingPeers(
         state: MainUiState,
         primary: ChannelEntity,

@@ -26,10 +26,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: "17"
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
@@ -58,7 +55,9 @@ jobs:
 
       - name: Native packaging & CI guard regressions
         working-directory: .
-        run: python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
+        run: |
+          python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
+          python3 -B -m unittest discover -s linux/scripts -p 'test_*.py'
 
       - name: Windows LGPL native inventory & release verifier
         working-directory: .
@@ -66,11 +65,33 @@ jobs:
           python3 -B -m unittest discover -s windows/scripts -p 'test_verify_windows_lgpl_release.py'
           python3 -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
 
+      - name: Cache pinned Linux LGPL libmpv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: linux/.tools/mpv-lgpl
+          key: linux-mpv-lgpl-${{ hashFiles('linux/LINUX-NATIVE-INVENTORY.pin.json') }}
+
+      - name: Provision pinned Linux LGPL libmpv
+        id: linux-mpv
+        working-directory: .
+        run: |
+          if python3 -B linux/scripts/provision_pinned_linux_libmpv.py; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not provision pinned Linux LGPL libmpv.so.2; native Linux exit gate will be skipped."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux desktop & Xvfb runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libegl1 libgl1 libgl1-mesa-dri libgbm1 libdrm2 libpulse0 \
+            libpipewire-0.3-0 libwayland-client0 libwayland-egl1 \
+            libx11-xcb1 libxrandr2 libxss1 libxtst6
+
       - name: All 8 module unit tests and 4 module lints
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y xvfb
-          fi
           xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew --no-daemon --max-workers=2 --stacktrace --continue \
             :core-model:jvmTest \
             :core-player-api:jvmTest \
@@ -84,6 +105,13 @@ jobs:
             :core-vm:lint \
             :shared-ui:lint \
             :app:lintRelease
+
+      - name: Linux native libmpv exit gate
+        if: steps.linux-mpv.outputs.available == 'true'
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew --no-daemon --max-workers=2 --stacktrace \
+            -Pdialbird.linux.requirePinnedInventory=true \
+            :app-desktop:linuxDesktopExitGate
 
       - name: Debug APK, R8 release minification, and instrumented-test compile
         run: |
@@ -159,6 +187,12 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/Test-PublishVerifiedRelease.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Cache pinned Windows LGPL libmpv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: windows/.tools/mpv-lgpl
+          key: windows-mpv-lgpl-${{ hashFiles('android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json') }}
+
       - name: Windows LGPL verifier & libmpv-2.dll check
         working-directory: .
         run: |
@@ -169,10 +203,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: "17"
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -267,10 +298,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: "17"
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -301,8 +329,17 @@ jobs:
                   raise SystemExit(f"No tests executed for {module}")
           PY
 
+      - name: Build unsigned macOS DMG packaging smoke check
+        run: |
+          ./gradlew --no-daemon --max-workers=2 --stacktrace \
+            -Pdialbird.requireBundledMpv=false \
+            :app-desktop:packageDmg
+          DMG="$(find app-desktop/build/compose/binaries/main/dmg -maxdepth 1 -name '*.dmg' -size +0c -print -quit)"
+          test -n "${DMG}"
+          echo "Built unsigned macOS DMG smoke artifact: ${DMG}"
+
       - name: Upload macOS test reports
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-desktop-reports
@@ -325,10 +362,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: "17"
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Install Linux emulator runtime dependencies
         run: |

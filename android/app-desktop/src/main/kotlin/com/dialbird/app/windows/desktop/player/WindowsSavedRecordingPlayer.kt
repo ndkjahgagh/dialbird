@@ -1,9 +1,9 @@
 package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
+import com.dialbird.app.data.smb.SmbLoopbackHttpProxy
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
@@ -17,7 +17,6 @@ import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.SmbRecordingStorage
-import com.dialbird.app.recording.SmbRecordingStorageBase
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.SavedRecordingPlaybackState
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
@@ -34,348 +33,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.BufferedInputStream
-import java.io.Closeable
 import java.io.File
-import java.io.IOException
-import java.io.OutputStream
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.net.URI
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
-import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.logging.Logger
-
-/**
- * Ephemeral `127.0.0.1` HTTP range server wrapping [SmbRecordingStorage.openReadSession]
- * with a per-session secret path token and `(recordingId, relativePath)` or direct
- * `(SmbDvrConfig, relativePath)` keying so `libmpv` seeks and plays multi-part SMB recordings
- * and non-Windows `plexsmb://` media smoothly.
- *
- * Resilient against transient `ServerSocket.accept()` [IOException]s (exponential backoff 50–200ms)
- * and tracks every active client [Socket] so [close] unblocks blocked reader threads immediately.
- */
-internal class LocalhostSmbRangeProxy(
-    private val smbSecretStore: SmbDvrSecretStore? = null,
-    private val expectedTargetId: String = "",
-    serverSocketFactory: () -> ServerSocket = { ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")) },
-    private val readSessionOpener: (SmbDvrConfig, String) -> SmbRecordingStorageBase.ReadHandle =
-        SmbRecordingStorage::openReadSession,
-    private val acceptBackoffMsProvider: (Int) -> Long = { attempt -> minOf(200L, 50L * attempt) },
-) : Closeable {
-
-    private data class RegisteredSmbTarget(
-        val relativePath: String,
-        val explicitConfig: SmbDvrConfig? = null,
-    )
-
-    private val token = Base64.getUrlEncoder().withoutPadding().encodeToString(
-        ByteArray(18).also(SecureRandom()::nextBytes),
-    )
-    private val tokenBytes = token.toByteArray(Charsets.US_ASCII)
-    private val socket = serverSocketFactory()
-    private val acceptExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "dialbird-smb-proxy-accept").apply { isDaemon = true }
-    }
-    private val pool = WindowsSavedRecordingPlayer.newSmbProxyWorkerPool()
-    private val closed = AtomicBoolean(false)
-    private val targets = ConcurrentHashMap<String, RegisteredSmbTarget>()
-    private val failedPartKeys = ConcurrentHashMap.newKeySet<String>()
-    private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
-
-    val boundPort: Int get() = socket.localPort
-    internal val activeClientCount: Int get() = activeClients.size
-
-    /** M45: Returns true and clears the failure flag if any SMB read failed or truncated prematurely. */
-    fun consumeAnyReadFailure(): Boolean {
-        if (failedPartKeys.isEmpty()) return false
-        failedPartKeys.clear()
-        return true
-    }
-
-    fun registerTarget(recordingId: String, relativePath: String): String {
-        if (closed.get()) return ""
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest("$recordingId\u0000$relativePath".toByteArray(Charsets.UTF_8))
-        val partKey = Base64.getUrlEncoder().withoutPadding().encodeToString(digest).take(22)
-        targets[partKey] = RegisteredSmbTarget(relativePath = relativePath, explicitConfig = null)
-        return "http://127.0.0.1:${socket.localPort}/$token/$partKey/recording.ts"
-    }
-
-    fun registerDirectTarget(
-        config: SmbDvrConfig,
-        relativePath: String,
-        fileName: String = "stream.mkv",
-    ): String {
-        if (closed.get()) return ""
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest("${config.host}\u0000${config.share}\u0000$relativePath".toByteArray(Charsets.UTF_8))
-        val partKey = Base64.getUrlEncoder().withoutPadding().encodeToString(digest).take(22)
-        val safeName = sanitizeProxyFileName(fileName)
-        targets[partKey] = RegisteredSmbTarget(relativePath = relativePath, explicitConfig = config)
-        return "http://127.0.0.1:${socket.localPort}/$token/$partKey/$safeName"
-    }
-
-    fun unregisterTarget(proxyUrl: String) {
-        val partKey = extractPartKey(proxyUrl) ?: return
-        targets.remove(partKey)
-    }
-
-    private fun extractPartKey(proxyUrl: String): String? {
-        val afterHost = proxyUrl.substringAfter("://", "").substringAfter('/', "")
-        val segments = afterHost.substringBefore('?').trimStart('/').split('/')
-        return segments.getOrNull(1)?.takeIf { it.isNotBlank() }
-    }
-
-    fun start() {
-        acceptExecutor.execute {
-            var consecutiveIoErrors = 0
-            while (!closed.get() && !socket.isClosed) {
-                val client = try {
-                    socket.accept().also { consecutiveIoErrors = 0 }
-                } catch (e: IOException) {
-                    if (closed.get() || socket.isClosed) break
-                    consecutiveIoErrors++
-                    val backoffMs = acceptBackoffMsProvider(consecutiveIoErrors).coerceIn(1L, 500L)
-                    log.warning("LocalhostSmbRangeProxy accept() transient IOException (attempt=$consecutiveIoErrors, backoff=${backoffMs}ms): ${e.message}")
-                    try {
-                        Thread.sleep(backoffMs)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        break
-                    }
-                    continue
-                } catch (_: Throwable) {
-                    break
-                }
-                if (closed.get()) {
-                    runCatching { client.close() }
-                    break
-                }
-                activeClients.add(client)
-                try {
-                    pool.execute {
-                        try {
-                            serveClient(client)
-                        } finally {
-                            activeClients.remove(client)
-                            runCatching { client.close() }
-                        }
-                    }
-                } catch (_: Throwable) {
-                    activeClients.remove(client)
-                    runCatching { client.close() }
-                }
-            }
-        }
-    }
-
-    private fun serveClient(client: Socket) {
-        try {
-            client.use { sock ->
-                sock.soTimeout = 15_000
-                val input = BufferedInputStream(sock.inputStream, 8192)
-                val hdrLines = ArrayList<String>()
-                val sb = StringBuilder()
-                var headerBytes = 0
-                var headerTerminated = false
-                while (headerBytes < MAX_PROXY_HEADER_BYTES) {
-                    val b = input.read()
-                    if (b < 0) return
-                    headerBytes++
-                    val ch = b.toChar()
-                    if (ch == '\n') {
-                        val line = sb.toString().trimEnd('\r')
-                        sb.clear()
-                        if (line.isEmpty()) {
-                            headerTerminated = true
-                            break
-                        }
-                        hdrLines.add(line)
-                    } else {
-                        sb.append(ch)
-                    }
-                }
-                if (!headerTerminated) {
-                    writeSimple(sock.getOutputStream(), 431, "Request Header Fields Too Large")
-                    return
-                }
-                val reqParts = hdrLines.firstOrNull()?.split(' ') ?: return
-                val method = reqParts.getOrNull(0).orEmpty()
-                val target = reqParts.getOrNull(1).orEmpty()
-                val pathSegments = target.substringBefore('?').trimStart('/').split('/')
-                if (pathSegments.size < 2 || !MessageDigest.isEqual(tokenBytes, pathSegments[0].toByteArray(Charsets.US_ASCII))) {
-                    writeSimple(sock.getOutputStream(), 404, "Not Found")
-                    return
-                }
-                val partKey = pathSegments[1]
-                val registered = targets[partKey]
-                if (registered == null) {
-                    writeSimple(sock.getOutputStream(), 404, "Not Found")
-                    return
-                }
-                val rangeHeader = hdrLines.drop(1)
-                    .firstOrNull { it.startsWith("Range:", ignoreCase = true) }
-                    ?.substringAfter(':')
-                    ?.trim()
-
-                val cfg: SmbDvrConfig
-                if (registered.explicitConfig != null) {
-                    cfg = registered.explicitConfig
-                    if (!cfg.isConfigured) {
-                        writeSimple(sock.getOutputStream(), 503, "SMB Unavailable")
-                        return
-                    }
-                } else {
-                    val store = smbSecretStore
-                    if (store == null) {
-                        writeSimple(sock.getOutputStream(), 503, "SMB Unavailable")
-                        return
-                    }
-                    cfg = store.getSmbDvrConfig()
-                    val targetId = SmbRecordingStorage.computeTargetId(cfg)
-                    if (!cfg.isConfigured || (expectedTargetId.isNotBlank() && targetId != expectedTargetId)) {
-                        writeSimple(sock.getOutputStream(), 503, "SMB Unavailable")
-                        return
-                    }
-                }
-                // M45: Retry transient SMB open failures briefly before returning 502 and recording a failure.
-                var session: SmbRecordingStorageBase.ReadHandle? = null
-                val openBackoffsMs = longArrayOf(0L, 200L, 500L)
-                for (delayMs in openBackoffsMs) {
-                    if (closed.get()) break
-                    if (delayMs > 0L) {
-                        runCatching { Thread.sleep(delayMs) }
-                    }
-                    session = runCatching { readSessionOpener(cfg, registered.relativePath) }.getOrNull()
-                    if (session != null) break
-                }
-                if (session == null) {
-                    failedPartKeys.add(partKey)
-                    writeSimple(sock.getOutputStream(), 502, "SMB Open Failed")
-                    return
-                }
-                session.use { handle ->
-                    val total = handle.fileLength
-                    val parsedRange = WindowsSavedRecordingPlayer.parseByteRange(rangeHeader, total)
-                    val out = sock.getOutputStream()
-                    if (parsedRange == null) {
-                        out.write(
-                            ("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nConnection: close\r\n\r\n")
-                                .toByteArray(Charsets.ISO_8859_1),
-                        )
-                        out.flush()
-                        return
-                    }
-                    val (start, end, partial) = parsedRange
-                    val len = if (total == 0L) 0L else (end - start + 1L)
-                    val code = if (partial) 206 else 200
-                    val reason = if (partial) "Partial Content" else "OK"
-                    val rangeLine = if (partial) "Content-Range: bytes $start-$end/$total\r\n" else ""
-                    val contentType = inferContentType(pathSegments.lastOrNull() ?: registered.relativePath)
-                    out.write(
-                        (
-                            "HTTP/1.1 $code $reason\r\n" +
-                                "Content-Type: $contentType\r\n" +
-                                "Accept-Ranges: bytes\r\n" +
-                                "Content-Length: $len\r\n" +
-                                rangeLine +
-                                "Connection: close\r\n\r\n"
-                            ).toByteArray(Charsets.ISO_8859_1),
-                    )
-                    if (!method.equals("HEAD", ignoreCase = true) && len > 0L) {
-                        val buf = ByteArray(64 * 1024)
-                        var pos = start
-                        var remaining = len
-                        while (remaining > 0L && !closed.get()) {
-                            val n = try {
-                                handle.read(pos, buf, 0, minOf(remaining, buf.size.toLong()).toInt())
-                            } catch (_: Exception) {
-                                // M45: Catch SMBRuntimeException / IOException from SMB read separately from client socket writes.
-                                failedPartKeys.add(partKey)
-                                return
-                            }
-                            if (n <= 0) {
-                                if (remaining > 0L && !closed.get()) {
-                                    failedPartKeys.add(partKey)
-                                }
-                                break
-                            }
-                            out.write(buf, 0, n)
-                            pos += n
-                            remaining -= n
-                        }
-                    }
-                    out.flush()
-                }
-            }
-        } catch (_: IOException) {
-            // Client aborted range request (e.g. Broken pipe / Connection reset during seek).
-        } catch (_: Exception) {
-            // Unexpected SMB/proxy error during request handling; ensure socket closes cleanly.
-        }
-    }
-
-    private fun writeSimple(out: OutputStream, code: Int, text: String) {
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        out.write(
-            (
-                "HTTP/1.1 $code $text\r\n" +
-                    "Content-Type: text/plain\r\n" +
-                    "Content-Length: ${bytes.size}\r\n" +
-                    "Connection: close\r\n\r\n"
-                ).toByteArray(Charsets.ISO_8859_1),
-        )
-        out.write(bytes)
-        out.flush()
-    }
-
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        runCatching { socket.close() }
-        val openSockets = activeClients.toList()
-        activeClients.clear()
-        for (client in openSockets) {
-            runCatching { client.close() }
-        }
-        acceptExecutor.shutdownNow()
-        pool.shutdownNow()
-    }
-
-    companion object {
-        private const val MAX_PROXY_HEADER_BYTES = 16 * 1024
-        private val log: Logger = Logger.getLogger("com.dialbird.app.smb.proxy")
-        private val SAFE_NAME_CHARS_RE = Regex("""[^A-Za-z0-9._\-]""")
-
-        private fun sanitizeProxyFileName(raw: String): String {
-            val cleaned = raw.trim().substringAfterLast('/').substringAfterLast('\\')
-                .replace(SAFE_NAME_CHARS_RE, "_")
-                .trim('.')
-                .take(80)
-            return cleaned.ifBlank { "stream.bin" }
-        }
-
-        private fun inferContentType(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-            "ts", "m2ts", "mts" -> "video/mp2t"
-            "mkv" -> "video/x-matroska"
-            "mp4", "m4v" -> "video/mp4"
-            "webm" -> "video/webm"
-            "avi" -> "video/x-msvideo"
-            "mov" -> "video/quicktime"
-            else -> "application/octet-stream"
-        }
-    }
-}
+import javax.swing.SwingUtilities
 
 /**
  * `libmpv`-backed [PlatformSavedRecordingPlayer] supporting:
@@ -383,7 +46,7 @@ internal class LocalhostSmbRangeProxy(
  * - Cross-part seeking & total multipart timeline tracking
  * - Live chase-play polling (`isGrowingProvider`) offloaded onto `Dispatchers.IO`
  * - Variable playback speed
- * - SMB NAS playback & seeking via an ephemeral `127.0.0.1` authenticated byte-range bridge
+ * - SMB NAS playback & seeking via Stage A's shared [SmbLoopbackHttpProxy] (`127.0.0.1` authenticated byte-range bridge)
  */
 class WindowsSavedRecordingPlayer(
     private val paths: WindowsPlatformPaths,
@@ -438,7 +101,7 @@ class WindowsSavedRecordingPlayer(
     @Volatile private var activePartGeneration = 0L
     // Capture length at open, before a fixed-length HTTP snapshot can fall behind the server.
     private var openedHttpBytes: Long? = null
-    private var smbProxy: LocalhostSmbRangeProxy? = null
+    private var smbProxy: SmbLoopbackHttpProxy? = null
     private val proxyLock = Any()
     private val jobLock = Any()
     private var pollJob: Job? = null
@@ -452,6 +115,12 @@ class WindowsSavedRecordingPlayer(
 
     @Volatile
     internal var openPartObserverForTest: ((partIndex: Int, url: String, allowPrivateLan: Boolean) -> Unit)? = null
+
+    @Volatile
+    internal var blockingTeardownHookForTest: (() -> Unit)? = null
+
+    @Volatile
+    internal var teardownDoneLatchForTest: CountDownLatch? = null
 
     private val listener = object : PlaybackEngineListener {
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
@@ -660,9 +329,25 @@ class WindowsSavedRecordingPlayer(
         }
         engine.removeListener(listener)
         onReleased?.invoke(this)
-        closeSmbProxy()
-        engine.shutdown()
         scope.cancel()
+        val finishTeardown = {
+            try {
+                blockingTeardownHookForTest?.invoke()
+                closeSmbProxy()
+                engine.shutdown()
+            } finally {
+                teardownDoneLatchForTest?.countDown()
+            }
+        }
+        // Never block the Swing/Compose EDT on socket close or native mpv_terminate_destroy teardown.
+        if (SwingUtilities.isEventDispatchThread()) {
+            Thread(finishTeardown, "dialbird-saved-player-dispose").apply {
+                isDaemon = true
+                start()
+            }
+        } else {
+            finishTeardown()
+        }
     }
 
     private fun measurePartBytes(rawUri: String?): Long {
@@ -981,11 +666,10 @@ class WindowsSavedRecordingPlayer(
                         smbProxy = null
                         return ResolvedUri("", isLocalSmbProxy = false)
                     }
-                    smbProxy ?: LocalhostSmbRangeProxy(
-                        smbSecretStore = smbSecretStore,
-                        expectedTargetId = expectedTargetId,
+                    smbProxy ?: SmbLoopbackHttpProxy(
+                        maxConcurrentStreams = SMB_PROXY_MAX_WORKERS,
+                        openRetryBackoffsMs = longArrayOf(0L, 200L, 500L),
                     ).also {
-                        it.start()
                         smbProxy = it
                     }
                 }
@@ -993,7 +677,12 @@ class WindowsSavedRecordingPlayer(
                     closeSmbProxy()
                     return ResolvedUri("", isLocalSmbProxy = false)
                 }
-                val targetUrl = proxy.registerTarget(recordingId, rel)
+                val targetUrl = proxy.registerDynamicTarget(
+                    relativePath = rel,
+                    configProvider = { smbSecretStore.getSmbDvrConfig() },
+                    fileName = "recording.ts",
+                    expectedTargetId = expectedTargetId,
+                ).orEmpty()
                 if (released.get()) {
                     closeSmbProxy()
                     return ResolvedUri("", isLocalSmbProxy = false)
@@ -1082,22 +771,6 @@ class WindowsSavedRecordingPlayer(
                 OriginBoundPlaybackProxy.isLoopbackHostString(parsedOrigin.host)
         }
 
-        /**
-         * Worker pool for the SMB range proxy. core == max so a blocked full-file stream cannot starve the
-         * second connection libavformat opens on seek (a ThreadPoolExecutor only grows past core once its
-         * queue is full). Idle workers still time out; when all workers are busy and the queue is full,
-         * [ThreadPoolExecutor.AbortPolicy] makes the accept loop close the client socket cleanly.
-         */
-        internal fun newSmbProxyWorkerPool(): ThreadPoolExecutor = ThreadPoolExecutor(
-            SMB_PROXY_MAX_WORKERS,
-            SMB_PROXY_MAX_WORKERS,
-            30L,
-            TimeUnit.SECONDS,
-            LinkedBlockingQueue(64),
-            { r -> Thread(r, "dialbird-smb-proxy").apply { isDaemon = true } },
-            ThreadPoolExecutor.AbortPolicy(),
-        ).apply { allowCoreThreadTimeOut(true) }
-
         /** M249: Pure cushion check so HTTP/SMB live-edge chase-play batches growth before reopening. */
         private const val HTTP_IDLE_LIMIT_MS = 60_000L
         private val sizeProbeClient by lazy {
@@ -1147,32 +820,8 @@ class WindowsSavedRecordingPlayer(
             if (header.isNullOrBlank() || !header.startsWith("bytes=", ignoreCase = true)) {
                 return Triple(0L, (total - 1L).coerceAtLeast(0L), false)
             }
-            if (total <= 0L) return null
-            val spec = header.substringAfter('=').substringBefore(',').trim()
-            if ('-' !in spec) return null
-            val s = spec.substringBefore('-').trim()
-            val e = spec.substringAfter('-', "").trim()
-            if (s.isEmpty() && e.isEmpty()) return null
-            val start: Long
-            val end: Long
-            if (s.isEmpty()) {
-                val suffix = e.toLongOrNull() ?: return null
-                if (suffix <= 0L) return null
-                start = (total - suffix).coerceAtLeast(0L)
-                end = total - 1L
-            } else {
-                val parsedStart = s.toLongOrNull() ?: return null
-                if (parsedStart < 0L || parsedStart >= total) return null
-                start = parsedStart
-                if (e.isEmpty()) {
-                    end = total - 1L
-                } else {
-                    val parsedEnd = e.toLongOrNull() ?: return null
-                    if (parsedEnd < start) return null
-                    end = parsedEnd.coerceAtMost(total - 1L)
-                }
-            }
-            return Triple(start, end, true)
+            val parsed = SmbLoopbackHttpProxy.parseByteRange(header, total) ?: return null
+            return Triple(parsed.start, parsed.endInclusive, true)
         }
     }
 }

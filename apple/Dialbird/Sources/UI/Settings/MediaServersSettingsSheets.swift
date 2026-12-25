@@ -98,13 +98,22 @@ struct JellyfinAuthSheet: View {
                 if jf.isConfigured {
                     Text("\(jf.serverName) · \(jf.username)")
                     Toggle(model.loc("settings_jellyfin_live_tv_title"), isOn: Binding(
-                        get: { model.uiState.jellyfinLiveTvEnabled },
+                        get: { model.currentState.jellyfinLiveTvEnabled },
                         set: { model.store.setJellyfinLiveTvEnabled(enabled: $0) }
                     ))
-                    .disabled(model.uiState.isMutationRestricted)
+                    .disabled(model.currentState.isMutationRestricted)
                     Text(model.loc("settings_jellyfin_live_tv_sub"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Picker(model.loc("settings_jellyfin_max_bitrate_title"), selection: Binding(
+                        get: { jf.maxStreamingBitrateBps },
+                        set: { model.store.setJellyfinMaxBitrateBps(bitrateBps: $0) }
+                    )) {
+                        ForEach(JellyfinBitratePresets.optionsBps, id: \.self) { bps in
+                            Text(JellyfinBitratePresets.label(for: bps, model: model)).tag(bps)
+                        }
+                    }
+                    .disabled(model.currentState.isMutationRestricted)
                     Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
                         confirmDisconnect = true
                     }

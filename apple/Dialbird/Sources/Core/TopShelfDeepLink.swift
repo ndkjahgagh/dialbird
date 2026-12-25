@@ -128,6 +128,37 @@ enum TopShelfDeepLink {
                 URLQueryItem(name: "startSec", value: startSec),
             ]
             return comps.url
+        case "plex":
+            guard !payload.isEmpty else { return nil }
+            var comps = URLComponents()
+            comps.scheme = "dialbird"
+            comps.host = "plex"
+            if let colon = payload.firstIndex(of: ":") {
+                let serverMachineId = String(payload[..<colon])
+                let ratingKey = String(payload[payload.index(after: colon)...])
+                guard !ratingKey.isEmpty else { return nil }
+                var items = [URLQueryItem(name: "ratingKey", value: ratingKey)]
+                if !serverMachineId.isEmpty {
+                    items.insert(URLQueryItem(name: "serverMachineId", value: serverMachineId), at: 0)
+                }
+                comps.queryItems = items
+            } else {
+                comps.queryItems = [URLQueryItem(name: "ratingKey", value: payload)]
+            }
+            return comps.url
+        case "jellyfin":
+            guard !payload.isEmpty else { return nil }
+            return URL(string: "dialbird://jellyfin/\(encodedSegment)")
+        case "offline_vod":
+            guard !payload.isEmpty else { return nil }
+            return URL(string: "dialbird://offline_vod/\(encodedSegment)")
+        case "iptv_vod", "vod":
+            guard !payload.isEmpty else { return nil }
+            var comps = URLComponents()
+            comps.scheme = "dialbird"
+            comps.host = "vod"
+            comps.queryItems = [URLQueryItem(name: "key", value: itemKey)]
+            return comps.url
         default:
             return nil
         }

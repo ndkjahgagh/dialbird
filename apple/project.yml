@@ -35,7 +35,17 @@ targets:
     sources:
       - path: Dialbird/Sources
       - path: Dialbird/Resources
+      - path: ../android/app/src/main/assets/default_sports_config.json
+        buildPhase: resources
       - path: ../android/shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_regular.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_medium.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_semibold.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_bold.ttf
         buildPhase: resources
     settings:
       base:
@@ -63,7 +73,17 @@ targets:
     sources:
       - path: Dialbird/Sources
       - path: Dialbird/Resources
+      - path: ../android/app/src/main/assets/default_sports_config.json
+        buildPhase: resources
       - path: ../android/shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_regular.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_medium.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_semibold.ttf
+        buildPhase: resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_bold.ttf
         buildPhase: resources
     settings:
       base:

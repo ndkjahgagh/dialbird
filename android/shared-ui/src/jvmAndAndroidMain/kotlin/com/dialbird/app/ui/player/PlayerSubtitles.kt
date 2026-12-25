@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +32,7 @@ import com.dialbird.app.player.TextCue
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformSubtitleOverlay
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.TabularTextStyle
@@ -208,7 +208,7 @@ internal fun LiveSubtitleOverlayHost(
                 !hdr.equals("SDR", ignoreCase = true)
             }
             .distinctUntilChanged()
-    }.collectAsState(initial = false)
+    }.collectAsStateMultiplatform(initial = false)
 
     LiveSubtitleOverlayContent(
         cuesFlow = viewModel.subtitleCues,

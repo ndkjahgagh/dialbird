@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -69,6 +70,33 @@ import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
+@Immutable
+data class ChannelGuideRowLabels(
+    val noScheduleInfo: String,
+    val channelOptions: String,
+    val nowPlayingBadge: String,
+    val catchupBadge: String,
+    val offlineBadge: String,
+)
+
+@Composable
+fun rememberChannelGuideRowLabels(): ChannelGuideRowLabels {
+    val noScheduleInfo = stringResource(Res.string.guide_no_schedule_info)
+    val channelOptions = stringResource(Res.string.guide_channel_options)
+    val nowPlayingBadge = stringResource(Res.string.guide_now_playing_badge)
+    val catchupBadge = stringResource(Res.string.common_catchup)
+    val offlineBadge = stringResource(Res.string.common_offline)
+    return remember(noScheduleInfo, channelOptions, nowPlayingBadge, catchupBadge, offlineBadge) {
+        ChannelGuideRowLabels(
+            noScheduleInfo = noScheduleInfo,
+            channelOptions = channelOptions,
+            nowPlayingBadge = nowPlayingBadge,
+            catchupBadge = catchupBadge,
+            offlineBadge = offlineBadge,
+        )
+    }
+}
+
 @Composable
 fun ChannelGuideRow(
     channel: ChannelEntity,
@@ -85,6 +113,7 @@ fun ChannelGuideRow(
     isPreviewing: Boolean = false,
     isNowPlaying: Boolean = false,
     verifiedBadge: String? = null,
+    labels: ChannelGuideRowLabels? = null,
     cardFocusRequester: FocusRequester? = null,
     onFocused: () -> Unit = {},
     onPointerEnter: (() -> Unit)? = null,
@@ -158,13 +187,14 @@ fun ChannelGuideRow(
                     drawRect(palette.liveGreen, Offset(rx, 0f), Size(rw, size.height))
                 }
             }
-        val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_no_schedule_info)
+        val resolvedLabels = labels ?: rememberChannelGuideRowLabels()
+        val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: resolvedLabels.noScheduleInfo
         val nowTitleColor = if (nowProg != null) DialbirdWhite else DialbirdTextMuted
         val timedProg = nowProg?.takeIf { it.endEpochSec > it.startEpochSec }
         val nextLabel = nextProg?.let {
             stringResource(Res.string.guide_next_program, formatEpochClock(it.startEpochSec, activeTimeZone, use24Hour, activeLocale), it.title)
         }
-        val channelOptionsLabel = stringResource(Res.string.guide_channel_options)
+        val channelOptionsLabel = resolvedLabels.channelOptions
         DialbirdDoubleRingCard(
             modifier = cardMod,
             onFocused = onFocused,
@@ -190,6 +220,7 @@ fun ChannelGuideRow(
                             isNowPlaying = isNowPlaying,
                             verifiedBadge = verifiedBadge,
                             isUnhealthy = isUnhealthy,
+                            labels = resolvedLabels,
                             titleWeight = FontWeight.Bold,
                             starSize = 13.dp,
                             badgeSpacing = 5.dp,
@@ -239,6 +270,7 @@ fun ChannelGuideRow(
                         isNowPlaying = isNowPlaying,
                         verifiedBadge = verifiedBadge,
                         isUnhealthy = isUnhealthy,
+                        labels = resolvedLabels,
                         titleWeight = FontWeight.SemiBold,
                         starSize = 14.dp,
                         badgeSpacing = 6.dp,
@@ -282,7 +314,11 @@ fun ChannelGuideRow(
                 }
             }
         }
-        val channelOptionsDesc = stringResource(Res.string.a11y_channel_options_for, channel.title)
+        val channelOptionsDesc = if ((isPhoneCompact || showOptions) && onLongClick != null) {
+            stringResource(Res.string.a11y_channel_options_for, channel.title)
+        } else {
+            ""
+        }
         if (isPhoneCompact && onLongClick != null) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (onToggleFavorite != null) DialbirdFavoritePill(isFavorite = isFavorite, onClick = onToggleFavorite)
@@ -306,6 +342,7 @@ private fun ChannelIdentity(
     isNowPlaying: Boolean,
     verifiedBadge: String?,
     isUnhealthy: Boolean,
+    labels: ChannelGuideRowLabels,
     titleWeight: FontWeight,
     starSize: Dp,
     badgeSpacing: Dp,
@@ -345,11 +382,11 @@ private fun ChannelIdentity(
                 Box(Modifier.width(6.dp).height(6.dp).clip(CircleShape).background(DialbirdLiveGreen))
             }
             Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
+            if (isNowPlaying) DialbirdMetadataTag(labels.nowPlayingBadge, DialbirdLiveGreen)
             if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
             else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), DialbirdAccentText)
-            if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
-            if (isUnhealthy) DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
+            if (channel.hasCatchup) DialbirdMetadataTag(labels.catchupBadge, DialbirdLiveGreen)
+            if (isUnhealthy) DialbirdMetadataTag(labels.offlineBadge, DialbirdRose)
         }
     }
 }

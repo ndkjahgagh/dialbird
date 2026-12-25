@@ -396,7 +396,7 @@ internal fun PlayerTimelineSection(
 }
 
 @Composable
-private fun TvFocusableScrubBar(
+internal fun TvFocusableScrubBar(
     fraction: Float,
     idleFillColor: Color,
     timelineA11y: String,

@@ -45,13 +45,14 @@ on:
         description: "SHA-256 of the native materials ZIP"
         required: false
       runner:
-        description: "GitHub-hosted macOS runner label"
+        description: "GitHub-hosted macOS runner label (auto picks macos-26 for TestFlight, macos-15 for simulator CI)"
         type: choice
         required: false
-        default: "macos-15"
+        default: "auto"
         options:
-          - macos-15
+          - auto
           - macos-26
+          - macos-15
           - macos-latest
 
 concurrency:
@@ -63,7 +64,7 @@ permissions:
 
 jobs:
   apple-core-and-xcode-test:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ (inputs.runner && inputs.runner != 'auto') && inputs.runner || (inputs.release_testflight == 'true' && 'macos-26' || 'macos-15') }}
     timeout-minutes: 45
 
     steps:
@@ -77,10 +78,7 @@ jobs:
         run: python3 -B apple/scripts/verify_native_release.py static
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: 17
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -169,6 +167,24 @@ jobs:
             cp ../apple/DialbirdCore/PrivacyInfo.xcprivacy "$fw/PrivacyInfo.xcprivacy"
           done
 
+      - name: Cache SwiftPM packages (apple/build/SourcePackages)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Restore SwiftPM packages cache (read-only)
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
       - name: Generate Xcode Project with XcodeGen
         working-directory: apple
         run: xcodegen generate
@@ -198,29 +214,48 @@ jobs:
               print("tvos_id=" + select("tvOS", "Apple TV"), file=f)
           PY
 
-      - name: Build and Test Dialbird-iOS on iPhone Simulator
+      - name: Build Dialbird-iOS once for Simulator Testing
         working-directory: apple
         run: |
-          xcodebuild test \
+          xcodebuild build-for-testing \
             -project Dialbird.xcodeproj \
             -scheme Dialbird-iOS \
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ios_id }},arch=arm64" \
+            -derivedDataPath build/derived-ios-test \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
+
+      - name: Test Dialbird-iOS on iPhone Simulator
+        working-directory: apple
+        run: |
+          xcodebuild test-without-building \
+            -project Dialbird.xcodeproj \
+            -scheme Dialbird-iOS \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ios_id }},arch=arm64" \
+            -derivedDataPath build/derived-ios-test \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             -resultBundlePath build/Dialbird-iOS.xcresult \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
 
-      - name: Build and Test Dialbird-iOS on iPad Simulator
+      - name: Test Dialbird-iOS on iPad Simulator
         if: ${{ !cancelled() && steps.sims.outcome == 'success' }}
         working-directory: apple
         run: |
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project Dialbird.xcodeproj \
             -scheme Dialbird-iOS \
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ipad_id }},arch=arm64" \
+            -derivedDataPath build/derived-ios-test \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             -resultBundlePath build/Dialbird-iPad.xcresult \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_IDENTITY="-" \
@@ -236,6 +271,8 @@ jobs:
             -scheme Dialbird-tvOS \
             -sdk appletvsimulator \
             -destination "platform=tvOS Simulator,id=${{ steps.sims.outputs.tvos_id }}" \
+            -derivedDataPath build/derived-tvos-test \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             -resultBundlePath build/Dialbird-tvOS.xcresult \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_IDENTITY="-" \
@@ -272,7 +309,7 @@ jobs:
 
   testflight-release:
     needs: apple-core-and-xcode-test
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ (inputs.runner && inputs.runner != 'auto') && inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' && inputs.release_testflight == 'true'
 
@@ -295,24 +332,6 @@ jobs:
           python3 -B scripts/verify_native_release.py materials --revision "$GITHUB_SHA" \
             --sha256 "$MATERIALS_SHA" --url "$MATERIALS_URL" "$RUNNER_TEMP/apple-native-materials.zip"
 
-      - name: Select an App Store Connect supported Xcode
-        run: |
-          python3 -B - <<'PY'
-          import os, re
-          from pathlib import Path
-          candidates = []
-          for app in Path("/Applications").glob("Xcode_*.app"):
-              match = re.fullmatch(r"Xcode_(\d+(?:\.\d+)*)\.app", app.name)
-              if match:
-                  version = tuple(map(int, match[1].split(".")))
-                  if version[0] >= 26:
-                      candidates.append((version, app))
-          if not candidates:
-              raise SystemExit("Xcode 26 or later is required for TestFlight")
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              print(f"DEVELOPER_DIR={max(candidates)[1] / 'Contents/Developer'}", file=env)
-          PY
-
       - name: Verify Apple Signing & TestFlight Secrets
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -333,10 +352,7 @@ jobs:
           done
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: 17
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -395,14 +411,32 @@ jobs:
       - name: Install XcodeGen
         run: bash apple/scripts/install-pinned-xcodegen.sh
 
-      - name: Assemble DialbirdCore Release XCFramework
+      - name: Cache SwiftPM packages (apple/build/SourcePackages)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Restore SwiftPM packages cache (read-only)
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Assemble DialbirdCore Device-Only Release XCFramework
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :core-vm:assembleDialbirdCoreReleaseXCFramework
+          ./gradlew :core-vm:assembleDialbirdCoreDeviceReleaseXCFramework
           rm -rf ../apple/Frameworks/DialbirdCore.xcframework
           mkdir -p ../apple/Frameworks
-          cp -R core-vm/build/XCFrameworks/release/DialbirdCore.xcframework ../apple/Frameworks/
+          cp -R core-vm/build/XCFrameworks/deviceRelease/DialbirdCore.xcframework ../apple/Frameworks/
           for fw in ../apple/Frameworks/DialbirdCore.xcframework/*/DialbirdCore.framework; do
             cp ../apple/DialbirdCore/PrivacyInfo.xcprivacy "$fw/PrivacyInfo.xcprivacy"
           done
@@ -477,6 +511,7 @@ jobs:
             -destination "generic/platform=iOS" \
             -archivePath build/Dialbird-iOS.xcarchive \
             -derivedDataPath build/derived-ios \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
@@ -531,6 +566,7 @@ jobs:
             -destination "generic/platform=tvOS" \
             -archivePath build/Dialbird-tvOS.xcarchive \
             -derivedDataPath build/derived-tvos \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
@@ -561,8 +597,8 @@ jobs:
           resolved=Dialbird.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           ios_map="$(find build/derived-ios -name 'Dialbird-LinkMap-normal-arm64.txt' -type f)"
           tvos_map="$(find build/derived-tvos -name 'Dialbird-LinkMap-normal-arm64.txt' -type f)"
-          ios_mpv="$(find build/derived-ios/SourcePackages/checkouts -ipath '*/mpvkit/Package.swift' -type f)"
-          tvos_mpv="$(find build/derived-tvos/SourcePackages/checkouts -ipath '*/mpvkit/Package.swift' -type f)"
+          ios_mpv="$(find build/SourcePackages/checkouts -ipath '*/mpvkit/Package.swift' -type f | head -n 1)"
+          tvos_mpv="$ios_mpv"
           python3 -B scripts/verify_native_release.py ipa ios "${ios[0]}" \
             build/Dialbird-iOS.xcarchive/Products/Applications/Dialbird.app "$resolved" "$ios_map" "$ios_mpv"
           python3 -B scripts/verify_native_release.py ipa tvos "${tvos[0]}" \

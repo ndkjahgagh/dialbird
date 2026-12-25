@@ -13,6 +13,10 @@ import com.sun.jna.StringArray
 import com.sun.jna.Structure
 import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.lang.ref.Reference
 import java.nio.charset.StandardCharsets
@@ -209,28 +213,42 @@ internal object LibMpvNative {
         val remediationHint: String?,
     )
 
-    private val FORBIDDEN_GPL_MARKERS = listOf(
-        "libx264",
-        "x264_encoder_open",
-        "libx265",
-        "x265_encoder_open",
-        "librubberband",
-        "rubberband_new",
-        "libfdk_aac",
-        "aacEncoder_Open",
-        "fdk-aac",
-        "libdvdcss",
-        "dvdcss_open",
-        "libvidstab",
-        "libxvid",
-        "libdavs2",
-        "libxavs2",
-        "libfrei0r",
-        "This build of mpv is licensed under the GPL",
-        "--enable-gpl",
-        "--enable-nonfree",
-        "-Dgpl=true",
-    )
+    private const val GPL_MARKERS_RESOURCE_PATH = "dialbird/gpl-prohibited-markers.json"
+
+    internal val FORBIDDEN_GPL_MARKERS: List<String> by lazy { loadCanonicalGplMarkers() }
+
+    private fun loadCanonicalGplMarkers(): List<String> {
+        val rawJson = readCanonicalGplMarkersJson()
+            ?: error("Missing canonical GPL marker configuration ($GPL_MARKERS_RESOURCE_PATH)")
+        val root = Json.parseToJsonElement(rawJson).jsonObject
+        val markers = root["forbidden_gpl_markers"]?.jsonArray
+            ?.map { it.jsonPrimitive.content }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        check(markers.isNotEmpty()) { "Canonical GPL marker configuration has empty forbidden_gpl_markers" }
+        return markers
+    }
+
+    private fun readCanonicalGplMarkersJson(): String? {
+        LibMpvNative::class.java.classLoader.getResourceAsStream(GPL_MARKERS_RESOURCE_PATH)?.use { stream ->
+            val text = stream.bufferedReader(StandardCharsets.UTF_8).readText()
+            if (text.isNotBlank()) return text
+        }
+        // Development/IDE test-runner fallback when running without packaged processResources staging.
+        var cursor: File? = File(System.getProperty("user.dir")).absoluteFile
+        repeat(5) {
+            val dir = cursor ?: return@repeat
+            for (rel in arrayOf("scripts/gpl-prohibited-markers.json", "android/scripts/gpl-prohibited-markers.json")) {
+                val candidate = File(dir, rel)
+                if (candidate.isFile) {
+                    val text = runCatching { candidate.readText(StandardCharsets.UTF_8) }.getOrNull()
+                    if (!text.isNullOrBlank()) return text
+                }
+            }
+            cursor = dir.parentFile
+        }
+        return null
+    }
 
     private const val POSITIVE_DGPL_FALSE_MARKER = "-Dgpl=false"
     private const val ENABLED_FEATURES_HEADER = "List of enabled features:"

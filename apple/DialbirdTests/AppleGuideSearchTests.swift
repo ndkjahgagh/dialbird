@@ -22,16 +22,19 @@ final class AppleGuideSearchTests: XCTestCase {
     func testPublishedProgramHitsRequireCurrentQueryProfileGuideAndChannelSnapshot() {
         let original = channel(streamRef: "old")
         let hit = searchResult(channel: original)
-        let first = searchKey(channel: original)
+        let first = searchKey()
         let snapshot = AppleGuideProgramSearchSnapshot(key: first, hits: [hit])
 
         XCTAssertEqual(snapshot.results(for: first).count, 1)
-        XCTAssertTrue(snapshot.results(for: searchKey(query: "weather", channel: original)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(queryRevision: 2, channel: original)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(profileId: "other", channel: original)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(epgRevision: 2, channel: original)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(channel: channel(streamRef: "new"))).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(favoriteIds: ["different-channel"], channel: original)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(query: "weather")).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(queryRevision: 2)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(profileId: "other")).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(epgRevision: 2)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(catalogRevision: 2)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(favoriteIds: ["different-channel"])).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(favoritesOnly: true)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(replaysOnly: true)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(bucket: "Sports")).isEmpty)
     }
 
     @MainActor
@@ -122,9 +125,16 @@ final class AppleGuideSearchTests: XCTestCase {
     }
 
     private func searchKey(
-        query: String = "news", queryRevision: UInt64 = 1, profileId: String = "primary", epgRevision: Int64 = 1,
+        query: String = "news",
+        queryRevision: UInt64 = 1,
+        profileId: String = "primary",
+        epgRevision: Int64 = 1,
+        catalogRevision: Int64 = 1,
         favoriteIds: Set<String> = ["channel"],
-        channel: ChannelEntity
+        section: String = "TV_GUIDE",
+        favoritesOnly: Bool = false,
+        replaysOnly: Bool = false,
+        bucket: String? = nil
     ) -> AppleGuideProgramSearchKey {
         AppleGuideProgramSearchKey(
             query: query,
@@ -135,10 +145,12 @@ final class AppleGuideSearchTests: XCTestCase {
                 blockAdult: false, maxRating: nil
             ),
             epgRevision: epgRevision,
-            filters: AppleGuideChannelFilters(
-                channels: [channel], prefs: [:], favoriteIds: favoriteIds, section: "TV_GUIDE",
-                favoritesOnly: false, replaysOnly: false, bucket: nil
-            )
+            catalogRevision: catalogRevision,
+            favoriteIds: favoriteIds,
+            section: section,
+            favoritesOnly: favoritesOnly,
+            replaysOnly: replaysOnly,
+            bucket: bucket
         )
     }
 

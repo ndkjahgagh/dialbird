@@ -12,7 +12,6 @@ import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.mapping.ChannelFeedKeys
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
-import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
@@ -20,7 +19,6 @@ import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
-import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
@@ -60,8 +58,66 @@ internal class CompanionScheduleHandler(
     private val canAccessRecording: (DialbirdDatabase, Recording, Boolean, OutputStream) -> Boolean,
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
+    private val smbByteSizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel ->
+        SmbRecordingStorage.recordingByteSize(cfg, rel)
+    },
+    private val nasLeadCacheTtlMs: Long = DEFAULT_NAS_LEAD_CACHE_TTL_MS,
 ) {
     private val deletingIds = ConcurrentHashMap.newKeySet<String>()
+
+    private data class NasLeadCacheKey(
+        val recordingId: String,
+        val status: String,
+        val smbRelativePath: String,
+        val smbTargetId: String?,
+        val activeTargetId: String?,
+    )
+
+    private data class NasLeadCacheEntry(
+        val hasLeadingNasPart: Boolean,
+        val cachedAtMs: Long,
+    )
+
+    private val nasLeadCache = ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry>()
+
+    internal fun invalidateNasLeadCache(recordingId: String? = null) {
+        if (recordingId == null) {
+            nasLeadCache.clear()
+        } else {
+            nasLeadCache.keys.removeIf { it.recordingId == recordingId }
+        }
+    }
+
+    private fun hasCachedLeadingNasPart(
+        rec: Recording,
+        smbConfig: SmbDvrConfig,
+    ): Boolean {
+        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return false
+        if (!smbConfig.isConfigured || !rec.matchesSmbConfig(smbConfig)) return false
+        val now = nowMsProvider()
+        val key = NasLeadCacheKey(
+            recordingId = rec.id,
+            status = rec.status,
+            smbRelativePath = rel,
+            smbTargetId = rec.smbTargetId,
+            activeTargetId = SmbRecordingStorage.computeTargetId(smbConfig),
+        )
+        nasLeadCache[key]?.let { cached ->
+            if (now - cached.cachedAtMs in 0L until nasLeadCacheTtlMs) {
+                return cached.hasLeadingNasPart
+            }
+        }
+        val bytes = runCatching { smbByteSizeProbe(smbConfig, rel) }.getOrNull() ?: 0L
+        val hasNasLead = bytes >= Recording.MIN_VALID_TS_BYTES
+        if (nasLeadCache.size >= MAX_NAS_LEAD_CACHE_ENTRIES) {
+            nasLeadCache.entries.removeIf { now - it.value.cachedAtMs >= nasLeadCacheTtlMs }
+            if (nasLeadCache.size >= MAX_NAS_LEAD_CACHE_ENTRIES) {
+                nasLeadCache.clear()
+            }
+        }
+        nasLeadCache[key] = NasLeadCacheEntry(hasLeadingNasPart = hasNasLead, cachedAtMs = now)
+        return hasNasLead
+    }
 
     private data class AppliedTrimRecord(
         val updated: Recording,
@@ -113,6 +169,7 @@ internal class CompanionScheduleHandler(
         rec: Recording,
         appliedTrims: List<CompanionRecordingDto> = emptyList(),
         precomputedRoots: WindowsRecordingStorage.StorageRootPaths? = null,
+        precomputedSmbConfig: SmbDvrConfig? = null,
     ): CompanionRecordingDto {
         val localBytes = if (rec.status == Recording.SCHEDULED) {
             0L
@@ -127,11 +184,12 @@ internal class CompanionScheduleHandler(
         } else {
             val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
             val localParts = WindowsRecordingStorage.localPlayablePartCount(rec, paths, effectiveRoots)
-            val smbPart = if (localParts > 0 && !rec.smbRelativePath.isNullOrBlank() &&
-                WindowsRecordingStorage.leadingNasPartRelativePath(
-                    rec, WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots), creds.getSmbDvrConfig(),
-                ) != null
-            ) 1 else 0
+            val smbPart = if (localParts > 0 && !rec.smbRelativePath.isNullOrBlank()) {
+                val smbConfig = precomputedSmbConfig ?: creds.getSmbDvrConfig()
+                if (hasCachedLeadingNasPart(rec, smbConfig)) 1 else 0
+            } else {
+                0
+            }
             (localParts + smbPart).coerceAtLeast(1)
         }
         return CompanionRecordingDto(
@@ -549,10 +607,9 @@ internal class CompanionScheduleHandler(
         }
 
         val enabledSources = db.playlistSourceDao().getEnabled()
-        val groups = MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
+        val quota = DvrSchedulePlanner.resolveProviderQuota(resolvedSourceId, enabledSources) { srcId ->
             creds.getSecrets(srcId)
         }
-        val (account, accountLimit) = ProviderQuota.forSource(resolvedSourceId, enabledSources, groups)
 
         try {
             db.runInWriteTransaction {
@@ -581,29 +638,32 @@ internal class CompanionScheduleHandler(
                             ),
                         )
                     }
-                    val effStart = if (trim.trimStart) maxOf(target.startMs, trim.startMs) else target.startMs
-                    val effEnd = if (trim.trimEnd) minOf(target.endMs, trim.endMs) else target.endMs
-                    val effPre = if (trim.trimStart) {
-                        DvrPaddingPolicy.clampPre(minOf(target.prePaddingMinutes, trim.prePaddingMinutes))
-                    } else {
-                        target.prePaddingMinutes
-                    }
-                    val effPost = if (trim.trimEnd) {
-                        DvrPaddingPolicy.clampPost(minOf(target.postPaddingMinutes, trim.postPaddingMinutes))
-                    } else {
-                        target.postPaddingMinutes
-                    }
-                    if (effEnd <= effStart) {
+                    val clamped = DvrSchedulePlanner.computeClampedTrimWindow(
+                        target = target,
+                        trimStart = trim.trimStart,
+                        trimEnd = trim.trimEnd,
+                        requestedStartMs = trim.startMs,
+                        requestedEndMs = trim.endMs,
+                        requestedPrePaddingMinutes = trim.prePaddingMinutes,
+                        requestedPostPaddingMinutes = trim.postPaddingMinutes,
+                    )
+                    if (clamped.isEmpty) {
                         failTx(ScheduleOutcome.Conflict("Trimmed window for ${trim.recordingId} is empty"))
                     }
                     val updatedTarget = target.copy(
-                        startMs = effStart,
-                        endMs = effEnd,
-                        prePaddingMinutes = effPre,
-                        postPaddingMinutes = effPost,
+                        startMs = clamped.startMs,
+                        endMs = clamped.endMs,
+                        prePaddingMinutes = clamped.prePaddingMinutes,
+                        postPaddingMinutes = clamped.postPaddingMinutes,
                     )
                     if (updatedTarget != target &&
-                        dao.updateScheduledWindow(target.id, effStart, effEnd, effPre, effPost) != 1
+                        dao.updateScheduledWindow(
+                            target.id,
+                            clamped.startMs,
+                            clamped.endMs,
+                            clamped.prePaddingMinutes,
+                            clamped.postPaddingMinutes,
+                        ) != 1
                     ) {
                         failTx(ScheduleOutcome.Conflict("Cannot trim recording ${trim.recordingId} (state changed)"))
                     }
@@ -721,37 +781,35 @@ internal class CompanionScheduleHandler(
                     )
                 }
 
-                val allPending = dao.pending()
-                val overlappingAny = allPending.filter {
-                    it.id != id && it.startMs < effectiveEndMs && effectiveStartMs < it.endMs
-                }
-                if (overlappingAny.any { it.channelId == resolvedChannelId }) {
-                    failTx(
+                when (
+                    DvrSchedulePlanner.detectOverlapConflict(
+                        pendingRecordings = dao.pending(),
+                        candidateRecordingId = id,
+                        candidateChannelId = resolvedChannelId,
+                        windowStartMs = effectiveStartMs,
+                        windowEndMs = effectiveEndMs,
+                        quota = quota,
+                    )
+                ) {
+                    DvrSchedulePlanner.OverlapConflictKind.CHANNEL_OVERLAP -> failTx(
                         ScheduleOutcome.Conflict(
                             "Another recording is already scheduled on this channel at that time",
                             DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                         ),
                     )
-                }
-                val accountIntervals = overlappingAny
-                    .filter { (groups[it.sourceId] ?: it.sourceId) == account }
-                    .map { it.startMs to it.endMs }
-                if (DvrSchedulePlanner.peakConcurrentInWindow(accountIntervals, effectiveStartMs, effectiveEndMs) >= accountLimit) {
-                    failTx(
+                    DvrSchedulePlanner.OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED -> failTx(
                         ScheduleOutcome.Conflict(
                             "This recording overlaps another recording using all available connections for this provider",
                             DvrScheduleErrorReason.CONNECTION_OVERLAP,
                         ),
                     )
-                }
-                val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
-                if (DvrSchedulePlanner.peakConcurrentInWindow(deviceIntervals, effectiveStartMs, effectiveEndMs) >= ProviderQuota.DEVICE_LIMIT) {
-                    failTx(
+                    DvrSchedulePlanner.OverlapConflictKind.DEVICE_LIMIT_EXCEEDED -> failTx(
                         ScheduleOutcome.Conflict(
                             "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported",
                             DvrScheduleErrorReason.DEVICE_LIMIT,
                         ),
                     )
+                    null -> Unit
                 }
 
                 // Remove replaceable FAILED/SKIPPED rows explicitly; defer deleting bySlot's fallback
@@ -1356,6 +1414,7 @@ internal class CompanionScheduleHandler(
                 WindowsRecordingStorage.deleteCompanionStreamFallback(paths, id)
             }
         }
+        invalidateNasLeadCache(id)
         CompanionHttpCodec.writeJsonResponse(
             output,
             200,
@@ -1494,6 +1553,7 @@ internal class CompanionScheduleHandler(
                 }
                 WindowsRecordingStorage.deleteCompanionStreamFallback(paths, id)
                 WindowsRecordingStorage.invalidateCachedLocalMediaBytes(id)
+                invalidateNasLeadCache(id)
                 WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, id)
                 val shouldDismiss = (restoreStatus == Recording.SCHEDULED ||
                     (restoreStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
@@ -1532,6 +1592,8 @@ internal class CompanionScheduleHandler(
 
     companion object {
         private const val ACTIVE_STOP_WAIT_MS = 5_000L
+        internal const val DEFAULT_NAS_LEAD_CACHE_TTL_MS = 60_000L
+        private const val MAX_NAS_LEAD_CACHE_ENTRIES = 512
         private val ACTIVE_OR_PENDING_STATUSES = setOf(Recording.ACTIVE, Recording.SCHEDULED, Recording.DELETING)
         private val PROTECTED_SAVED_STATUSES = setOf(Recording.COMPLETE, Recording.PARTIAL)
         private val NON_REPLACEABLE_STATUSES = ACTIVE_OR_PENDING_STATUSES + PROTECTED_SAVED_STATUSES

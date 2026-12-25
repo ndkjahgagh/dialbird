@@ -301,7 +301,7 @@ object DvrAgentRunner {
                 val finalizationLatch = CountDownLatch(1)
                 WindowsDvrExecutor.registerRecordFinalizationLatch(finalizationLatch)
                 val res = try {
-                    runBlocking { executor.executeRecording(recId, showToast = !parsed.noToasts) }
+                    runBlocking { executor.executeRecording(recId, showToast = !parsed.noToasts, awaitToast = true) }
                 } finally {
                     finalizationLatch.countDown()
                     WindowsDvrExecutor.clearRecordFinalizationLatch(finalizationLatch)
@@ -570,7 +570,11 @@ object DvrAgentRunner {
         }
         val daemonJob = SupervisorJob()
         val scope = CoroutineScope(daemonJob + Dispatchers.IO + exceptionHandler)
-        val daemonDb = DialbirdDatabase.buildJvmDatabase(effectivePaths.databaseFile)
+        val daemonDb = DialbirdDatabase.buildJvmDatabase(
+            dbFile = effectivePaths.databaseFile,
+            cacheSizeKb = DialbirdDatabase.DVR_AGENT_CACHE_SIZE_KB,
+            mmapSizeBytes = DialbirdDatabase.DVR_AGENT_MMAP_SIZE_BYTES,
+        )
         val pendingRecovery = File(DesktopDvrAgentLauncher.daemonStateDir(effectivePaths), "recovery.pending")
 
         val handles = try {

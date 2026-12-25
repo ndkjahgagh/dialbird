@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
@@ -679,28 +680,42 @@ internal fun ApplicationScope.DesktopApplicationHost(
             .collect { req -> afrManager.updateForPlaybackAsync(req) }
     }
 
-    // VP2-DSK-05: Only run the 1s ITaskbarList3 shell progress loop on Windows.
+    // VP2-DSK-05: Only run the 1s ITaskbarList3 shell progress loop on Windows, keyed on minimal
+    // derived state rather than the whole uiState.singlePlayer / recordings / downloads snapshots.
+    val latestUiStateForTaskbar by rememberUpdatedState(uiState)
+    val taskbarSinglePlayerOpen = uiState.singlePlayer.isSinglePlayerOpen
+    val taskbarActiveChannelId = uiState.singlePlayer.activeChannelId
+    val taskbarActiveTitle = uiState.singlePlayer.title
+    val taskbarSinglePlayerPaused = uiState.singlePlayer.isPaused
+    val taskbarActiveRecordingCount = uiState.recordings.count { it.status == Recording.ACTIVE }
+    val taskbarActiveDownloadCount = uiState.vodDownloads.count { it.status == VodDownloadEntity.STATUS_DOWNLOADING }
+    val taskbarCastConnected = uiState.cast.isConnected
+    val taskbarSlot0Playing = playbackSlots[0]?.isPlaying == true
+    val taskbarSlot0Buffering = playbackSlots[0]?.isBuffering == true
     LaunchedEffect(
-        uiState.singlePlayer,
-        uiState.vodDownloads,
-        uiState.recordings,
-        uiState.cast.isConnected,
-        playbackSlots[0]?.isPlaying,
-        playbackSlots[0]?.isBuffering,
+        taskbarSinglePlayerOpen,
+        taskbarActiveChannelId,
+        taskbarActiveTitle,
+        taskbarSinglePlayerPaused,
+        taskbarActiveRecordingCount,
+        taskbarActiveDownloadCount,
+        taskbarCastConnected,
+        taskbarSlot0Playing,
+        taskbarSlot0Buffering,
         primaryWindow,
     ) {
         if (!Platform.isWindows()) return@LaunchedEffect
         val win = primaryWindow
-        val hasPeriodicWork = uiState.singlePlayer.isSinglePlayerOpen ||
-            uiState.recordings.any { it.status == Recording.ACTIVE } ||
-            uiState.vodDownloads.any { it.status == VodDownloadEntity.STATUS_DOWNLOADING }
+        val hasPeriodicWork = taskbarSinglePlayerOpen ||
+            taskbarActiveRecordingCount > 0 ||
+            taskbarActiveDownloadCount > 0
         while (true) {
             val slot0 = if (playbackEngine.hasSlot(0)) playbackEngine.acquireSlot(0) else null
             val posMs = slot0?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
             val durMs = slot0?.durationMs()?.takeIf { it > 0L } ?: 0L
             mediaAndTaskbarBridge.updateFromUiState(
                 window = win,
-                state = uiState,
+                state = latestUiStateForTaskbar,
                 playbackPositionMs = posMs,
                 playbackDurationMs = durMs,
             )
@@ -919,24 +934,25 @@ internal fun ApplicationScope.DesktopApplicationHost(
             if (fullscreenState.handleKeyEvent(ev) || directorySearch.handleKeyEvent(ev)) {
                 true
             } else {
+                val primaryMod = ev.isCtrlPressed || (Platform.isMac() && ev.isMetaPressed)
                 when {
-                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.M -> {
+                    ev.type == KeyEventType.KeyDown && primaryMod && ev.isShiftPressed && ev.key == Key.M -> {
                         togglePopOutMultiViewWorkspace()
                         true
                     }
-                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.One -> {
+                    ev.type == KeyEventType.KeyDown && primaryMod && ev.isShiftPressed && ev.key == Key.One -> {
                         togglePopOutTile(0)
                         true
                     }
-                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Two -> {
+                    ev.type == KeyEventType.KeyDown && primaryMod && ev.isShiftPressed && ev.key == Key.Two -> {
                         togglePopOutTile(1)
                         true
                     }
-                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Three -> {
+                    ev.type == KeyEventType.KeyDown && primaryMod && ev.isShiftPressed && ev.key == Key.Three -> {
                         togglePopOutTile(2)
                         true
                     }
-                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Four -> {
+                    ev.type == KeyEventType.KeyDown && primaryMod && ev.isShiftPressed && ev.key == Key.Four -> {
                         togglePopOutTile(3)
                         true
                     }

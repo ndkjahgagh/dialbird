@@ -816,6 +816,42 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 app_version="3.4.0",
             )
 
+    def test_verify_msix_and_portable_zip_reject_foreign_os_source_offers_and_inventories(self):
+        inventory, _, notices_path, dll_path = self.make_fixture()
+        for foreign_name in (
+            "LINUX-NATIVE-SOURCE-OFFER.txt",
+            "MACOS-NATIVE-SOURCE-OFFER.txt",
+            "ANDROID-NATIVE-SOURCE-OFFER.txt",
+            "LINUX-NATIVE-INVENTORY.json",
+            "MACOS-NATIVE-INVENTORY.json",
+        ):
+            msix_bad = self.make_msix(
+                notices_path.parent,
+                dll_path,
+                extra_members={f"licenses/{foreign_name}": b"foreign platform notice"},
+            )
+            with self.assertRaisesRegex(ValueError, "forbidden foreign-OS source offer/inventory"):
+                verify_msix(msix_bad, inventory)
+
+            portable_bad = self.root / f"DialbirdDesktop-portable-{foreign_name}.zip"
+            with ZipFile(portable_bad, "w") as archive:
+                archive.write(dll_path, "DialbirdDesktop/libmpv-2.dll")
+                for lic_file in sorted(notices_path.parent.iterdir()):
+                    if lic_file.is_file():
+                        archive.write(lic_file, f"DialbirdDesktop/licenses/{lic_file.name}")
+                archive.writestr(f"DialbirdDesktop/licenses/{foreign_name}", b"foreign platform notice")
+            with self.assertRaisesRegex(ValueError, "forbidden foreign-OS source offer/inventory"):
+                verify_msix(portable_bad, inventory)
+
+        # Also verify canonical GPL marker JSON matches FORBIDDEN_GPL_MARKERS.
+        canonical = json.loads(
+            (Path(__file__).resolve().parents[2] / "android/scripts/gpl-prohibited-markers.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            [m.decode("ascii") for m in FORBIDDEN_GPL_MARKERS],
+            canonical["forbidden_gpl_markers"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

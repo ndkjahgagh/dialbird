@@ -1,14 +1,10 @@
 package com.dialbird.app.ui.vod
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.BringIntoViewSpec
-import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,24 +17,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -46,7 +35,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,7 +46,6 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
@@ -91,27 +78,6 @@ internal fun filterIptvVodItemsByPerson(
             personFilterQuery = personFilterQuery,
             tmdbMetadataByKey = tmdbMetadataByKey,
         )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-internal class TvPosterGridBringIntoViewSpec(
-    private val bottomClearancePx: Float,
-) : BringIntoViewSpec {
-    override fun calculateScrollDistance(
-        offset: Float,
-        size: Float,
-        containerSize: Float,
-    ): Float {
-        if (containerSize <= 0f || size <= 0f) return 0f
-        if (size >= containerSize) return offset
-        val maxBottom = (containerSize - bottomClearancePx).coerceAtLeast(size)
-        val trailingEdge = offset + size
-        return when {
-            offset < 0f -> offset
-            trailingEdge > maxBottom -> trailingEdge - maxBottom
-            else -> 0f
-        }
     }
 }
 
@@ -206,7 +172,7 @@ private fun VodKindTabs(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun IptvVodLibraryBody(
     state: MainUiState,
@@ -383,47 +349,29 @@ internal fun IptvVodLibraryBody(
             }
         } else {
             val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
-            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                val gridSpacing = 10.dp
-                val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
-                val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
-                val gridState = rememberLazyGridState()
-                // M260: Keep focused "Load more" pill mounted while loading and continue focus onto the first appended item.
-                var loadMoreFocused by remember { mutableStateOf(false) }
-                var loadMoreRequestedFrom by remember { mutableStateOf<Int?>(null) }
-                val leadingShelfItems = (if (vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()) 1 else 0) +
-                    (if (vod.searchQuery.isBlank() && activeWatchlist.isNotEmpty()) 1 else 0)
-                LaunchedEffect(vod.isLoadingItems, visibleVodItems.size) {
-                    if (vod.isLoadingItems) return@LaunchedEffect
-                    val previousSize = loadMoreRequestedFrom ?: return@LaunchedEffect
-                    loadMoreRequestedFrom = null
-                    if (visibleVodItems.isEmpty() || (visibleVodItems.size <= previousSize && vod.hasMorePages)) {
-                        return@LaunchedEffect
-                    }
-                    val target = previousSize.coerceAtMost(visibleVodItems.lastIndex)
-                    gridState.scrollToItem(target + leadingShelfItems)
-                    withFrameNanos { }
-                    focusRestore.rememberRequester("vod_${visibleVodItems[target].id}").requestFocusSafely()
-                }
-                val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
-                val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
-                val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
-                    if (state.isTvDevice) TvPosterGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
-                }
-                CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(columns),
-                    horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = if (state.isTvDevice) 72.dp else 24.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .focusRequester(gridEntryFocusRequester)
-                        .focusGroup(),
-                ) {
-                    if (vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_smart_cw") {
+            val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
+            val watchlistIndex = rememberVodWatchlistIndex(state.vodWatchlist)
+            val showContinueShelf = vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()
+            val showWatchlistShelf = vod.searchQuery.isBlank() && activeWatchlist.isNotEmpty()
+            val leadingShelfItems = (if (showContinueShelf) 1 else 0) + (if (showWatchlistShelf) 1 else 0)
+            VodPosterGridScaffold(
+                items = visibleVodItems,
+                itemKey = { it.id },
+                itemFocusKey = { "vod_${it.id}" },
+                itemContentType = "iptv_vod_poster",
+                isTvDevice = state.isTvDevice,
+                minCellWidth = minCell,
+                hasMore = vod.hasMorePages,
+                isLoading = vod.isLoadingItems,
+                loadMoreKey = "vod_load_more",
+                onLoadMore = { viewModel.loadMoreIptvVodItems() },
+                focusRestore = focusRestore,
+                entryFocusRequester = gridEntryFocusRequester,
+                leadingItemsCount = leadingShelfItems,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                leadingContent = {
+                    if (showContinueShelf) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_smart_cw", contentType = "vod_shelf") {
                             UnifiedContinueWatchingShelf(
                                 items = state.unifiedContinueWatching,
                                 imageLoader = defaultImageLoader,
@@ -436,8 +384,8 @@ internal fun IptvVodLibraryBody(
                             )
                         }
                     }
-                    if (vod.searchQuery.isBlank() && activeWatchlist.isNotEmpty()) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_watchlist_shelf") {
+                    if (showWatchlistShelf) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_watchlist_shelf", contentType = "vod_shelf") {
                             VodWatchlistShelf(
                                 items = activeWatchlist,
                                 imageLoader = defaultImageLoader,
@@ -450,76 +398,10 @@ internal fun IptvVodLibraryBody(
                             )
                         }
                     }
-                    gridItemsIndexed(visibleVodItems, key = { _, it -> it.id }, contentType = { _, _ -> "iptv_vod_poster" }) { idx, item ->
-                        val isFirstCol = (idx % columns) == 0
-                        val isLastCol = (idx % columns) == (columns - 1) || idx == visibleVodItems.lastIndex
-                        val prog = findIptvVodProgress(state.progressByKey, item.id)
-                        val frac = if (prog != null && prog.durationMs > 0L && prog.positionMs > 0L) {
-                            (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
-                        } else 0f
-                        val itemKind = if (item.kind == VodKind.SERIES) "iptv_series" else "iptv_movie"
-                        val inWatchlist = remember(item.id, itemKind, item.sourceId, state.vodWatchlist) {
-                            viewModel.isInVodWatchlist(item.id, itemKind, item.sourceId)
-                        }
-                        VodPosterCardBase(
-                            title = item.title,
-                            subtitle = item.year.ifBlank { item.categoryName },
-                            rating = item.rating,
-                            posterUrl = item.posterUrl,
-                            imageLoader = defaultImageLoader,
-                            retryGeneration = retryGeneration,
-                            progressFraction = frac,
-                            remainingMs = prog?.let { remainingPlaybackMs(it.durationMs, it.positionMs) },
-                            isInWatchlist = inWatchlist,
-                            onToggleWatchlist = {
-                                viewModel.toggleVodWatchlist(
-                                    itemId = item.id,
-                                    itemKind = itemKind,
-                                    sourceId = item.sourceId,
-                                    title = item.title,
-                                    posterUrl = item.posterUrl,
-                                    year = item.year,
-                                )
-                            },
-                            isJellyfinArtwork = false,
-                            modifier = Modifier
-                                .focusRequester(focusRestore.rememberRequester("vod_${item.id}"))
-                                .focusProperties {
-                                    start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
-                                    end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
-                                },
-                            onClick = {
-                                focusRestore.mark("vod_${item.id}")
-                                viewModel.openIptvVodDetail(item)
-                            },
-                        )
-                    }
-                    if (vod.hasMorePages) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_load_more") {
-                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                DialbirdActionPill(
-                                    label = stringResource(if (vod.isLoadingItems) Res.string.common_loading else Res.string.vod_load_more),
-                                    accentTint = DialbirdGold,
-                                    onPillFocusChanged = { focused ->
-                                        loadMoreFocused = focused
-                                        if (!focused && vod.isLoadingItems) loadMoreRequestedFrom = null
-                                    },
-                                    modifier = Modifier.focusProperties {
-                                        start = FocusRequester.Cancel
-                                        end = FocusRequester.Cancel
-                                    },
-                                    onClick = {
-                                        if (!vod.isLoadingItems) {
-                                            if (loadMoreFocused) loadMoreRequestedFrom = visibleVodItems.size
-                                            viewModel.loadMoreIptvVodItems()
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    if (vod.truncated) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_truncated_note") {
+                },
+                trailingContent = if (vod.truncated) {
+                    {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_truncated_note", contentType = "vod_note") {
                             Text(
                                 text = stringResource(Res.string.vod_category_cap_note),
                                 color = DialbirdTextMuted,
@@ -528,8 +410,42 @@ internal fun IptvVodLibraryBody(
                             )
                         }
                     }
-                }
-                }
+                } else {
+                    null
+                },
+            ) { _, item, itemModifier ->
+                val prog = findIptvVodProgress(state.progressByKey, item.id)
+                val frac = if (prog != null && prog.durationMs > 0L && prog.positionMs > 0L) {
+                    (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                val itemKind = if (item.kind == VodKind.SERIES) "iptv_series" else "iptv_movie"
+                VodPosterCardBase(
+                    title = item.title,
+                    subtitle = item.year.ifBlank { item.categoryName },
+                    rating = item.rating,
+                    posterUrl = item.posterUrl,
+                    imageLoader = defaultImageLoader,
+                    retryGeneration = retryGeneration,
+                    progressFraction = frac,
+                    remainingMs = prog?.let { remainingPlaybackMs(it.durationMs, it.positionMs) },
+                    isInWatchlist = watchlistIndex.contains(item.id, itemKind, item.sourceId),
+                    onToggleWatchlist = {
+                        viewModel.toggleVodWatchlist(
+                            itemId = item.id,
+                            itemKind = itemKind,
+                            sourceId = item.sourceId,
+                            title = item.title,
+                            posterUrl = item.posterUrl,
+                            year = item.year,
+                        )
+                    },
+                    isJellyfinArtwork = false,
+                    modifier = itemModifier,
+                    onClick = {
+                        focusRestore.mark("vod_${item.id}")
+                        viewModel.openIptvVodDetail(item)
+                    },
+                )
             }
         }
     }

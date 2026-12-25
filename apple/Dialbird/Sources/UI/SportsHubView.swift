@@ -377,7 +377,7 @@ struct SportsHubView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus)
                     }
                     ForEach(filtered, id: \.replayId) { replay in
                         Button {

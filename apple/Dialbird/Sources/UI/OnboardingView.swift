@@ -286,15 +286,7 @@ struct OnboardingView: View {
                 selected: draftModules.plex,
                 icon: "play.rectangle.on.rectangle.fill"
             ) {
-                draftModules = EnabledAppModules(
-                    iptvLive: draftModules.iptvLive,
-                    sportsHub: draftModules.sportsHub,
-                    dvrRecordings: draftModules.dvrRecordings,
-                    iptvVod: draftModules.iptvVod,
-                    plex: !draftModules.plex,
-                    jellyfin: draftModules.jellyfin,
-                    pinPlexRail: draftModules.pinPlexRail
-                )
+                draftModules = draftModules.updating(plex: !draftModules.plex)
                 moduleValidationError = ""
             }
 
@@ -304,15 +296,7 @@ struct OnboardingView: View {
                 selected: draftModules.jellyfin,
                 icon: "server.rack"
             ) {
-                draftModules = EnabledAppModules(
-                    iptvLive: draftModules.iptvLive,
-                    sportsHub: draftModules.sportsHub,
-                    dvrRecordings: draftModules.dvrRecordings,
-                    iptvVod: draftModules.iptvVod,
-                    plex: draftModules.plex,
-                    jellyfin: !draftModules.jellyfin,
-                    pinPlexRail: draftModules.pinPlexRail
-                )
+                draftModules = draftModules.updating(jellyfin: !draftModules.jellyfin)
                 moduleValidationError = ""
             }
 
@@ -323,14 +307,10 @@ struct OnboardingView: View {
                 icon: "tv.fill"
             ) {
                 let nextLive = !draftModules.iptvLive
-                draftModules = EnabledAppModules(
+                draftModules = draftModules.updating(
                     iptvLive: nextLive,
                     sportsHub: nextLive ? draftModules.sportsHub : false,
-                    dvrRecordings: nextLive ? draftModules.dvrRecordings : false,
-                    iptvVod: draftModules.iptvVod,
-                    plex: draftModules.plex,
-                    jellyfin: draftModules.jellyfin,
-                    pinPlexRail: draftModules.pinPlexRail
+                    dvrRecordings: nextLive ? draftModules.dvrRecordings : false
                 )
                 moduleValidationError = ""
             }
@@ -355,15 +335,7 @@ struct OnboardingView: View {
                 selected: draftModules.iptvVod,
                 icon: "film.stack.fill"
             ) {
-                draftModules = EnabledAppModules(
-                    iptvLive: draftModules.iptvLive,
-                    sportsHub: draftModules.sportsHub,
-                    dvrRecordings: draftModules.dvrRecordings,
-                    iptvVod: !draftModules.iptvVod,
-                    plex: draftModules.plex,
-                    jellyfin: draftModules.jellyfin,
-                    pinPlexRail: draftModules.pinPlexRail
-                )
+                draftModules = draftModules.updating(iptvVod: !draftModules.iptvVod)
                 moduleValidationError = ""
             }
 
@@ -635,15 +607,7 @@ struct OnboardingView: View {
             selected: draftModules.sportsHub,
             icon: "sportscourt.fill"
         ) {
-            draftModules = EnabledAppModules(
-                iptvLive: draftModules.iptvLive,
-                sportsHub: !draftModules.sportsHub,
-                dvrRecordings: draftModules.dvrRecordings,
-                iptvVod: draftModules.iptvVod,
-                plex: draftModules.plex,
-                jellyfin: draftModules.jellyfin,
-                pinPlexRail: draftModules.pinPlexRail
-            )
+            draftModules = draftModules.updating(sportsHub: !draftModules.sportsHub)
         }
     }
 
@@ -654,15 +618,7 @@ struct OnboardingView: View {
             selected: draftModules.dvrRecordings,
             icon: "record.circle"
         ) {
-            draftModules = EnabledAppModules(
-                iptvLive: draftModules.iptvLive,
-                sportsHub: draftModules.sportsHub,
-                dvrRecordings: !draftModules.dvrRecordings,
-                iptvVod: draftModules.iptvVod,
-                plex: draftModules.plex,
-                jellyfin: draftModules.jellyfin,
-                pinPlexRail: draftModules.pinPlexRail
-            )
+            draftModules = draftModules.updating(dvrRecordings: !draftModules.dvrRecordings)
         }
     }
 

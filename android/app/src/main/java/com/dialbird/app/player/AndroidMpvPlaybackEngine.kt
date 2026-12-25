@@ -55,10 +55,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
@@ -101,25 +97,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             RAW_DIRECT_FORMAT -> LPCM_7_1_FALLBACK
             LPCM_7_1_FALLBACK -> null
         }
-    }
-
-    /** Live video picture controls applied directly to libmpv properties. */
-    data class PictureControls(
-        val contrast: Int = 0,
-        val brightness: Int = 0,
-        val saturation: Int = 0,
-        val gamma: Int = 0,
-        val hue: Int = 0,
-        val sharpen: Float = 0f,
-    ) {
-        fun clamped(): PictureControls = copy(
-            contrast = contrast.coerceIn(-100, 100),
-            brightness = brightness.coerceIn(-100, 100),
-            saturation = saturation.coerceIn(-100, 100),
-            gamma = gamma.coerceIn(-100, 100),
-            hue = hue.coerceIn(-100, 100),
-            sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, 2f) else 0f,
-        )
     }
 
     data class DirectAudioProbeResult(
@@ -360,7 +337,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private var globalLoudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF
 
     @Volatile
-    private var globalPictureControls: PictureControls = PictureControls()
+    private var globalPictureControls: PictureAdjustments = PictureAdjustments.DEFAULT
 
     @Volatile
     private var backgroundAudioOnly: Boolean = false
@@ -460,7 +437,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val prepGen: Long,
         val openToken: SlotLifecycleCoordinator.OpenToken,
         val requiresLease: Boolean,
-        val audioProbe: DirectAudioProbeResult,
+        var audioProbe: DirectAudioProbeResult,
         override val mpv: MPVLib,
         override val nativeExecutor: MpvSerialExecutor,
         var channelId: String = "",
@@ -507,7 +484,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var errorMessage: String? = null,
         var audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
         var loudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
-        var pictureControls: PictureControls = PictureControls(),
+        var pictureControls: PictureAdjustments = PictureAdjustments.DEFAULT,
         var streamInterlaced: Boolean = false,
         var volumeFactor: Float = 1f,
         var playbackSpeed: Float = 1f,
@@ -538,6 +515,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var externalSubtitlesApplied: Boolean = false,
         var swFallbackJob: Job? = null,
         var telemetryJob: Job? = null,
+        var audioRoutingUpdateJob: Job? = null,
         var swFallbackAttempted: Boolean = false,
         val smoothnessDetector: MpvSmoothnessDetector = MpvSmoothnessDetector(),
         @Volatile var stoppingIntentionally: Boolean = false,
@@ -747,7 +725,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
-    fun setPictureControls(slotId: Int, controls: PictureControls) {
+    fun setPictureControls(slotId: Int, controls: PictureAdjustments) {
         val clamped = controls.clamped()
         globalPictureControls = clamped
         runOnMain {
@@ -758,19 +736,61 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
-    override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
-        val norm = adjustments.normalized()
-        setPictureControls(
-            slotId = slotId,
-            controls = PictureControls(
-                contrast = norm.contrast,
-                brightness = norm.brightness,
-                saturation = norm.saturation,
-                gamma = norm.gamma,
-                hue = norm.hue,
-                sharpen = norm.sharpen,
-            ),
+    override fun updatePictureAdjustments(slotId: Int, adjustments: PictureAdjustments) {
+        setPictureControls(slotId = slotId, controls = adjustments)
+    }
+
+    private fun applyResolvedAudioRoutingNativeAsync(
+        holder: MpvSlotHolder,
+        config: PlayerEngineConfig,
+        probe: DirectAudioProbeResult,
+    ) {
+        val btActive = probe.bluetoothAudioActive
+        val spdif = buildAudioSpdifString(
+            codecs = config.plexAudioPassthroughCodecs,
+            forceTrueHd = config.forceTrueHdPassthrough,
+            bluetoothAudioActive = btActive,
         )
+        val targetStage = selectInitialAudioPassthroughStage(
+            config = config,
+            bluetoothAudioActive = btActive,
+            supportsIec192k8ch = probe.supportsIec192k8ch,
+            supportsRawDirectBitstream = probe.supportsRawDirectBitstream,
+        )
+        synchronized(holder.aoFallbackLock) {
+            holder.audioFallbackGate.onRoutingReloadQueued()
+            holder.audioStage = targetStage
+        }
+        val (afChain, effectiveVol) = resolveAudioFiltersAndVolume(holder, targetStage)
+        holder.nativeExecutor.submit {
+            runCatching {
+                when (targetStage) {
+                    AudioPassthroughStage.IEC_CARRIER_8CH_192K -> {
+                        holder.mpv.setPropertyString("audio-spdif", spdif)
+                        holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
+                        holder.mpv.setPropertyInt("audio-samplerate", 192_000)
+                    }
+                    AudioPassthroughStage.RAW_DIRECT_FORMAT -> {
+                        holder.mpv.setPropertyString("audio-spdif", spdif)
+                        holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
+                        holder.mpv.setPropertyInt("audio-samplerate", 0)
+                    }
+                    AudioPassthroughStage.LPCM_7_1_FALLBACK -> {
+                        holder.mpv.setPropertyString("audio-spdif", "")
+                        holder.mpv.setPropertyInt("audio-samplerate", 0)
+                        holder.mpv.setPropertyString(
+                            "audio-channels",
+                            if (config.stereoDownmix || btActive) "stereo" else "7.1,5.1,stereo",
+                        )
+                        holder.mpv.setPropertyString("audio-format", "s24")
+                    }
+                }
+                holder.mpv.setPropertyString("af", afChain)
+                holder.mpv.setPropertyInt("volume", effectiveVol)
+            }
+            holder.audioFallbackGate.onReloadStarting()
+            runCatching { holder.mpv.command(arrayOf("ao-reload")) }
+        }
     }
 
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
@@ -794,51 +814,30 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             applyPictureControlsNativeAsync(holder)
             applyVideoFiltersNativeAsync(holder)
             if (delta.audioRoutingChanged) {
-                val btActive = holder.bluetoothAudioActive
-                val spdif = buildAudioSpdifString(
-                    codecs = normalized.plexAudioPassthroughCodecs,
-                    forceTrueHd = normalized.forceTrueHdPassthrough,
-                    bluetoothAudioActive = btActive,
-                )
-                val targetStage = selectInitialAudioPassthroughStage(
-                    config = normalized,
-                    bluetoothAudioActive = btActive,
-                    supportsIec192k8ch = holder.audioProbe.supportsIec192k8ch,
-                    supportsRawDirectBitstream = holder.audioProbe.supportsRawDirectBitstream,
-                )
-                synchronized(holder.aoFallbackLock) {
-                    holder.audioFallbackGate.onRoutingReloadQueued()
-                    holder.audioStage = targetStage
-                }
-                val (afChain, effectiveVol) = resolveAudioFiltersAndVolume(holder, targetStage)
-                holder.nativeExecutor.submit {
-                    runCatching {
-                        when (targetStage) {
-                            AudioPassthroughStage.IEC_CARRIER_8CH_192K -> {
-                                holder.mpv.setPropertyString("audio-spdif", spdif)
-                                holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
-                                holder.mpv.setPropertyInt("audio-samplerate", 192_000)
+                holder.audioRoutingUpdateJob?.cancel()
+                holder.audioRoutingUpdateJob = null
+                if (shouldReprobeAudioCapabilitiesOnLiveRoutingChange(
+                        config = normalized,
+                        currentProbe = holder.audioProbe,
+                        currentBluetoothActive = holder.bluetoothAudioActive,
+                    )
+                ) {
+                    val expectedPrepGen = holder.prepGen
+                    holder.audioRoutingUpdateJob = scope.launch(Dispatchers.IO) {
+                        val freshProbe = probeDirectAudioCapabilities(appContext, normalized)
+                        withContext(Dispatchers.Main.immediate) {
+                            if (holder.isDisposedOrDestroying()) return@withContext
+                            val stillActive = synchronized(stateLock) {
+                                slotHolders[slotId] === holder && holder.prepGen == expectedPrepGen
                             }
-                            AudioPassthroughStage.RAW_DIRECT_FORMAT -> {
-                                holder.mpv.setPropertyString("audio-spdif", spdif)
-                                holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
-                                holder.mpv.setPropertyInt("audio-samplerate", 0)
-                            }
-                            AudioPassthroughStage.LPCM_7_1_FALLBACK -> {
-                                holder.mpv.setPropertyString("audio-spdif", "")
-                                holder.mpv.setPropertyInt("audio-samplerate", 0)
-                                holder.mpv.setPropertyString(
-                                    "audio-channels",
-                                    if (normalized.stereoDownmix || btActive) "stereo" else "7.1,5.1,stereo",
-                                )
-                                holder.mpv.setPropertyString("audio-format", "s24")
-                            }
+                            if (!stillActive) return@withContext
+                            holder.audioProbe = freshProbe
+                            holder.bluetoothAudioActive = freshProbe.bluetoothAudioActive
+                            applyResolvedAudioRoutingNativeAsync(holder, holder.engineConfig, freshProbe)
                         }
-                        holder.mpv.setPropertyString("af", afChain)
-                        holder.mpv.setPropertyInt("volume", effectiveVol)
                     }
-                    holder.audioFallbackGate.onReloadStarting()
-                    runCatching { holder.mpv.command(arrayOf("ao-reload")) }
+                } else {
+                    applyResolvedAudioRoutingNativeAsync(holder, normalized, holder.audioProbe)
                 }
             } else {
                 applyAudioFiltersAndVolume(holder)
@@ -981,6 +980,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.swFallbackJob = null
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
+        holder.audioRoutingUpdateJob?.cancel()
+        holder.audioRoutingUpdateJob = null
         // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
@@ -1045,6 +1046,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.swFallbackJob = null
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
+        holder.audioRoutingUpdateJob?.cancel()
+        holder.audioRoutingUpdateJob = null
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         val routedSession = releaseDohSession(holder)
@@ -1368,97 +1371,48 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private fun parseTracksFromMpvNative(mpv: MPVLib, aspectRatio: Float = 0f): ParsedTrackSnapshot? {
         val arr = MpvTrackList.read { name -> runCatching { mpv.getPropertyString(name) }.getOrNull() }
             ?: return null
-        val audioOpts = ArrayList<MediaTrackOption>()
-        val subOpts = ArrayList<MediaTrackOption>()
-        var selectedAudioCodec = ""
-        var selectedAudioTitle = ""
-        var selectedAudioDesc = ""
-        var selectedAudioLang = ""
-        for ((idx, el) in arr.withIndex()) {
-            val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
-            val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
-            val id = obj["id"]?.jsonPrimitive?.intOrNull ?: continue
-            val selected = obj["selected"]?.jsonPrimitive?.booleanOrNull ?: false
-            val lang = obj["lang"]?.jsonPrimitive?.content.orEmpty()
-            val title = obj["title"]?.jsonPrimitive?.content.orEmpty()
-            val codec = obj["codec"]?.jsonPrimitive?.content.orEmpty()
-            val decoderDesc = obj["decoder-desc"]?.jsonPrimitive?.content.orEmpty()
-            val ch = obj["demux-channel-count"]?.jsonPrimitive?.intOrNull ?: 0
-            val isDefault = obj["default"]?.jsonPrimitive?.booleanOrNull ?: false
-            val localizedTrackContext = AppLocaleContext.wrap(appContext)
-            val label = listOfNotNull(
-                title.takeIf { it.isNotBlank() },
-                lang.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
-                codec.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
-            ).joinToString(" · ").ifBlank {
-                if (type == "audio") {
-                    localizedTrackContext.getString(R.string.player_audio_track_fallback, audioOpts.size + 1)
+        val localizedTrackContext = AppLocaleContext.wrap(appContext)
+        val displayLocale = localizedTrackContext.resources.configuration.locales[0] ?: Locale.getDefault()
+        val parsed = MpvTrackList.parse(
+            tracks = arr,
+            audioTrackType = C.TRACK_TYPE_AUDIO,
+            subtitleTrackType = C.TRACK_TYPE_TEXT,
+            languageLabel = { rawLang ->
+                val normalized = MpvTrackList.normalizeLanguageCode(rawLang)
+                if (normalized.isEmpty()) {
+                    ""
                 } else {
-                    localizedTrackContext.getString(R.string.player_subtitle_track_fallback, subOpts.size + 1)
+                    Locale.forLanguageTag(normalized).getDisplayLanguage(displayLocale)
+                        .takeIf { it.isNotBlank() && !it.equals(normalized, ignoreCase = true) }
+                        ?.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(displayLocale) else ch.toString() }
+                        ?: MpvTrackList.defaultLanguageLabel(rawLang)
                 }
-            }
-            when (type) {
-                "audio" -> {
-                    if (selected) {
-                        selectedAudioCodec = codec
-                        selectedAudioTitle = title
-                        selectedAudioDesc = decoderDesc
-                        selectedAudioLang = lang
-                    }
-                    audioOpts.add(
-                        MediaTrackOption(
-                            groupIndex = 0,
-                            trackIndex = idx,
-                            label = label,
-                            language = lang,
-                            isSelected = selected,
-                            trackType = C.TRACK_TYPE_AUDIO,
-                            rawLabel = title,
-                            channelCount = ch,
-                            mimeType = codec,
-                            isDefault = isDefault,
-                            trackId = id.toString(),
-                            streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
-                        ),
-                    )
+            },
+            fallbackLabel = { trackType, _, ordinal ->
+                if (trackType == TrackType.AUDIO) {
+                    localizedTrackContext.getString(R.string.player_audio_track_fallback, ordinal)
+                } else {
+                    localizedTrackContext.getString(R.string.player_subtitle_track_fallback, ordinal)
                 }
-                "sub" -> subOpts.add(
-                    MediaTrackOption(
-                        groupIndex = 1,
-                        trackIndex = idx,
-                        label = label,
-                        language = lang,
-                        isSelected = selected,
-                        trackType = C.TRACK_TYPE_TEXT,
-                        rawLabel = title,
-                        channelCount = 0,
-                        mimeType = codec,
-                        isDefault = isDefault,
-                        trackId = id.toString(),
-                        isForced = obj["forced"]?.jsonPrimitive?.booleanOrNull == true,
-                        isHearingImpaired = obj["hearing-impaired"]?.jsonPrimitive?.booleanOrNull == true,
-                        isExternal = obj["external"]?.jsonPrimitive?.booleanOrNull == true,
-                        streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
-                    ),
-                )
-            }
-        }
-        if (selectedAudioCodec.isBlank()) {
-            selectedAudioCodec = runCatching { mpv.getPropertyString("audio-codec-name") }.getOrNull().orEmpty()
+            },
+        )
+        val selectedAudio = parsed.selectedAudio
+        val selectedAudioCodec = selectedAudio.codec.ifBlank {
+            runCatching { mpv.getPropertyString("audio-codec-name") }.getOrNull().orEmpty()
         }
         val audioCodecFull = runCatching { mpv.getPropertyString("audio-codec") }.getOrNull().orEmpty()
         val mediaTitle = runCatching { mpv.getPropertyString("media-title") }.getOrNull().orEmpty()
         val (objFormat, isImax) = classifyMpvAudioObjectAndImax(
             audioCodec = selectedAudioCodec,
-            audioCodecDesc = listOf(selectedAudioDesc, audioCodecFull, selectedAudioLang).joinToString(" "),
-            trackTitle = selectedAudioTitle,
+            audioCodecDesc = listOf(selectedAudio.decoderDesc, audioCodecFull, selectedAudio.language).joinToString(" "),
+            trackTitle = selectedAudio.title,
             mediaTitle = mediaTitle,
             aspectRatio = aspectRatio,
         )
         return ParsedTrackSnapshot(
-            audioOnly = MpvTrackList.audioOnly(arr),
-            audioTracks = audioOpts,
-            subtitleTracks = subOpts,
+            audioOnly = parsed.audioOnly,
+            audioTracks = parsed.audioTracks,
+            subtitleTracks = parsed.subtitleTracks,
             audioObjectFormat = objFormat,
             isImaxEnhanced = isImax,
         )
@@ -2353,6 +2307,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.isPlaying = false
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
+        holder.audioRoutingUpdateJob?.cancel()
+        holder.audioRoutingUpdateJob = null
         holder.smoothnessDetector.reset(nowMs = SystemClock.elapsedRealtime())
         holder.nativeExecutor.submit {
             runCatching { holder.mpv.setPropertyBoolean("pause", true) }
@@ -2546,6 +2502,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.swFallbackJob = null
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
+        holder.audioRoutingUpdateJob?.cancel()
+        holder.audioRoutingUpdateJob = null
         audioFocusTracker.clearTransientPause(holder.slotId)
         StreamCapacity.device.release(holder)
         releaseDohSession(holder)
@@ -3060,13 +3018,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         if (!proxyUrl.isNullOrBlank()) {
                             activeSmbProxyUrl = proxyUrl
                             skipExternalRedirectValidation = true
-                            val fallbackHttpUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
+                            val fallbackHttpUrl = resolved.headers[PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER]
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
                             if (fallbackHttpUrl != null) {
                                 holder.pendingSmbFallbackRequest = resolved.copy(
                                     url = fallbackHttpUrl,
-                                    headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+                                    headers = resolved.headers - PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER,
                                     resolvePortalLink = null,
                                     resolvePortalLinkSuspend = null,
                                 )
@@ -3087,13 +3045,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 headers = emptyMap(),
                             )
                         } else {
-                            val fallbackHttpUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
+                            val fallbackHttpUrl = resolved.headers[PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER]
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
                             if (fallbackHttpUrl != null) {
                                 playbackRequestForLoad = resolved.copy(
                                     url = fallbackHttpUrl,
-                                    headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+                                    headers = resolved.headers - PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER,
                                     resolvePortalLink = null,
                                     resolvePortalLinkSuspend = null,
                                 )
@@ -4039,6 +3997,17 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val audioRoutingChanged: Boolean,
         )
 
+        internal fun shouldReprobeAudioCapabilitiesOnLiveRoutingChange(
+            config: PlayerEngineConfig,
+            currentProbe: DirectAudioProbeResult,
+            currentBluetoothActive: Boolean,
+        ): Boolean {
+            val wantsPassthrough = config.audioOutputMode != AudioOutputMode.SOFTWARE_PCM &&
+                !config.stereoDownmix &&
+                (config.plexAudioPassthroughCodecs.isNotEmpty() || config.forceTrueHdPassthrough)
+            return wantsPassthrough || currentBluetoothActive || currentProbe.bluetoothAudioActive
+        }
+
         internal fun computeLiveMpvConfigDelta(
             prev: PlayerEngineConfig,
             next: PlayerEngineConfig,
@@ -4067,7 +4036,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             useGpuNext: Boolean = false,
             hwdecCodecs: String = buildHwdecCodecs(isMediaTekDevice = isMediaTekSoc()),
             deinterlaceActive: Boolean = false,
-            pictureControls: PictureControls = PictureControls(),
+            pictureControls: PictureAdjustments = PictureAdjustments.DEFAULT,
             loudnessMode: BroadcastLoudnessMode = config.loudnessMode,
             enableOpenSlesFallback: Boolean = true,
         ): LinkedHashMap<String, String> = MpvOptionsBuilder.buildRuntimeMpvOptions(

@@ -7,7 +7,6 @@ import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.vm.core.RoomSportsTeamStore
 import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -62,13 +61,18 @@ class V343DesktopSportsConfigTest {
     @Test
     fun androidAndAppleSportsConfigCopiesStayIdentical() {
         val android = File("../app/src/main/assets/default_sports_config.json")
-        val apple = File("../../apple/Dialbird/Resources/default_sports_config.json")
+        val duplicateApple = File("../../apple/Dialbird/Resources/default_sports_config.json")
+        val appleProjectYml = File("../../apple/project.yml")
         assertTrue("missing ${android.absolutePath}", android.isFile)
-        assertTrue("missing ${apple.absolutePath}", apple.isFile)
-        assertArrayEquals(
-            "apple/Dialbird/Resources/default_sports_config.json drifted from android/app/src/main/assets/default_sports_config.json",
-            android.readBytes(),
-            apple.readBytes(),
+        assertFalse(
+            "apple/Dialbird/Resources/default_sports_config.json should not be duplicated; apple/project.yml single-sources the Android asset",
+            duplicateApple.exists(),
+        )
+        assertTrue("missing ${appleProjectYml.absolutePath}", appleProjectYml.isFile)
+        val projectYmlText = appleProjectYml.readText(Charsets.UTF_8)
+        assertTrue(
+            "apple/project.yml must single-source ../android/app/src/main/assets/default_sports_config.json",
+            projectYmlText.contains("../android/app/src/main/assets/default_sports_config.json"),
         )
         val packaged = WindowsStorePlatformHost.readBundledSportsConfig()
         assertNotNull(packaged)

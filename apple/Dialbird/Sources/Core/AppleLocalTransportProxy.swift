@@ -1409,7 +1409,8 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     )
 
     private let condition = NSCondition()
-    private let queue = DispatchQueue(label: "com.dialbird.auth.proxy", qos: .userInitiated)
+    private var server: AppleLoopbackHttpServer!
+    private var queue: DispatchQueue { server.queue }
     private let dnsQueue = DispatchQueue(label: "com.dialbird.auth.proxy.dns", qos: .userInitiated, attributes: .concurrent)
     private let delegateQueue: OperationQueue
     private let delegate = AppleOriginBoundRedirectDelegate()
@@ -1417,8 +1418,6 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private let usesCustomUrlProtocol: Bool
     private let systemLookup: (String) -> [String]?
     private let session: URLSession
-    private var listener: NWListener?
-    private var port: UInt16 = 0
     private let proxySecret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var routes: [String: RouteEntry] = [:]
     private let poolLock = NSLock()
@@ -1452,6 +1451,14 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         self.usesCustomUrlProtocol = !configuredProtocolIds.subtracting(defaultProtocolIds).isEmpty
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: opQueue)
         delegate.ownerProxy = self
+        self.server = AppleLoopbackHttpServer(
+            queueLabel: "com.dialbird.auth.proxy",
+            qos: .userInitiated,
+            maxHeaderBytes: 64 * 1024,
+            headerReadTimeoutSec: Self.headerReadTimeoutSec
+        ) { [weak self] conn, _, headerData in
+            self?.dispatchParsedRequest(conn: conn, headerData: headerData)
+        }
         self.pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
             self?.invalidatePinnedSessionPool()
         }
@@ -1461,7 +1468,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         if let pathObserverToken {
             AppleNetworkPathObserver.shared.removeObserver(pathObserverToken)
         }
-        listener?.cancel()
+        server?.stop()
         invalidatePinnedSessionPool()
         session.invalidateAndCancel()
     }
@@ -1528,22 +1535,13 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         allowPrivateLan: Bool = false
     ) -> RegisteredRoute? {
         guard let origin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl) else { return nil }
-        ensureStarted()
-
-        let deadline = Date().addingTimeInterval(5.0)
-        condition.lock()
-        while port == 0 && listener != nil {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        let boundPort = port
+        let boundPort = server.ensureBoundPort(timeoutSeconds: 5.0)
         guard boundPort != 0 else {
-            condition.unlock()
             Self.logger.error("Origin-bound auth proxy failed to bind loopback listener")
             return nil
         }
 
+        condition.lock()
         let tail = Self.safePathTail(for: targetUrl)
         let routeId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let hostNamesLan = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(origin.host)
@@ -2074,114 +2072,19 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         delegate.cancelAllStreams(forRouteId: routeId)
     }
 
-    private func ensureStarted() {
-        condition.lock()
-        if listener != nil {
-            condition.unlock()
-            return
-        }
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        guard let nwListener = try? NWListener(using: params) else {
-            condition.unlock()
-            return
-        }
-        nwListener.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .ready:
-                let actual = nwListener.port?.rawValue ?? 0
-                self.condition.lock()
-                if self.listener === nwListener {
-                    self.port = actual
-                }
-                self.condition.broadcast()
-                self.condition.unlock()
-            case .failed, .cancelled:
-                self.condition.lock()
-                if self.listener === nwListener {
-                    self.listener = nil
-                    self.port = 0
-                }
-                self.condition.broadcast()
-                self.condition.unlock()
-            default:
-                break
-            }
-        }
-        nwListener.newConnectionHandler = { [weak self] conn in
-            self?.handleConnection(conn)
-        }
-        listener = nwListener
-        condition.unlock()
-        nwListener.start(queue: queue)
-    }
-
-    private func handleConnection(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        let timeoutWork = DispatchWorkItem { [weak conn] in
-            conn?.cancel()
-        }
-        queue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSec, execute: timeoutWork)
-        receiveHeaderBlock(conn: conn, accumulated: Data(), timeoutWork: timeoutWork)
-    }
-
-    private func receiveHeaderBlock(conn: NWConnection, accumulated: Data, timeoutWork: DispatchWorkItem) {
-        let delimiter = Data("\r\n\r\n".utf8)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            if error != nil {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            var buffer = accumulated
-            if let data {
-                buffer.append(data)
-            }
-            if buffer.count > 64 * 1024 {
-                timeoutWork.cancel()
-                self.sendSimpleErrorAndClose(conn: conn, status: "431 Request Header Fields Too Large")
-                return
-            }
-            if let range = buffer.range(of: delimiter) {
-                timeoutWork.cancel()
-                let headerData = buffer[..<range.lowerBound]
-                self.dispatchParsedRequest(conn: conn, headerData: Data(headerData))
-                return
-            }
-            if isComplete {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            self.receiveHeaderBlock(conn: conn, accumulated: buffer, timeoutWork: timeoutWork)
-        }
-    }
-
     private func dispatchParsedRequest(conn: NWConnection, headerData: Data, originZoneChecked: Bool = false) {
-        guard let raw = String(data: headerData, encoding: .utf8) else {
+        guard let parsed = AppleLoopbackHttpServer.parseRequest(from: headerData) else {
             sendSimpleErrorAndClose(conn: conn, status: "400 Bad Request")
             return
         }
-        let lines = raw.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first?.split(separator: " ", omittingEmptySubsequences: true),
-              requestLine.count >= 2 else {
-            sendSimpleErrorAndClose(conn: conn, status: "400 Bad Request")
-            return
-        }
-
-        let method = String(requestLine[0]).uppercased()
+        let lines = parsed.lines
+        let method = parsed.method
         guard method == "GET" || method == "HEAD" else {
             sendSimpleErrorAndClose(conn: conn, status: "405 Method Not Allowed")
             return
         }
 
-        let rawTarget = String(requestLine[1])
+        let rawTarget = parsed.rawTarget
         let trimmedTarget = rawTarget.hasPrefix("/") ? String(rawTarget.dropFirst()) : rawTarget
         let pathParts = trimmedTarget.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
         guard pathParts.count >= 2,
@@ -2193,8 +2096,8 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         let routeId = pathParts[1]
         condition.lock()
         let entry = routes[routeId]
-        let boundPort = port
         condition.unlock()
+        let boundPort = server.currentPort
         guard let entry else {
             sendSimpleErrorAndClose(conn: conn, status: "404 Not Found")
             return

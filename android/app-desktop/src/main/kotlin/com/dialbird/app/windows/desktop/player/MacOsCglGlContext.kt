@@ -72,6 +72,15 @@ internal object MacOsCglGlContext {
             if (!closed.get()) pipeline.requestImmediateReadback()
         }
 
+        override fun releaseTargets() {
+            if (closed.get()) return
+            runCatching {
+                if (makeCurrent()) {
+                    pipeline.releaseTargets()
+                }
+            }
+        }
+
         override fun renderAndCopyBgra(
             w: Int,
             h: Int,

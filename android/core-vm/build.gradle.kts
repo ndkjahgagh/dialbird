@@ -86,6 +86,40 @@ kotlin {
     }
 }
 
+// A-CI-2: Device-only (iosArm64 + tvosArm64) Release XCFramework task for TestFlight,
+// skipping simulator Release framework linking (~5-8 min saved per TestFlight build).
+tasks.register<Exec>("assembleDialbirdCoreDeviceReleaseXCFramework") {
+    group = "build"
+    description = "Assembles device-only Release DialbirdCore.xcframework (iosArm64 + tvosArm64) for TestFlight."
+    dependsOn("linkReleaseFrameworkIosArm64", "linkReleaseFrameworkTvosArm64")
+    val iosFw = layout.buildDirectory.dir("bin/iosArm64/releaseFramework/DialbirdCore.framework")
+    val tvosFw = layout.buildDirectory.dir("bin/tvosArm64/releaseFramework/DialbirdCore.framework")
+    val outDir = layout.buildDirectory.dir("XCFrameworks/deviceRelease/DialbirdCore.xcframework")
+    inputs.dir(iosFw)
+    inputs.dir(tvosFw)
+    outputs.dir(outDir)
+    doFirst {
+        val target = outDir.get().asFile
+        target.deleteRecursively()
+        target.parentFile.mkdirs()
+        val args = mutableListOf(
+            "xcodebuild", "-create-xcframework",
+            "-framework", iosFw.get().asFile.absolutePath,
+        )
+        val iosDsym = iosFw.get().asFile.parentFile.resolve("DialbirdCore.framework.dSYM")
+        if (iosDsym.isDirectory) {
+            args.addAll(listOf("-debug-symbols", iosDsym.absolutePath))
+        }
+        args.addAll(listOf("-framework", tvosFw.get().asFile.absolutePath))
+        val tvosDsym = tvosFw.get().asFile.parentFile.resolve("DialbirdCore.framework.dSYM")
+        if (tvosDsym.isDirectory) {
+            args.addAll(listOf("-debug-symbols", tvosDsym.absolutePath))
+        }
+        args.addAll(listOf("-output", target.absolutePath))
+        commandLine(args)
+    }
+}
+
 // H46: Embed DialbirdCore PrivacyInfo.xcprivacy into every assembled XCFramework slice.
 tasks.matching {
     it.name.startsWith("assembleDialbirdCore") && it.name.endsWith("XCFramework")

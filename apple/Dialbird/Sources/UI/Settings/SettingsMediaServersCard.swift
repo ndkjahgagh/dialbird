@@ -1,0 +1,474 @@
+import SwiftUI
+import DialbirdCore
+
+/// Plex A/V, Sources/Services, Self-Hosted User Sync, DVR/Companion, and Offline Storage cards split from `SettingsView` (`A-MOD-1`).
+extension SettingsView {
+    @ViewBuilder
+    func plexAvCard(_ st: MainUiState) -> some View {
+        let plex = st.plex
+        settingsCard(model.loc("settings_plex_av_title")) {
+            Text(model.loc("settings_plex_av_subtitle"))
+                .font(DialbirdTheme.font(12))
+                .foregroundStyle(theme.textMuted)
+
+            let plexStatusSub = plex.isConfigured
+                ? model.loc("settings_plex_status_connected", plex.serverName.isEmpty ? "Plex" : plex.serverName, plex.activeHomeUserTitle.isEmpty ? plex.username : plex.activeHomeUserTitle)
+                : model.loc("settings_plex_status_disconnected")
+            actionRow(
+                title: model.loc("plex_label"),
+                subtitle: plexStatusSub,
+                button: plex.isConfigured ? model.loc("common_edit") : model.loc("settings_plex_sign_in_btn")
+            ) { activeSheet = .plexAuth }
+
+            if plex.isConfigured && plex.homeUsers.count > 1 {
+                Divider().overlay(theme.cardDivider)
+                actionRow(
+                    title: model.loc("plex_home_users_label"),
+                    subtitle: plex.activeHomeUserTitle.isEmpty ? plex.username : plex.activeHomeUserTitle,
+                    button: model.loc("settings_plex_switch_user_btn")
+                ) { activeSheet = .plexHome }
+            }
+
+            Divider().overlay(theme.cardDivider)
+
+            let smbSub: String = {
+                if !plex.allowSmbDirectPath {
+                    return model.loc("common_off")
+                }
+                let hostStr = plex.smbHostOverride.isEmpty ? (plex.activeRouteTier == .lanSmb ? model.loc("plex_route_lan_smb") : model.loc("common_auto")) : plex.smbHostOverride
+                return "\(hostStr) · \(model.loc("settings_plex_smb_mappings_title", Int64(plex.smbMappings.count)))"
+            }()
+            actionRow(
+                title: model.loc("settings_plex_smb_title"),
+                subtitle: smbSub,
+                button: model.loc("settings_dvr_smb_configure")
+            ) { activeSheet = .plexSmb }
+
+            Divider().overlay(theme.cardDivider)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_plex_play_mode_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Picker(model.loc("settings_plex_play_mode_title"), selection: Binding(
+                    get: { plex.preferredPlaybackMode },
+                    set: { model.setPlexPreferredPlaybackMode($0) }
+                )) {
+                    Text(model.loc("plex_mode_auto")).tag(PlexPlaybackMode.auto)
+                    Text(model.loc("plex_mode_direct_play")).tag(PlexPlaybackMode.forceDirectPlay)
+                    Text(model.loc("plex_mode_direct_stream")).tag(PlexPlaybackMode.forceDirectStream)
+                    Text(model.loc("plex_mode_transcode")).tag(PlexPlaybackMode.controlledTranscode)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_plex_remote_cap_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([0, 20_000, 12_000, 8_000, 4_000], id: \.self) { kbps in
+                            let label = kbps == 0
+                                ? model.loc("settings_plex_bitrate_original")
+                                : model.loc("settings_plex_bitrate_mbps", Int64(kbps / 1_000))
+                            Button {
+                                model.setPlexRemoteMaxBitrateKbps(kbps)
+                            } label: {
+                                DialbirdPill(title: label, isSelected: Int(plex.remoteMaxBitrateKbps) == kbps)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_plex_qsv_cap_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([20_000, 12_000, 8_000, 4_000], id: \.self) { kbps in
+                            let label = model.loc("settings_plex_bitrate_mbps", Int64(kbps / 1_000))
+                            Button {
+                                model.setPlexTranscodeMaxBitrateKbps(kbps)
+                            } label: {
+                                DialbirdPill(title: label, isSelected: Int(plex.transcodeMaxBitrateKbps) == kbps)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(theme.cardDivider)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_av_dovi_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("settings_av_dovi_subtitle"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                Picker(model.loc("settings_av_dovi_title"), selection: Binding(
+                    get: { st.doviProfile7Mode },
+                    set: { model.store.setDoviProfile7Mode(mode: $0) }
+                )) {
+                    Text(model.loc("settings_av_dovi_convert_81")).tag(DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"))
+                    Text(model.loc("settings_av_dovi_pass_raw")).tag(DoviProfile7Mode.companion.fromString(raw: "PASS_RAW"))
+                    Text(model.loc("settings_av_dovi_force_hdr10")).tag(DoviProfile7Mode.companion.fromString(raw: "FORCE_HDR10"))
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_av_subtitle_policy_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Picker(model.loc("settings_av_subtitle_policy_title"), selection: Binding(
+                    get: { st.plexSubtitlePolicy },
+                    set: { model.store.setPlexSubtitlePolicy(policy: $0) }
+                )) {
+                    Text(model.loc("settings_av_subtitle_never_burn")).tag(PlexSubtitlePolicy.companion.fromString(raw: "CLIENT_SIDE_NEVER_BURN"))
+                    Text(model.loc("settings_av_subtitle_allow_forced")).tag(PlexSubtitlePolicy.companion.fromString(raw: "ALLOW_BURN_IF_FORCED"))
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Toggle(model.loc("settings_av_libass_title"), isOn: Binding(
+                get: { st.useLibassForAss },
+                set: { model.store.setUseLibassForAss(enabled: $0) }
+            ))
+            .foregroundStyle(theme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(model.loc("settings_av_pgs_brightness_title", Int64(st.pgsHdrBrightnessPercent)))
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    Text("\(st.pgsHdrBrightnessPercent)%")
+                        .font(DialbirdTheme.font(12, weight: .bold))
+                        .foregroundStyle(theme.accentText)
+                }
+                #if os(tvOS)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([40, 55, 70, 85, 100], id: \.self) { pct in
+                            Button {
+                                model.store.setPgsHdrBrightnessPercent(percent: Int32(pct))
+                            } label: {
+                                DialbirdPill(title: "\(pct)%", isSelected: Int(st.pgsHdrBrightnessPercent) == pct)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+                #else
+                Slider(
+                    value: Binding(
+                        get: { Double(st.pgsHdrBrightnessPercent) },
+                        set: { model.store.setPgsHdrBrightnessPercent(percent: Int32($0.rounded())) }
+                    ),
+                    in: 30...100,
+                    step: 5
+                )
+                .tint(theme.accent)
+                #endif
+            }
+
+            if plex.isConfigured {
+                Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
+                    showPlexDisconnectConfirm = true
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .disabled(st.isMutationRestricted)
+    }
+
+    @ViewBuilder
+    func sourcesAndServicesCard(_ st: MainUiState, sourcesTitle: String) -> some View {
+        let mods = st.enabledModules
+        settingsCard(sourcesTitle) {
+            if mods.iptvLive || mods.iptvVod {
+                actionRow(
+                    title: sourcesTitle,
+                    subtitle: model.syncStatusText,
+                    button: model.loc("common_edit")
+                ) { activeSheet = .sources }
+
+                Divider().overlay(theme.cardDivider)
+
+                let countrySummary = st.allowedCountries.isEmpty
+                    ? model.loc("settings_country_filter_all")
+                    : "\(st.countryFilterMode == .excludeSelected ? model.loc("settings_country_filter_mode_exclude") : model.loc("settings_country_filter_mode_include")): \(st.allowedCountries.sorted().joined(separator: ", "))"
+                actionRow(
+                    title: model.loc("settings_country_filter_title"),
+                    subtitle: countrySummary,
+                    button: model.loc("settings_country_filter_choose_btn")
+                ) { activeSheet = .country }
+
+                if mods.iptvLive {
+                    Divider().overlay(theme.cardDivider)
+                    Toggle(model.loc("settings_title_optimizer_title"), isOn: Binding(
+                        get: { st.titleOptimizerEnabled },
+                        set: { model.store.setTitleOptimizerEnabled(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    if st.titleOptimizerEnabled {
+                        Toggle(model.loc("settings_title_optimizer_strip_country_title"), isOn: Binding(
+                            get: { st.titleOptimizerStripCountryPrefixes },
+                            set: { model.store.setTitleOptimizerStripCountryPrefixes(strip: $0) }
+                        ))
+                        .foregroundStyle(theme.textPrimary)
+                    }
+                }
+
+                if mods.iptvLive && st.enabledChannelCount > 0 {
+                    Divider().overlay(theme.cardDivider)
+                    actionRow(
+                        title: model.loc("feed_group_manage"),
+                        subtitle: model.loc("feed_group_help"),
+                        button: model.loc("common_edit")
+                    ) { activeSheet = .channelGrouping }
+                }
+            }
+
+            if mods.jellyfin {
+                if mods.iptvLive || mods.iptvVod {
+                    Divider().overlay(theme.cardDivider)
+                }
+                actionRow(
+                    title: model.loc("jellyfin_label"),
+                    subtitle: st.jellyfin.isConfigured ? st.jellyfin.serverName : model.loc("jellyfin_not_connected"),
+                    button: st.jellyfin.isConfigured ? model.loc("common_edit") : model.loc("common_add")
+                ) { activeSheet = .jellyfin }
+
+                if st.jellyfin.isConfigured {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_jellyfin_max_bitrate_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(JellyfinBitratePresets.optionsBps, id: \.self) { bps in
+                                    Button {
+                                        model.store.setJellyfinMaxBitrateBps(bitrateBps: bps)
+                                    } label: {
+                                        DialbirdPill(
+                                            title: JellyfinBitratePresets.label(for: bps, model: model),
+                                            isSelected: st.jellyfin.maxStreamingBitrateBps == bps
+                                        )
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if mods.hasAnyVod {
+                Divider().overlay(theme.cardDivider)
+                actionRow(
+                    title: model.loc("settings_tmdb_title"),
+                    subtitle: st.tmdbConfigured ? model.loc("settings_tmdb_configured_sub") : model.loc("settings_tmdb_off_sub"),
+                    button: st.tmdbConfigured ? model.loc("common_edit") : model.loc("common_add")
+                ) { activeSheet = .tmdb }
+            }
+        }
+        .disabled(st.isMutationRestricted)
+    }
+
+    @ViewBuilder
+    func userSyncCard(_ st: MainUiState) -> some View {
+        settingsCard(model.loc("settings_user_sync_title")) {
+            Text(model.loc("settings_user_sync_disclaimer"))
+                .font(DialbirdTheme.font(12))
+                .foregroundStyle(theme.textMuted)
+            Text(model.loc("settings_user_sync_e2e_hint"))
+                .font(DialbirdTheme.font(11))
+                .foregroundStyle(theme.textSubtle)
+
+            let syncSub: String = {
+                if !st.userSyncStatus.isConfigured {
+                    return model.loc("settings_user_sync_not_configured")
+                }
+                if let err = st.userSyncStatus.lastSyncError, !err.isEmpty {
+                    return err
+                }
+                if !st.userSyncStatus.lastSyncSummary.isEmpty {
+                    return st.userSyncStatus.lastSyncSummary
+                }
+                return model.loc("settings_user_sync_ready")
+            }()
+
+            actionRow(
+                title: model.loc("settings_user_sync_endpoint_title"),
+                subtitle: syncSub,
+                button: model.loc("settings_dvr_smb_configure")
+            ) { activeSheet = .userSync }
+
+            if st.userSyncStatus.isConfigured {
+                HStack(spacing: 10) {
+                    Button(model.loc("common_sync_now")) {
+                        model.syncNowWithUserRemote()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
+                    .disabled(st.userSyncStatus.isSyncing)
+
+                    if st.userSyncStatus.lastSyncEpochMs > 0 {
+                        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+                        Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: st.userSyncStatus.lastSyncEpochMs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                    }
+                }
+            }
+        }
+        .disabled(st.isMutationRestricted)
+    }
+
+    @ViewBuilder
+    func dvrSettingsCard(_ st: MainUiState) -> some View {
+        settingsCard(model.loc("settings_dvr_title")) {
+            actionRow(
+                title: model.loc("settings_dvr_smb_dialog_title"),
+                subtitle: st.smbDvr.enabled ? "\(st.smbDvr.host)/\(st.smbDvr.share)" : model.loc("settings_dvr_smb_status_off"),
+                button: model.loc("settings_dvr_smb_configure")
+            ) { activeSheet = .smb }
+
+            Divider().overlay(theme.cardDivider)
+
+            let pairedServer = model.isCompanionPaired ? model.companionClient.currentServer : nil
+            let compSub = pairedServer.map { "\($0.friendlyName) (\($0.host):\($0.port))" }
+                ?? model.loc("companion_pair_subtitle")
+            actionRow(
+                title: model.loc("companion_title"),
+                subtitle: compSub,
+                button: pairedServer == nil ? model.loc("companion_pair_btn") : model.loc("common_edit")
+            ) { activeSheet = .companion }
+
+            Divider().overlay(theme.cardDivider)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_dvr_ad_skip_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("settings_dvr_ad_skip_subtitle"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                Picker(model.loc("settings_dvr_ad_skip_title"), selection: Binding(
+                    get: { st.commercialSkipMode },
+                    set: { model.store.setCommercialSkipMode(mode: $0) }
+                )) {
+                    Text(model.loc("common_off")).tag(CommercialSkipMode.off)
+                    Text(model.loc("settings_dvr_ad_skip_prompt")).tag(CommercialSkipMode.prompt)
+                    Text(model.loc("settings_dvr_ad_skip_auto")).tag(CommercialSkipMode.autoSkip)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_dvr_ad_jump_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([30, 60, 120, 180], id: \.self) { sec in
+                            let label = sec < 60
+                                ? model.loc("common_seconds_short", Int64(sec))
+                                : model.loc("common_minutes_short", Int64(sec / 60))
+                            Button {
+                                model.store.setCommercialJumpSeconds(sec: Int32(sec))
+                            } label: {
+                                DialbirdPill(title: label, isSelected: Int(st.commercialJumpSec) == sec)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_dvr_pre_padding_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("settings_dvr_pre_padding_sub"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([0, 2, 5], id: \.self) { mins in
+                            Button {
+                                model.setDvrPadding(preMin: mins, postMin: Int(st.dvrPostPaddingMin))
+                            } label: {
+                                DialbirdPill(
+                                    title: model.loc("common_minutes_short", Int64(mins)),
+                                    isSelected: Int(st.dvrPrePaddingMin) == mins
+                                )
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_dvr_post_padding_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("settings_dvr_post_padding_sub"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([0, 5, 15, 30, 60], id: \.self) { mins in
+                            let label = mins == 0
+                                ? model.loc("common_minutes_short", Int64(0))
+                                : model.loc("common_minutes_plus_short", Int64(mins))
+                            Button {
+                                model.setDvrPadding(preMin: Int(st.dvrPrePaddingMin), postMin: mins)
+                            } label: {
+                                DialbirdPill(title: label, isSelected: Int(st.dvrPostPaddingMin) == mins)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+        }
+        .disabled(st.isMutationRestricted)
+    }
+
+    @ViewBuilder
+    func offlineStorageCard(_ st: MainUiState) -> some View {
+        settingsCard(model.loc("settings_offline_max_storage_title")) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([0, 2, 5, 10, 20, 50], id: \.self) { gb in
+                        let label = gb == 0
+                            ? model.loc("settings_offline_max_storage_unlimited")
+                            : "\(gb) GB"
+                        Button {
+                            _ = model.setOfflineStorageCapGb(gb)
+                            model.store.setOfflineMaxStorageGb(gb: Int32(gb))
+                        } label: {
+                            DialbirdPill(title: label, isSelected: model.offlineStorageCapGb == gb)
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+                    }
+                }
+            }
+            #if os(tvOS)
+            Text(model.loc("vod_downloads_tvos_cache_warning"))
+                .font(DialbirdTheme.font(11))
+                .foregroundStyle(theme.textMuted)
+            #endif
+        }
+        .disabled(st.isMutationRestricted)
+    }
+}

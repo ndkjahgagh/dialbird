@@ -485,19 +485,30 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     func attachSurface(_ view: AppleVideoSurfaceView, forSlotId slotId: Int32, aspectMode: VideoAspectMode) {
         let apply: () -> Void = { [weak self] in
             guard let self else { return }
+            let renderView = self.slotRenderViewOnMain(forSlotId: slotId)
+            let alreadyAttached = (view.attachedEngine === self)
+                && (view.attachedSlotId == slotId)
+                && (renderView.superview === view)
+            let aspectChanged = (view.attachedAspectMode != aspectMode)
+
             view.attachedEngine = self
             view.attachedSlotId = slotId
+            view.attachedAspectMode = aspectMode
 
-            let renderView = self.slotRenderViewOnMain(forSlotId: slotId)
+            var needsLayout = false
             if renderView.superview !== view {
                 renderView.removeFromSuperview()
                 renderView.frame = view.bounds
                 renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 view.addSubview(renderView)
+                needsLayout = true
             } else if renderView.frame != view.bounds {
                 renderView.frame = view.bounds
+                needsLayout = true
             }
-            renderView.setNeedsLayout()
+            if needsLayout {
+                renderView.setNeedsLayout()
+            }
 
             self.surfaceLock.lock()
             self.surfaceRefs[slotId] = view
@@ -506,7 +517,9 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
             self.handlesLock.lock()
             let handle = self.handles[slotId]
             self.handlesLock.unlock()
-            handle?.bindRenderView(renderView, aspectMode: aspectMode)
+            if !alreadyAttached || aspectChanged || handle?.boundRenderView !== renderView {
+                handle?.bindRenderView(renderView, aspectMode: aspectMode)
+            }
         }
         if Thread.isMainThread {
             apply()
@@ -573,15 +586,31 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     private enum BufferPhase { case starting, playing, interrupted }
     private var bufferPhase: BufferPhase = .starting
     private var rebufferCount: Int32 = 0
+    struct MpvCachedDiagnostics: Sendable {
+        var videoCodec: String = "libmpv"
+        var audioMime: String = ""
+        var audioChannels: Int32 = 0
+        var audioSampleRate: Int32 = 0
+        var videoBitrateKbps: Int32 = 0
+        var droppedFrames: Int32 = 0
+        var bufferAheadMs: Int64 = 0
+    }
+
     var openGeneration: UInt64 = 0 {
         didSet {
             bufferPhase = .starting
             rebufferCount = 0
             lastMpvTimes.removeAll()
+            cachedMpvDiagnostics = MpvCachedDiagnostics()
+            cachedMpvLiveBehindMs = nil
+            lastMpvDiagSampleUptime = 0
         }
     }
     /// mpv unloads a file before it reports the end, so its last times stay readable until the next open.
     private var lastMpvTimes: [String: Int64] = [:]
+    private var cachedMpvDiagnostics = MpvCachedDiagnostics()
+    private var cachedMpvLiveBehindMs: Int64? = nil
+    var lastMpvDiagSampleUptime: TimeInterval = 0
     private var openAccount: String?
     private var stallTimer: DispatchSourceTimer?
     private var stallKey: String?
@@ -1694,12 +1723,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let overrideSnapshot = currentDecoderOverride
         let speedSnapshot = currentSpeed
         let playerRef = avPlayer
-        let lifecycle = mpvLifecycle
-        let generation = openGeneration
         let stalls = rebufferCount
+        let mpvDiag = cachedMpvDiagnostics
         stateLock.unlock()
 
-        var videoCodec = activeBackend == .avPlayer ? "HLS/AVFoundation" : "libmpv"
+        var videoCodec = activeBackend == .avPlayer ? "HLS/AVFoundation" : mpvDiag.videoCodec
         var audioMime = ""
         let telemetry = engine?.formatTelemetry(forSlotId: slotId) ?? AppleFormatBadgeTelemetry()
         var audioChannels: Int32 = telemetry.audioChannels > 0 ? telemetry.audioChannels : 2
@@ -1730,27 +1758,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             } else {
                 decoderLabel = "MPVKit (gpu-next / MoltenVK + VideoToolbox)"
             }
-            #if canImport(Libmpv) || canImport(MPVKit)
-            lifecycle?.withActiveHandle { mpv in
-                if lifecycle?.acceptedGenerationMatches(generation) == true {
-                    bufferAheadMs = Self.bufferMilliseconds(mpvGetDouble(mpv, "demuxer-cache-duration"))
-                }
-                if let vc = mpvGetString(mpv, "video-codec"), !vc.isEmpty {
-                    videoCodec = vc
-                }
-                if let ac = mpvGetString(mpv, "audio-codec-name"), !ac.isEmpty {
-                    audioMime = ac
-                }
-                let ch = mpvGetInt64(mpv, "audio-params/channel-count")
-                if ch > 0 { audioChannels = Int32(ch) }
-                let sr = mpvGetInt64(mpv, "audio-params/samplerate")
-                if sr > 0 { audioSampleRate = Int32(sr) }
-                let vb = mpvGetDouble(mpv, "video-bitrate")
-                if vb > 0 { videoBitrateKbps = Int32(vb / 1000.0) }
-                let drops = mpvGetInt64(mpv, "frame-drop-count")
-                if drops >= 0 { droppedFrames = Int32(drops) }
-            }
-            #endif
+            // A-BUG-1: Serve cached libmpv diagnostics populated on the mpv event thread (never block @MainActor).
+            bufferAheadMs = mpvDiag.bufferAheadMs
+            if !mpvDiag.audioMime.isEmpty { audioMime = mpvDiag.audioMime }
+            if mpvDiag.audioChannels > 0 { audioChannels = mpvDiag.audioChannels }
+            if mpvDiag.audioSampleRate > 0 { audioSampleRate = mpvDiag.audioSampleRate }
+            videoBitrateKbps = mpvDiag.videoBitrateKbps
+            droppedFrames = mpvDiag.droppedFrames
         }
 
         let effectiveAudioMime = audioMime.isEmpty ? telemetry.audioMime : audioMime
@@ -1825,17 +1839,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
     }
 
-    private func mpvTime(_ property: String, lifecycle: AppleMpvLifecycleCoordinator?, generation: UInt64) -> Int64? {
-        #if canImport(Libmpv) || canImport(MPVKit)
-        if let lifecycle, lifecycle.acceptedGenerationMatches(generation) {
-            let current = lifecycle.withActiveHandle { mpv -> Int64? in
-                var sec: Double = 0
-                guard mpv_get_property(mpv, property, MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite else { return nil }
-                return Int64(sec * 1000.0)
-            } ?? nil
-            if let current { rememberMpvTime(property, current, generation: generation) }
-        }
-        #endif
+    private func mpvTime(_ property: String, lifecycle _: AppleMpvLifecycleCoordinator?, generation: UInt64) -> Int64? {
+        // A-BUG-1: Serve strictly from cached observed-property state populated on the mpv event thread
+        // (never call blocking synchronous `mpv_get_property` on `@MainActor`).
         stateLock.lock()
         defer { stateLock.unlock() }
         return openGeneration == generation ? lastMpvTimes[property] : nil
@@ -1847,12 +1853,26 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if openGeneration == generation { lastMpvTimes[property] = milliseconds }
     }
 
+    func updateCachedMpvDiagnostics(
+        _ snapshot: MpvCachedDiagnostics,
+        liveBehindMs: Int64?,
+        generation: UInt64
+    ) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if openGeneration == generation {
+            cachedMpvDiagnostics = snapshot
+            cachedMpvLiveBehindMs = liveBehindMs
+        }
+    }
+
     override func bufferedPositionMs() -> Int64 {
         stateLock.lock()
         let activeBackend = backend
-        let gen = openGeneration
         let playerRef = avPlayer
-        let lifecycle = mpvLifecycle
+        let cacheTimeMs = lastMpvTimes["demuxer-cache-time"]
+        let posMs = lastMpvTimes["time-pos"]
+        let aheadMs = lastMpvTimes["demuxer-cache-duration"]
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
@@ -1860,27 +1880,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             let endSec = CMTimeGetSeconds(CMTimeAdd(range.start, range.duration))
             return endSec.isFinite ? Int64(endSec * 1000.0) : 0
         case .mpv:
-            #if canImport(Libmpv) || canImport(MPVKit)
-            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return 0 }
-            return lifecycle.withActiveHandle { mpv -> Int64 in
-                // Absolute buffered timestamp in ms matching AVPlayer semantics.
-                var cacheEndSec: Double = 0
-                if mpv_get_property(mpv, "demuxer-cache-time", MPV_FORMAT_DOUBLE, &cacheEndSec) >= 0,
-                   cacheEndSec.isFinite && cacheEndSec >= 0 {
-                    return Int64(cacheEndSec * 1000.0)
-                }
-                var posSec: Double = 0
-                let hasPos = mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &posSec) >= 0 && posSec.isFinite && posSec >= 0
-                var aheadSec: Double = 0
-                let hasAhead = mpv_get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &aheadSec) >= 0 && aheadSec.isFinite && aheadSec >= 0
-                if hasPos || hasAhead {
-                    return Int64(((hasPos ? posSec : 0) + (hasAhead ? aheadSec : 0)) * 1000.0)
-                }
-                return 0
-            } ?? 0
-            #else
+            if let cacheTimeMs, cacheTimeMs >= 0 {
+                return cacheTimeMs
+            }
+            if posMs != nil || aheadMs != nil {
+                return max(0, (posMs ?? 0) + (aheadMs ?? 0))
+            }
             return 0
-            #endif
         case .none:
             return 0
         }
@@ -1889,9 +1895,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func currentLiveOffsetMs() -> KotlinLong? {
         stateLock.lock()
         let activeBackend = backend
-        let gen = openGeneration
         let playerRef = avPlayer
-        let lifecycle = mpvLifecycle
+        let cachedBehind = cachedMpvLiveBehindMs
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
@@ -1902,25 +1907,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             guard liveEdgeSec.isFinite, curSec.isFinite else { return nil }
             return KotlinLong(value: max(0, Int64((liveEdgeSec - curSec) * 1000.0)))
         case .mpv:
-            #if canImport(Libmpv) || canImport(MPVKit)
-            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
-            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
-                // Compute behind-live-edge offset from `demuxer-cache-state` `seekable-ranges` end minus `time-pos`
-                // rather than forward demuxer buffer size.
-                guard let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
-                      let seekableEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson) else {
-                    return nil
-                }
-                var posSec: Double = 0
-                guard mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &posSec) >= 0,
-                      posSec.isFinite else {
-                    return nil
-                }
-                return KotlinLong(value: max(0, Int64((seekableEnd - posSec) * 1000.0)))
-            } ?? nil
-            #else
-            return nil
-            #endif
+            return cachedBehind.map { KotlinLong(value: $0) }
         case .none:
             return nil
         }

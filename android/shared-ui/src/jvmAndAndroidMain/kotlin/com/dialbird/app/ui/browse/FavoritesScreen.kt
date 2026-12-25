@@ -20,9 +20,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -63,6 +61,7 @@ import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
+import com.dialbird.app.ui.guide.rememberChannelGuideRowLabels
 import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
@@ -85,7 +84,7 @@ import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FavoritesScreen(
     state: MainUiState,
@@ -95,7 +94,8 @@ fun FavoritesScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val allChannels = state.visibleChannels
-    val wantedById = remember(allChannels, state.recentChannelIds, state.favoriteOrderIds, state.favoriteChannelIds) {
+    // AND-PERF-3: O(|recents| + |favorites|) lookup via pre-indexed visiblePositions instead of scanning 20k channels.
+    val wantedById = remember(viewModel, allChannels, state.recentChannelIds, state.favoriteOrderIds, state.favoriteChannelIds) {
         val wantedIds = HashSet<String>(
             state.recentChannelIds.size + state.favoriteOrderIds.size + state.favoriteChannelIds.size,
         )
@@ -105,10 +105,17 @@ fun FavoritesScreen(
         if (wantedIds.isEmpty()) {
             emptyMap()
         } else {
+            val positions = viewModel.visiblePositions(allChannels)
             val found = HashMap<String, ChannelEntity>(wantedIds.size * 2)
-            for (ch in allChannels) {
-                if (ch.channelId in wantedIds) {
-                    found[ch.channelId] = ch
+            if (positions.size == allChannels.size) {
+                for (id in wantedIds) {
+                    positions[id]?.let(allChannels::getOrNull)?.let { found[id] = it }
+                }
+            } else {
+                for (ch in allChannels) {
+                    if (ch.channelId in wantedIds) {
+                        found[ch.channelId] = ch
+                    }
                 }
             }
             found
@@ -144,7 +151,7 @@ fun FavoritesScreen(
     val listState = rememberLazyListState()
     LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
         val cId = contextChannel?.channelId ?: return@LaunchedEffect
-        if (state.visibleChannels.none { it.channelId == cId }) contextChannel = null
+        if (cId !in viewModel.visiblePositions(state.visibleChannels)) contextChannel = null
     }
     BindReorderFocusEffect(
         orderedKeys = orderedFavoriteIds,
@@ -212,6 +219,7 @@ fun FavoritesScreen(
         onConsumed = viewModel::consumePendingDirectoryFocusRestore,
     )
 
+    val rowLabels = rememberChannelGuideRowLabels()
     val favContent: @Composable () -> Unit = {
         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val palette = LocalDialbirdColors.current
@@ -458,6 +466,7 @@ fun FavoritesScreen(
                                 isPreviewing = state.guidePreviewChannelId == ch.channelId,
                                 isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                                 verifiedBadge = verifiedBadge,
+                                labels = rowLabels,
                                 cardFocusRequester = rowFocus,
                                 onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
                                 onPointerEnter = if (reorderMode) null else ({
@@ -528,15 +537,13 @@ fun FavoritesScreen(
             }
         }
     }
-    if (!state.isTvDevice && state.sources.any { it.enabled }) {
-        PullToRefreshBox(
-            isRefreshing = state.isSyncing,
-            onRefresh = { viewModel.syncAllSources() },
-            modifier = Modifier.fillMaxSize(),
-        ) { favContent() }
-    } else {
-        favContent()
-    }
+    DialbirdPullToRefreshBox(
+        isTvDevice = state.isTvDevice,
+        sources = state.sources,
+        isRefreshing = state.isSyncing,
+        onRefresh = { viewModel.syncAllSources() },
+        modifier = Modifier.fillMaxSize(),
+    ) { favContent() }
 
     contextChannel?.let { ch ->
         BrowseChannelContextMenuHost(

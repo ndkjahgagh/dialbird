@@ -353,7 +353,7 @@ class AppleNativeReleaseTest(unittest.TestCase):
         repo_apple = Path(__file__).resolve().parents[1]
         summary = verify_static(repo_apple)
         self.assertGreater(summary["xcstrings_keys"], 100)
-        self.assertEqual(summary["topshelf_keys"], 3)
+        self.assertEqual(summary["topshelf_keys"], 4)
         self.assertEqual(summary["locales"], len(EXPECTED_APPLE_LOCALES))
 
         # Verify actual repo inventory populates non-empty references for libudfread and rust-stdlib.
@@ -424,6 +424,21 @@ class AppleNativeReleaseTest(unittest.TestCase):
         (shared_dir / "Keys.kt").write_text("enum class Keys { OTHER_KEY }\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "no Apple Swift or shared Kotlin source names.*sync_finished"):
             verify_static(fixture)
+        # DC-4: Room @Entity table names / SQL strings in core-data commonMain must NOT keep dead keys alive.
+        data_dir = fixture.parent / "android/core-data/src/commonMain/kotlin"
+        data_dir.mkdir(parents=True)
+        (data_dir / "Entities.kt").write_text(
+            '@Entity(tableName = "sync_finished")\ndata class SyncFinishedEntity(val id: String)\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "no Apple Swift or shared Kotlin source names.*sync_finished"):
+            verify_static(fixture)
+        # Quoted keys in appleMain bridges DO count as live references.
+        apple_bridge_dir = fixture.parent / "android/core-vm/src/appleMain/kotlin"
+        apple_bridge_dir.mkdir(parents=True)
+        (apple_bridge_dir / "Bridge.kt").write_text('val key = "sync_finished"\n', encoding="utf-8")
+        verify_static(fixture)
+        (apple_bridge_dir / "Bridge.kt").unlink()
         (shared_dir / "Keys.kt").write_text("enum class Keys { SYNC_FINISHED }\n", encoding="utf-8")
         verify_static(fixture)
         catalog_path.write_text(original_catalog, encoding="utf-8")

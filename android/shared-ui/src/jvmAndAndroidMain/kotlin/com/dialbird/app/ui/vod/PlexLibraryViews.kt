@@ -19,10 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -926,14 +922,18 @@ internal fun PlexLibraryBody(
                 }
             }
             else -> {
+                val nonEmptyHubs = remember(plex.hubs) {
+                    plex.hubs.filter { it.items.isNotEmpty() }.distinctBy { it.shelfKey() }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
                     items(
-                        plex.hubs.filter { it.items.isNotEmpty() }.distinctBy { it.shelfKey() },
+                        nonEmptyHubs,
                         key = { it.shelfKey() },
+                        contentType = { "plex_hub_row" },
                     ) { hub ->
                         PlexHubRow(
                             hub = hub,
@@ -982,11 +982,12 @@ private fun PlexHubRow(
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 4.dp).semantics { heading() },
         )
+        val uniqueHubItems = remember(hub.items) { hub.items.distinctBy { it.ratingKey } }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(hub.items.distinctBy { it.ratingKey }, key = { it.ratingKey }) { item ->
+            items(uniqueHubItems, key = { it.ratingKey }, contentType = { "plex_poster" }) { item ->
                 val focusKey = "plex_hub:${hubKey.length}:$hubKey:${item.ratingKey}"
                 PlexPosterCard(
                     item = item,
@@ -1031,8 +1032,6 @@ private fun PlexItemsGrid(
     val offset = plex.sectionNextOffset
     val failed = plex.errorMessage != null
     var autoPages by remember { mutableStateOf(0) }
-    var requestedFrom by remember { mutableStateOf<Int?>(null) }
-    var footerFocused by remember { mutableStateOf(false) }
     fun focusKey(item: PlexMediaItem) = "plex_grid:${route ?: "search"}:${item.ratingKey}"
     LaunchedEffect(restoreRatingKey, loading, visible.size, failed) {
         if (restoreRatingKey == null || loading || failed || visible.isEmpty()) return@LaunchedEffect
@@ -1048,16 +1047,7 @@ private fun PlexItemsGrid(
         if (shouldAdvancePlexGrid(visible.size, hasMore, offset, loading, failed, autoPages)) {
             autoPages++
             onLoadMore()
-            return@LaunchedEffect
         }
-        val previousSize = requestedFrom ?: return@LaunchedEffect
-        requestedFrom = null
-        if (failed || visible.isEmpty() || (visible.size <= previousSize && hasMore)) return@LaunchedEffect
-        // The footer moves with a growing list. Continue at the first appended card.
-        val target = previousSize.coerceAtMost(visible.lastIndex)
-        gridState.scrollToItem(target)
-        withFrameNanos { }
-        runCatching { focusRestore.rememberRequester(focusKey(visible[target])).requestFocus() }
     }
     if (visible.isEmpty() && !hasMore) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1077,55 +1067,38 @@ private fun PlexItemsGrid(
         }
         return
     }
-    LazyVerticalGrid(
-        state = gridState,
-        columns = GridCells.Adaptive(minSize = if (LocalIsTvDevice.current) 148.dp else 124.dp),
+    val isTv = LocalIsTvDevice.current
+    VodPosterGridScaffold(
+        items = visible,
+        itemKey = { "title:${it.ratingKey}" },
+        itemFocusKey = ::focusKey,
+        itemContentType = "plex_poster",
+        isTvDevice = isTv,
+        minCellWidth = if (isTv) 148.dp else 124.dp,
+        hasMore = hasMore,
+        isLoading = loading,
+        loadMoreKey = "plex_load_more",
+        onLoadMore = onLoadMore,
+        focusRestore = focusRestore,
+        gridState = gridState,
+        loadMoreFailed = failed,
+        loadMoreSelected = true,
+        loadMoreContinuationEnabled = route != null,
+        constrainRowEdges = false,
         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
-    ) {
-        gridItemsIndexed(visible, key = { _, it -> "title:${it.ratingKey}" }) { _, item ->
-            PlexPosterCard(
-                item = item,
-                plex = plex,
-                imageLoader = imageLoader,
-                retryGeneration = retryGeneration,
-                hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
-                modifier = Modifier.focusRequester(focusRestore.rememberRequester(focusKey(item))),
-                onClick = {
-                    focusRestore.mark(focusKey(item))
-                    onItemClick(item)
-                },
-            )
-        }
-        if (hasMore) {
-            item(key = "plex_load_more", span = { GridItemSpan(maxLineSpan) }) {
-                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                    DialbirdActionPill(
-                        label = stringResource(
-                            when {
-                                loading -> Res.string.common_loading
-                                failed -> Res.string.common_retry
-                                else -> Res.string.vod_load_more
-                            },
-                        ),
-                        selected = true,
-                        accentTint = DialbirdGold,
-                        // Keep the focused footer mounted while waiting for a page.
-                        onPillFocusChanged = { focused ->
-                            footerFocused = focused
-                            if (!focused && loading) requestedFrom = null
-                        },
-                        onClick = {
-                            if (!loading) {
-                                if (footerFocused) requestedFrom = visible.size
-                                onLoadMore()
-                            }
-                        },
-                    )
-                }
-            }
-        }
+    ) { _, item, itemModifier ->
+        PlexPosterCard(
+            item = item,
+            plex = plex,
+            imageLoader = imageLoader,
+            retryGeneration = retryGeneration,
+            hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
+            modifier = itemModifier,
+            onClick = {
+                focusRestore.mark(focusKey(item))
+                onItemClick(item)
+            },
+        )
     }
 }

@@ -6,15 +6,15 @@ extension SettingsView {
     func diagnosticsCard(_ st: MainUiState) -> some View {
         let speed = st.speedTest
         let diag = st.channelDiagnostics30s
-        let candidateChannels = st.visibleChannels
-        let activeChId: String = {
-            if !selectedDiagChannelId.isEmpty, candidateChannels.contains(where: { $0.channelId == selectedDiagChannelId }) {
-                return selectedDiagChannelId
-            }
-            if candidateChannels.contains(where: { $0.channelId == st.singlePlayer.activeChannelId }) { return st.singlePlayer.activeChannelId }
-            if let last = st.lastChannelId, candidateChannels.contains(where: { $0.channelId == last }) { return last }
-            return candidateChannels.first?.channelId ?? ""
-        }()
+        // A-PERF-2: Resolve diagnostics channel ID inside Kotlin without bridging 40k visibleChannels.
+        let hasVisibleChannels = st.visibleChannelCount > 0
+        let activeChId = hasVisibleChannels
+            ? AppleModelBuilders.shared.resolveDiagnosticsChannelId(
+                store: model.store,
+                state: st,
+                selectedId: selectedDiagChannelId
+            )
+            : ""
 
         settingsCard(model.loc("settings_diagnostics_title")) {
             let enabledSources = st.sources.filter { $0.enabled }
@@ -36,7 +36,7 @@ extension SettingsView {
                     title: model.loc("provider_health_title"),
                     subtitle: guideSummary,
                     button: model.loc("common_options")
-                ) { showProviderHealthSheet = true }
+                ) { activeSheet = .providerHealth }
 
                 HStack(spacing: 10) {
                     Button(model.loc(st.isSyncing ? "common_syncing" : "settings_refresh_epg_only_btn")) {
@@ -107,7 +107,7 @@ extension SettingsView {
                 }
             }
 
-            if !candidateChannels.isEmpty {
+            if hasVisibleChannels {
                 Divider().overlay(theme.cardDivider)
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -116,10 +116,23 @@ extension SettingsView {
                         .foregroundStyle(theme.textPrimary)
 
                     HStack(spacing: 10) {
-                        ChannelSearchButton(channels: candidateChannels, allowEmpty: false, selectedId: Binding(
-                            get: { activeChId },
-                            set: { selectedDiagChannelId = $0 }
-                        ))
+                        ChannelSearchButton(
+                            allowEmpty: false,
+                            selectedId: Binding(
+                                get: { activeChId },
+                                set: { selectedDiagChannelId = $0 }
+                            ),
+                            searchProvider: { q in
+                                AppleModelBuilders.shared.searchVisibleChannels(
+                                    state: model.currentState,
+                                    query: q,
+                                    limit: Int32(AppleChannelSearch.defaultLimit)
+                                )
+                            },
+                            titleResolver: { id in
+                                model.store.visibleChannel(channelId: id, state: model.currentState)?.title
+                            }
+                        )
 
                         Spacer()
 

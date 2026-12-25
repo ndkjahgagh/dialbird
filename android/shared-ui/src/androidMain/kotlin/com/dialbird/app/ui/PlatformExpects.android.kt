@@ -498,3 +498,12 @@ actual fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builde
     allowHardware(false)
         .allowRgb565(false)
         .bitmapConfig(Bitmap.Config.ARGB_8888)
+
+actual fun ImageRequest.Builder.configureVodPosterBitmapPolicy(): ImageRequest.Builder =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // AND-PERF-5: Allow hardware bitmaps on Android API 29+ (cuts poster bitmap RAM and skips CPU->GPU upload);
+        // keep conservative software ARGB_8888 on API 28 (Fire TV Cube preview) for GPU stability.
+        allowHardware(true).allowRgb565(false)
+    } else {
+        configureSoftwareArgb8888()
+    }

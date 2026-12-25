@@ -59,33 +59,27 @@ import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
 import com.dialbird.app.ui.DialbirdConfirmDialog
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import com.dialbird.app.ui.settings.followEditorFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
-import com.dialbird.app.ui.theme.DialbirdBorderSubtle
-import com.dialbird.app.ui.theme.DialbirdCardDivider
-import com.dialbird.app.ui.theme.DialbirdCardSurface
-import com.dialbird.app.ui.theme.DialbirdRose
-import com.dialbird.app.ui.theme.DialbirdShapeCard
-import kotlinx.coroutines.launch
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -259,14 +253,20 @@ internal fun PlexDetailDialog(
         initialFocusRequester = primaryActionFocus.takeIf { hasPrimaryFocusTarget },
         autoFocusCloseOnTv = !hasPrimaryFocusTarget,
     ) {
-        LazyColumn(
-            state = listState,
+        // PU-R3: Measure dialog body bounds once outside LazyColumn instead of using BoxWithConstraints inside an item.
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item(key = "plex_detail_header") {
+            val dialogBodyWidth = maxWidth
+            val dialogBodyHeight = maxHeight
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+            item(key = "plex_detail_header", contentType = "plex_detail_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -336,7 +336,7 @@ internal fun PlexDetailDialog(
             }
 
             if (plex.isLoadingDetail) {
-                item(key = "plex_detail_loading") {
+                item(key = "plex_detail_loading", contentType = "plex_detail_loading") {
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = DialbirdAccentText)
                     }
@@ -344,7 +344,7 @@ internal fun PlexDetailDialog(
             }
             val detailError = plex.errorMessage?.takeIf { !plex.isLoadingDetail && it.isNotBlank() }
             if (detailError != null) {
-                item(key = "plex_detail_error") {
+                item(key = "plex_detail_error", contentType = "plex_detail_error") {
                     Text(
                         text = detailError,
                         color = DialbirdRose,
@@ -356,7 +356,7 @@ internal fun PlexDetailDialog(
 
             // Play Mode & Primary Play / Resume / Start Over Actions
             if (playableTarget != null) {
-                item(key = "plex_detail_actions") {
+                item(key = "plex_detail_actions", contentType = "plex_detail_actions") {
                     val incomplete = (playableTarget.primaryMedia?.parts?.size ?: 0) > 1 &&
                         PlexPartSpan.resolve(playableTarget, playableTarget.primaryPart, null) == null
                     if (incomplete) {
@@ -441,7 +441,7 @@ internal fun PlexDetailDialog(
             }
 
             if (playableTarget != null && versions.isNotEmpty()) {
-                item(key = "plex_detail_versions") {
+                item(key = "plex_detail_versions", contentType = "plex_detail_versions") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = stringResource(Res.string.plex_versions_title),
@@ -487,7 +487,7 @@ internal fun PlexDetailDialog(
 
             // Audio & Subtitle Track Selectors
             if (audioStreams.isNotEmpty()) {
-                item(key = "plex_detail_audio") {
+                item(key = "plex_detail_audio", contentType = "plex_detail_audio") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = stringResource(Res.string.plex_audio_tracks_title),
@@ -517,7 +517,7 @@ internal fun PlexDetailDialog(
             }
 
             if (playableTarget != null && viewModel.plexController.canFindSubtitles(playableTarget)) {
-                item(key = "plex_find_subs") {
+                item(key = "plex_find_subs", contentType = "plex_find_subs") {
                     PlexFindSubtitles(viewModel, playableTarget, playableTarget.primaryPart?.id, plex.sessionRevision) { media, id ->
                         // Stay on the version the subtitle was added to.
                         chosenPartId = targetPartId ?: chosenPartId
@@ -528,7 +528,7 @@ internal fun PlexDetailDialog(
                 }
             }
             if (subtitleStreams.isNotEmpty()) {
-                item(key = "plex_detail_subs") {
+                item(key = "plex_detail_subs", contentType = "plex_detail_subs") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = stringResource(Res.string.plex_subtitle_tracks_title),
@@ -579,7 +579,7 @@ internal fun PlexDetailDialog(
             // B5: Mark as watched / unwatched button outside playableTarget block so shows/seasons work too.
             val canToggleWatched = onToggleWatched != null && !state.isMutationRestricted && !plex.homeSessionLocked
             if (canToggleWatched) {
-                item(key = "plex_detail_watched_toggle") {
+                item(key = "plex_detail_watched_toggle", contentType = "plex_detail_watched") {
                     val currentItem = plex.detailItem?.takeIf { it.ratingKey == item.ratingKey } ?: item
                     val targetWatched = !currentItem.isWatched
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -636,7 +636,7 @@ internal fun PlexDetailDialog(
             val canManageRule = !state.isMutationRestricted && seriesKey.isNotBlank() &&
                 OfflineDownloadPolicy.allowsEnqueue(item.librarySectionTitle, item.contentRating, state)
             if (downloadTarget != null || canManageRule) {
-                item(key = "plex_detail_dl") {
+                item(key = "plex_detail_dl", contentType = "plex_detail_dl") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -693,38 +693,34 @@ internal fun PlexDetailDialog(
                                 )
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                                    val boxMaxWidth = maxWidth
-                                    val boxMaxHeight = maxHeight
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        modes.forEach { mode ->
-                                            val baseLabel = stringResource(plexDownloadModeLabelRes(mode))
-                                            val estBytes = PlexDownloadSizing.estimateDownloadBytes(
-                                                item = downloadTarget,
-                                                part = downloadTarget.primaryPart,
-                                                mode = mode,
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    modes.forEach { mode ->
+                                        val baseLabel = stringResource(plexDownloadModeLabelRes(mode))
+                                        val estBytes = PlexDownloadSizing.estimateDownloadBytes(
+                                            item = downloadTarget,
+                                            part = downloadTarget.primaryPart,
+                                            mode = mode,
+                                        )
+                                        val pillLabel = if (estBytes > 0L) {
+                                            stringResource(
+                                                Res.string.plex_download_estimated_size,
+                                                baseLabel,
+                                                formatBytesHumanReadable(estBytes),
                                             )
-                                            val pillLabel = if (estBytes > 0L) {
-                                                stringResource(
-                                                    Res.string.plex_download_estimated_size,
-                                                    baseLabel,
-                                                    formatBytesHumanReadable(estBytes),
-                                                )
-                                            } else {
-                                                baseLabel
-                                            }
-                                            DialbirdActionPill(
-                                                label = pillLabel,
-                                                modifier = Modifier.followEditorFocus(boxMaxWidth, boxMaxHeight),
-                                                onClick = {
-                                                    showDownloadQualities = false
-                                                    onDownload(downloadTarget, mode)
-                                                },
-                                            )
+                                        } else {
+                                            baseLabel
                                         }
+                                        DialbirdActionPill(
+                                            label = pillLabel,
+                                            modifier = Modifier.followEditorFocus(dialogBodyWidth, dialogBodyHeight),
+                                            onClick = {
+                                                showDownloadQualities = false
+                                                onDownload(downloadTarget, mode)
+                                            },
+                                        )
                                     }
                                 }
                                 if (modes.any { it != PlexDownloadMode.ORIGINAL }) {
@@ -741,7 +737,7 @@ internal fun PlexDetailDialog(
             }
 
             if (inSeason) {
-                item(key = "plex_back_to_seasons") {
+                item(key = "plex_back_to_seasons", contentType = "plex_detail_back") {
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_back) + " · " + stringResource(Res.string.plex_seasons_heading),
                         onClick = {
@@ -754,7 +750,7 @@ internal fun PlexDetailDialog(
             // Season / Episode Drill-Down
             if (isShowOrSeason && children.isNotEmpty()) {
                 val seasonsOnly = visibleChildren.isNotEmpty() && visibleChildren.all { it.type.equals("season", ignoreCase = true) }
-                item(key = "plex_detail_children_hdr") {
+                item(key = "plex_detail_children_hdr", contentType = "plex_children_hdr") {
                     Text(
                         text = stringResource(
                             when {
@@ -769,7 +765,7 @@ internal fun PlexDetailDialog(
                         modifier = Modifier.semantics { heading() },
                     )
                 }
-                itemsIndexed(visibleChildren, key = { _, child -> "plex_child_${child.ratingKey}" }) { idx, child ->
+                itemsIndexed(visibleChildren, key = { _, child -> "plex_child_${child.ratingKey}" }, contentType = { _, _ -> "plex_child" }) { idx, child ->
                     DialbirdDoubleRingCard(
                         modifier = Modifier.fillMaxWidth().let { mod ->
                             when {
@@ -893,6 +889,7 @@ internal fun PlexDetailDialog(
                         }
                     }
                 }
+            }
             }
         }
     }

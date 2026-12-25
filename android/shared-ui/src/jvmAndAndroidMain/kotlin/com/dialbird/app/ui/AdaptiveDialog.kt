@@ -83,6 +83,7 @@ import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -632,7 +633,12 @@ fun DialbirdTimePickerDialog(
         },
     ) {
         if (useStepperPicker) {
-            val (am, pm) = java.text.DateFormatSymbols.getInstance().amPmStrings
+            val activeLocale = rememberActiveDialbirdLocale()
+            val amPmStrings = remember(activeLocale) {
+                java.text.DateFormatSymbols.getInstance(activeLocale).amPmStrings
+            }
+            val am = amPmStrings.getOrElse(0) { "AM" }
+            val pm = amPmStrings.getOrElse(1) { "PM" }
             val isPm = stepHour >= 12
             val displayHour = if (is24Hour) {
                 stepHour.toString().padStart(2, '0')

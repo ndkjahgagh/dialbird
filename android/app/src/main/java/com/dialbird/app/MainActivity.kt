@@ -24,7 +24,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,6 +38,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.dialbird.app.data.db.ChannelEntity
@@ -246,16 +246,16 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                     }
                     .distinctUntilChanged()
             }
-            val playbackWindow by playbackWindowFlow.collectAsState(
-                initial = projectPlaybackWindowState(initialState, initialPlaybackActive),
+            val playbackWindow by playbackWindowFlow.collectAsStateWithLifecycle(
+                initialValue = projectPlaybackWindowState(initialState, initialPlaybackActive),
             )
             val themeSliceFlow = remember(viewModel) {
                 viewModel.uiState
                     .map(::projectThemeAndWindowSlice)
                     .distinctUntilChanged()
             }
-            val themeSlice by themeSliceFlow.collectAsState(
-                initial = projectThemeAndWindowSlice(initialState),
+            val themeSlice by themeSliceFlow.collectAsStateWithLifecycle(
+                initialValue = projectThemeAndWindowSlice(initialState),
             )
             val videoActive = playbackWindow.videoActive
             val keepScreenOn = playbackWindow.keepScreenOn
@@ -279,7 +279,9 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 viewModel.playbackEngine.slots
                     .map { slots -> slots[0]?.hdrFormat?.ifBlank { "SDR" } ?: "SDR" }
                     .distinctUntilChanged()
-            }.collectAsState(initial = viewModel.playbackEngine.slots.value[0]?.hdrFormat?.ifBlank { "SDR" } ?: "SDR")
+            }.collectAsStateWithLifecycle(
+                initialValue = viewModel.playbackEngine.slots.value[0]?.hdrFormat?.ifBlank { "SDR" } ?: "SDR",
+            )
             val hasWindowFocus = hasWindowFocusState.value
             val isResumed = isActivityResumedState.value
             val displayRevalidateSeq = displayRevalidateSeqState.intValue
@@ -419,7 +421,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
             val effectiveIsTvDevice by remember(viewModel, isTvDevice) {
                 viewModel.uiState.map { it.isTvDevice }.distinctUntilChanged()
-            }.collectAsState(initial = isTvDevice)
+            }.collectAsStateWithLifecycle(initialValue = isTvDevice)
 
             // Compose resources require an exact region for Brazilian Portuguese and Simplified Chinese.
             val resourceConfig = remember(localConfig) {

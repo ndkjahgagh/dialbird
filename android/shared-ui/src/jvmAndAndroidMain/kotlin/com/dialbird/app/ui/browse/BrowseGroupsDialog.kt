@@ -106,11 +106,17 @@ internal fun BrowseGroupsAndOrderDialog(
     val distinctBucketRes = remember(bucketResByGroup) {
         bucketResByGroup.values.distinct()
     }
-    val localizedByRes = HashMap<StringResource, String>(distinctBucketRes.size * 2)
-    for (resId in distinctBucketRes) {
-        localizedByRes[resId] = key(resId) { stringResource(resId) }
-    }
     val activeLocale = rememberActiveDialbirdLocale()
+    // RD-R4: Reuse a remembered HashMap per (distinctBucketRes, activeLocale) instead of allocating
+    // a new HashMap every recomposition and defeating localizedLabels memoization.
+    val localizedByRes = remember(distinctBucketRes, activeLocale) {
+        HashMap<StringResource, String>(distinctBucketRes.size * 2)
+    }
+    if (localizedByRes.size < distinctBucketRes.size) {
+        for (resId in distinctBucketRes) {
+            localizedByRes[resId] = key(resId) { stringResource(resId) }
+        }
+    }
     val localizedLabels = remember(allGroupNames, bucketResByGroup, localizedByRes, activeLocale) {
         allGroupNames.associateWith { grp ->
             bucketResByGroup[grp]?.let(localizedByRes::get) ?: grp

@@ -1191,7 +1191,7 @@ internal data class DesktopTrayAndDialogStrings(
  */
 class IdleCursorController(
     val idleTimeoutMs: Long = DEFAULT_IDLE_HIDE_DELAY_MS,
-    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     @Volatile
     var lastActivityMs: Long = nowMs()

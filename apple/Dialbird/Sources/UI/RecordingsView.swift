@@ -19,7 +19,6 @@ struct RecordingsView: View {
     @State private var activeSavedPlayback: SavedRecordingTarget?
     @State private var newRuleKeyword = ""
     @State private var editingRule: AutoDvrRuleEditTarget?
-    @State private var cachedRuleChannels: [ChannelEntity] = []
     @State private var openRecordingTask: Task<Void, Never>?
 
     var body: some View {
@@ -90,15 +89,27 @@ struct RecordingsView: View {
                     .tint(theme.accent)
                     .disabled(st.isMutationRestricted)
                 }
-                Button {
-                    guard !st.isMutationRestricted else { return }
-                    cachedRuleChannels = ApplePlaybackState.shared.permittedChannels(store: model.store, state: st)
-                    editingRule = AutoDvrRuleEditTarget(rule: nil)
-                } label: {
-                    Label(model.loc("recurring_add"), systemImage: "calendar.badge.plus")
+                HStack(spacing: 10) {
+                    Button {
+                        guard !st.isMutationRestricted else { return }
+                        editingRule = AutoDvrRuleEditTarget(rule: nil)
+                    } label: {
+                        Label(model.loc("recurring_add"), systemImage: "calendar.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(st.isMutationRestricted)
+
+                    if st.enabledModules.effectiveSports {
+                        Button {
+                            guard !st.isMutationRestricted else { return }
+                            model.store.addMyTeamsAutoDvrRules()
+                        } label: {
+                            Label(model.loc("recordings_auto_dvr_my_teams"), systemImage: "sportscourt")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(st.isMutationRestricted)
+                    }
                 }
-                .buttonStyle(.bordered)
-                .disabled(st.isMutationRestricted)
 
                 ForEach(st.autoDvrRules, id: \.id) { rule in
                     DialbirdSurfaceCard(padding: 12) {
@@ -121,7 +132,6 @@ struct RecordingsView: View {
                             .disabled(st.isMutationRestricted)
                             Button {
                                 guard !st.isMutationRestricted else { return }
-                                cachedRuleChannels = ApplePlaybackState.shared.permittedChannels(store: model.store, state: st)
                                 editingRule = AutoDvrRuleEditTarget(rule: rule)
                             } label: {
                                 Image(systemName: "pencil").foregroundStyle(theme.accentText)
@@ -235,7 +245,6 @@ struct RecordingsView: View {
                 existingRules: st.autoDvrRules,
                 defaultPrePad: Int(st.dvrPrePaddingMin),
                 defaultPostPad: Int(st.dvrPostPaddingMin),
-                channels: cachedRuleChannels,
                 isRestricted: st.isMutationRestricted,
                 onSaveRecurring: { label, channelId, recurrenceRules, start, duration, prePad, postPad in
                     model.store.saveRecurringRule(
@@ -704,39 +713,10 @@ struct RecordingsView: View {
     }
 }
 
-private struct SavedRecordingTarget: Identifiable {
-    let id: String
-    let title: String
-    let urls: [String]
-    let ownerProfileId: String
-    let recording: Recording?
-    let companionItem: CompanionRecordingItem?
-    let dispatcharrRecording: DispatcharrServerRecording?
-    let dispatcharrSession: DispatcharrPlayback?
-    let headers: [String: String]
-
-    func usesCompanionStream(partIndex: Int) -> Bool {
-        if companionItem != nil {
-            return true
-        }
-        if dispatcharrRecording != nil {
-            return false
-        }
-        let activeUrl = (partIndex >= 0 && partIndex < urls.count) ? urls[partIndex] : urls.first
-        if RecordingsView.isCompanionLoopbackUrl(activeUrl) {
-            return true
-        }
-        if let rec = recording {
-            let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
-            return !hasDirectStorage
-        }
-        return false
-    }
-}
-
 enum RecordingTimeline {
+    /// RD-R3: Removed dead unused `scheduled` parameter.
     static func progress(index: Int, position: Int64, partCount: Int, durations: [Int: Int64],
-                         offset: Int64?, scheduled: Int64) -> (position: Int64, duration: Int64) {
+                         offset: Int64?) -> (position: Int64, duration: Int64) {
         guard partCount > 1 else { return (position, durations[index] ?? 0) }
         let prefix = offset ?? (0..<index).reduce(Int64(0)) { $0 + (durations[$1] ?? 0) }
         let cumulative = prefix + max(0, position)
@@ -773,582 +753,6 @@ enum SavedRecordingPlaybackPhase: Equatable {
     }
 }
 
-private struct SavedRecordingPlayerSheet: View {
-    private enum PlayerFocusTarget: Hashable {
-        case playPause
-        case videoSurface
-        case skipCommercial
-        case retry
-    }
-
-    @Environment(AppModel.self) private var model
-    @Environment(\.dialbirdTheme) private var theme
-    @Environment(\.scenePhase) private var scenePhase
-    let target: SavedRecordingTarget
-    let onClose: () -> Void
-    @State private var isPaused = false
-    @State private var currentPartIndex = 0
-    @State private var knownDurations: [Int: Int64] = [:]
-    @State private var knownOffsets: [Int: Int64] = [0: 0]
-    @State private var hasClosed = false
-    @State private var openPartTask: Task<Void, Never>?
-    @State private var openPartGeneration: UInt64 = 0
-    @State private var activeAdPromptMarker: AdBreakMarker?
-    @State private var handledAdMarkerStarts: Set<Int64> = []
-    @State private var phase: SavedRecordingPlaybackPhase = .loading
-    @State private var isOpening = true
-    @State private var openFailed = false
-    @State private var lastPartPositionMs: Int64 = 0
-    @State private var didPersistEnded = false
-    #if os(tvOS)
-    @FocusState private var focusedArea: PlayerFocusTarget?
-    #endif
-
-    private var currentPartAdMarkers: [AdBreakMarker] {
-        let raw = target.recording?.adMarkersJson ?? target.companionItem?.adMarkersJson ?? ""
-        let decoded = CommercialSkipMarkers.shared.decode(rawJson: raw)
-        return decoded.filter { marker in
-            if let idx = marker.partIndex {
-                return idx.intValue == currentPartIndex
-            }
-            return currentPartIndex == 0
-        }
-    }
-
-    private var isPlaybackAuthorized: Bool {
-        let st = model.uiState
-        let canAccessSource: Bool = {
-            if let companionItem = target.companionItem {
-                return model.canAccessCompanionRecording(companionItem)
-            }
-            if let session = target.dispatcharrSession {
-                return model.store.isDispatcharrPlaybackCurrent(session: session) &&
-                    ParentalGate.shared.allowsVodCategory(
-                        categoryName: session.recording.title,
-                        rules: st.effectiveParentRules,
-                        contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
-                    )
-            }
-            if let drec = target.dispatcharrRecording {
-                return model.store.canAccessDispatcharrRecording(item: drec) &&
-                    ParentalGate.shared.allowsVodCategory(
-                        categoryName: drec.title,
-                        rules: st.effectiveParentRules,
-                        contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
-                    )
-            }
-            if let rec = target.recording {
-                return model.store.canAccessRecording(item: rec)
-            }
-            return false
-        }()
-        return RecordingsView.isSavedPlaybackAuthorized(
-            ownerProfileId: target.ownerProfileId,
-            activeProfileId: st.activeProfile.id,
-            effectiveDvr: st.enabledModules.effectiveDvr,
-            usesCompanionStream: target.usesCompanionStream(partIndex: currentPartIndex),
-            companionPaired: model.isCompanionPaired,
-            isCompanionReplayLocked: model.isCompanionReplayLocked,
-            canAccessSource: canAccessSource
-        )
-    }
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.ignoresSafeArea()
-            VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: model.uiState.singlePlayer.aspectMode)
-                .ignoresSafeArea()
-
-            VStack {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        playerTopBarLeading
-                        Spacer()
-                        playerTopBarControls
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            playerTopBarLeading
-                            Spacer(minLength: 0)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                playerTopBarControls
-                            }
-                        }
-                    }
-                }
-                .padding(20)
-
-                #if os(tvOS)
-                Button {
-                    togglePlayPause()
-                } label: {
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(phase == .failed)
-                .focused($focusedArea, equals: .videoSurface)
-                .onMoveCommand { direction in
-                    switch direction {
-                    case .left:
-                        seekRelative(deltaMs: -15_000)
-                    case .right:
-                        seekRelative(deltaMs: 30_000)
-                    case .up:
-                        focusedArea = .playPause
-                    default:
-                        break
-                    }
-                }
-                #else
-                Spacer()
-                #endif
-
-                if let adMarker = activeAdPromptMarker {
-                    HStack {
-                        Spacer()
-                        Button(model.loc("recordings_skip_commercial_btn")) {
-                            handledAdMarkerStarts.insert(adMarker.startMs)
-                            activeAdPromptMarker = nil
-                            let slot = model.playbackEngine.acquireSlot(slotId: 0)
-                            slot.seekTo(positionMs: adMarker.endMs)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        #if os(tvOS)
-                        .focused($focusedArea, equals: .skipCommercial)
-                        .onAppear { focusedArea = .skipCommercial }
-                        .onDisappear { if phase != .failed { focusedArea = .videoSurface } }
-                        #endif
-                        Button(model.loc("common_close")) {
-                            handledAdMarkerStarts.insert(adMarker.startMs)
-                            activeAdPromptMarker = nil
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding(20)
-                }
-            }
-
-            phaseOverlay
-        }
-        .overlay(alignment: .bottom) { toastOverlay }
-        .task(id: currentPartIndex) {
-            // M10: auto-advance multi-part recordings on EOF and drive AUTO_SKIP / PROMPT commercial markers.
-            let markers = currentPartAdMarkers
-            while !Task.isCancelled && !hasClosed {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled && !hasClosed else { break }
-                let slotState = model.playbackEngine.slotState(slotId: 0)
-                let current = SavedRecordingPlaybackPhase.resolve(
-                    status: slotState?.status,
-                    isBuffering: slotState?.isBuffering ?? false,
-                    isOpening: isOpening,
-                    openFailed: openFailed
-                )
-                if phase != current { phase = current }
-                if let next = current.nextPart(after: currentPartIndex, partCount: target.urls.count) {
-                    switchPart(to: next)
-                    break
-                }
-                if current == .ended && !didPersistEnded && target.dispatcharrSession != nil {
-                    didPersistEnded = true
-                    persistCurrentProgress(ended: true)
-                }
-                if current == .failed {
-                    activeAdPromptMarker = nil
-                    continue
-                }
-                if current == .playing,
-                   let position = model.playbackEngine.acquireSlot(slotId: 0).currentPositionMs()?.int64Value,
-                   position > 0 {
-                    lastPartPositionMs = position
-                }
-                let mode = model.uiState.commercialSkipMode
-                if mode == .off || markers.isEmpty {
-                    if activeAdPromptMarker != nil { activeAdPromptMarker = nil }
-                    continue
-                }
-                let slot = model.playbackEngine.acquireSlot(slotId: 0)
-                let pos = slot.currentPositionMs()?.int64Value ?? 0
-                if let hit = markers.first(where: { pos >= $0.startMs && pos < $0.endMs }) {
-                    if !handledAdMarkerStarts.contains(hit.startMs) {
-                        if mode == .autoSkip {
-                            handledAdMarkerStarts.insert(hit.startMs)
-                            activeAdPromptMarker = nil
-                            slot.seekTo(positionMs: hit.endMs)
-                            model.store.showToast(msg: model.loc("recordings_ad_skipped"), action: nil)
-                        } else if activeAdPromptMarker?.startMs != hit.startMs {
-                            activeAdPromptMarker = hit
-                        }
-                    }
-                } else if activeAdPromptMarker != nil {
-                    activeAdPromptMarker = nil
-                }
-            }
-        }
-        .onChange(of: isPlaybackAuthorized, initial: true) { _, allowed in
-            if !allowed {
-                closePlayback()
-            }
-        }
-        .onAppear {
-            guard isPlaybackAuthorized else {
-                closePlayback()
-                return
-            }
-            model.store.setSavedRecordingOpen(open: true)
-            // H14: restore saved partIndex + partPositionMs instead of always reopening part 0 with cumulative offset.
-            let initialPartIndex: Int
-            if target.dispatcharrSession != nil {
-                initialPartIndex = 0
-            } else if model.uiState.activeProfile.id == target.ownerProfileId,
-               let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
-                initialPartIndex = max(0, min(target.urls.count - 1, Int(saved.partIndex)))
-                if initialPartIndex > 0 && saved.positionMs > saved.partPositionMs {
-                    knownOffsets[initialPartIndex] = saved.positionMs - saved.partPositionMs
-                }
-            } else {
-                initialPartIndex = 0
-            }
-            currentPartIndex = initialPartIndex
-            openPart(index: initialPartIndex, useSavedStartPos: true)
-        }
-        .onDisappear {
-            closePlayback()
-        }
-        .onChange(of: scenePhase) { _, newScenePhase in
-            // M139/M173: Persist progress and sync paused state whenever the app leaves active.
-            if newScenePhase != .active && !hasClosed {
-                persistCurrentProgress()
-                if newScenePhase == .background && !isPaused {
-                    isPaused = true
-                }
-            }
-        }
-        #if os(tvOS)
-        .onPlayPauseCommand {
-            togglePlayPause()
-        }
-        .onExitCommand {
-            closePlayback()
-        }
-        #endif
-    }
-
-    @ViewBuilder
-    private var playerTopBarLeading: some View {
-        Button(model.loc("common_close")) {
-            closePlayback()
-        }
-        .buttonStyle(.borderedProminent)
-
-        Text(target.title)
-            .font(DialbirdTheme.font(16, weight: .bold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-
-        if target.urls.count > 1 {
-            Text(model.loc("recordings_part_label", Int64(currentPartIndex + 1), Int64(target.urls.count)))
-                .font(DialbirdTheme.font(12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.white.opacity(0.18)))
-        }
-    }
-
-    @ViewBuilder
-    private var playerTopBarControls: some View {
-        Button("-15s") {
-            seekRelative(deltaMs: -15_000)
-        }
-        .buttonStyle(.bordered)
-        .disabled(phase == .failed)
-
-        Button(isPaused ? model.loc("common_play") : model.loc("common_pause")) {
-            togglePlayPause()
-        }
-        .buttonStyle(.bordered)
-        .disabled(phase == .failed)
-        #if os(tvOS)
-        .focused($focusedArea, equals: .playPause)
-        #endif
-
-        let jumpSec = Int64(max(15, model.uiState.commercialJumpSec))
-        Button("+\(jumpSec)s") {
-            seekRelative(deltaMs: jumpSec * 1_000)
-        }
-        .buttonStyle(.bordered)
-        .disabled(phase == .failed)
-
-        if target.urls.count > 1 {
-            if currentPartIndex > 0 {
-                Button(model.loc("common_back")) {
-                    switchPart(to: currentPartIndex - 1)
-                }
-                .buttonStyle(.bordered)
-            }
-            if currentPartIndex + 1 < target.urls.count {
-                Button(model.loc("common_continue")) {
-                    switchPart(to: currentPartIndex + 1)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var phaseOverlay: some View {
-        if phase == .loading {
-            ProgressView()
-                .tint(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-        } else if phase == .failed {
-            playbackErrorCard
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    /// The root toast is drawn underneath this full-screen cover.
-    @ViewBuilder
-    private var toastOverlay: some View {
-        if let toast = model.toastState {
-            let dark = theme.darkOverlayTheme
-            Text(toast.message)
-                .font(DialbirdTheme.font(13, weight: .medium))
-                .foregroundStyle(dark.overlayText)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Capsule().fill(dark.overlayCard))
-                .padding(24)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private var playbackErrorCard: some View {
-        let dark = theme.darkOverlayTheme
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(model.loc("recordings_decode_error_title"))
-                .font(DialbirdTheme.font(16, weight: .bold))
-                .foregroundStyle(dark.overlayText)
-            Text(model.loc("recordings_decode_error_body"))
-                .font(DialbirdTheme.font(13))
-                .foregroundStyle(dark.overlayTextMuted)
-            HStack(spacing: 10) {
-                Button {
-                    retryCurrentPart()
-                } label: {
-                    Text(model.loc("common_retry"))
-                        .foregroundStyle(dark.onAccent)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(dark.accent)
-                #if os(tvOS)
-                .focused($focusedArea, equals: .retry)
-                .onAppear { focusedArea = .retry }
-                .onDisappear { focusedArea = .videoSurface }
-                #endif
-                Button(model.loc("common_close")) {
-                    closePlayback()
-                }
-                .buttonStyle(.bordered)
-                .foregroundStyle(dark.overlayText)
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: 560)
-        .background(RoundedRectangle(cornerRadius: 16).fill(dark.overlayCard))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(dark.overlayBorder, lineWidth: 1))
-    }
-
-    private func retryCurrentPart() {
-        isPaused = false
-        openPart(index: currentPartIndex, useSavedStartPos: false, resumeAtMs: lastPartPositionMs)
-    }
-
-    private func openPart(index: Int, useSavedStartPos: Bool, resumeAtMs: Int64 = 0) {
-        guard !hasClosed, isPlaybackAuthorized else {
-            closePlayback()
-            return
-        }
-        guard index >= 0 && index < target.urls.count else { return }
-        openPartTask?.cancel()
-        openPartGeneration &+= 1
-        let expectedGen = openPartGeneration
-        isOpening = true
-        openFailed = false
-        didPersistEnded = false
-        phase = .loading
-        let url = target.urls[index]
-        let req = AppleModelBuilders.shared.makePlaybackRequest(
-            url: url,
-            userAgent: model.uiState.defaultUserAgent,
-            headers: target.headers,
-            allowPrivateLan: URL(string: url).map { AppleStreamSecurity.isPrivateOrLanUrl($0) } ?? false
-        )
-        let startMs: KotlinLong? = {
-            if let session = target.dispatcharrSession {
-                if useSavedStartPos {
-                    return session.startMs > 0 ? KotlinLong(value: session.startMs) : nil
-                }
-                return resumeAtMs > 0 ? KotlinLong(value: resumeAtMs) : nil
-            }
-            if useSavedStartPos && model.uiState.activeProfile.id == target.ownerProfileId {
-                if let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
-                    let offset = Int(saved.partIndex) == index
-                        ? (saved.partIndex > 0 || saved.partPositionMs > 0 ? saved.partPositionMs : saved.positionMs)
-                        : 0
-                    return offset > 0 ? KotlinLong(value: offset) : nil
-                }
-                return nil
-            }
-            return resumeAtMs > 0 ? KotlinLong(value: resumeAtMs) : nil
-        }()
-        lastPartPositionMs = startMs?.int64Value ?? 0
-        let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
-            recordingId: target.id,
-            startPositionMs: startMs,
-            engineConfig: model.store.currentEngineConfig(channelId: nil),
-            aspectMode: model.uiState.singlePlayer.aspectMode
-        )
-        openPartTask = Task { @MainActor in
-            guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed, isPlaybackAuthorized else {
-                if !hasClosed && !isPlaybackAuthorized {
-                    closePlayback()
-                }
-                return
-            }
-            let handle = model.playbackEngine.acquireSlot(slotId: 0)
-            // Route through AppleSlotOpener (@Throws): makePlaybackRequest builds a static request URL,
-            // and PlayerSlotHandle.open has no @Throws in common Kotlin, so wrapping it ensures any
-            // Kotlin exception during slot open surfaces as a Swift error instead of aborting.
-            do {
-                try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
-            } catch {
-                guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed else { return }
-                openFailed = true
-                phase = .failed
-            }
-            if expectedGen == openPartGeneration { isOpening = false }
-            if !Task.isCancelled && expectedGen == openPartGeneration && !hasClosed && !isPlaybackAuthorized {
-                closePlayback()
-            }
-        }
-    }
-
-    private func switchPart(to newIndex: Int) {
-        guard newIndex >= 0 && newIndex < target.urls.count else { return }
-        let previous = model.playbackEngine.acquireSlot(slotId: 0)
-        let elapsed = previous.currentPositionMs()?.int64Value ?? 0
-        let duration = max(elapsed, previous.durationMs()?.int64Value ?? 0)
-        if duration > 0 {
-            knownDurations[currentPartIndex] = duration
-            if let start = knownOffsets[currentPartIndex] { knownOffsets[currentPartIndex + 1] = start + duration }
-        }
-        currentPartIndex = newIndex
-        isPaused = false
-        activeAdPromptMarker = nil
-        handledAdMarkerStarts.removeAll()
-        openPart(index: newIndex, useSavedStartPos: false)
-    }
-
-    private func togglePlayPause() {
-        guard phase != .failed else { return }
-        let slot = model.playbackEngine.acquireSlot(slotId: 0)
-        if isPaused {
-            slot.play()
-        } else {
-            slot.pause()
-            persistCurrentProgress()
-        }
-        isPaused.toggle()
-    }
-
-    private func seekRelative(deltaMs: Int64) {
-        let slot = model.playbackEngine.acquireSlot(slotId: 0)
-        let cur = slot.currentPositionMs()?.int64Value ?? 0
-        slot.seekTo(positionMs: max(0, cur + deltaMs))
-    }
-
-    private func persistCurrentProgress(ended: Bool = false) {
-        let handle = model.playbackEngine.acquireSlot(slotId: 0)
-        let pos = handle.currentPositionMs()?.int64Value ?? 0
-        let dur = handle.durationMs()?.int64Value ?? 0
-        guard pos > 0 || dur > 0 else { return }
-        if dur > 0 { knownDurations[currentPartIndex] = dur }
-        if let session = target.dispatcharrSession {
-            model.store.saveDispatcharrProgress(
-                session: session,
-                positionMs: pos,
-                durationMs: dur,
-                ended: ended,
-                restart: false
-            )
-            return
-        }
-        let scheduled = target.recording.map { $0.endMs - $0.startMs }
-            ?? target.companionItem.map { $0.endMs - $0.startMs } ?? 0
-        let totals = RecordingTimeline.progress(
-            index: currentPartIndex, position: pos, partCount: target.urls.count,
-            durations: knownDurations, offset: knownOffsets[currentPartIndex], scheduled: scheduled
-        )
-        if let rec = target.recording {
-            let isActive = rec.status == Recording.Companion.shared.ACTIVE
-            let isLast = RecordingTimeline.isLastPart(
-                index: currentPartIndex,
-                partCount: target.urls.count,
-                isActiveRecording: isActive
-            )
-            model.store.saveRecordingWatchProgress(
-                recording: rec,
-                positionMs: totals.position,
-                durationMs: isActive ? 0 : totals.duration,
-                partIndex: Int32(currentPartIndex),
-                partPositionMs: pos,
-                isLastPart: isLast,
-                profileId: target.ownerProfileId
-            )
-        } else {
-            // M139: Persist Companion and Dispatcharr recording progress so resume & Continue Watching work.
-            let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording.map { String($0.channelId) }
-            let isRemoteActive = target.companionItem?.status == Recording.Companion.shared.ACTIVE
-                || target.dispatcharrRecording?.status == .recording
-            ApplePlaybackState.shared.saveRemotePart(
-                store: model.store,
-                profileId: target.ownerProfileId,
-                itemId: target.id,
-                title: target.title,
-                channelId: channelId,
-                positionMs: totals.position,
-                durationMs: isRemoteActive ? 0 : totals.duration,
-                partIndex: Int32(currentPartIndex),
-                partPositionMs: pos,
-                isLastPart: RecordingTimeline.isLastPart(
-                    index: currentPartIndex,
-                    partCount: target.urls.count,
-                    isActiveRecording: isRemoteActive
-                )
-            )
-        }
-    }
-
-    private func closePlayback() {
-        guard !hasClosed else { return }
-        hasClosed = true
-        openPartTask?.cancel()
-        openPartTask = nil
-        openPartGeneration &+= 1
-        persistCurrentProgress(ended: phase == .ended)
-        model.playbackEngine.releaseSlot(slotId: 0)
-        model.store.setSavedRecordingOpen(open: false)
-        onClose()
-    }
-}
-
 /// Without a rule the sheet creates a repeating rule.
 private struct AutoDvrRuleEditTarget: Identifiable {
     let rule: AutoDvrRuleEntity?
@@ -1361,7 +765,6 @@ private struct EditAutoDvrRuleSheet: View {
 
     let rule: AutoDvrRuleEntity?
     let existingRules: [AutoDvrRuleEntity]
-    let channels: [ChannelEntity]
     let isRestricted: Bool
     let onSaveRecurring: (String, String, [String], Int, Int, Int, Int) -> Void
     let onSave: (String, String, String, String?, Int, Int) -> Void
@@ -1382,7 +785,6 @@ private struct EditAutoDvrRuleSheet: View {
         existingRules: [AutoDvrRuleEntity],
         defaultPrePad: Int,
         defaultPostPad: Int,
-        channels: [ChannelEntity],
         isRestricted: Bool,
         onSaveRecurring: @escaping (String, String, [String], Int, Int, Int, Int) -> Void,
         onSave: @escaping (String, String, String, String?, Int, Int) -> Void,
@@ -1391,7 +793,6 @@ private struct EditAutoDvrRuleSheet: View {
         self.rule = rule
         self.existingRules = existingRules
         self.onSaveRecurring = onSaveRecurring
-        self.channels = channels
         self.isRestricted = isRestricted
         self.onSave = onSave
         self.onDismiss = onDismiss
@@ -1465,10 +866,24 @@ private struct EditAutoDvrRuleSheet: View {
 
                 if ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING" {
                     Section(model.loc("recordings_choose_channel")) {
-                        ChannelSearchButton(channels: channels, allowEmpty: true, selectedId: Binding(
-                            get: { selectedChannelId ?? "" },
-                            set: { selectedChannelId = $0.isEmpty ? nil : $0 }
-                        ))
+                        ChannelSearchButton(
+                            allowEmpty: true,
+                            selectedId: Binding(
+                                get: { selectedChannelId ?? "" },
+                                set: { selectedChannelId = $0.isEmpty ? nil : $0 }
+                            ),
+                            searchProvider: { q in
+                                ApplePlaybackState.shared.searchPermittedChannels(
+                                    store: model.store,
+                                    state: model.currentState,
+                                    query: q,
+                                    limit: Int32(AppleChannelSearch.defaultLimit)
+                                )
+                            },
+                            titleResolver: { id in
+                                model.store.lookupEnabledChannelById(channelId: id)?.title
+                            }
+                        )
                     }
                 }
 
@@ -1579,24 +994,52 @@ struct ChannelSearchButton: View {
     let channels: [ChannelEntity]
     let allowEmpty: Bool
     @Binding var selectedId: String
+    let searchProvider: ((String) -> [ChannelEntity])?
+    let titleResolver: ((String) -> String?)?
     @State private var query = ""
     @State private var presenting = false
     @State private var matches: [ChannelEntity] = []
     @State private var selectedTitle: String?
 
+    init(
+        channels: [ChannelEntity] = [],
+        allowEmpty: Bool,
+        selectedId: Binding<String>,
+        searchProvider: ((String) -> [ChannelEntity])? = nil,
+        titleResolver: ((String) -> String?)? = nil
+    ) {
+        self.channels = channels
+        self.allowEmpty = allowEmpty
+        self._selectedId = selectedId
+        self.searchProvider = searchProvider
+        self.titleResolver = titleResolver
+    }
+
+    private func resolveSelectedTitle(_ id: String) -> String? {
+        guard !id.isEmpty else { return nil }
+        if let resolver = titleResolver {
+            return resolver(id)
+        }
+        return channels.first { $0.channelId == id }?.title
+    }
+
     var body: some View {
         Button {
             query = ""
-            matches = Array(channels.prefix(AppleChannelSearch.defaultLimit))
+            if let provider = searchProvider {
+                matches = provider("")
+            } else {
+                matches = Array(channels.prefix(AppleChannelSearch.defaultLimit))
+            }
             presenting = true
         } label: {
             Text(selectedTitle ?? model.loc("common_none"))
         }
         .onChange(of: selectedId, initial: true) { _, id in
-            selectedTitle = id.isEmpty ? nil : channels.first { $0.channelId == id }?.title
+            selectedTitle = resolveSelectedTitle(id)
         }
         .onChange(of: channels.count) { _, _ in
-            selectedTitle = selectedId.isEmpty ? nil : channels.first { $0.channelId == selectedId }?.title
+            selectedTitle = resolveSelectedTitle(selectedId)
         }
         .sheet(isPresented: $presenting) {
             NavigationStack {
@@ -1624,8 +1067,12 @@ struct ChannelSearchButton: View {
                 .navigationTitle(model.loc("recordings_choose_channel"))
                 .searchable(text: $query, prompt: model.loc("recordings_search_channels"))
                 .task(id: query) {
-                    let snapshot = channels
                     let q = query
+                    if let provider = searchProvider {
+                        matches = provider(q)
+                        return
+                    }
+                    let snapshot = channels
                     let worker = Task.detached(priority: .userInitiated) {
                         AppleChannelSearch.filter(channels: snapshot, query: q)
                     }

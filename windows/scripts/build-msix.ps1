@@ -255,28 +255,16 @@ function Invoke-DialbirdSignTool {
 
 # 1. Assert strict LGPL libmpv-2.dll & companion DLLs (no GPL or nonfree build markers).
 Write-Host "Verifying LGPL-only libmpv-2.dll: $libmpvDll"
-$gplMarkers = @(
-    "libx264",
-    "x264_encoder_open",
-    "libx265",
-    "x265_encoder_open",
-    "librubberband",
-    "rubberband_new",
-    "libfdk_aac",
-    "aacEncoder_Open",
-    "fdk-aac",
-    "libdvdcss",
-    "dvdcss_open",
-    "libvidstab",
-    "libxvid",
-    "libdavs2",
-    "libxavs2",
-    "libfrei0r",
-    "This build of mpv is licensed under the GPL",
-    "--enable-gpl",
-    "--enable-nonfree",
-    "-Dgpl=true"
-)
+$gplMarkersConfigPath = Join-Path $androidDir "scripts\gpl-prohibited-markers.json"
+if (-not (Test-Path -LiteralPath $gplMarkersConfigPath -PathType Leaf)) {
+    throw "REFUSING TO PACKAGE: Canonical GPL marker table missing: $gplMarkersConfigPath"
+}
+$gplMarkersConfig = Get-Content -LiteralPath $gplMarkersConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$gplMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
+if ($gplMarkers.Count -eq 0) {
+    throw "REFUSING TO PACKAGE: Canonical GPL marker table is empty: $gplMarkersConfigPath"
+}
+$foreignWindowsOfferFiles = @($gplMarkersConfig.foreign_windows_offer_files | ForEach-Object { $_.ToLowerInvariant() })
 $nativeInventory = Get-Content -LiteralPath (Join-Path $androidDir "app-desktop\src\main\resources\licenses\WINDOWS-NATIVE-INVENTORY.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $dllsToScan = @(Get-Item -LiteralPath $libmpvDll)
 if ($nativeInventory.PSObject.Properties["companion_dlls"]) {
@@ -503,6 +491,11 @@ if (Test-Path $msixLayout) {
 New-Item -ItemType Directory -Path $msixLayout -Force | Out-Null
 
 Copy-Item "$packagedAppRoot\*" -Destination $msixLayout -Recurse -Force
+# Avoid duplicating licenses under app\licenses (root licenses\ next to DialbirdDesktop.exe is authoritative).
+$duplicateAppLicenses = Join-Path $msixLayout "app\licenses"
+if (Test-Path -LiteralPath $duplicateAppLicenses) {
+    Remove-Item -LiteralPath $duplicateAppLicenses -Recurse -Force
+}
 $msixAssemblyException = Join-Path $msixLayout "runtime\legal\java.base\ASSEMBLY_EXCEPTION"
 if (-not (Test-Path -LiteralPath $msixAssemblyException -PathType Leaf) -or (Get-Item -LiteralPath $msixAssemblyException).Length -le 0) {
     throw "REFUSING TO PACKAGE: runtime\legal\java.base\ASSEMBLY_EXCEPTION missing in staged MSIX layout: $msixAssemblyException"
@@ -533,21 +526,27 @@ $requiredLicenses = @(
     "OFL-IBM-Plex-Sans.txt"
 )
 $dstLicenses = Join-Path $msixLayout "licenses"
-New-Item -ItemType Directory -Path $dstLicenses -Force | Out-Null
-Copy-Item "$srcLicenses\*" -Destination $dstLicenses -Force
-$dstOfferPath = Join-Path $dstLicenses "WINDOWS-NATIVE-SOURCE-OFFER.txt"
-if (Test-Path -LiteralPath $dstOfferPath) {
-    Remove-Item -LiteralPath $dstOfferPath -Force
+if (Test-Path -LiteralPath $dstLicenses) {
+    Remove-Item -LiteralPath $dstLicenses -Recurse -Force
 }
+New-Item -ItemType Directory -Path $dstLicenses -Force | Out-Null
+$dstOfferPath = Join-Path $dstLicenses "WINDOWS-NATIVE-SOURCE-OFFER.txt"
 foreach ($licName in $requiredLicenses) {
     $srcLic = Join-Path $srcLicenses $licName
     if (-not (Test-Path -LiteralPath $srcLic -PathType Leaf) -or (Get-Item -LiteralPath $srcLic).Length -le 0) {
         throw "REFUSING TO PACKAGE: Missing or empty required source license file: $srcLic"
     }
     $dstLic = Join-Path $dstLicenses $licName
+    Copy-Item -LiteralPath $srcLic -Destination $dstLic -Force
     if (-not (Test-Path -LiteralPath $dstLic -PathType Leaf) -or (Get-Item -LiteralPath $dstLic).Length -le 0) {
         throw "REFUSING TO PACKAGE: Missing or empty required license file in MSIX layout: $dstLic"
     }
+}
+$stagedForeignOffers = @(Get-ChildItem -LiteralPath $msixLayout -Recurse -File | Where-Object {
+    $foreignWindowsOfferFiles -contains $_.Name.ToLowerInvariant()
+})
+if ($stagedForeignOffers.Count -gt 0) {
+    throw "REFUSING TO PACKAGE: Foreign-OS source offer/inventory found in Windows layout: $($stagedForeignOffers[0].FullName)"
 }
 
 # 4b. Resolve signing identity BEFORE staging AppxManifest.xml and packing binaries so:
@@ -747,6 +746,38 @@ try {
         }
     }
 
+    function Invoke-WindowsLgplArchiveVerify {
+        param(
+            [Parameter(Mandatory = $true)][string]$ArchivePath,
+            [Parameter(Mandatory = $true)][string]$ArchiveLabel
+        )
+        $lgplArchiveArgs = @(
+            "-B", $verifyWindowsLgplPy,
+            "--verify-local",
+            "--inventory", $stagedInventoryPath,
+            "--notices", $stagedNoticesPath,
+            "--dll", $libmpvDll,
+            "--msix", $ArchivePath
+        )
+        if ($hasAllReleaseSourceParams) {
+            $lgplArchiveArgs += @(
+                "--verify-materials", $materialsFullPath,
+                "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
+                "--source-url", $ReleaseSourceUrl.Trim(),
+                "--app-version", $appVersionShort,
+                "--require-msix-offer"
+            )
+        }
+        $lgplArchiveResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplArchiveArgs
+        if ($lgplArchiveResult.ExitCode -ne 0) {
+            $detail = if ($lgplArchiveResult.Output) { ": $($lgplArchiveResult.Output)" } else { "" }
+            throw "verify_windows_lgpl_release.py failed on $ArchiveLabel (exit $($lgplArchiveResult.ExitCode))$detail"
+        }
+        if ($lgplArchiveResult.Output) {
+            Write-Host $lgplArchiveResult.Output
+        }
+    }
+
     # Pre-pack signing of launcher executables (`DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`) so both
     # Portable ZIP and MSIX ship Authenticode-signed stubs (mitigating Defender false positives on unsigned jpackage stubs).
     if ($signingModeCount -gt 0) {
@@ -799,17 +830,7 @@ try {
         if ($portableVerifyResult.Output) {
             Write-Host $portableVerifyResult.Output
         }
-        if ($hasAllReleaseSourceParams) {
-            $zipHandle = [System.IO.Compression.ZipFile]::OpenRead($stagedPortablePath)
-            try {
-                $hasOfferEntry = $zipHandle.Entries | Where-Object { $_.FullName -match '(^|[\\/])WINDOWS-NATIVE-SOURCE-OFFER\.txt$' } | Select-Object -First 1
-                if (-not $hasOfferEntry) {
-                    throw "REFUSING TO PROMOTE: Portable ZIP missing embedded WINDOWS-NATIVE-SOURCE-OFFER.txt"
-                }
-            } finally {
-                $zipHandle.Dispose()
-            }
-        }
+        Invoke-WindowsLgplArchiveVerify -ArchivePath $stagedPortablePath -ArchiveLabel "staged Portable ZIP"
         $pendingOutputs += [pscustomobject]@{
             Source = $stagedPortablePath
             Destination = $portableFullPath
@@ -928,31 +949,7 @@ try {
             Write-Host $verifyResult.Output
         }
 
-        $msixLgplArgs = @(
-            "-B", $verifyWindowsLgplPy,
-            "--verify-local",
-            "--inventory", $stagedInventoryPath,
-            "--notices", $stagedNoticesPath,
-            "--dll", $libmpvDll,
-            "--msix", $promoteTempPath
-        )
-        if ($hasAllReleaseSourceParams) {
-            $msixLgplArgs += @(
-                "--verify-materials", $materialsFullPath,
-                "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
-                "--source-url", $ReleaseSourceUrl.Trim(),
-                "--app-version", $appVersionShort,
-                "--require-msix-offer"
-            )
-        }
-        $msixLgplResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $msixLgplArgs
-        if ($msixLgplResult.ExitCode -ne 0) {
-            $detail = if ($msixLgplResult.Output) { ": $($msixLgplResult.Output)" } else { "" }
-            throw "verify_windows_lgpl_release.py failed on signed MSIX (exit $($msixLgplResult.ExitCode))$detail"
-        }
-        if ($msixLgplResult.Output) {
-            Write-Host $msixLgplResult.Output
-        }
+        Invoke-WindowsLgplArchiveVerify -ArchivePath $promoteTempPath -ArchiveLabel "signed MSIX"
 
         $pendingOutputs += [pscustomobject]@{ Source = $promoteTempPath; Destination = $outputFullPath; Hash = $stagedHash }
     }

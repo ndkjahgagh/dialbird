@@ -114,6 +114,16 @@ internal object LinuxEglGlContext {
             if (!closed.get()) pipeline?.requestImmediateReadback()
         }
 
+        override fun releaseTargets() {
+            if (closed.get()) return
+            runCatching {
+                if (makeCurrent()) {
+                    pipeline?.releaseTargets()
+                    onReleaseTargets?.invoke()
+                }
+            }
+        }
+
         override fun renderAndCopyBgra(
             w: Int,
             h: Int,

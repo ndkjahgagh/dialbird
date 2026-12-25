@@ -208,6 +208,15 @@ internal object Win32GlContext {
             if (!closed.get()) pipeline.requestImmediateReadback()
         }
 
+        override fun releaseTargets() {
+            if (closed.get() || Thread.currentThread().id != ownerThreadId) return
+            runCatching {
+                if (opengl32.wglMakeCurrent(hdc, hglrc)) {
+                    pipeline.releaseTargets()
+                }
+            }
+        }
+
         override fun makeCurrent(): Boolean = !closed.get() && opengl32.wglMakeCurrent(hdc, hglrc)
 
         override fun getProcAddress(name: String): Pointer? {

@@ -32,7 +32,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -356,7 +355,7 @@ fun PlayerScreen(
             }
             unlockButtonVisible = true
             while (true) {
-                val signal = awaitPlayerChannelOrDelay(2_500L, touchLockKeepAlive)
+                val signal = awaitKeepAliveOrDelay(2_500L, touchLockKeepAlive)
                 if (signal == null) {
                     unlockButtonVisible = false
                     touchLockKeepAlive.receive()
@@ -746,7 +745,7 @@ fun PlayerScreen(
             if (showOsd && !hasModalOpen && !showEdgeSubtitleSyncBar && !isTabletopMode && !sp.isPaused) {
                 while (osdKeepAlive.tryReceive().isSuccess) { }
                 while (true) {
-                    val signal = awaitPlayerChannelOrDelay(osdTimeoutMs, osdKeepAlive)
+                    val signal = awaitKeepAliveOrDelay(osdTimeoutMs, osdKeepAlive)
                     if (signal == null) {
                         showOsd = false
                         break
@@ -821,7 +820,7 @@ fun PlayerScreen(
         LaunchedEffect(gestureHud) {
             while (true) {
                 gestureHud.keepAlive.receive()
-                while (awaitPlayerChannelOrDelay(1_200L, gestureHud.keepAlive) != null) {
+                while (awaitKeepAliveOrDelay(1_200L, gestureHud.keepAlive) != null) {
                     // Keep HUD visible while drag events continue arriving
                 }
                 gestureHud.clear()
@@ -2368,7 +2367,7 @@ private fun PlayerSlotBlackVeil(
                 }
             }
             .distinctUntilChanged()
-    }.collectAsState(initial = PlayerSlotVisualState())
+    }.collectAsStateMultiplatform(initial = PlayerSlotVisualState())
     val showPicture = !isCasting && errorMessage == null && visualState.firstFrameRendered &&
         visualState.status != SlotPlaybackStatus.ERROR && visualState.channelId == activeChannelId
     if (!showPicture) {
@@ -2528,7 +2527,7 @@ internal fun resolveRecoveryReasonRes(recoveryHint: PlaybackRecoveryHint): Strin
  * `withTimeoutOrNull`, so Compose Desktop virtual clocks (`FlushCoroutineDispatcher`) and
  * Android/JVM runtime clocks both advance deterministically.
  */
-private suspend fun awaitPlayerChannelOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
+internal suspend fun awaitKeepAliveOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
     val timer = launch { delay(timeoutMs) }
     try {
         select<Unit?> {

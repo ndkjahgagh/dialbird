@@ -144,11 +144,13 @@ internal enum class SettingTarget(
         passthrough: Boolean = false,
         isAndroidPlatform: Boolean = true,
         hasHiddenChannels: Boolean = false,
+        supportsAfr: Boolean = isAndroidPlatform || com.dialbird.app.ui.supportsDisplayAfr(),
     ): Boolean = when {
         this == HiddenChannels -> hasHiddenChannels
         this == Loudness -> !passthrough
         this == DvrModule -> modules.iptvLive
         this == EngineDefault || this == DolbyVision || this == TrueHd -> isAndroidPlatform
+        this == Refresh || this == Delay -> supportsAfr
         cardId == SettingsCardId.DVR -> modules.effectiveDvr
         this == Preview || this == Zap || this == Resume || this == Offline || this == Scaling ||
             this == Timeshift || this == Buffer -> modules.iptvLive

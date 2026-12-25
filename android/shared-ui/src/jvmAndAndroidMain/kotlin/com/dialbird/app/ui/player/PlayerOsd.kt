@@ -38,7 +38,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -254,7 +253,7 @@ internal fun PlayerTelemetryCollectorLeaf(
                 }
             }
             .distinctUntilChanged()
-    }.collectAsState(initial = TelemetrySlotProjection())
+    }.collectAsStateMultiplatform(initial = TelemetrySlotProjection())
 
     val isRadioStation = !isCasting && isLiveStream && errorMessage == null &&
         slotProj.isRadio && slotProj.channelId == activeChannelId && !slotProj.firstFrameRendered
@@ -278,7 +277,7 @@ internal fun PlayerTelemetryCollectorLeaf(
             (showFormatBadges && (showOsd || diagnosticsState.showStreamLockPopup || !streamLockPopupShown))
         )
 
-    LaunchedEffect(
+    val telemetryPollKey = remember(
         streamLockKey,
         slotProj.selectedAudioKey,
         outputReady,
@@ -288,9 +287,22 @@ internal fun PlayerTelemetryCollectorLeaf(
         slotProj.status,
         slotProj.isPlaying,
     ) {
-        diagnosticsState.lockDiag = null
-        diagnosticsState.popupPills = emptyList()
-        if (!needSnapshot || (!outputReady && !showStatsForNerds)) return@LaunchedEffect
+        listOf(
+            streamLockKey,
+            slotProj.selectedAudioKey,
+            outputReady,
+            playerPoolRevision,
+            needSnapshot,
+            showStatsForNerds,
+            slotProj.status,
+            slotProj.isPlaying,
+        )
+    }
+
+    // AND-BUG-7: Never clear lockDiag/popupPills on pause/resume/OSD toggle (only streamLockKey clears them),
+    // and suspend 1 Hz polling while backgrounded via PlatformRepeatWhileStarted.
+    com.dialbird.app.ui.PlatformRepeatWhileStarted(key1 = telemetryPollKey) {
+        if (!needSnapshot || (!outputReady && !showStatsForNerds)) return@PlatformRepeatWhileStarted
         while (true) {
             val snap = viewModel.captureCurrentDiagnostics(0)
             diagnosticsState.lockDiag = snap
@@ -456,7 +468,7 @@ internal fun PlayerRadioStationOverlay(
                     s.channelId == activeChannelId && !s.firstFrameRendered
             }
             .distinctUntilChanged()
-    }.collectAsState(initial = false)
+    }.collectAsStateMultiplatform(initial = false)
     if (!showRadio) return
     Box(Modifier.fillMaxSize().background(Color(0xFF0A1016)), contentAlignment = Alignment.Center) {
         Row(

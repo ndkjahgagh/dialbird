@@ -134,14 +134,18 @@ struct HybridRootView: View {
     }
 
     private var theme: DialbirdTheme {
-        let st = model.uiState
+        let shell = model.shellSlice
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(
+            useDeviceLocal: shell.useDeviceLocalTimezone,
+            manualId: shell.manualTimezoneId
+        )
         return DialbirdTheme.resolve(
-            mode: st.themeMode,
+            mode: shell.themeMode,
             systemScheme: systemScheme,
-            lightStartMin: st.themeLightStartMin,
-            darkStartMin: st.themeDarkStartMin,
-            isTv: st.isTvDevice,
-            timeZone: resolvedTimeZone(for: st)
+            lightStartMin: shell.themeLightStartMin,
+            darkStartMin: shell.themeDarkStartMin,
+            isTv: shell.isTvDevice,
+            timeZone: tz
         )
     }
 
@@ -158,10 +162,12 @@ struct HybridRootView: View {
     }
 
     var body: some View {
-        let st = model.uiState
+        // A-PERF-1: Subscribe strictly to `shellSlice` (and `toastState`/`appLanguageTag`) instead of monolithic `uiState`.
+        let shell = model.shellSlice
+        let st = model.currentState
         let activeTz = resolvedTimeZone(for: st)
         let renderedAt = Date()
-        let scheduleTaskKey = "\(st.themeMode.name)|\(st.themeLightStartMin)|\(st.themeDarkStartMin)|\(activeTz.identifier)|\(themeScheduleRevision)"
+        let scheduleTaskKey = "\(shell.themeMode.name)|\(shell.themeLightStartMin)|\(shell.themeDarkStartMin)|\(activeTz.identifier)|\(themeScheduleRevision)"
 
         ZStack(alignment: .bottom) {
             theme.canvas.ignoresSafeArea()
@@ -217,7 +223,7 @@ struct HybridRootView: View {
             themeScheduleRevision &+= 1
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && model.uiState.themeMode == .scheduled {
+            if phase == .active && model.shellSlice.themeMode == .scheduled {
                 themeScheduleRevision &+= 1
             }
         }

@@ -116,9 +116,26 @@ class V343DesktopPackagingRuntimeTest {
         assertTrue("build-msix.ps1 must support hardware/store -CertThumbprint", script.contains("\$CertThumbprint"))
         assertTrue("build-msix.ps1 must support Azure Artifact Signing dlib/dmdf", script.contains("\$AzureSigningDlibPath") && script.contains("\"/dlib\""))
         assertTrue("build-msix.ps1 must pre-sign launcher executables before packing", script.contains("Pre-signing launcher executable"))
+        val gradleBuildText = repoFile("android/app-desktop/build.gradle.kts").readText()
         assertTrue(
-            repoFile("android/app-desktop/build.gradle.kts").readText()
-                .contains("-Djavax.accessibility.assistive_technologies=com.sun.java.accessibility.AccessBridge"),
+            gradleBuildText.contains("-Djavax.accessibility.assistive_technologies=com.sun.java.accessibility.AccessBridge"),
+        )
+        assertTrue(
+            "Windows-only jdk.accessibility must be gated on os.isWindows so Linux/macOS jlink images stay clean",
+            gradleBuildText.contains("if (os.isWindows) arrayOf(\"jdk.accessibility\", \"jdk.crypto.mscapi\")"),
+        )
+        assertTrue(
+            "macOS Info.plist must declare NSLocalNetworkUsageDescription",
+            gradleBuildText.contains("NSLocalNetworkUsageDescription"),
+        )
+        assertTrue(
+            "macOS DialbirdDesktop.icns must be checked in for native packaging",
+            repoFile("android/app-desktop/src/main/packaging/DialbirdDesktop.icns").length() > 16L,
+        )
+        assertTrue(
+            "macOS entitlements plist must be checked in for JVM JIT and LAN networking",
+            repoFile("android/app-desktop/src/main/packaging/macos-entitlements.plist").readText()
+                .contains("com.apple.security.cs.allow-jit"),
         )
     }
 

@@ -507,6 +507,122 @@ final class AppleUiStateTests: XCTestCase {
         )
     }
 
+    // MARK: - Wave 5: Guide DST math, entity copy helpers, Plex offline picker, loopback HTTP parser
+
+    func testGuideTimelineGeometryDstAndFractionalOffsetZone() throws {
+        let geometry = GuideTimelineGeometry()
+        let ny = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var nyCal = Calendar(identifier: .gregorian)
+        nyCal.timeZone = ny
+
+        // 2026-03-07 20:00 EST -> 2026-03-08 20:00 EDT crosses US spring-forward (23 hours = 46 half-hour steps).
+        let beforeSpring = try XCTUnwrap(nyCal.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 20, minute: 0)))
+        let springFloor = geometry.localSlotFloorSec(nowSec: Int64(beforeSpring.timeIntervalSince1970), timeZone: ny)
+        XCTAssertEqual(geometry.dayJumpStep(slotFloorSec: springFloor, timeZone: ny, dayDelta: 1), 46)
+
+        // 2026-10-31 20:00 EDT -> 2026-11-01 20:00 EST crosses US fall-back (25 hours = 50 half-hour steps).
+        let beforeFall = try XCTUnwrap(nyCal.date(from: DateComponents(year: 2026, month: 10, day: 31, hour: 20, minute: 0)))
+        let fallFloor = geometry.localSlotFloorSec(nowSec: Int64(beforeFall.timeIntervalSince1970), timeZone: ny)
+        XCTAssertEqual(geometry.dayJumpStep(slotFloorSec: fallFloor, timeZone: ny, dayDelta: 1), 50)
+
+        // Asia/Kathmandu (+05:45) must floor 07:42 local to 07:30 local (NOT 07:15/07:45 UTC half-hour).
+        let ktm = try XCTUnwrap(TimeZone(identifier: "Asia/Kathmandu"))
+        var ktmCal = Calendar(identifier: .gregorian)
+        ktmCal.timeZone = ktm
+        let ktmDate = try XCTUnwrap(ktmCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 7, minute: 42, second: 18)))
+        let ktmFloor = geometry.localSlotFloorSec(nowSec: Int64(ktmDate.timeIntervalSince1970), timeZone: ktm)
+        let flooredComps = ktmCal.dateComponents([.hour, .minute, .second], from: Date(timeIntervalSince1970: TimeInterval(ktmFloor)))
+        XCTAssertEqual(flooredComps.hour, 7)
+        XCTAssertEqual(flooredComps.minute, 30)
+        XCTAssertEqual(flooredComps.second, 0)
+
+        // Day selection highlights Now only at offset 0 and Tomorrow anywhere on tomorrow's local date.
+        XCTAssertTrue(geometry.isDayJumpSelected(dayDelta: 0, windowStepOffset: 0, slotFloorSec: springFloor, windowStartSec: springFloor, timeZone: ny))
+        XCTAssertFalse(geometry.isDayJumpSelected(dayDelta: 0, windowStepOffset: 2, slotFloorSec: springFloor, windowStartSec: springFloor + 3600, timeZone: ny))
+        let tomorrowStart = springFloor + Int64(46) * 1800
+        XCTAssertTrue(geometry.isDayJumpSelected(dayDelta: 1, windowStepOffset: 46, slotFloorSec: springFloor, windowStartSec: tomorrowStart, timeZone: ny))
+        XCTAssertEqual(geometry.laterDays(slotFloorSec: springFloor, timeZone: ny, guideEndSec: springFloor + 4 * 86_400), [2, 3, 4])
+    }
+
+    func testEntityUpdatingHelpersPreserveUntouchedFields() {
+        let modules = EnabledAppModules(
+            iptvLive: true, sportsHub: false, dvrRecordings: true, iptvVod: false,
+            plex: true, jellyfin: false, pinPlexRail: true
+        )
+        let toggled = modules.updating(jellyfin: true, pinPlexRail: false)
+        XCTAssertTrue(toggled.iptvLive)
+        XCTAssertFalse(toggled.sportsHub)
+        XCTAssertTrue(toggled.dvrRecordings)
+        XCTAssertFalse(toggled.iptvVod)
+        XCTAssertTrue(toggled.plex)
+        XCTAssertTrue(toggled.jellyfin)
+        XCTAssertFalse(toggled.pinPlexRail)
+
+        let rules = ParentRules(
+            enabled: true, unlocked: false, channels: ["ch1"], groups: ["Adult"],
+            lockReplays: true, blockAdult: true, maxRating: "PG-13"
+        )
+        let updatedRules = rules.updating(unlocked: true, maxRating: .some(nil))
+        XCTAssertTrue(updatedRules.enabled)
+        XCTAssertTrue(updatedRules.unlocked)
+        XCTAssertEqual(updatedRules.channels, ["ch1"])
+        XCTAssertEqual(updatedRules.groups, ["Adult"])
+        XCTAssertNil(updatedRules.maxRating)
+
+        let cap = CaptionStylePrefs(textScalePercent: 100, textColorArgb: -1, bgAlphaPercent: 70, edgeType: 1, offsetMs: 0)
+        let biggerCap = cap.updating(textScalePercent: 150, edgeType: 2)
+        XCTAssertEqual(biggerCap.textScalePercent, 150)
+        XCTAssertEqual(biggerCap.bgAlphaPercent, 70)
+        XCTAssertEqual(biggerCap.edgeType, 2)
+    }
+
+    func testHasCompletedPlexDownloadMatchesSingleAndMultiVersion() throws {
+        func title(_ media: String) throws -> PlexMediaItem {
+            let json = """
+            {"MediaContainer":{"Metadata":[{"ratingKey":"42","key":"/library/metadata/42","type":"movie","title":"Movie","Media":[\(media)]}]}}
+            """
+            return try XCTUnwrap(PlexClient.Companion.shared.parseMetadataListResponse(rawJson: json).first)
+        }
+        let first = #"{"id":1,"Part":[{"id":10,"key":"/library/parts/10/a.mkv"}]}"#
+        let second = #"{"id":2,"Part":[{"id":20,"key":"/library/parts/20/a.mp4"}]}"#
+
+        let single = try title(first)
+        let completed = makeDownload(id: "d1", status: VodDownloadEntity.companion.STATUS_COMPLETED)
+        let downloading = makeDownload(id: "d2", status: VodDownloadEntity.companion.STATUS_DOWNLOADING)
+        XCTAssertTrue(OfflineDownloadPresentation.hasCompletedPlexDownload(
+            for: single, in: [completed], profileId: "p1", serverMachineId: "srv", plexUserUuid: "user"
+        ))
+        XCTAssertFalse(OfflineDownloadPresentation.hasCompletedPlexDownload(
+            for: single, in: [downloading], profileId: "p1", serverMachineId: "srv", plexUserUuid: "user"
+        ))
+
+        let multi = try title(first + "," + second)
+        let other = multi.withSelectedVersion(partId: 20)
+        let firstId = try XCTUnwrap(OfflineDownloadPresentation.plexVersionDownloadId(
+            for: multi, mode: .original, profileId: "p1", serverMachineId: "srv", plexUserUuid: "user"
+        ))
+        let multiCompleted = makeDownload(id: firstId, status: VodDownloadEntity.companion.STATUS_COMPLETED)
+        XCTAssertTrue(OfflineDownloadPresentation.hasCompletedPlexDownload(
+            for: multi, in: [multiCompleted], profileId: "p1", serverMachineId: "srv", plexUserUuid: "user"
+        ))
+        XCTAssertFalse(OfflineDownloadPresentation.hasCompletedPlexDownload(
+            for: other, in: [multiCompleted], profileId: "p1", serverMachineId: "srv", plexUserUuid: "user"
+        ))
+    }
+
+    func testLoopbackHttpServerRequestParser() throws {
+        let valid = Data("get /stream/token?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1023\r\n".utf8)
+        let parsed = try XCTUnwrap(AppleLoopbackHttpServer.parseRequest(from: valid))
+        XCTAssertEqual(parsed.method, "GET")
+        XCTAssertEqual(parsed.rawTarget, "/stream/token?x=1")
+        XCTAssertEqual(parsed.headerValue("range"), "bytes=0-1023")
+        XCTAssertEqual(parsed.headerValue("host"), "127.0.0.1")
+        XCTAssertNil(parsed.headerValue("authorization"))
+
+        XCTAssertNil(AppleLoopbackHttpServer.parseRequest(from: Data("MALFORMED".utf8)))
+        XCTAssertNil(AppleLoopbackHttpServer.parseRequest(from: Data([0xFF, 0xFE])))
+    }
+
     private func makeDownload(
         id: String,
         profileId: String = "p1",

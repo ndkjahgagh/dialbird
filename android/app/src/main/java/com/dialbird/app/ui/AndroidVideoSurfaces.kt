@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -129,23 +128,6 @@ private fun fitRatioInBox(boxW: Int, boxH: Int, ratio: Float): IntSize {
     }
 }
 
-internal data class SurfaceResizeSyncKey(
-    val widthPx: Int,
-    val heightPx: Int,
-    val aspectKey: String,
-)
-
-internal fun shouldSyncSurfaceBoundsTransition(
-    previous: SurfaceResizeSyncKey?,
-    current: SurfaceResizeSyncKey,
-): Boolean {
-    if (previous == null) return false
-    if (current.widthPx <= 0 || current.heightPx <= 0) return false
-    return previous.widthPx != current.widthPx ||
-        previous.heightPx != current.heightPx ||
-        previous.aspectKey != current.aspectKey
-}
-
 /**
  * Configures API 34+ (`UPSIDE_DOWN_CAKE`) `SurfaceView` lifecycle to follow view attachment so
  * PiP and Compose visibility transitions do not prematurely tear down active video surfaces.
@@ -163,38 +145,6 @@ internal fun needsPreAttachOverlay(isOverlaySurface: Boolean, sdk: Int): Boolean
 
 // Negative layers stay behind Compose controls. The inset must be above the main video.
 internal fun tileCompositionOrder(isOverlaySurface: Boolean): Int = if (isOverlaySurface) -1 else -2
-
-/**
- * `PL-P1-11`: Compose `AndroidView` layout already updates `SurfaceView` geometry cleanly
- * alongside API 34+ `SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT`. The previous empty
- * `SurfaceControl.Transaction()` leaked native handles (never closed) while triggering redundant
- * `requestLayout()`/`invalidate()` churn inside `AndroidView.update`. Retained as a safe no-op
- * helper preserving binary/source compatibility.
- */
-internal fun syncSurfaceBoundsTransitionApi34(
-    view: SurfaceView,
-    previousKey: SurfaceResizeSyncKey?,
-    currentKey: SurfaceResizeSyncKey,
-): Boolean {
-    if (!shouldSyncSurfaceBoundsTransition(previousKey, currentKey)) return false
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
-    if (!view.isAttachedToWindow) return false
-    return false
-}
-
-private fun SurfaceView.syncResizeIfNeeded(
-    lastSyncKey: MutableState<SurfaceResizeSyncKey?>,
-    widthPx: Int,
-    heightPx: Int,
-    aspectKey: String,
-) {
-    val current = SurfaceResizeSyncKey(widthPx, heightPx, aspectKey)
-    val prev = lastSyncKey.value
-    if (prev != current) {
-        syncSurfaceBoundsTransitionApi34(this, prev, current)
-        lastSyncKey.value = current
-    }
-}
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
@@ -307,7 +257,6 @@ fun AndroidPlatformVideoSurface(
             }
             val wDp = with(density) { targetSize.width.toDp() }
             val hDp = with(density) { targetSize.height.toDp() }
-            val lastSyncKey = remember { mutableStateOf<SurfaceResizeSyncKey?>(null) }
             val lastAppliedMpvAspect = remember { mutableStateOf<VideoAspectMode?>(null) }
 
             AndroidView(
@@ -334,11 +283,6 @@ fun AndroidPlatformVideoSurface(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                         mpvSurfaceRef.value = this
-                        lastSyncKey.value = SurfaceResizeSyncKey(
-                            widthPx = targetSize.width,
-                            heightPx = targetSize.height,
-                            aspectKey = "${aspectMode.name}:$streamRatio",
-                        )
                         mpvEngine.attachSurfaceView(slotId, this)
                         attachedMpvSurfaceRef.value = this
                         mpvEngine.setAspectMode(slotId, aspectMode)
@@ -348,12 +292,6 @@ fun AndroidPlatformVideoSurface(
                 update = { view ->
                     val surfaceChanged = mpvSurfaceRef.value !== view || attachedMpvSurfaceRef.value !== view
                     mpvSurfaceRef.value = view
-                    view.syncResizeIfNeeded(
-                        lastSyncKey = lastSyncKey,
-                        widthPx = targetSize.width,
-                        heightPx = targetSize.height,
-                        aspectKey = "${aspectMode.name}:$streamRatio",
-                    )
                     if (surfaceChanged) {
                         mpvEngine.attachSurfaceView(slotId, view)
                         attachedMpvSurfaceRef.value = view
@@ -727,8 +665,6 @@ fun AndroidPlatformVideoSurface(
         }
         val wDp = with(density) { targetSize.width.toDp() }
         val hDp = with(density) { targetSize.height.toDp() }
-        val lastVideoSyncKey = remember { mutableStateOf<SurfaceResizeSyncKey?>(null) }
-        val lastAssSyncKey = remember { mutableStateOf<SurfaceResizeSyncKey?>(null) }
 
         AndroidView(
             modifier = Modifier
@@ -754,11 +690,6 @@ fun AndroidPlatformVideoSurface(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
                     surfaceRef.value = this
-                    lastVideoSyncKey.value = SurfaceResizeSyncKey(
-                        widthPx = targetSize.width,
-                        heightPx = targetSize.height,
-                        aspectKey = "${aspectMode.name}:$streamRatio",
-                    )
                     player?.safeSetVideoSurfaceView(this, isSlotReleased())
                     attachedPlayerRef.value = player
                 }
@@ -766,12 +697,6 @@ fun AndroidPlatformVideoSurface(
             update = { view ->
                 val surfaceChanged = surfaceRef.value !== view || attachedPlayerRef.value !== player
                 surfaceRef.value = view
-                view.syncResizeIfNeeded(
-                    lastSyncKey = lastVideoSyncKey,
-                    widthPx = targetSize.width,
-                    heightPx = targetSize.height,
-                    aspectKey = "${aspectMode.name}:$streamRatio",
-                )
                 if (player != null && player.isSafeToTouch(isSlotReleased())) {
                     if (surfaceChanged) {
                         player.safeSetVideoSurfaceView(view, isSlotReleased())
@@ -810,23 +735,12 @@ fun AndroidPlatformVideoSurface(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                         assOverlaySurfaceRef.value = this
-                        lastAssSyncKey.value = SurfaceResizeSyncKey(
-                            widthPx = targetSize.width,
-                            heightPx = targetSize.height,
-                            aspectKey = "${aspectMode.name}:$streamRatio",
-                        )
                         assController.attachSurfaceView(this)
                     }
                 },
                 update = { view ->
                     val needsAttach = assOverlaySurfaceRef.value !== view
                     assOverlaySurfaceRef.value = view
-                    view.syncResizeIfNeeded(
-                        lastSyncKey = lastAssSyncKey,
-                        widthPx = targetSize.width,
-                        heightPx = targetSize.height,
-                        aspectKey = "${aspectMode.name}:$streamRatio",
-                    )
                     if (needsAttach) {
                         assController.attachSurfaceView(view)
                     }
@@ -1030,6 +944,21 @@ private class SubtitleOverlayAppliedState {
     }
 }
 
+internal fun clampSavedRecordingSeekPositionMs(
+    requestedPositionMs: Long,
+    partDurationMs: Long,
+    isLastPart: Boolean,
+): Long {
+    val nonNegative = requestedPositionMs.coerceAtLeast(0L)
+    if (partDurationMs <= 0L) return nonNegative
+    val maxPos = if (isLastPart && partDurationMs > 1_000L) {
+        partDurationMs - 1_000L
+    } else {
+        (partDurationMs - 1L).coerceAtLeast(0L)
+    }
+    return nonNegative.coerceAtMost(maxPos)
+}
+
 @androidx.annotation.OptIn(UnstableApi::class)
 class AndroidSavedRecordingPlayer(
     internal val exoPlayer: ExoPlayer,
@@ -1181,7 +1110,25 @@ class AndroidSavedRecordingPlayer(
 
     override fun seekTo(partIndex: Int, positionMs: Long) {
         if (isPlayerReleased) return
-        exoPlayer.seekTo(partIndex.coerceAtLeast(0), positionMs.coerceAtLeast(0L))
+        val itemCount = exoPlayer.mediaItemCount
+        if (itemCount <= 0) return
+        val safePart = partIndex.coerceIn(0, itemCount - 1)
+        val timeline = exoPlayer.currentTimeline
+        val partDurationMs = if (safePart in 0 until timeline.windowCount) {
+            timeline.getWindow(safePart, timelineWindow).durationMs
+                .takeIf { it != C.TIME_UNSET && it > 0L }
+                ?: 0L
+        } else if (safePart == exoPlayer.currentMediaItemIndex) {
+            exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        } else {
+            0L
+        }
+        val safePos = clampSavedRecordingSeekPositionMs(
+            requestedPositionMs = positionMs,
+            partDurationMs = partDurationMs,
+            isLastPart = safePart == itemCount - 1,
+        )
+        exoPlayer.seekTo(safePart, safePos)
         publishState()
     }
 
@@ -1266,7 +1213,6 @@ fun AndroidPlatformSavedVideoSurface(
         val targetSize = fitRatioInBox(boxW, boxH, videoRatio)
         val wDp = with(density) { targetSize.width.toDp() }
         val hDp = with(density) { targetSize.height.toDp() }
-        val lastSavedSyncKey = remember { mutableStateOf<SurfaceResizeSyncKey?>(null) }
 
         AndroidView(
             modifier = Modifier.size(width = wDp, height = hDp),
@@ -1278,11 +1224,6 @@ fun AndroidPlatformSavedVideoSurface(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
                     surfaceRef.value = this
-                    lastSavedSyncKey.value = SurfaceResizeSyncKey(
-                        widthPx = targetSize.width,
-                        heightPx = targetSize.height,
-                        aspectKey = videoRatio.toString(),
-                    )
                     androidPlayer?.safeSetVideoSurfaceView(this, isSavedPlayerReleased())
                     attachedSavedPlayerRef.value = androidPlayer
                 }
@@ -1290,12 +1231,6 @@ fun AndroidPlatformSavedVideoSurface(
             update = { view ->
                 val needsAttach = surfaceRef.value !== view || attachedSavedPlayerRef.value !== androidPlayer
                 surfaceRef.value = view
-                view.syncResizeIfNeeded(
-                    lastSyncKey = lastSavedSyncKey,
-                    widthPx = targetSize.width,
-                    heightPx = targetSize.height,
-                    aspectKey = videoRatio.toString(),
-                )
                 if (needsAttach && androidPlayer != null && androidPlayer.isSafeToTouch(isSavedPlayerReleased())) {
                     androidPlayer.safeSetVideoSurfaceView(view, isSavedPlayerReleased())
                     attachedSavedPlayerRef.value = androidPlayer

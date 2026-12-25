@@ -41,6 +41,13 @@ class MacOsLaunchdScheduler(
 
     internal var xpcServiceNameProvider: () -> String? = { System.getenv("XPC_SERVICE_NAME") }
 
+    /**
+     * Launches a detached post-exit `launchctl bootout <domain>/<label>` when a launchd-spawned
+     * `--record` job cleans up itself, avoiding both synchronous self-SIGTERM and lingering
+     * in-memory `launchd` jobs after plist removal.
+     */
+    internal var detachedSelfBootoutLauncher: ((domain: String, label: String) -> Unit)? = null
+
     val launchAgentsDir: File
         get() = launchAgentsDirOverride ?: resolveDefaultLaunchAgentsDir()
 
@@ -313,8 +320,17 @@ $argsXml
         val fileDeleted = !file.exists() || runCatching { file.delete() }.getOrDefault(false)
         deleteLaunchdLogs(label)
         // Skip synchronous self-bootout when running inside the launchd job itself: bootout sends
-        // SIGTERM/SIGKILL to our own process, and the plist is already removed from LaunchAgents.
+        // SIGTERM/SIGKILL to our own process. Instead, schedule a detached post-exit bootout (and
+        // listScheduledRecordingIds() also discovers loaded jobs without a disk plist so periodic
+        // daemon reconciliation evicts any stragglers).
         if (xpcServiceNameProvider()?.trim() == label) {
+            val domain = domainTargetProvider()
+            val launcher = detachedSelfBootoutLauncher
+            if (launcher != null) {
+                runCatching { launcher(domain, label) }
+            } else if (commandRunner == null) {
+                spawnDetachedSelfBootout(domain, label)
+            }
             return fileDeleted
         }
         val domain = domainTargetProvider()
@@ -372,27 +388,65 @@ $argsXml
         WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)
 
     override fun listScheduledRecordingIds(): Set<String> {
-        val dir = launchAgentsDir
-        if (!dir.isDirectory) return emptySet()
         val prefix = "$scopedLabelPrefix."
         val recoveryLabel = logonRecoveryTaskName()
         val suffix = ".plist"
         val ids = LinkedHashSet<String>()
-        for (file in dir.listFiles().orEmpty()) {
-            if (!file.isFile) continue
-            val name = file.name
-            if (name.equals("$RECOVERY_LABEL$suffix", ignoreCase = true) ||
-                name.equals("$recoveryLabel$suffix", ignoreCase = true)
-            ) continue
-            if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue
-            val candidateId = name.removePrefix(prefix).removeSuffix(suffix)
-            if (!candidateId.startsWith("Test_", ignoreCase = true) &&
-                WindowsTaskScheduler.isValidRecordingId(candidateId)
-            ) {
-                ids.add(candidateId)
+        val dir = launchAgentsDir
+        if (dir.isDirectory) {
+            for (file in dir.listFiles().orEmpty()) {
+                if (!file.isFile) continue
+                val name = file.name
+                if (name.equals("$RECOVERY_LABEL$suffix", ignoreCase = true) ||
+                    name.equals("$recoveryLabel$suffix", ignoreCase = true)
+                ) continue
+                if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue
+                val candidateId = name.removePrefix(prefix).removeSuffix(suffix)
+                if (!candidateId.startsWith("Test_", ignoreCase = true) &&
+                    WindowsTaskScheduler.isValidRecordingId(candidateId)
+                ) {
+                    ids.add(candidateId)
+                }
+            }
+        }
+        // Also inspect loaded launchd jobs so completed recordings whose .plist was deleted during
+        // self-cleanup (without synchronous self-bootout) are discovered and booted out by cleanup.
+        val loadedOutput = runCatching { runLaunchctl("launchctl", "list").getOrNull() }.getOrNull()
+        if (!loadedOutput.isNullOrBlank()) {
+            for (rawLine in loadedOutput.lineSequence()) {
+                val label = rawLine.trim().split(WHITESPACE_RE).lastOrNull()?.trim().orEmpty()
+                if (label.isEmpty() ||
+                    label.equals(RECOVERY_LABEL, ignoreCase = true) ||
+                    label.equals(recoveryLabel, ignoreCase = true)
+                ) continue
+                if (!label.startsWith(prefix)) continue
+                val candidateId = label.removePrefix(prefix)
+                if (!candidateId.startsWith("Test_", ignoreCase = true) &&
+                    WindowsTaskScheduler.isValidRecordingId(candidateId)
+                ) {
+                    ids.add(candidateId)
+                }
             }
         }
         return ids
+    }
+
+    private fun spawnDetachedSelfBootout(domain: String, label: String) {
+        val target = "$domain/$label"
+        runCatching {
+            val pb = ProcessBuilder(
+                "/usr/bin/nohup",
+                "/bin/sh",
+                "-c",
+                "sleep 2; /bin/launchctl bootout \"\$1\" >/dev/null 2>&1",
+                "dialbird-launchd-bootout",
+                target,
+            )
+            pb.redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD)
+            pb.start()
+        }
     }
 
     private fun runLaunchctl(vararg cmd: String): Result<String> {
@@ -426,6 +480,7 @@ $argsXml
         private val VALID_PREFIX_RE = Regex("^[A-Za-z0-9_-]{1,32}$")
         private val VALID_LABEL_RE = Regex("^[A-Za-z0-9._-]{1,128}$")
         private val DIGITS_RE = Regex("^\\d+$")
+        private val WHITESPACE_RE = Regex("\\s+")
 
         private val cachedUserGuiDomain: String by lazy {
             val osName = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)

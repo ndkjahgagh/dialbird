@@ -1,6 +1,8 @@
 package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
+import com.dialbird.app.data.smb.SmbLoopbackHttpProxy
+import com.dialbird.app.data.smb.SmbReadSession
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
@@ -10,11 +12,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.IOException
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -23,11 +23,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Behavioral regression tests for [WindowsSavedRecordingPlayer] and [LocalhostSmbRangeProxy]:
+ * Behavioral regression tests for [WindowsSavedRecordingPlayer] and [SmbLoopbackHttpProxy]:
  * - `VP1-DSK-14`: derived `allowPrivateLan`, non-blocking `handlePartEnded()`, concurrent
  *   `seekTo`/`appendMediaItems`/`setMediaItems` serialization, shared proxy/prefs injection.
- * - `VP1-DSK-08`: transient `IOException` retry in `LocalhostSmbRangeProxy.accept()` loop and
- *   active client socket closure on `close()`.
+ * - `VP1-DSK-08`: active client socket closure on [SmbLoopbackHttpProxy.close] and dynamic config resolution.
  */
 class SavedRecordingPlayerHardeningTest {
 
@@ -280,57 +279,58 @@ class SavedRecordingPlayerHardeningTest {
         }
     }
 
-    // ---------------------------------------------------------------- VP1-DSK-08: LocalhostSmbRangeProxy resilience & socket tracking
+    // ---------------------------------------------------------------- VP1-DSK-08: SmbLoopbackHttpProxy socket tracking & dynamic targets
 
     @Test
-    fun localhostSmbRangeProxyRetriesTransientAcceptErrorsAndClosesActiveClientsOnClose() {
-        val transientFailuresRemaining = AtomicInteger(2)
-        val acceptAttempts = AtomicInteger(0)
-        val flakyServerSocket = object : ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")) {
-            override fun accept(): Socket {
-                acceptAttempts.incrementAndGet()
-                if (transientFailuresRemaining.getAndDecrement() > 0) {
-                    throw IOException("Simulated transient EMFILE")
-                }
-                return super.accept()
-            }
-        }
-
-        val proxy = LocalhostSmbRangeProxy(
-            smbSecretStore = FakeSmbSecretStore(),
-            expectedTargetId = "",
-            serverSocketFactory = { flakyServerSocket },
-            acceptBackoffMsProvider = { 10L },
+    fun smbLoopbackHttpProxyRejectsInvalidTokenAndClosesActiveClientsOnClose() {
+        val store = FakeSmbSecretStore(
+            SmbDvrConfig(enabled = true, host = "192.168.1.50", share = "dvr", username = "guest"),
         )
-        proxy.start()
+        val proxy = SmbLoopbackHttpProxy(
+            openRetryBackoffsMs = longArrayOf(0L),
+            sessionOpener = { _, _ ->
+                object : SmbReadSession {
+                    override val fileLength: Long = 1024L
+                    override fun readAt(offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int = 0
+                    override fun close() = Unit
+                }
+            },
+        )
         try {
-            // 1. After 2 transient accept() IOExceptions, the proxy MUST stay alive and answer a request (404 bad token).
-            Socket("127.0.0.1", proxy.boundPort).use { client ->
+            val url = proxy.registerDynamicTarget(
+                relativePath = "rec/recording.ts",
+                configProvider = { store.getSmbDvrConfig() },
+                fileName = "recording.ts",
+            )
+            assertNotNull(url)
+            val port = proxy.portOrZero()
+            assertTrue("Expected bound port > 0", port > 0)
+
+            // 1. Bad token must return 404.
+            Socket("127.0.0.1", port).use { client ->
                 client.soTimeout = 3_000
                 client.getOutputStream().write("GET /invalid/key/recording.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
                 client.getOutputStream().flush()
                 val statusLine = client.getInputStream().bufferedReader().readLine().orEmpty()
-                assertTrue("Expected HTTP 404 after transient accept() retries, got '$statusLine'", statusLine.contains("404"))
+                assertTrue("Expected HTTP 404 for invalid token, got '$statusLine'", statusLine.contains("404"))
             }
-            assertTrue("Expected accept() to retry past transient IOExceptions", acceptAttempts.get() >= 3)
 
             // 2. Open a stalled client socket (never sending full headers) -> proxy.close() must close it immediately!
-            val stalledClient = Socket("127.0.0.1", proxy.boundPort)
+            val stalledClient = Socket("127.0.0.1", port)
             try {
                 stalledClient.soTimeout = 3_000
                 stalledClient.getOutputStream().write("GET /partial".toByteArray())
                 stalledClient.getOutputStream().flush()
                 val deadline = System.currentTimeMillis() + 2_000L
-                while (proxy.activeClientCount == 0 && System.currentTimeMillis() < deadline) {
+                while (proxy.activeSocketCount() == 0 && System.currentTimeMillis() < deadline) {
                     Thread.sleep(10L)
                 }
-                assertTrue("Expected active client socket to be tracked", proxy.activeClientCount >= 1)
+                assertTrue("Expected active client socket to be tracked", proxy.activeSocketCount() >= 1)
 
                 proxy.close()
-                // Peer socket must observe EOF / reset immediately instead of hanging for 15s soTimeout!
                 val readResult = try { stalledClient.getInputStream().read() } catch (_: java.net.SocketException) { -1 }
                 assertEquals("Closing proxy must forcibly close tracked client sockets", -1, readResult)
-                assertEquals(0, proxy.activeClientCount)
+                assertEquals(0, proxy.activeSocketCount())
             } finally {
                 runCatching { stalledClient.close() }
             }

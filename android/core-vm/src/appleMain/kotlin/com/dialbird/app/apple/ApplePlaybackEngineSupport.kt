@@ -1,8 +1,16 @@
 package com.dialbird.app.apple
 
+import com.dialbird.app.DialbirdStore
 import com.dialbird.app.GuideSearchTime
 import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.PlexTrackMatcher
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexMediaPart
+import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.data.ingest.SyncMessageResolver
 import com.dialbird.app.data.ingest.SyncStringKey
 import com.dialbird.app.player.MpvTrackList
@@ -757,6 +765,298 @@ object AppleModelBuilders {
     fun programsForChannels(state: MainUiState, ids: List<String>): Map<String, List<EpgProgramEntity>> =
         ids.associateWith { state.epgByChannelId[it].orEmpty() }
 
+    /** Bounded current + next EPG pair avoiding bridging full 7-day schedules to Swift. */
+    fun nowAndNextProgram(state: MainUiState, channelId: String, nowSec: Long): AppleNowNextProgram {
+        val progs = state.epgByChannelId[channelId] ?: return AppleNowNextProgram(null, null)
+        var current: EpgProgramEntity? = null
+        var next: EpgProgramEntity? = null
+        for (p in progs) {
+            if (current == null && p.startEpochSec <= nowSec && p.endEpochSec > nowSec) {
+                current = p
+            } else if (p.startEpochSec > nowSec) {
+                if (next == null || p.startEpochSec < next.startEpochSec) {
+                    next = p
+                }
+            }
+        }
+        return AppleNowNextProgram(current = current, next = next)
+    }
+
+    /** Batch current + next EPG lookup for a small visible set of channels (Home, Side Guide). */
+    fun nowAndNextForChannels(
+        state: MainUiState,
+        ids: List<String>,
+        nowSec: Long,
+    ): Map<String, AppleNowNextProgram> {
+        if (ids.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, AppleNowNextProgram>(ids.size)
+        for (id in ids) {
+            if (id !in out) {
+                out[id] = nowAndNextProgram(state, id, nowSec)
+            }
+        }
+        return out
+    }
+
+    /** Bounded time-grid fallback returning only programmes overlapping [windowStartSec, windowEndSec). */
+    fun programsInWindowForChannel(
+        state: MainUiState,
+        channelId: String,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramEntity> {
+        val progs = state.epgByChannelId[channelId] ?: return emptyList()
+        return progs.filter { it.endEpochSec > windowStartSec && it.startEpochSec < windowEndSec }
+    }
+
+    /** O(N) Kotlin-side hidden-channel counter avoiding bridging the entire channelPrefs Map to Swift. */
+    fun hiddenChannelCount(state: MainUiState): Int =
+        state.channelPrefs.values.count { it.hidden }
+
+    /** O(1) per-channel pref lookup avoiding bridging the full channelPrefs Map to Swift. */
+    fun channelPref(state: MainUiState, channelId: String): ChannelPrefEntity? =
+        state.channelPrefs[channelId]
+
+    /** O(1) first visible channel ID without bridging visibleChannels to Swift. */
+    fun firstVisibleChannelId(state: MainUiState): String? =
+        state.visibleChannels.firstOrNull()?.channelId
+
+    /** Resolves the active diagnostics channel ID in Kotlin without bridging 40k visibleChannels. */
+    fun resolveDiagnosticsChannelId(
+        store: DialbirdStore,
+        state: MainUiState,
+        selectedId: String,
+    ): String {
+        if (selectedId.isNotBlank() && store.visibleChannel(selectedId, state) != null) {
+            return selectedId
+        }
+        val activeId = state.singlePlayer.activeChannelId
+        if (activeId.isNotBlank() && store.visibleChannel(activeId, state) != null) {
+            return activeId
+        }
+        val lastId = state.lastChannelId
+        if (!lastId.isNullOrBlank() && store.visibleChannel(lastId, state) != null) {
+            return lastId
+        }
+        return state.visibleChannels.firstOrNull()?.channelId.orEmpty()
+    }
+
+    /** Single bounded Kotlin pass resolving Home favorites + recent channels without 40k bridging. */
+    fun homeRecentAndFavoriteChannels(
+        state: MainUiState,
+        recentLimit: Int = 10,
+    ): AppleHomeChannels {
+        if (!state.enabledModules.iptvLive) return AppleHomeChannels(emptyList(), emptyList())
+        val recentIds = state.recentChannelIds.take(recentLimit.coerceAtLeast(0))
+        val favIds = state.favoriteOrderIds
+        if (favIds.isEmpty() && recentIds.isEmpty()) return AppleHomeChannels(emptyList(), emptyList())
+        val wanted = HashSet<String>(favIds.size + recentIds.size)
+        wanted.addAll(favIds)
+        wanted.addAll(recentIds)
+        val found = HashMap<String, ChannelEntity>(wanted.size)
+        for (ch in state.visibleChannels) {
+            if (ch.channelId in wanted && ch.channelId !in found) {
+                found[ch.channelId] = ch
+                if (found.size == wanted.size) break
+            }
+        }
+        return AppleHomeChannels(
+            favorites = favIds.mapNotNull { found[it] },
+            recents = recentIds.mapNotNull { found[it] },
+        )
+    }
+
+    /** Single bounded Kotlin pass resolving tvOS Top Shelf favorite (or fallback) channels. */
+    fun topShelfChannels(
+        state: MainUiState,
+        limit: Int = 8,
+    ): AppleTopShelfChannels {
+        val cap = limit.coerceAtLeast(1)
+        if (!state.enabledModules.iptvLive) return AppleTopShelfChannels(emptyList(), false)
+        val favIds = state.favoriteOrderIds.take(cap)
+        if (favIds.isNotEmpty()) {
+            val wanted = favIds.toHashSet()
+            val found = HashMap<String, ChannelEntity>(wanted.size)
+            for (ch in state.visibleChannels) {
+                if (ch.channelId in wanted && ch.channelId !in found) {
+                    found[ch.channelId] = ch
+                    if (found.size == wanted.size) break
+                }
+            }
+            val orderedFavs = favIds.mapNotNull { found[it] }
+            if (orderedFavs.isNotEmpty()) {
+                return AppleTopShelfChannels(channels = orderedFavs, hasFavorites = true)
+            }
+        }
+        return AppleTopShelfChannels(channels = state.visibleChannels.take(cap), hasFavorites = false)
+    }
+
+    /** Resolves a small set of channel IDs from visibleChannels inside Kotlin without bridging the full list. */
+    fun visibleChannelsByIds(state: MainUiState, ids: Set<String>): Map<String, ChannelEntity> {
+        if (ids.isEmpty()) return emptyMap()
+        val found = HashMap<String, ChannelEntity>(ids.size)
+        for (ch in state.visibleChannels) {
+            if (ch.channelId in ids && ch.channelId !in found) {
+                found[ch.channelId] = ch
+                if (found.size == ids.size) break
+            }
+        }
+        return found
+    }
+
+    /** Runs the Live Guide directory filter inside Kotlin so Swift never bridges channelPrefs or non-matching rows. */
+    fun filteredVisibleChannels(
+        state: MainUiState,
+        query: String,
+        ftsIds: Set<String>?,
+    ): List<ChannelEntity> {
+        val visible = state.visibleChannels
+        val favoritesOnly = state.activeSection == NavSection.FAVORITES || state.tvGuideFavoritesOnly
+        val replaysOnly = state.activeSection == NavSection.TV_GUIDE && state.tvGuideReplaysOnly
+        val selectedBucket = state.selectedBucket
+        val trimmedQuery = query.trim()
+        val hasQuery = trimmedQuery.isNotEmpty()
+        if (!favoritesOnly && !replaysOnly && selectedBucket == null && !hasQuery) {
+            return visible
+        }
+        val favs = if (favoritesOnly) state.favoriteChannelIds else emptySet()
+        val prefs = if (selectedBucket != null || hasQuery) state.channelPrefs else emptyMap()
+        val result = ArrayList<ChannelEntity>(minOf(visible.size, 512))
+        for (ch in visible) {
+            if (favoritesOnly && ch.channelId !in favs) continue
+            if (replaysOnly && !ch.hasCatchup) continue
+            val pref = if (selectedBucket != null || hasQuery) prefs[ch.channelId] else null
+            if (selectedBucket != null) {
+                val effectiveGroup = pref?.customGroup?.takeIf { it.isNotEmpty() } ?: ch.bucket
+                if (effectiveGroup != selectedBucket) continue
+            }
+            if (hasQuery) {
+                val matched = (ftsIds != null && ch.channelId in ftsIds) ||
+                    ch.title.contains(trimmedQuery, ignoreCase = true) ||
+                    ch.bucket.contains(trimmedQuery, ignoreCase = true) ||
+                    (pref?.customTitle?.contains(trimmedQuery, ignoreCase = true) == true) ||
+                    (pref?.customGroup?.contains(trimmedQuery, ignoreCase = true) == true)
+                if (!matched) continue
+            }
+            result.add(ch)
+        }
+        return result
+    }
+
+    /** Bounded visible-channel search for Multi-View swap picker and Settings diagnostics picker. */
+    fun searchVisibleChannels(
+        state: MainUiState,
+        query: String,
+        limit: Int = 120,
+    ): List<ChannelEntity> {
+        val cap = limit.coerceAtLeast(1)
+        val q = query.trim()
+        val out = ArrayList<ChannelEntity>(minOf(cap, state.visibleChannels.size))
+        for (ch in state.visibleChannels) {
+            if (q.isEmpty() ||
+                ch.title.contains(q, ignoreCase = true) ||
+                ch.bucket.contains(q, ignoreCase = true)
+            ) {
+                out.add(ch)
+                if (out.size >= cap) break
+            }
+        }
+        return out
+    }
+
+    /** Bounded all-enabled-channel search for Parental Controls sheet (avoids 40k bridging on sheet appear). */
+    fun searchAllEnabledChannels(
+        state: MainUiState,
+        query: String,
+        limit: Int = 60,
+    ): List<ChannelEntity> {
+        val cap = limit.coerceAtLeast(1)
+        val q = query.trim()
+        val out = ArrayList<ChannelEntity>(minOf(cap, state.allEnabledChannels.size))
+        for (ch in state.allEnabledChannels) {
+            if (q.isEmpty() ||
+                ch.title.contains(q, ignoreCase = true) ||
+                ch.bucket.contains(q, ignoreCase = true)
+            ) {
+                out.add(ch)
+                if (out.size >= cap) break
+            }
+        }
+        return out
+    }
+
+    /** Bounded grouping-eligible channel search for Channel Grouping sheet. */
+    fun searchGroupingEligibleChannels(
+        state: MainUiState,
+        query: String,
+        limit: Int = 80,
+    ): List<ChannelEntity> {
+        val cap = limit.coerceAtLeast(1)
+        val q = query.trim()
+        val grouping = state.channelGrouping
+        val eligibleSources = ChannelGrouping.eligibleSources(state.sources)
+        val out = ArrayList<ChannelEntity>(minOf(cap, 80))
+        for (ch in state.allEnabledChannels) {
+            if (!grouping.isManaged(ch.channelId) && !ChannelGrouping.eligible(ch, eligibleSources)) continue
+            if (q.isEmpty() ||
+                ch.title.contains(q, ignoreCase = true) ||
+                ch.bucket.contains(q, ignoreCase = true)
+            ) {
+                out.add(ch)
+                if (out.size >= cap) break
+            }
+        }
+        return out
+    }
+
+    /** Bounded channel slice for PlayerSideGuide centered on the active channel so 40k lists never bridge on @MainActor. */
+    fun sideGuideChannels(
+        state: MainUiState,
+        activeChannelId: String,
+        query: String = "",
+        limit: Int = 250,
+    ): List<ChannelEntity> {
+        val visible = state.visibleChannels
+        val cap = limit.coerceAtLeast(1)
+        val q = query.trim()
+        if (q.isNotEmpty()) {
+            return searchVisibleChannels(state, q, cap)
+        }
+        if (visible.size <= cap) return visible
+        val activeIdx = if (activeChannelId.isNotBlank()) {
+            visible.indexOfFirst { it.channelId == activeChannelId }
+        } else {
+            -1
+        }
+        if (activeIdx < 0) return visible.take(cap)
+        val half = cap / 2
+        var start = (activeIdx - half).coerceAtLeast(0)
+        val end = (start + cap).coerceAtMost(visible.size)
+        start = (end - cap).coerceAtLeast(0)
+        return visible.subList(start, end)
+    }
+
+    /** Delegates Plex track->stream matching to shared KMP PlexTrackMatcher to avoid Swift duplication. */
+    fun matchPlexStream(
+        item: PlexMediaItem,
+        part: PlexMediaPart,
+        track: MediaTrackOption,
+        options: List<MediaTrackOption>,
+        subtitles: Boolean,
+    ): PlexMediaStream? {
+        val candidates = part.streams.filter { it.id > 0L && (if (subtitles) it.isSubtitle else it.isAudio) }
+        if (candidates.isEmpty()) return null
+        val extId = track.externalStreamId
+        if (extId != null) {
+            candidates.firstOrNull { it.id == extId }?.let { return it }
+        }
+        return candidates.singleOrNull { stream ->
+            PlexTrackMatcher.match(item, stream.id, options, subtitles)?.trackId == track.trackId
+        } ?: candidates.firstOrNull { stream ->
+            PlexTrackMatcher.match(item, stream.id, options, subtitles)?.trackId == track.trackId
+        }
+    }
+
     fun makeSavedGuideSearch(
         name: String,
         query: String,
@@ -842,6 +1142,24 @@ object AppleModelBuilders {
         syncPassphrase = syncPassphrase,
     )
 }
+
+/** Bounded current + next EPG programme pair for Apple UI rows. */
+data class AppleNowNextProgram(
+    val current: EpgProgramEntity?,
+    val next: EpgProgramEntity?,
+)
+
+/** Bounded favorite + recent channel lists resolved inside Kotlin for Apple Home. */
+data class AppleHomeChannels(
+    val favorites: List<ChannelEntity>,
+    val recents: List<ChannelEntity>,
+)
+
+/** Bounded tvOS Top Shelf channels with whether they came from explicit favorites. */
+data class AppleTopShelfChannels(
+    val channels: List<ChannelEntity>,
+    val hasFavorites: Boolean,
+)
 
 /** Deterministic Swift factories for sealed-class outcomes without relying on ObjC `data object` names. */
 object AppleResultFactories {

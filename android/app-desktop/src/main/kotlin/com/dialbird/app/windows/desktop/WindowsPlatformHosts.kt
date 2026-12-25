@@ -5,6 +5,7 @@ import com.dialbird.app.DialbirdStoreKeys
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.LanOnboardingEndpoint
+import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PlexConfig
@@ -74,13 +75,15 @@ import com.dialbird.app.windows.agent.WindowsRecordingStorage
 import com.dialbird.app.windows.agent.WindowsTaskScheduler
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.SlotRenderFrame
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
+import com.sun.jna.Library
+import com.sun.jna.Memory
+import com.sun.jna.Native
 import com.sun.jna.Platform
+import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.WinReg
+import com.sun.jna.ptr.LongByReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -207,7 +210,9 @@ class WindowsStorePlatformHost(
     }
     private val reconcileMutex = Mutex()
     private val startNs = System.nanoTime()
-    val bootSessionToken: Int = detectOsBootCount() ?: (SecureRandom().nextInt(Int.MAX_VALUE - 1) + 1)
+    val bootSessionToken: Int by lazy {
+        detectOsBootCount() ?: (SecureRandom().nextInt(Int.MAX_VALUE - 1) + 1)
+    }
 
     @Volatile
     var lastEnabledModules: EnabledAppModules = EnabledAppModules()
@@ -641,20 +646,46 @@ class WindowsStorePlatformHost(
                     }
                 }
                 Platform.isMac() -> {
-                    val proc = ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
-                        .redirectErrorStream(true)
-                        .start()
-                    runCatching { proc.outputStream.close() }
-                    val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
-                        out.trim().takeIf { it.isNotEmpty() }?.let { stablePositiveToken(it.toByteArray(Charsets.UTF_8)) }
+                    val fromSysctlByName = readMacOsBootSessionUuidViaLibc()
+                    if (!fromSysctlByName.isNullOrBlank()) {
+                        stablePositiveToken(fromSysctlByName.toByteArray(Charsets.UTF_8))
                     } else {
-                        proc.destroyForcibly()
-                        null
+                        val proc = ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+                            .redirectErrorStream(true)
+                            .start()
+                        runCatching { proc.outputStream.close() }
+                        val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
+                            out.trim().takeIf { it.isNotEmpty() }?.let { stablePositiveToken(it.toByteArray(Charsets.UTF_8)) }
+                        } else {
+                            proc.destroyForcibly()
+                            null
+                        }
                     }
                 }
                 else -> null
             }
+        }.getOrNull()
+
+        private interface DarwinLibc : Library {
+            fun sysctlbyname(name: String, oldp: Pointer?, oldlenp: LongByReference, newp: Pointer?, newlen: Long): Int
+
+            companion object {
+                val INSTANCE: DarwinLibc? by lazy {
+                    if (!Platform.isMac()) null
+                    else runCatching { Native.load("c", DarwinLibc::class.java) }.getOrNull()
+                }
+            }
+        }
+
+        private fun readMacOsBootSessionUuidViaLibc(): String? = runCatching {
+            val libc = DarwinLibc.INSTANCE ?: return@runCatching null
+            val lenRef = LongByReference(128L)
+            val buf = Memory(128L)
+            if (libc.sysctlbyname("kern.bootsessionuuid", buf, lenRef, null, 0L) != 0) return@runCatching null
+            val n = lenRef.value.toInt().coerceIn(0, 128)
+            if (n <= 0) return@runCatching null
+            buf.getString(0L, "UTF-8").trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
 
         /** Monotonic OS uptime in milliseconds matching [detectOsBootCount]. */
@@ -914,17 +945,8 @@ class WindowsLanPlatform(
         )
     }
 
-    override fun generateQrMatrix(url: String, sizePx: Int): QrMatrix? = runCatching {
-        val hints = mapOf(EncodeHintType.MARGIN to 1)
-        val matrix = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-        val pixels = BooleanArray(matrix.width * matrix.height)
-        for (y in 0 until matrix.height) {
-            for (x in 0 until matrix.width) {
-                pixels[y * matrix.width + x] = matrix.get(x, y)
-            }
-        }
-        QrMatrix(width = matrix.width, height = matrix.height, bits = pixels)
-    }.getOrNull()
+    override fun generateQrMatrix(url: String, sizePx: Int): QrMatrix? =
+        LanOnboardingServer.generateQrMatrix(content = url, sizePx = sizePx)
 
     override fun readAssetText(assetName: String): String = assetReader(assetName).orEmpty()
 

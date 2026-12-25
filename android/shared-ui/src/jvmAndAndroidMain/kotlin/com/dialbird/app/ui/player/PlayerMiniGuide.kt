@@ -115,6 +115,40 @@ private data class RecentStripState(
     val isReady: Boolean = false,
 )
 
+/**
+ * Synchronous O(|favorites|) fast-path for unfiltered Mini-Guide entry (`AND-PERF-1`).
+ */
+internal fun computeMiniGuideUnfilteredBaseOrNull(
+    visibleChannels: List<ChannelEntity>,
+    unhealthyChannelIds: Set<String>,
+    showUnhealthyFeeds: Boolean,
+    favoriteIds: Set<String>,
+    activeChannelId: String,
+    positions: Map<String, Int>,
+): MiniGuideBaseChannels? {
+    if (!showUnhealthyFeeds && unhealthyChannelIds.isNotEmpty()) return null
+    if (visibleChannels.isEmpty()) return MiniGuideBaseChannels(isReady = true)
+    if (positions.size != visibleChannels.size) return null
+    val favorites = if (favoriteIds.isEmpty()) {
+        emptyList()
+    } else {
+        val matched = ArrayList<Pair<Int, ChannelEntity>>(favoriteIds.size)
+        for (favId in favoriteIds) {
+            val idx = positions[favId] ?: continue
+            if (idx in visibleChannels.indices) matched.add(idx to visibleChannels[idx])
+        }
+        if (matched.size > 1) matched.sortBy { it.first }
+        matched.map { it.second }
+    }
+    val activeBucket = positions[activeChannelId]?.takeIf { it in visibleChannels.indices }?.let { visibleChannels[it].bucket }
+    return MiniGuideBaseChannels(
+        allChannels = visibleChannels,
+        favorites = favorites,
+        activeBucket = activeBucket,
+        isReady = true,
+    )
+}
+
 internal fun computeMiniGuideBaseChannels(
     visibleChannels: List<ChannelEntity>,
     unhealthyChannelIds: Set<String>,
@@ -209,15 +243,38 @@ internal fun PlayerMiniGuide(
         else -> (maxWidth * 0.64f).coerceIn(400.dp, 620.dp)
     }
 
-    // UI-PB-P2-1: Offload O(20k) playlist/unhealthy/favorite channel filtering off the Main thread.
-    val baseChannels by produceState(
-        initialValue = MiniGuideBaseChannels(isReady = visibleChannels.isEmpty()),
+    val visiblePositions = remember(viewModel, visibleChannels) { viewModel.visiblePositions(visibleChannels) }
+    val fastBaseChannels = remember(
         visibleChannels,
         unhealthyChannelIds,
         showUnhealthyFeeds,
         favoriteIds,
         activeChannelId,
+        visiblePositions,
     ) {
+        computeMiniGuideUnfilteredBaseOrNull(
+            visibleChannels = visibleChannels,
+            unhealthyChannelIds = unhealthyChannelIds,
+            showUnhealthyFeeds = showUnhealthyFeeds,
+            favoriteIds = favoriteIds,
+            activeChannelId = activeChannelId,
+            positions = visiblePositions,
+        )
+    }
+    // UI-PB-P2-1 / AND-PERF-1: Synchronous fast-path when unfiltered; offload O(20k) unhealthy filtering otherwise.
+    val asyncBaseChannels by produceState(
+        initialValue = fastBaseChannels ?: MiniGuideBaseChannels(isReady = visibleChannels.isEmpty()),
+        visibleChannels,
+        unhealthyChannelIds,
+        showUnhealthyFeeds,
+        favoriteIds,
+        activeChannelId,
+        fastBaseChannels,
+    ) {
+        if (fastBaseChannels != null) {
+            value = fastBaseChannels
+            return@produceState
+        }
         value = withContext(Dispatchers.Default) {
             computeMiniGuideBaseChannels(
                 visibleChannels = visibleChannels,
@@ -228,6 +285,7 @@ internal fun PlayerMiniGuide(
             )
         }
     }
+    val baseChannels = fastBaseChannels ?: asyncBaseChannels
 
     var favoritesOnly by remember { mutableStateOf(false) }
     var userSelectedGroup by remember { mutableStateOf(false) }
@@ -238,13 +296,45 @@ internal fun PlayerMiniGuide(
         baseChannels.activeBucket.takeUnless { useSideDrawer }
     }
 
-    val filteredState by produceState(
-        initialValue = MiniGuideFilteredState(isReady = false),
+    val fastFilteredState = remember(baseChannels, favoritesOnly, effectiveSelectedGroup, activeChannelId, visiblePositions) {
+        if (!baseChannels.isReady) {
+            null
+        } else if (favoritesOnly) {
+            val activeIdx = baseChannels.favorites.indexOfFirst { it.channelId == activeChannelId }.coerceAtLeast(0)
+            MiniGuideFilteredState(
+                groupChannels = baseChannels.favorites,
+                activeIdx = activeIdx,
+                isReady = true,
+                filterKey = true to effectiveSelectedGroup,
+            )
+        } else if (effectiveSelectedGroup == null) {
+            val activeIdx = if (baseChannels.allChannels === visibleChannels) {
+                visiblePositions[activeChannelId] ?: 0
+            } else {
+                baseChannels.allChannels.indexOfFirst { it.channelId == activeChannelId }.coerceAtLeast(0)
+            }
+            MiniGuideFilteredState(
+                groupChannels = baseChannels.allChannels,
+                activeIdx = activeIdx,
+                isReady = true,
+                filterKey = false to null,
+            )
+        } else {
+            null
+        }
+    }
+    val asyncFilteredState by produceState(
+        initialValue = fastFilteredState ?: MiniGuideFilteredState(isReady = false),
         baseChannels,
         favoritesOnly,
         effectiveSelectedGroup,
         activeChannelId,
+        fastFilteredState,
     ) {
+        if (fastFilteredState != null) {
+            value = fastFilteredState
+            return@produceState
+        }
         if (!baseChannels.isReady) {
             value = MiniGuideFilteredState(isReady = false)
         } else {
@@ -258,6 +348,7 @@ internal fun PlayerMiniGuide(
             }
         }
     }
+    val filteredState = fastFilteredState ?: asyncFilteredState
 
     val allChannels = baseChannels.allChannels
     val favorites = baseChannels.favorites
@@ -270,6 +361,8 @@ internal fun PlayerMiniGuide(
     val activeLocale = rememberActiveDialbirdLocale()
     val nowSecState = rememberEpgNowBucketSecState(epgSummaryEpochSec)
     val nowPlayingA11y = stringResource(Res.string.a11y_now_playing)
+    val liveTvFallbackLabel = stringResource(Res.string.bucket_live_tv)
+    val scheduleUnavailableLabel = stringResource(Res.string.guide_schedule_unavailable)
     // The global summary retains only one future programme. Read a small local window for
     // the viewport without fetching guide data from a provider or responding to every key.
     var previewRows by remember(previewOwner, groupChannels, epgSummaryEpochSec) {
@@ -469,7 +562,7 @@ internal fun PlayerMiniGuide(
                                     "${formatEpochClock(currentProg!!.startEpochSec, activeTimeZone, use24Hour, activeLocale)} · ${currentProg!!.title}"
                                 } else {
                                     if (ch.bucket.isNotBlank()) DialbirdStringMappers.localizedBucketLabel(ch.bucket)
-                                    else stringResource(Res.string.bucket_live_tv)
+                                    else liveTvFallbackLabel
                                 }
                                 Text(
                                     text = sub,
@@ -504,11 +597,13 @@ internal fun PlayerMiniGuide(
                                 }
                                 // Touch and pointer users must be able to preview without tuning.
                                 if (previewFocused || !useSideDrawer) {
-                                    val upcoming = remember(chProgs, nowSecState.value, currentProg) {
-                                        miniGuideUpcoming(chProgs, currentProg?.endEpochSec ?: nowSecState.value)
+                                    val upcoming by remember(chProgs, nowSecState, currentProg) {
+                                        derivedStateOf {
+                                            miniGuideUpcoming(chProgs, currentProg?.endEpochSec ?: nowSecState.value)
+                                        }
                                     }
                                     if (upcoming.isEmpty()) {
-                                        Text(stringResource(Res.string.guide_schedule_unavailable), color = PlayerTextSubtle, fontSize = 11.sp)
+                                        Text(scheduleUnavailableLabel, color = PlayerTextSubtle, fontSize = 11.sp)
                                     }
                                     for (program in upcoming) {
                                         Text(

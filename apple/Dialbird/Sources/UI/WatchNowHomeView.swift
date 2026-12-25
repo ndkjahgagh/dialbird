@@ -7,31 +7,23 @@ struct WatchNowHomeView: View {
     @Environment(\.dialbirdExpandedRailShowsStatus) private var railShowsPassiveStatus
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.shellSlice
+        let _ = model.catalogSlice
+        let _ = model.epgSlice
+        let _ = model.plexSlice
+        let st = model.currentState
         let mods = st.enabledModules
         let showIptv = mods.iptvLive
         let showSports = mods.effectiveSports
         let vodParentalLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
         let showPlex = mods.plex && !vodParentalLocked && !st.plex.homeSessionLocked
 
-        // P30: Resolve only favorite/recent channels in one bounded pass instead of building a full-catalog Dictionary.
-        let channelById: [String: ChannelEntity] = {
-            guard showIptv else { return [:] }
-            var wanted = Set<String>(st.favoriteOrderIds)
-            for id in st.recentChannelIds.prefix(10) { wanted.insert(id) }
-            guard !wanted.isEmpty else { return [:] }
-            var found: [String: ChannelEntity] = [:]
-            found.reserveCapacity(wanted.count)
-            for ch in st.visibleChannels {
-                if wanted.contains(ch.channelId), found[ch.channelId] == nil {
-                    found[ch.channelId] = ch
-                    if found.count == wanted.count { break }
-                }
-            }
-            return found
-        }()
-        let favoriteChannels = showIptv ? st.favoriteOrderIds.compactMap { channelById[$0] } : []
-        let recentChannels = showIptv ? Array(st.recentChannelIds.compactMap { channelById[$0] }.prefix(10)) : []
+        // A-PERF-2: Resolve favorite/recent channels inside Kotlin so Swift never bridges 40k channels.
+        let homeChannels = showIptv
+            ? AppleModelBuilders.shared.homeRecentAndFavoriteChannels(state: st, recentLimit: 10)
+            : nil
+        let favoriteChannels = homeChannels?.favorites ?? []
+        let recentChannels = homeChannels?.recents ?? []
         let liveGames = showSports ? Array(st.games.filter { $0.isLive }.prefix(8)) : []
         let spoilerSafe = st.scoreAlertsSpoilerSafe
 
@@ -91,8 +83,9 @@ struct WatchNowHomeView: View {
             }
             return ids
         }()
-        let epgByChannel: [String: [EpgProgramEntity]] = !shortcutIds.isEmpty
-            ? AppleModelBuilders.shared.programsForChannels(state: st, ids: shortcutIds)
+        let shortcutNowSec = Int64(Date().timeIntervalSince1970)
+        let nowNextByChannel: [String: AppleNowNextProgram] = !shortcutIds.isEmpty
+            ? AppleModelBuilders.shared.nowAndNextForChannels(state: st, ids: shortcutIds, nowSec: shortcutNowSec)
             : [:]
 
         ScrollView {
@@ -101,7 +94,7 @@ struct WatchNowHomeView: View {
                     st,
                     favoriteChannels: favoriteChannels,
                     recentChannels: recentChannels,
-                    epgByChannel: epgByChannel,
+                    nowNextByChannel: nowNextByChannel,
                     unifiedCw: unifiedCw,
                     mods: mods,
                     vodParentalLocked: vodParentalLocked
@@ -213,8 +206,11 @@ struct WatchNowHomeView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 12) {
                                 ForEach(st.vodDownloads.prefix(8), id: \.downloadId) { dl in
-                                    PlexOfflineDownloadRowCard(download: dl, isMutationRestricted: st.isMutationRestricted)
-                                        .frame(width: 260)
+                                    DialbirdOfflineDownloadCard(
+                                        download: dl,
+                                        isMutationRestricted: st.isMutationRestricted,
+                                        fixedWidth: 260
+                                    )
                                 }
                             }
                             .padding(.horizontal, 2)
@@ -222,13 +218,12 @@ struct WatchNowHomeView: View {
                     }
 
                     if !favoriteChannels.isEmpty || !recentChannels.isEmpty {
-                        let shortcutNowSec = Int64(Date().timeIntervalSince1970)
                         if !favoriteChannels.isEmpty {
                             sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
                                     ForEach(favoriteChannels, id: \.channelId) { ch in
-                                        channelShortcutCard(ch, programs: epgByChannel[ch.channelId] ?? [], nowSec: shortcutNowSec, state: st)
+                                        channelShortcutCard(ch, nowNext: nowNextByChannel[ch.channelId], state: st)
                                     }
                                 }
                                 .padding(.horizontal, 2)
@@ -240,7 +235,7 @@ struct WatchNowHomeView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
                                     ForEach(recentChannels, id: \.channelId) { ch in
-                                        channelShortcutCard(ch, programs: epgByChannel[ch.channelId] ?? [], nowSec: shortcutNowSec, state: st)
+                                        channelShortcutCard(ch, nowNext: nowNextByChannel[ch.channelId], state: st)
                                     }
                                 }
                                 .padding(.horizontal, 2)
@@ -410,7 +405,7 @@ struct WatchNowHomeView: View {
                         .foregroundStyle(theme.accentText)
                     Spacer()
                     Button {
-                        let pid = item.profileId.isEmpty ? model.uiState.activeProfile.id : item.profileId
+                        let pid = item.profileId.isEmpty ? model.currentState.activeProfile.id : item.profileId
                         model.store.clearWatchProgress(itemKey: item.itemKey, profileId: pid)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -442,8 +437,8 @@ struct WatchNowHomeView: View {
     }
 
     @ViewBuilder
-    private func channelShortcutCard(_ ch: ChannelEntity, programs: [EpgProgramEntity], nowSec: Int64, state st: MainUiState) -> some View {
-        let curProg = programs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+    private func channelShortcutCard(_ ch: ChannelEntity, nowNext: AppleNowNextProgram?, state st: MainUiState) -> some View {
+        let curProg = nowNext?.current
         Button {
             model.store.openChannelInSinglePlayer(
                 channel: ch,
@@ -520,7 +515,7 @@ struct WatchNowHomeView: View {
         _ st: MainUiState,
         favoriteChannels: [ChannelEntity],
         recentChannels: [ChannelEntity],
-        epgByChannel: [String: [EpgProgramEntity]],
+        nowNextByChannel: [String: AppleNowNextProgram],
         unifiedCw: [UnifiedContinueWatchingItem],
         mods: EnabledAppModules,
         vodParentalLocked: Bool
@@ -557,8 +552,7 @@ struct WatchNowHomeView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: st.isTvDevice ? 260 : 210), spacing: 14)], spacing: 14) {
                     ForEach(primaryChannels.prefix(12), id: \.channelId) { ch in
                         Button {
-                            let nowSec = Int64(Date().timeIntervalSince1970)
-                            let curProg = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                            let curProg = nowNextByChannel[ch.channelId]?.current
                             model.store.openChannelInSinglePlayer(
                                 channel: ch,
                                 feedOptions: [],
@@ -676,49 +670,16 @@ struct WatchNowHomeView: View {
 
     @ViewBuilder
     private func watchlistCard(_ item: VodWatchlistItem) -> some View {
-        DialbirdSurfaceCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text((item.sourceId == "jellyfin" ? "jellyfin" : item.itemKind).uppercased())
-                        .font(DialbirdTheme.font(10, weight: .bold))
-                        .foregroundStyle(theme.accentText)
-                    Spacer()
-                    Button {
-                        _ = model.store.toggleVodWatchlist(item: item)
-                    } label: {
-                        Image(systemName: "bookmark.slash")
-                            .foregroundStyle(theme.textSubtle)
-                    }
-                    .accessibilityLabel(model.loc("vod_watchlist_remove"))
-                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                }
-                Button {
-                    let kindLower = item.itemKind.lowercased()
-                    if kindLower == "jellyfin" {
-                        model.store.selectOnDemandSource(sourceKey: "jellyfin")
-                    } else if kindLower == "plex" {
-                        model.store.selectOnDemandSource(sourceKey: "plex")
-                    } else if !item.sourceId.isEmpty {
-                        model.store.selectOnDemandSource(sourceKey: item.sourceId)
-                    }
-                    model.store.selectSection(section: .vodLibrary)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.title)
-                            .font(DialbirdTheme.font(14, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(2)
-                        if !item.year.isEmpty {
-                            Text(item.year)
-                                .font(DialbirdTheme.font(11))
-                                .foregroundStyle(theme.textMuted)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+        DialbirdWatchlistCard(item: item, cardWidth: 200, cardPadding: 12, titleFontSize: 14) {
+            let kindLower = item.itemKind.lowercased()
+            if kindLower == "jellyfin" {
+                model.store.selectOnDemandSource(sourceKey: "jellyfin")
+            } else if kindLower == "plex" {
+                model.store.selectOnDemandSource(sourceKey: "plex")
+            } else if !item.sourceId.isEmpty {
+                model.store.selectOnDemandSource(sourceKey: item.sourceId)
             }
-            .frame(width: 200, alignment: .leading)
+            model.store.selectSection(section: .vodLibrary)
         }
     }
 

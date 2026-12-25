@@ -72,15 +72,31 @@ final class AppleSlotRenderView: UIView {
         #endif
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // A-BUG-2: Sync CAMetalLayer contentsScale once attached to a Retina / 4K window.
+        if window != nil {
+            setNeedsLayout()
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? 1.0
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+        }
+        let targetDrawable = CGSize(
             width: max(1, bounds.width * scale),
             height: max(1, bounds.height * scale)
         )
-        avPlayerLayer.frame = Self.videoFrame(in: bounds, mode: avAspect)
+        if metalLayer.drawableSize != targetDrawable {
+            metalLayer.drawableSize = targetDrawable
+        }
+        let targetFrame = Self.videoFrame(in: bounds, mode: avAspect)
+        if avPlayerLayer.frame != targetFrame {
+            avPlayerLayer.frame = targetFrame
+        }
     }
 }
 
@@ -89,6 +105,7 @@ final class AppleSlotRenderView: UIView {
 final class AppleVideoSurfaceView: UIView {
     weak var attachedEngine: ApplePlaybackEngine?
     var attachedSlotId: Int32 = -1
+    var attachedAspectMode: VideoAspectMode?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -123,17 +140,27 @@ struct VideoSlotSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AppleVideoSurfaceView, context: Context) {
+        let targetSlot = Int32(slotId)
         if let prevEngine = uiView.attachedEngine,
-           (prevEngine !== engine || uiView.attachedSlotId != Int32(slotId)),
+           (prevEngine !== engine || uiView.attachedSlotId != targetSlot),
            uiView.attachedSlotId >= 0 {
             prevEngine.detachSurface(uiView, forSlotId: uiView.attachedSlotId)
+            uiView.attachedAspectMode = nil
         }
-        engine.attachSurface(uiView, forSlotId: Int32(slotId), aspectMode: aspectMode)
+        // A-BUG-2: Skip no-op attachSurface layout churn when slot, engine, superview, and aspect are unchanged.
+        if uiView.attachedEngine === engine,
+           uiView.attachedSlotId == targetSlot,
+           uiView.attachedAspectMode == aspectMode,
+           uiView.subviews.contains(where: { $0 is AppleSlotRenderView }) {
+            return
+        }
+        engine.attachSurface(uiView, forSlotId: targetSlot, aspectMode: aspectMode)
     }
 
     static func dismantleUIView(_ uiView: AppleVideoSurfaceView, coordinator: ()) {
         uiView.attachedEngine?.detachSurface(uiView, forSlotId: uiView.attachedSlotId)
         uiView.attachedEngine = nil
         uiView.attachedSlotId = -1
+        uiView.attachedAspectMode = nil
     }
 }

@@ -110,6 +110,15 @@ struct SourcesManagerSheet: View {
     @State private var editingSource: PlaylistSourceEntity?
     @State private var editingSecrets: SourceSecrets?
     @State private var groupRequest: SourceGroupRequest?
+    // A-PARITY-2: HDHomeRun / Dispatcharr discovery & test, plus Extra XMLTV EPG management.
+    @State private var discoveredHdhrTuners: [DiscoveredHdHomeRunTuner] = []
+    @State private var discoveredDispatcharr: [DiscoveredDispatcharr] = []
+    @State private var isDiscoveringLan = false
+    @State private var isTestingDispatcharr = false
+    @State private var dispatcharrTestMessage = ""
+    @State private var extraEpgNameField = ""
+    @State private var extraEpgUrlField = ""
+    @State private var extraEpgError = ""
 
     var body: some View {
         let sourcesTitle = model.pluralLoc("sources", count: model.uiState.sources.count)
@@ -167,8 +176,15 @@ struct SourcesManagerSheet: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .disabled(restricted)
+                                    if src.enabled {
+                                        Button(model.loc("common_sync_now")) {
+                                            model.store.syncSingleSource(sourceId: src.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(restricted || model.currentState.isSyncing)
+                                    }
                                     Button(src.enabled ? model.loc("common_hide") : model.loc("common_show")) {
-                                        guard !model.uiState.isMutationRestricted else { return }
+                                        guard !model.currentState.isMutationRestricted else { return }
                                         model.store.toggleSourceEnabled(source: src, enabled: !src.enabled)
                                     }
                                     .buttonStyle(.bordered)
@@ -178,14 +194,37 @@ struct SourcesManagerSheet: View {
                                             groupRequest = SourceGroupRequest(source: src, draftSecrets: nil)
                                         }
                                         .buttonStyle(.bordered)
-                                        .disabled(restricted || isSaving || model.uiState.isSyncing)
+                                        .disabled(restricted || isSaving || model.currentState.isSyncing)
                                     }
                                     Button(model.loc("common_delete"), role: .destructive) {
-                                        guard !model.uiState.isMutationRestricted else { return }
+                                        guard !model.currentState.isMutationRestricted else { return }
                                         pendingDelete = src
                                     }
                                     .buttonStyle(.bordered)
                                     .disabled(restricted)
+                                }
+                            }
+                            if !restricted && src.enabled && src.sourceType != SourceType.jellyfinLive.name {
+                                let catchupOffset = Int(model.currentState.sourceCatchupOffsets[src.id]?.int32Value ?? 0)
+                                HStack(spacing: 8) {
+                                    Text("\(model.loc("source_catchup_offset_label")): \(catchupOffset)m")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("-30m") {
+                                        model.store.setSourceCatchupOffsetMinutes(sourceId: src.id, offsetMinutes: Int32(max(-720, catchupOffset - 30)))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    if catchupOffset != 0 {
+                                        Button("0m") {
+                                            model.store.setSourceCatchupOffsetMinutes(sourceId: src.id, offsetMinutes: 0)
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                    Button("+30m") {
+                                        model.store.setSourceCatchupOffsetMinutes(sourceId: src.id, offsetMinutes: Int32(min(720, catchupOffset + 30)))
+                                    }
+                                    .buttonStyle(.bordered)
                                 }
                             }
                         }
@@ -259,7 +298,58 @@ struct SourcesManagerSheet: View {
                         TextField(model.loc("source_field_portal_signature"), text: $portalIdentity.signature)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
+                    if type == .hdhomerun && JellyfinLanDiscovery.isAvailable {
+                        Button(model.loc(isDiscoveringLan ? "source_hdhr_scanning" : "source_discover_lan_btn")) {
+                            guard !isDiscoveringLan else { return }
+                            isDiscoveringLan = true
+                            discoveredHdhrTuners = []
+                            Task { @MainActor in
+                                defer { isDiscoveringLan = false }
+                                let tuners = (try? await model.store.discoverHdHomeRunTuners()) ?? []
+                                discoveredHdhrTuners = tuners
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isDiscoveringLan || restricted)
+
+                        ForEach(discoveredHdhrTuners, id: \.host) { tuner in
+                            Button("\(tuner.friendlyName.isEmpty ? tuner.modelNumber : tuner.friendlyName) · \(tuner.host)") {
+                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    name = tuner.friendlyName.isEmpty ? "HDHomeRun" : tuner.friendlyName
+                                }
+                                urlField = tuner.baseUrl.isEmpty ? "http://\(tuner.host)" : tuner.baseUrl
+                                if tuner.tunerCount > 0 {
+                                    maxConnections = min(16, max(1, Int(tuner.tunerCount)))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                     if type == .dispatcharr {
+                        if JellyfinLanDiscovery.isAvailable {
+                            Button(model.loc(isDiscoveringLan ? "source_hdhr_scanning" : "source_discover_lan_btn")) {
+                                guard !isDiscoveringLan else { return }
+                                isDiscoveringLan = true
+                                discoveredDispatcharr = []
+                                Task { @MainActor in
+                                    defer { isDiscoveringLan = false }
+                                    let servers = (try? await model.store.discoverDispatcharrServers()) ?? []
+                                    discoveredDispatcharr = servers
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isDiscoveringLan || restricted)
+
+                            ForEach(discoveredDispatcharr, id: \.baseUrl) { srv in
+                                Button("\(srv.friendlyName.isEmpty ? "Dispatcharr" : srv.friendlyName) · \(srv.baseUrl)") {
+                                    if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        name = srv.friendlyName.isEmpty ? "Dispatcharr" : srv.friendlyName
+                                    }
+                                    urlField = srv.baseUrl
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
                         TextField(model.loc("source_dispatcharr_profile_label"), text: $dispatcharrProfileField).autocorrectionDisabled()
                         TextField(model.loc("source_dispatcharr_xc_user_label"), text: $dispatcharrLogin.xcUser)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -268,6 +358,45 @@ struct SourcesManagerSheet: View {
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                         SecureField(model.loc("source_dispatcharr_api_pass_label"), text: $dispatcharrLogin.apiPassword)
                         SecureField(model.loc("source_dispatcharr_api_token_label"), text: $dispatcharrLogin.token)
+
+                        Button(model.loc(isTestingDispatcharr ? "source_dispatcharr_testing" : "source_dispatcharr_test")) {
+                            guard !isTestingDispatcharr else { return }
+                            isTestingDispatcharr = true
+                            dispatcharrTestMessage = ""
+                            let trimmedUrl = urlField.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let profile = dispatcharrProfileField.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let login = dispatcharrLogin
+                            let effectiveToken = login.effectiveApiToken(previousSecrets: editingSecrets)
+                            Task { @MainActor in
+                                defer { isTestingDispatcharr = false }
+                                if let probe = try? await model.store.testDispatcharrConnection(
+                                    rawUrl: trimmedUrl,
+                                    profile: profile,
+                                    username: login.xcUser.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    password: login.xcPassword.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiUsername: login.apiUser.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiPassword: login.apiPassword.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiToken: effectiveToken
+                                ) {
+                                    if probe.ok {
+                                        let label = probe.friendlyName.isEmpty ? "Dispatcharr" : probe.friendlyName
+                                        dispatcharrTestMessage = "\(label) \(probe.version) · \(probe.channelCount) ch"
+                                    } else {
+                                        dispatcharrTestMessage = probe.dvrError ?? model.loc("source_dispatcharr_err_not_dispatcharr")
+                                    }
+                                } else {
+                                    dispatcharrTestMessage = model.loc("source_dispatcharr_err_url")
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isTestingDispatcharr || urlField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if !dispatcharrTestMessage.isEmpty {
+                            Text(dispatcharrTestMessage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if type == .m3uPlaylist {
                         TextField(model.loc("source_header_name_label"), text: $exportHeaderNameField).autocorrectionDisabled()
@@ -394,6 +523,9 @@ struct SourcesManagerSheet: View {
                 }
                 .disabled(restricted)
 
+                extraEpgSection
+                    .disabled(restricted)
+
                 udpxySection
                     .disabled(restricted)
             }
@@ -436,10 +568,74 @@ struct SourcesManagerSheet: View {
         } message: { source in
             Text(model.loc("settings_delete_source_body", source.name))
         }
-        .onChange(of: model.uiState.activeProfile.id) { _, _ in
+        .onChange(of: model.shellSlice.activeProfile.id) { _, _ in
             groupRequest = nil
             pendingDelete = nil
             resetEditor()
+        }
+    }
+
+    private var extraEpgSection: some View {
+        let extraSources = model.syncSlice.extraEpgSources
+        return Section(model.loc("settings_extra_epg_title", Int64(extraSources.count))) {
+            ForEach(extraSources, id: \.id) { epg in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(epg.name.isEmpty ? model.loc("settings_extra_epg_default_name") : epg.name)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(epg.programCount)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let err = epg.lastError, !err.isEmpty {
+                        Text(err).font(.caption).foregroundStyle(.red).lineLimit(2)
+                    }
+                    HStack(spacing: 8) {
+                        Button(epg.enabled ? model.loc("common_hide") : model.loc("common_show")) {
+                            model.store.toggleExtraEpgSource(id: epg.id)
+                        }
+                        .buttonStyle(.bordered)
+                        Button(model.loc("common_delete"), role: .destructive) {
+                            model.store.deleteExtraEpgSource(id: epg.id)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            TextField(model.loc("settings_extra_epg_name_hint"), text: $extraEpgNameField)
+            TextField(model.loc("settings_extra_epg_url_hint"), text: $extraEpgUrlField)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !extraEpgError.isEmpty {
+                Text(extraEpgError).font(.caption).foregroundStyle(.red)
+            }
+            HStack(spacing: 10) {
+                Button(model.loc("common_add")) {
+                    extraEpgError = ""
+                    let cleanUrl = extraEpgUrlField.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanName = extraEpgNameField.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let err = model.store.addExtraEpgSource(
+                        name: cleanName.isEmpty ? model.loc("settings_extra_epg_default_name") : cleanName,
+                        url: cleanUrl
+                    ), !err.isEmpty {
+                        extraEpgError = err
+                    } else {
+                        extraEpgNameField = ""
+                        extraEpgUrlField = ""
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(extraEpgUrlField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if !extraSources.isEmpty {
+                    Button(model.loc("common_sync_now")) {
+                        model.store.syncExtraEpgSourcesNow()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
     }
 

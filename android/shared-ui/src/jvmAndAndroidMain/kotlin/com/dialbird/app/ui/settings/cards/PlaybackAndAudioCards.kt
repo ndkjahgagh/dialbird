@@ -121,50 +121,52 @@ internal fun PlaybackSettingsCard(
                 }
             }
         }
-        OptionChipGroup(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.Refresh],
-            modifier = Modifier.settingTargetAnchor(SettingTarget.Refresh),
-            title = stringResource(Res.string.settings_afr_title),
-            subtitle = stringResource(
-                if (PlatformSystemInfo.sdkInt > 0) Res.string.settings_afr_subtitle
-                else Res.string.settings_afr_subtitle_desktop,
-            ),
-        ) {
-            AfrMode.entries.forEach { mode ->
-                DialbirdActionPill(stringResource(mode.labelRes()), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setAfrMode(mode)
-                }
-            }
-        }
-
-        if (state.afrMode != AfrMode.OFF) {
+        if (com.dialbird.app.ui.supportsDisplayAfr()) {
             OptionChipGroup(
-                title = stringResource(Res.string.settings_afr_scope_title),
-                subtitle = stringResource(Res.string.settings_afr_scope_subtitle),
+                focusRequester = LocalSettingRequesters.current[SettingTarget.Refresh],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.Refresh),
+                title = stringResource(Res.string.settings_afr_title),
+                subtitle = stringResource(
+                    if (PlatformSystemInfo.sdkInt > 0) Res.string.settings_afr_subtitle
+                    else Res.string.settings_afr_subtitle_desktop,
+                ),
             ) {
-                AfrScope.entries.forEach { scope ->
-                    DialbirdActionPill(
-                        label = stringResource(scope.labelRes()),
-                        selected = state.afrScope == scope,
-                        accentTint = DialbirdGold,
-                        selectable = true,
-                    ) {
-                        viewModel.setAfrScope(scope)
+                AfrMode.entries.forEach { mode ->
+                    DialbirdActionPill(stringResource(mode.labelRes()), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
+                        viewModel.setAfrMode(mode)
                     }
                 }
             }
-        }
 
-        OptionChipGroup(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.Delay],
-            modifier = Modifier.settingTargetAnchor(SettingTarget.Delay),
-            title = stringResource(Res.string.settings_afr_delay_title),
-            subtitle = stringResource(Res.string.settings_afr_delay_subtitle),
-        ) {
-            SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
-                val label = if (ms == 0) stringResource(Res.string.common_auto) else stringResource(Res.string.common_seconds_short, ms / 1000)
-                DialbirdActionPill(label, selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
-                    viewModel.setAfrSwitchDelayMs(ms)
+            if (state.afrMode != AfrMode.OFF) {
+                OptionChipGroup(
+                    title = stringResource(Res.string.settings_afr_scope_title),
+                    subtitle = stringResource(Res.string.settings_afr_scope_subtitle),
+                ) {
+                    AfrScope.entries.forEach { scope ->
+                        DialbirdActionPill(
+                            label = stringResource(scope.labelRes()),
+                            selected = state.afrScope == scope,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setAfrScope(scope)
+                        }
+                    }
+                }
+            }
+
+            OptionChipGroup(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.Delay],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.Delay),
+                title = stringResource(Res.string.settings_afr_delay_title),
+                subtitle = stringResource(Res.string.settings_afr_delay_subtitle),
+            ) {
+                SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
+                    val label = if (ms == 0) stringResource(Res.string.common_auto) else stringResource(Res.string.common_seconds_short, ms / 1000)
+                    DialbirdActionPill(label, selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
+                        viewModel.setAfrSwitchDelayMs(ms)
+                    }
                 }
             }
         }

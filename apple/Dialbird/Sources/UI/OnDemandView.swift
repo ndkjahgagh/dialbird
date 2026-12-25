@@ -91,6 +91,43 @@ enum OfflineDownloadPresentation {
         }
     }
 
+    /// Returns true if a completed offline download already exists for this Plex target (matching version when multi-version).
+    static func hasCompletedPlexDownload(
+        for item: PlexMediaItem,
+        in downloads: [VodDownloadEntity],
+        profileId: String,
+        serverMachineId: String,
+        plexUserUuid: String
+    ) -> Bool {
+        func clean(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let completedStatus = VodDownloadEntity.companion.STATUS_COMPLETED
+        let cleanServer = clean(serverMachineId)
+        let cleanUser = clean(plexUserUuid)
+        if item.media.count > 1 {
+            let modeNames = ["ORIGINAL", "TRANSCODED_1080P_8M", "TRANSCODED_720P_4M", "TRANSCODED_480P_2M"]
+            let matchingIds = Set(
+                modeNames.compactMap { raw in
+                    plexVersionDownloadId(
+                        for: item,
+                        mode: PlexDownloadMode.companion.fromString(raw: raw),
+                        profileId: profileId,
+                        serverMachineId: cleanServer,
+                        plexUserUuid: cleanUser
+                    )
+                }
+            )
+            return downloads.contains { $0.status == completedStatus && matchingIds.contains($0.downloadId) }
+        }
+        return downloads.contains {
+            $0.sourceId == "plex"
+                && $0.profileId == profileId
+                && $0.itemId == item.ratingKey
+                && $0.status == completedStatus
+                && clean($0.plexServerMachineId) == cleanServer
+                && clean($0.plexUserUuid).caseInsensitiveCompare(cleanUser) == .orderedSame
+        }
+    }
+
     static func deleteSummary(_ download: VodDownloadEntity) -> String {
         let bytes = download.bytesDownloaded > 0 ? download.bytesDownloaded : download.totalBytes
         return [
@@ -125,8 +162,8 @@ private struct OfflineDownloadDeleteAlert: ViewModifier {
             Button(model.loc("common_delete"), role: .destructive) {
                 switch OfflineDownloadPresentation.confirmDelete(
                     downloadId: download.downloadId,
-                    downloads: model.uiState.vodDownloads,
-                    isMutationRestricted: model.uiState.isMutationRestricted
+                    downloads: model.currentState.vodDownloads,
+                    isMutationRestricted: model.currentState.isMutationRestricted
                 ) {
                 case .delete:
                     model.deleteVodDownload(downloadId: download.downloadId)
@@ -157,13 +194,14 @@ private struct IptvSeasonPick {
 struct OnDemandView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
-    @State private var pendingDelete: VodDownloadEntity?
     @State private var confirmJellyfinWatched: (item: JellyfinItem, watched: Bool)?
     @State private var jellyfinWatchedBusy = false
     @State private var iptvSeasonPick: IptvSeasonPick?
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.jellyfinSlice
+        let _ = model.plexSlice
+        let st = model.currentState
         let mods = st.enabledModules
         let showPlex = mods.plex
         let showJellyfin = mods.jellyfin && st.jellyfin.isConfigured
@@ -389,42 +427,13 @@ struct OnDemandView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(items, id: \.itemKey) { wItem in
-                        DialbirdSurfaceCard(padding: 10) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Text((wItem.sourceId == "jellyfin" ? "jellyfin" : wItem.itemKind).uppercased())
-                                        .font(DialbirdTheme.font(10, weight: .bold))
-                                        .foregroundStyle(theme.accentText)
-                                    Spacer()
-                                    Button {
-                                        _ = model.store.toggleVodWatchlist(item: wItem)
-                                    } label: {
-                                        Image(systemName: "bookmark.slash")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(theme.textSubtle)
-                                    }
-                                    .accessibilityLabel(model.loc("vod_watchlist_remove"))
-                                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                                }
-                                Button {
-                                    openWatchlistItem(wItem, state: st)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(wItem.title)
-                                            .font(DialbirdTheme.font(13, weight: .semibold))
-                                            .foregroundStyle(theme.textPrimary)
-                                            .lineLimit(2)
-                                        if !wItem.year.isEmpty {
-                                            Text(wItem.year)
-                                                .font(DialbirdTheme.font(11))
-                                                .foregroundStyle(theme.textMuted)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
-                            }
-                            .frame(width: 170, alignment: .leading)
+                        DialbirdWatchlistCard(
+                            item: wItem,
+                            cardWidth: 170,
+                            cardPadding: 10,
+                            titleFontSize: 13
+                        ) {
+                            openWatchlistItem(wItem, state: st)
                         }
                     }
                 }
@@ -460,84 +469,25 @@ struct OnDemandView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(st.vodDownloads, id: \.downloadId) { dl in
-                        offlineDownloadCard(dl, state: st)
+                        DialbirdOfflineDownloadCard(
+                            download: dl,
+                            isMutationRestricted: st.isMutationRestricted,
+                            showPlexModeAndError: false,
+                            fixedWidth: 260
+                        )
                     }
                 }
             }
         }
-        .offlineDownloadDeleteAlert(pending: $pendingDelete)
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
     }
 
     @ViewBuilder
-    private func offlineDownloadCard(_ dl: VodDownloadEntity, state st: MainUiState) -> some View {
-        let isCompleted = dl.status == VodDownloadEntity.companion.STATUS_COMPLETED
-        let isActive = dl.status == VodDownloadEntity.companion.STATUS_DOWNLOADING
-            || dl.status == VodDownloadEntity.companion.STATUS_QUEUED
-        let bytesStr = ByteCountFormatter.string(fromByteCount: dl.bytesDownloaded, countStyle: .file)
-        let totalStr = dl.totalBytes > 0
-            ? ByteCountFormatter.string(fromByteCount: dl.totalBytes, countStyle: .file)
-            : ""
-
-        DialbirdSurfaceCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(dl.title)
-                        .font(DialbirdTheme.font(13, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(downloadStatusLabel(dl.status))
-                        .font(DialbirdTheme.font(10, weight: .bold))
-                        .foregroundStyle(isCompleted ? theme.liveGreen : theme.accentText)
-                }
-
-                if dl.totalBytes > 0 && !isCompleted {
-                    ProgressView(value: Double(min(dl.bytesDownloaded, dl.totalBytes)), total: Double(dl.totalBytes))
-                        .tint(theme.accent)
-                }
-
-                Text(totalStr.isEmpty ? bytesStr : "\(bytesStr) / \(totalStr)")
-                    .font(DialbirdTheme.font(11))
-                    .foregroundStyle(theme.textMuted)
-
-                HStack(spacing: 8) {
-                    if isCompleted {
-                        Button(model.loc("vod_play_offline_btn")) {
-                            model.playOfflineDownload(downloadId: dl.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    } else if isActive {
-                        Button(model.loc("vod_download_pause_btn")) {
-                            model.pauseVodDownload(downloadId: dl.downloadId)
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button(model.loc("common_resume")) {
-                            model.resumeVodDownload(downloadId: dl.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    }
-
-                    if !st.isMutationRestricted {
-                        Button(model.loc("common_delete"), role: .destructive) {
-                            pendingDelete = dl
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-            }
-            .frame(width: 260, alignment: .leading)
-        }
-    }
-
-    @ViewBuilder
     private func downloadButton(sourceId: String, itemId: String, action: @escaping () -> Void) -> some View {
-        let st = model.uiState
+        let _ = model.jellyfinSlice
+        let st = model.currentState
         let row = st.vodDownloads.first {
             $0.profileId == st.activeProfile.id && $0.sourceId == sourceId && $0.itemId == itemId
         }
@@ -658,6 +608,20 @@ struct OnDemandView: View {
                                 model.store.selectJellyfinView(viewId: view.id)
                             } label: {
                                 DialbirdPill(title: view.name, isSelected: jf.selectedViewId == view.id)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+
+                        if !st.isMutationRestricted {
+                            Button {
+                                let nextBps = JellyfinBitratePresets.nextBps(after: jf.maxStreamingBitrateBps)
+                                model.store.setJellyfinMaxBitrateBps(bitrateBps: nextBps)
+                            } label: {
+                                DialbirdPill(
+                                    title: JellyfinBitratePresets.label(for: jf.maxStreamingBitrateBps, model: model),
+                                    isSelected: jf.maxStreamingBitrateBps > 0,
+                                    icon: "speedometer"
+                                )
                             }
                             .buttonStyle(.dialbirdPillFocus)
                         }
@@ -856,7 +820,8 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func iptvVodDetailSheet(_ detail: VodDetailInfo) -> some View {
-        let st = model.uiState
+        let _ = model.jellyfinSlice
+        let st = model.currentState
         let meta = lookupTmdbMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year, metadata: st.tmdbMetadataByKey)
         let directors = mergedPeople(
             tmdbList: meta.map { VodMetadataEnricher.Companion.shared.directorNames(entry: $0) } ?? [],
@@ -1031,7 +996,8 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func jellyfinDetailSheet(_ item: JellyfinItem, jellyfin jf: JellyfinUiState) -> some View {
-        let st = model.uiState
+        let _ = model.jellyfinSlice
+        let st = model.currentState
         let kind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
         let metaTitle = item.seriesName.isEmpty ? item.name : item.seriesName
         let metaYear = item.productionYear.map { "\($0)" } ?? ""

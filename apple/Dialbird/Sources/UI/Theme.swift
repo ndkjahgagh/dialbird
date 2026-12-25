@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreImage
+import CryptoKit
 import ImageIO
 import DialbirdCore
 
@@ -421,6 +422,18 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         c.totalCostLimit = 32 * 1024 * 1024
         return c
     }()
+    private let diskQueue = DispatchQueue(label: "com.dialbird.artwork.diskcache", qos: .utility)
+    private let diskLogoCacheDir: URL = {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("Dialbird", isDirectory: true)
+            .appendingPathComponent("LogoCache", isDirectory: true)
+    }()
+    private var diskWriteCount: Int = 0
+    private static let maxDiskLogoCacheBytes: Int64 = 64 * 1024 * 1024
+    private static let maxDiskLogoCacheFiles: Int = 2_000
+    private static let maxSingleLogoDiskBytes: Int = 2 * 1024 * 1024
 
     private init() {}
 
@@ -459,6 +472,74 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         publicImageCache.removeAllObjects()
         lock.unlock()
         URLCache.shared.removeAllCachedResponses()
+        let dir = diskLogoCacheDir
+        diskQueue.async {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private func diskCacheFileURL(forUrl urlString: String) -> URL {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return diskLogoCacheDir.appendingPathComponent(hex, isDirectory: false)
+    }
+
+    /// Reads cached public (unauthenticated) logo bytes from disk (`A-PERF-4`).
+    func readDiskCachedPublicLogoData(forUrl urlString: String) -> Data? {
+        let fileURL = diskCacheFileURL(forUrl: urlString)
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty, data.count <= Self.maxSingleLogoDiskBytes else {
+            return nil
+        }
+        return data
+    }
+
+    /// Persists public (unauthenticated) channel logo bytes atomically into bounded `.cachesDirectory/Dialbird/LogoCache`.
+    func storeDiskCachedPublicLogoData(_ data: Data, forUrl urlString: String) {
+        guard !data.isEmpty, data.count <= Self.maxSingleLogoDiskBytes else { return }
+        let fileURL = diskCacheFileURL(forUrl: urlString)
+        let dir = diskLogoCacheDir
+        diskQueue.async { [weak self] in
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try? data.write(to: fileURL, options: .atomic)
+            guard let self else { return }
+            self.diskWriteCount += 1
+            if self.diskWriteCount % 64 == 0 {
+                self.pruneDiskLogoCacheLocked(dir: dir)
+            }
+        }
+    }
+
+    private func pruneDiskLogoCacheLocked(dir: URL) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else {
+            return
+        }
+        var items: [(url: URL, size: Int64, mtime: Date)] = []
+        items.reserveCapacity(urls.count)
+        var totalBytes: Int64 = 0
+        for u in urls {
+            guard let vals = try? u.resourceValues(forKeys: Set(keys)) else { continue }
+            let sz = Int64(vals.fileSize ?? 0)
+            let dt = vals.contentModificationDate ?? .distantPast
+            totalBytes += sz
+            items.append((u, sz, dt))
+        }
+        guard totalBytes > Self.maxDiskLogoCacheBytes || items.count > Self.maxDiskLogoCacheFiles else { return }
+        items.sort { $0.mtime < $1.mtime }
+        var remainingCount = items.count
+        for entry in items {
+            if totalBytes <= (Self.maxDiskLogoCacheBytes * 3) / 4 && remainingCount <= (Self.maxDiskLogoCacheFiles * 3) / 4 {
+                break
+            }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+                remainingCount -= 1
+            }
+        }
     }
 
     func tokenHeader(for requestUrl: URL) -> (token: String, epoch: UInt64)? {
@@ -644,31 +725,46 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         }
         attemptedKey = taskKey
 
-        var req = URLRequest(
-            url: url,
-            cachePolicy: attachMediaServerAuth ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
-            timeoutInterval: 12
-        )
-        if attachMediaServerAuth {
-            if let auth = IptvHttpClient.Companion.shared.resolveJellyfinArtworkAuthHeader(allowedOriginUrl: trimmed),
-               !auth.isEmpty {
-                req.setValue(auth, forHTTPHeaderField: "Authorization")
-            }
-            if let plexAuth = ApplePlexArtworkAuthStore.shared.tokenHeader(for: url),
-               plexAuth.epoch == expectedEpoch {
-                req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
-            }
+        var data: Data? = nil
+        if !attachMediaServerAuth {
+            let trimmedKey = trimmed
+            data = await Task.detached(priority: .utility) {
+                ApplePlexArtworkAuthStore.shared.readDiskCachedPublicLogoData(forUrl: trimmedKey)
+            }.value
         }
-        guard let data = await ApplePlexArtworkAuthStore.fetchArtworkData(
-            for: req,
-            attachMediaServerAuth: attachMediaServerAuth,
-            maxBytes: Self.maxArtworkBytes
-        ), !Task.isCancelled else {
+        var fetchedFromNetwork = false
+        if data == nil {
+            var req = URLRequest(
+                url: url,
+                cachePolicy: attachMediaServerAuth ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
+                timeoutInterval: 12
+            )
+            if attachMediaServerAuth {
+                if let auth = IptvHttpClient.Companion.shared.resolveJellyfinArtworkAuthHeader(allowedOriginUrl: trimmed),
+                   !auth.isEmpty {
+                    req.setValue(auth, forHTTPHeaderField: "Authorization")
+                }
+                if let plexAuth = ApplePlexArtworkAuthStore.shared.tokenHeader(for: url),
+                   plexAuth.epoch == expectedEpoch {
+                    req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
+                }
+            }
+            data = await ApplePlexArtworkAuthStore.fetchArtworkData(
+                for: req,
+                attachMediaServerAuth: attachMediaServerAuth,
+                maxBytes: Self.maxArtworkBytes
+            )
+            fetchedFromNetwork = (data != nil)
+        }
+        guard let imageData = data, !Task.isCancelled else {
             return
+        }
+        if fetchedFromNetwork && !attachMediaServerAuth {
+            ApplePlexArtworkAuthStore.shared.storeDiskCachedPublicLogoData(imageData, forUrl: trimmed)
         }
         // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.
         let decoded: UIImage? = await Task.detached(priority: .utility) {
-            if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            if let src = CGImageSourceCreateWithData(imageData as CFData, nil) {
                 let opts: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
@@ -679,7 +775,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                     return UIImage(cgImage: cg)
                 }
             }
-            guard let raw = UIImage(data: data) else { return nil }
+            guard let raw = UIImage(data: imageData) else { return nil }
             return raw.preparingForDisplay() ?? raw
         }.value
         guard !Task.isCancelled, let uiImg = decoded else {

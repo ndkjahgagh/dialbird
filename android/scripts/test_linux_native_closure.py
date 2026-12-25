@@ -254,6 +254,8 @@ Version needs section '.gnu.version_r':
         self.assertFalse(any(ch.isspace() for ch in val), f"Unexpected whitespace in --deb-depends output: {val!r}")
         self.assertIn("libc6", val.split(","))
         self.assertIn("ca-certificates", val.split(","))
+        self.assertIn("python3", val.split(","))
+        self.assertIn("python3-gi", val.split(","))
         self.assertIn("xdg-utils", val.split(","))
 
     def test_normalize_deb_dependencies_strips_folded_depends_and_uses_root_owner_group(self):
@@ -315,6 +317,8 @@ Version needs section '.gnu.version_r':
         self.assertIn("libc.so.6()(64bit)", entries)
         self.assertIn("libXtst.so.6()(64bit)", entries)
         self.assertIn("ca-certificates", entries)
+        self.assertIn("python3", entries)
+        self.assertIn("python3-gobject", entries)
         self.assertIn("xdg-utils", entries)
         self.assertFalse(any(name in entries for name in ("libc6", "libflac8", "libpcre3")))
         self.assertEqual(closure.rpm_capability("libc.so.6", "armv7hl"), "libc.so.6")

@@ -77,8 +77,24 @@ internal class RasterPoolSlot(
     val pixelPtr: Pointer,
 ) : AutoCloseable {
     val inUseCount = AtomicInteger(0)
+    private val retired = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    fun retire() {
+        retired.set(true)
+        if (inUseCount.get() <= 0) {
+            close()
+        }
+    }
+
+    fun releaseUse() {
+        if (inUseCount.decrementAndGet() <= 0 && retired.get()) {
+            close()
+        }
+    }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         runCatching {
             if (!data.isClosed) {
                 data.close()
@@ -236,6 +252,10 @@ internal class MpvRenderPipeline(
     private val frameRetirementLock = Any()
     private var publishedFrame: SlotRenderFrame? = null
     private val retiredFrames = ArrayDeque<SlotRenderFrame>(3)
+    private val idleReclaimLock = Any()
+    private var idleReclaimTask: Future<*>? = null
+    private var idleReclaimGen: Long = 0L
+    internal val idleReclaimCountForTest = AtomicInteger(0)
 
     private val glParams = LibMpvNative.RenderParamList(8)
     private val swParams = LibMpvNative.RenderParamList(8)
@@ -260,6 +280,7 @@ internal class MpvRenderPipeline(
 
     fun requestInitialFrameDrain() {
         if (isReleased() || isRenderPaused() || isWidMode()) return
+        cancelIdleBufferReclaim()
         renderSignal.set(true)
         if (!submitToRenderThread(::drainRenderSignal)) {
             renderSignal.set(false)
@@ -268,11 +289,73 @@ internal class MpvRenderPipeline(
 
     fun triggerPausedFrameDrain() {
         if (isReleased() || isRenderPaused() || isWidMode()) return
+        cancelIdleBufferReclaim()
         forceRedrawPending = true
         offscreenGl?.requestImmediateReadback()
         if (renderSignal.compareAndSet(false, true)) {
             if (!submitToRenderThread(::drainRenderSignal)) {
                 renderSignal.set(false)
+            }
+        }
+    }
+
+    /**
+     * Schedules deferred reclamation of quad-buffered BGRA Skia `Data` slots and offscreen GL
+     * FBO/PBO targets (~60-232 MiB/slot) after [delayMs] of stop/background-pause idle time.
+     * Any quick channel zap or unpause calls [cancelIdleBufferReclaim] to avoid realloc churn.
+     */
+    fun scheduleIdleBufferReclaim(delayMs: Long = DEFAULT_IDLE_RECLAIM_DELAY_MS) {
+        if (isReleased() || renderThreadExecutor.isShutdown) return
+        val scheduledGen: Long
+        synchronized(idleReclaimLock) {
+            idleReclaimTask?.cancel(false)
+            idleReclaimTask = null
+            scheduledGen = ++idleReclaimGen
+            val task = Runnable {
+                synchronized(idleReclaimLock) {
+                    if (scheduledGen != idleReclaimGen) return@Runnable
+                    idleReclaimTask = null
+                }
+                if (isReleased()) return@Runnable
+                reclaimIdleBuffersOnRenderThread()
+            }
+            idleReclaimTask = try {
+                renderThreadExecutor.schedule(task, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                null
+            }
+        }
+    }
+
+    fun cancelIdleBufferReclaim() {
+        synchronized(idleReclaimLock) {
+            idleReclaimGen++
+            idleReclaimTask?.cancel(false)
+            idleReclaimTask = null
+        }
+    }
+
+    internal fun reclaimIdleBuffersOnRenderThread() {
+        clearPublishedFrames()
+        synchronized(renderCtxLock) {
+            clearRasterPool()
+            offscreenGl?.releaseTargets()
+        }
+        idleReclaimCountForTest.incrementAndGet()
+    }
+
+    internal fun allocatedRasterSlotCountForTest(): Int = synchronized(renderCtxLock) {
+        rasterPool.count { it != null }
+    }
+
+    internal fun seedRasterSlotsForTest(w: Int, h: Int, count: Int = 2, gl: DesktopGlContext? = null) {
+        synchronized(renderCtxLock) {
+            if (gl != null) offscreenGl = gl
+            poolW = w
+            poolH = h
+            for (i in 0 until count.coerceIn(0, poolSize)) {
+                rasterPool[i]?.retire()
+                rasterPool[i] = createRasterSlot(w, h)
             }
         }
     }
@@ -445,9 +528,11 @@ internal class MpvRenderPipeline(
 
     private fun clearRasterPool() {
         for (i in 0 until poolSize) {
-            rasterPool[i]?.close()
+            rasterPool[i]?.retire()
             rasterPool[i] = null
         }
+        poolW = 0
+        poolH = 0
     }
 
     fun publishRenderFrame(frame: SlotRenderFrame) {
@@ -610,7 +695,7 @@ internal class MpvRenderPipeline(
             renderBackend = activeRenderMode,
         ).apply {
             releaseHook = {
-                ownerSlot.inUseCount.decrementAndGet()
+                ownerSlot.releaseUse()
                 if (!usedSlotPooled) {
                     ownerSlot.close()
                 }
@@ -620,6 +705,7 @@ internal class MpvRenderPipeline(
     }
 
     internal fun quiesceRenderContextLocked() {
+        cancelIdleBufferReclaim()
         pacingTick.clear()
         synchronized(renderCtxLock) {
             clearRasterPool()
@@ -661,6 +747,7 @@ internal class MpvRenderPipeline(
         shutdownExecutorAfter: Boolean,
     ): RenderQuiesceResult {
         forceRedrawPending = false
+        cancelIdleBufferReclaim()
         pacingTick.clear()
 
         if (Thread.currentThread().id == renderThreadId) {
@@ -750,6 +837,9 @@ internal class MpvRenderPipeline(
          * `MPV_RENDER_PARAM_FLIP_Y` for the offscreen FBO + `glReadPixels` readback path.
          */
         internal const val FBO_READBACK_FLIP_Y = 0
+
+        /** Default grace period before reclaiming offscreen Skia BGRA raster slots & GL FBO/PBO buffers when stopped/paused. */
+        internal const val DEFAULT_IDLE_RECLAIM_DELAY_MS = 7_500L
 
         /** Cap per-tile Multi-View readback to qHD (960x540) @ ~30fps to prevent 4K60x4 copy storms. */
         internal const val MULTI_VIEW_MAX_READBACK_W = 960

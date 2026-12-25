@@ -207,18 +207,19 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
 
     val listState = rememberLazyListState()
     val playedCardFocus = remember { FocusRequester() }
-    val channelsById by produceState(
-        initialValue = emptyMap<String, ChannelEntity>(),
-        key1 = state.autoDvrRules,
-        key2 = state.allEnabledChannels,
-    ) {
-        val ids = state.autoDvrRules.mapNotNullTo(HashSet()) { it.channelId }
-        value = if (ids.isEmpty()) {
+    // AND-PERF-3: Resolve Auto-DVR rule channels in O(|rules|) via store index instead of scanning 20k allEnabledChannels.
+    val channelsById = remember(viewModel, state.autoDvrRules, state.allEnabledChannels) {
+        val ids = state.autoDvrRules.mapNotNullTo(LinkedHashSet()) { it.channelId }
+        if (ids.isEmpty()) {
             emptyMap()
-        } else {
-            withContext(Dispatchers.Default) {
-                state.allEnabledChannels.filter { it.channelId in ids }.associateBy { it.channelId }
+        } else if (state.allEnabledChannels === viewModel.uiState.value.allEnabledChannels) {
+            buildMap<String, ChannelEntity>(ids.size) {
+                for (id in ids) {
+                    viewModel.lookupEnabledChannelById(id)?.let { put(id, it) }
+                }
             }
+        } else {
+            state.allEnabledChannels.filter { it.channelId in ids }.associateBy { it.channelId }
         }
     }
     val hasFavoriteTeams = remember(state.myTeamEntities) {

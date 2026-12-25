@@ -319,26 +319,61 @@ def _verify_xcstrings_catalog(xc_path):
     return strings
 
 
+def _extract_kotlin_enum_keys(text):
+    """Extract lowercased UPPER_SNAKE_CASE entry names declared in Kotlin `enum class` blocks."""
+    keys = set()
+    for match in re.finditer(r"\benum\s+class\s+[A-Za-z_]\w*[^{;]*\{", text):
+        idx = match.end()
+        depth = 1
+        body_chars = []
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            if depth == 1:
+                body_chars.append(ch)
+            idx += 1
+        entries_section = "".join(body_chars).split(";", 1)[0]
+        # Strip line and block comments so commented names do not count as live enum keys.
+        entries_section = re.sub(r"//[^\n]*|/\*.*?\*/", " ", entries_section, flags=re.S)
+        for name in re.findall(r"\b([A-Z][A-Z0-9_]+)\b", entries_section):
+            keys.add(name.lower())
+    return keys
+
+
 def find_unused_catalog_keys(apple_root, strings):
     """List catalog keys named by neither the Apple app nor the Kotlin compiled into DialbirdCore.
 
-    Names are compared without case because shared code looks strings up by lowercased enum name.
+    Swift sources contribute quoted lowercase key literals (and plists contribute tokens).
+    Shared Kotlin modules contribute enum constants (e.g. VmStringKey / VmPluralKey / SyncStringKey)
+    plus quoted key literals inside appleMain bridges, deliberately ignoring Room @Entity / SQL
+    table names in commonMain/nativeMain so dead catalog entries cannot masquerade as used.
     Without the Kotlin tree the answer would be incomplete, so nothing is reported.
     """
     android_root = apple_root.parent / "android"
     if not android_root.is_dir():
         return []
-    sources = [
-        path for folder in ("Dialbird", "DialbirdTopShelf")
-        for pattern in ("*.swift", "*.plist")
-        for path in (apple_root / folder).rglob(pattern)
-    ]
+    named = set()
+    for folder in ("Dialbird", "DialbirdTopShelf"):
+        for swift_path in (apple_root / folder).rglob("*.swift"):
+            text = swift_path.read_text(encoding="utf-8")
+            named.update(re.findall(r'"([a-z][a-z0-9_]+)"', text))
+        for plist_path in (apple_root / folder).rglob("*.plist"):
+            named.update(re.findall(r"[a-z0-9_]+", plist_path.read_text(encoding="utf-8").lower()))
     for module in SHARED_KOTLIN_MODULES:
         for source_set in ("commonMain", "nativeMain", "appleMain"):
-            sources.extend((android_root / module / "src" / source_set).rglob("*.kt"))
-    named = set()
-    for path in sources:
-        named.update(re.findall(r"[a-z0-9_]+", path.read_text(encoding="utf-8").lower()))
+            src_dir = android_root / module / "src" / source_set
+            if not src_dir.is_dir():
+                continue
+            for kt_path in src_dir.rglob("*.kt"):
+                text = kt_path.read_text(encoding="utf-8")
+                named.update(_extract_kotlin_enum_keys(text))
+                if source_set == "appleMain":
+                    named.update(re.findall(r'"([a-z][a-z0-9_]+)"', text))
     return sorted(key for key in strings if key.lower() not in named)
 
 
@@ -427,6 +462,13 @@ def verify_static(apple_root):
                 f"Missing or empty required Apple licence asset: {lic_path}")
 
     project_text = (root / "project.yml").read_text(encoding="utf-8")
+    if (root.parent / "android").is_dir():
+        for rel_asset in re.findall(r"^\s*-\s*path:\s*(\.\./\S+)\s*$", project_text, flags=re.M):
+            resolved_asset = (root / rel_asset).resolve()
+            require(
+                resolved_asset.is_file() and resolved_asset.stat().st_size > 0,
+                f"apple/project.yml references missing or empty shared asset: {rel_asset}",
+            )
     for name, version in (inventory.get("packages") or {}).items():
         require(f'exactVersion: "{version}"' in project_text,
                 f"apple/project.yml is missing exactVersion pin {version!r} for package {name!r}")

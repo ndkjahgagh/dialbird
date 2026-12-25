@@ -7,7 +7,9 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes as Media3AudioAttributes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -16,7 +18,6 @@ import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.player.AndroidMpvPlaybackEngine.AudioPassthroughStage
 import com.dialbird.app.player.AndroidMpvPlaybackEngine.DirectAudioProbeResult
 import com.dialbird.app.player.AndroidMpvPlaybackEngine.MpvHdrInfo
-import com.dialbird.app.player.AndroidMpvPlaybackEngine.PictureControls
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import dev.jdtech.mpv.MPVLib
@@ -121,13 +122,13 @@ internal object MpvOptionsBuilder {
         resolved: ResolvedPlaybackRequest,
         playbackRequestForLoad: ResolvedPlaybackRequest,
     ): ResolvedPlaybackRequest {
-        val subOriginUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
+        val subOriginUrl = resolved.headers[PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER]
             ?.trim()
             ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
         return if (subOriginUrl != null) {
             resolved.copy(
                 url = subOriginUrl,
-                headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+                headers = resolved.headers - PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER,
             )
         } else {
             playbackRequestForLoad
@@ -151,7 +152,7 @@ internal object MpvOptionsBuilder {
         val mainIsPlexDirect = mainOrigin != null && LanHostAddressPolicy.parsePlexDirectIpBytes(mainOrigin.host) != null
         val hasGlobalRequestHeaders = mainRequest.headers.any { (k, _) ->
             !k.equals("User-Agent", ignoreCase = true) &&
-                !k.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
+                !k.equals(PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
         }
         val requireSameOrigin = privateHeaders || hasGlobalRequestHeaders || mainIsPlexDirect
         for (sub in subtitles) {
@@ -257,26 +258,48 @@ internal object MpvOptionsBuilder {
         DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context)
 
     /**
-     * Probes direct bitstream capabilities using `AudioManager.getDirectProfilesForAttributes`
-     * (API 33+) or `AudioTrack.isDirectPlaybackSupported` (API 29–32) to pick the initial
-     * `ao_audiotrack` stage without a failed-open audio stall.
+     * Pure helper for API < 29 (e.g., Fire TV Cube / Android 9 API 28 preview) HDMI bitstream
+     * capability probing via Media3 [AudioCapabilities] + [AudioTrack.getMinBufferSize].
      */
+    internal fun probeLegacyDirectAudioCapabilities(
+        configuredEncodings: List<Int>,
+        supportsEncoding: (Int) -> Boolean,
+        maxChannelCount: Int,
+        iec192k8chMinBufferBytes: () -> Int,
+    ): DirectAudioProbeResult {
+        if (configuredEncodings.isEmpty()) {
+            return DirectAudioProbeResult(bluetoothAudioActive = false)
+        }
+        val hasIec192k8ch = supportsEncoding(AudioFormat.ENCODING_IEC61937) &&
+            maxChannelCount >= 8 &&
+            runCatching { iec192k8chMinBufferBytes() > 0 }.getOrDefault(false)
+        val hasRawDirect = configuredEncodings.any { enc -> supportsEncoding(enc) }
+        return DirectAudioProbeResult(
+            bluetoothAudioActive = false,
+            supportsIec192k8ch = hasIec192k8ch,
+            supportsRawDirectBitstream = hasRawDirect,
+        )
+    }
+
+    /**
+     * Probes direct bitstream capabilities using `AudioManager.getDirectProfilesForAttributes`
+     * (API 33+), `AudioTrack.isDirectPlaybackSupported` (API 29–32), or Media3
+     * [AudioCapabilities.getCapabilities] (API < 29, e.g. Fire TV Cube Android 9) to pick the
+     * initial `ao_audiotrack` stage without a failed-open audio stall.
+     */
+    @Suppress("DEPRECATION")
     fun probeDirectAudioCapabilities(
         context: Context,
         config: PlayerEngineConfig,
     ): DirectAudioProbeResult {
         val btActive = isBluetoothAudioOutputActive(context)
-        if (Build.VERSION.SDK_INT < 29 || btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix) {
+        if (btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix) {
             return DirectAudioProbeResult(
                 bluetoothAudioActive = btActive,
                 supportsIec192k8ch = false,
                 supportsRawDirectBitstream = false,
             )
         }
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
         val configuredEncodings = buildList {
             if (PlexAudioPassthroughCodec.AC3 in config.plexAudioPassthroughCodecs) add(AudioFormat.ENCODING_AC3)
             if (PlexAudioPassthroughCodec.EAC3 in config.plexAudioPassthroughCodecs) add(AudioFormat.ENCODING_E_AC3)
@@ -290,6 +313,32 @@ internal object MpvOptionsBuilder {
         if (configuredEncodings.isEmpty()) {
             return DirectAudioProbeResult(bluetoothAudioActive = false)
         }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val appCtx = context.applicationContext ?: context
+            val deviceCaps = runCatching {
+                AudioCapabilities.getCapabilities(appCtx, Media3AudioAttributes.DEFAULT, null)
+            }.getOrElse {
+                AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES
+            }
+            return probeLegacyDirectAudioCapabilities(
+                configuredEncodings = configuredEncodings,
+                supportsEncoding = deviceCaps::supportsEncoding,
+                maxChannelCount = deviceCaps.maxChannelCount,
+                iec192k8chMinBufferBytes = {
+                    AudioTrack.getMinBufferSize(
+                        192_000,
+                        AudioFormat.CHANNEL_OUT_7POINT1_SURROUND,
+                        AudioFormat.ENCODING_IEC61937,
+                    )
+                },
+            )
+        }
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val am = runCatching { context.applicationContext.getSystemService(AudioManager::class.java) }.getOrNull()
@@ -681,7 +730,7 @@ internal object MpvOptionsBuilder {
         useGpuNext: Boolean = false,
         hwdecCodecs: String = buildHwdecCodecs(isMediaTekDevice = isMediaTekSoc()),
         deinterlaceActive: Boolean = false,
-        pictureControls: PictureControls = PictureControls(),
+        pictureControls: PictureAdjustments = PictureAdjustments.DEFAULT,
         loudnessMode: BroadcastLoudnessMode = config.loudnessMode,
         enableOpenSlesFallback: Boolean = true,
     ): LinkedHashMap<String, String> = buildMpvOptionsInternal(
@@ -710,7 +759,7 @@ internal object MpvOptionsBuilder {
         useGpuNext: Boolean,
         hwdecCodecs: String,
         deinterlaceActive: Boolean,
-        pictureControls: PictureControls,
+        pictureControls: PictureAdjustments,
         loudnessMode: BroadcastLoudnessMode,
     ): LinkedHashMap<String, String> {
         val opts = LinkedHashMap<String, String>(40)
@@ -913,7 +962,7 @@ internal object MpvOptionsBuilder {
                     it.key.equals("Referer", ignoreCase = true) ||
                     it.key.equals("Referrer", ignoreCase = true) ||
                     it.key.equals("Cookie", ignoreCase = true) ||
-                    it.key.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) ||
+                    it.key.equals(PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) ||
                     // M04: Never place non-allowlisted credential headers into global http-header-fields for HLS/DASH manifests.
                     (isHttpManifest && low !in com.dialbird.app.data.ingest.IptvHttpSecurity.SAFE_CROSS_ORIGIN_REDIRECT_HEADERS && low != "origin")
             }

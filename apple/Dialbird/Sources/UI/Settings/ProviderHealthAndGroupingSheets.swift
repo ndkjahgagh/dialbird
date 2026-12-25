@@ -243,24 +243,14 @@ struct ChannelGroupingSheet: View {
     @State private var selectedPrimaryId: String? = nil
     @State private var pendingChoice: AppleChannelGroupingChoice? = nil
     @State private var pendingResetChannelId: String? = nil
-    @State private var cachedEligibleChannels: [ChannelEntity] = []
-    @State private var cachedEligibilityKey: GroupingEligibilityKey? = nil
+    @State private var filteredPrimaries: [ChannelEntity] = []
 
     private struct GroupingEligibilityKey: Equatable {
         let catalogRevision: Int64
         let channelCount: Int
         let sourceSignature: [String]
         let grouping: ChannelGrouping
-    }
-
-    private func recomputeEligibleChannels(_ st: MainUiState, key: GroupingEligibilityKey) {
-        let grouping = st.channelGrouping
-        let eligibleSources = ChannelGrouping.Companion.shared.eligibleSources(sources: st.sources)
-        cachedEligibleChannels = st.allEnabledChannels.filter { ch in
-            grouping.isManaged(id: ch.channelId)
-                || ChannelGrouping.Companion.shared.eligible(row: ch, sources: eligibleSources)
-        }
-        cachedEligibilityKey = key
+        let query: String
     }
 
     private func providerDisplayName(sourceId: String, sourcesById: [String: String]) -> String {
@@ -269,29 +259,24 @@ struct ChannelGroupingSheet: View {
     }
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.catalogSlice
+        let st = model.currentState
         let restricted = st.isMutationRestricted
         let grouping = st.channelGrouping
         let eligibilityKey = GroupingEligibilityKey(
             catalogRevision: st.catalogRevision,
             channelCount: Int(st.enabledChannelCount),
             sourceSignature: st.sources.map { "\($0.id)|\($0.enabled)|\($0.sourceType)" },
-            grouping: grouping
+            grouping: grouping,
+            query: channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         let sourceNameById = Dictionary(
             st.sources.map { ($0.id, $0.name) },
             uniquingKeysWith: { first, _ in first }
         )
-        let eligibleChannels = cachedEligibleChannels
-        let q = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredPrimaries: [ChannelEntity] = q.isEmpty
-            ? Array(eligibleChannels.prefix(80))
-            : Array(eligibleChannels.lazy.filter {
-                $0.title.localizedCaseInsensitiveContains(q)
-                    || $0.bucket.localizedCaseInsensitiveContains(q)
-            }.prefix(80))
         let activePrimary = selectedPrimaryId.flatMap { pid in
-            eligibleChannels.first(where: { $0.channelId == pid })
+            model.store.lookupEnabledChannelById(channelId: pid)
+                ?? filteredPrimaries.first(where: { $0.channelId == pid })
         }
 
         NavigationStack {
@@ -436,13 +421,27 @@ struct ChannelGroupingSheet: View {
                     Button(model.loc("common_done")) { dismiss() }
                 }
             }
-            .onAppear {
-                if cachedEligibilityKey != eligibilityKey {
-                    recomputeEligibleChannels(st, key: eligibilityKey)
+            .task(id: eligibilityKey) {
+                // A-PERF-2: Bounded Kotlin-side grouping search avoids bridging 40k allEnabledChannels to Swift.
+                let snapshot = UncheckedSendable(value: model.currentState)
+                let q = eligibilityKey.query
+                let worker = Task.detached(priority: .userInitiated) {
+                    UncheckedSendable(
+                        value: AppleModelBuilders.shared.searchGroupingEligibleChannels(
+                            state: snapshot.value,
+                            query: q,
+                            limit: 80
+                        )
+                    )
                 }
-            }
-            .onChange(of: eligibilityKey) { _, newKey in
-                recomputeEligibleChannels(model.uiState, key: newKey)
+                let result = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                if !Task.isCancelled {
+                    filteredPrimaries = result.value
+                }
             }
         }
     }

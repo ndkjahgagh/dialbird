@@ -113,6 +113,41 @@ import org.jetbrains.compose.resources.stringResource
 internal fun showTunneledPlaybackToggle(sdkInt: Int, isTvDevice: Boolean, tunneledPlayback: Boolean): Boolean =
     sdkInt > 0 && (isTvDevice || tunneledPlayback)
 
+private sealed interface SettingsModal {
+    data object Pin : SettingsModal
+    data object KidsUnlockPin : SettingsModal
+    data object Restrictions : SettingsModal
+    data object Search : SettingsModal
+    data class SourceEditor(val target: SourceEditorTarget) : SettingsModal
+    data class DeleteSource(val source: PlaylistSourceEntity) : SettingsModal
+    data class DeleteExtraEpg(val epg: ExtraEpgSourceEntity) : SettingsModal
+    data object Feedback : SettingsModal
+    data object Privacy : SettingsModal
+    data object Licenses : SettingsModal
+    data object Backup : SettingsModal
+    data object RemoteKeys : SettingsModal
+    data object CaptionStyle : SettingsModal
+    data object AddExtraEpg : SettingsModal
+    data object SmbDvr : SettingsModal
+    data object Jellyfin : SettingsModal
+    data object ConfirmDisconnectJellyfin : SettingsModal
+    data object PlexSignIn : SettingsModal
+    data object PlexHomeSwitcher : SettingsModal
+    data object ConfirmDisconnectPlex : SettingsModal
+    data object CountryFilter : SettingsModal
+    data object TitleOptimizerWords : SettingsModal
+    data class FilterGroups(val source: PlaylistSourceEntity) : SettingsModal
+    data object TvCloneImport : SettingsModal
+    data object TvCloneShare : SettingsModal
+    data object ConfirmDisablePin : SettingsModal
+    data object AllHiddenChannels : SettingsModal
+    data object CreateProfile : SettingsModal
+    data class EditProfile(val profile: UserProfileEntity) : SettingsModal
+    data class DeleteProfile(val profile: UserProfileEntity) : SettingsModal
+    data class SwitchPinProfile(val profile: UserProfileEntity) : SettingsModal
+    data class DeleteAuthProfile(val profile: UserProfileEntity) : SettingsModal
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun SettingsScreen(
@@ -120,37 +155,7 @@ fun SettingsScreen(
     viewModel: DialbirdStore,
     isPhoneCompact: Boolean = false,
 ) {
-    var pinOpen by remember { mutableStateOf(false) }
-    var restrictionsOpen by remember { mutableStateOf(false) }
-    var editorTarget by remember { mutableStateOf<SourceEditorTarget?>(null) }
-    var pendingDeleteSource by remember { mutableStateOf<PlaylistSourceEntity?>(null) }
-    var pendingDeleteExtraEpg by remember { mutableStateOf<ExtraEpgSourceEntity?>(null) }
-    var showFeedback by remember { mutableStateOf(false) }
-    var showPrivacy by remember { mutableStateOf(false) }
-    var showLicenses by remember { mutableStateOf(false) }
-    var showBackupModal by remember { mutableStateOf(false) }
-    var showRemoteKeyModal by remember { mutableStateOf(false) }
-    var showCaptionStyleModal by remember { mutableStateOf(false) }
-    var showAddExtraEpgModal by remember { mutableStateOf(false) }
-    var showSmbDvrModal by remember { mutableStateOf(false) }
-    var showJellyfinModal by remember { mutableStateOf(false) }
-    var confirmDisconnectJellyfin by remember { mutableStateOf(false) }
-    var showPlexSignInModal by remember { mutableStateOf(false) }
-    var showPlexHomeSwitcherModal by remember { mutableStateOf(false) }
-    var confirmDisconnectPlex by remember { mutableStateOf(false) }
-    var showCountryFilterModal by remember { mutableStateOf(false) }
-    var showTitleOptimizerWordsModal by remember { mutableStateOf(false) }
-    var filterGroupsSource by remember { mutableStateOf<PlaylistSourceEntity?>(null) }
-    var showTvCloneImport by remember { mutableStateOf(false) }
-    var showTvCloneShareDialog by remember { mutableStateOf(false) }
-    var confirmDisablePin by remember { mutableStateOf(false) }
-    var showAllHiddenDialog by remember { mutableStateOf(false) }
-    var showKidsUnlockPinDialog by remember { mutableStateOf(false) }
-    var showCreateProfileDialog by remember { mutableStateOf(false) }
-    var editingProfileTarget by remember { mutableStateOf<UserProfileEntity?>(null) }
-    var pendingDeleteProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
-    var pendingSwitchPinProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
-    var pendingDeleteAuthProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
+    var activeModal by remember { mutableStateOf<SettingsModal?>(null) }
 
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
@@ -176,7 +181,6 @@ fun SettingsScreen(
     val bringIntoViewRequesters = remember(state.activeProfile.id) {
         SettingTarget.entries.associateWith { BringIntoViewRequester() }
     }
-    var searchOpen by remember(targets) { mutableStateOf(false) }
     var searchQuery by remember(targets) { mutableStateOf("") }
     var unavailable by remember(targets) { mutableStateOf(false) }
     var pendingJump by remember(targets) { mutableStateOf<SettingTarget?>(null) }
@@ -184,16 +188,11 @@ fun SettingsScreen(
     // Suppress RestoreFocusOnOverlayDismiss when closing SettingsSearchDialog to jump to a target.
     var suppressNextFocusRestore by remember(targets) { mutableStateOf(false) }
 
-    val anyModalOpen = pinOpen || restrictionsOpen || searchOpen || editorTarget != null ||
-        pendingDeleteSource != null || pendingDeleteExtraEpg != null || showFeedback || showPrivacy || showLicenses ||
-        showBackupModal || showRemoteKeyModal || showCaptionStyleModal || showAddExtraEpgModal ||
-        showSmbDvrModal || showJellyfinModal || confirmDisconnectJellyfin ||
-        showPlexSignInModal || showPlexHomeSwitcherModal || confirmDisconnectPlex ||
-        showCountryFilterModal || showTitleOptimizerWordsModal ||
-        filterGroupsSource != null || showTvCloneImport || showTvCloneShareDialog ||
-        state.lanSetup.isActive || confirmDisablePin || showAllHiddenDialog ||
-        showKidsUnlockPinDialog || showCreateProfileDialog || editingProfileTarget != null ||
-        pendingDeleteProfile != null || pendingSwitchPinProfile != null || pendingDeleteAuthProfile != null
+    LaunchedEffect(targets) {
+        if (activeModal == SettingsModal.Search) activeModal = null
+    }
+
+    val anyModalOpen = activeModal != null || state.lanSetup.isActive
 
     // P1-12: Supply enclosing card fallback so deleting/disconnecting a focused button never strands TV focus.
     RestoreFocusOnOverlayDismiss(
@@ -222,52 +221,33 @@ fun SettingsScreen(
     }
     LaunchedEffect(state.isMutationRestricted) {
         if (state.isMutationRestricted) {
-            restrictionsOpen = false
-            searchOpen = false
             pendingJump = null
-            editorTarget = null
-            pendingDeleteSource = null
-            pendingDeleteExtraEpg = null
-            showFeedback = false
-            showPrivacy = false
-            showLicenses = false
-            showBackupModal = false
-            showRemoteKeyModal = false
-            showCaptionStyleModal = false
-            showAddExtraEpgModal = false
-            showSmbDvrModal = false
-            if (showJellyfinModal) viewModel.cancelJellyfinQuickConnect()
-            showJellyfinModal = false
-            confirmDisconnectJellyfin = false
-            if (showPlexSignInModal) viewModel.cancelPlexAuth()
-            showPlexSignInModal = false
-            showPlexHomeSwitcherModal = false
-            confirmDisconnectPlex = false
-            showCountryFilterModal = false
-            showTitleOptimizerWordsModal = false
-            filterGroupsSource = null
-            showTvCloneImport = false
-            showTvCloneShareDialog = false
-            confirmDisablePin = false
-            showAllHiddenDialog = false
-            showCreateProfileDialog = false
-            editingProfileTarget = null
-            pendingDeleteProfile = null
-            pendingSwitchPinProfile = null
-            pendingDeleteAuthProfile = null
+            when (activeModal) {
+                SettingsModal.Pin, SettingsModal.KidsUnlockPin, null -> Unit
+                SettingsModal.Jellyfin -> {
+                    viewModel.cancelJellyfinQuickConnect()
+                    activeModal = null
+                }
+                SettingsModal.PlexSignIn -> {
+                    viewModel.cancelPlexAuth()
+                    activeModal = null
+                }
+                else -> activeModal = null
+            }
         }
     }
 
-    if (pinOpen) ParentPinDialog(viewModel, create = !state.parent.enabled) { pinOpen = false }
-    if (showKidsUnlockPinDialog) {
-        ProfilePinPromptDialog(
+    when (activeModal) {
+        SettingsModal.Pin -> ParentPinDialog(viewModel, create = !state.parent.enabled) { activeModal = null }
+        SettingsModal.KidsUnlockPin -> ProfilePinPromptDialog(
             title = stringResource(Res.string.profiles_unlock_kids_settings),
             subtitle = stringResource(Res.string.profiles_kids_locked_body),
             onSubmitPin = { pin -> viewModel.unlockKidsSettings(pin) },
-            onSuccess = { showKidsUnlockPinDialog = false },
-            onDismiss = { showKidsUnlockPinDialog = false },
+            onSuccess = { activeModal = null },
+            onDismiss = { activeModal = null },
             lockoutSeconds = { viewModel.pinLockoutRemainingSeconds(ProfileController.PinGate.KIDS_EXIT) },
         )
+        else -> Unit
     }
     if (state.parent.restricted) {
         val unlockKey = "unlock_settings"
@@ -277,7 +257,7 @@ fun SettingsScreen(
             actionLabel = stringResource(Res.string.parental_unlock_settings),
             onAction = {
                 focusRestore.mark(unlockKey)
-                pinOpen = true
+                activeModal = SettingsModal.Pin
             },
             actionFocusRequester = focusRestore.rememberRequester(unlockKey),
         )
@@ -298,7 +278,7 @@ fun SettingsScreen(
                 onAction = {
                     focusRestore.mark(kidsUnlockKey)
                     if (pinRequired) {
-                        showKidsUnlockPinDialog = true
+                        activeModal = SettingsModal.KidsUnlockPin
                     } else {
                         jumpScope.launch { viewModel.unlockKidsSettings(null) }
                     }
@@ -314,7 +294,7 @@ fun SettingsScreen(
                         // M13: Unlock Kids Settings first (succeeds with null PIN when !pinRequired) so submitParentPin(create=true) is allowed.
                         jumpScope.launch {
                             if (viewModel.unlockKidsSettings(null)) {
-                                pinOpen = true
+                                activeModal = SettingsModal.Pin
                             }
                         }
                     }
@@ -331,24 +311,33 @@ fun SettingsScreen(
         }
         return
     }
-    if (restrictionsOpen) ParentRestrictions(state, viewModel) { restrictionsOpen = false }
+    if (activeModal == SettingsModal.Restrictions) ParentRestrictions(state, viewModel) { activeModal = null }
 
-    val hiddenChannels = remember(state.channelPrefs, state.allEnabledChannels) {
-        val hiddenIds = state.channelPrefs.values.filter { it.hidden }.mapTo(HashSet()) { it.channelId }
-        if (hiddenIds.isEmpty()) emptyList() else state.allEnabledChannels.filter { it.channelId in hiddenIds }
+    // AND-PERF-3: Resolve hidden channels in O(|hidden|) via store index instead of scanning 20k allEnabledChannels.
+    val hiddenChannels = remember(viewModel, state.channelPrefs, state.allEnabledChannels) {
+        val hiddenIds = state.channelPrefs.values.asSequence()
+            .filter { it.hidden }
+            .mapTo(LinkedHashSet()) { it.channelId }
+        if (hiddenIds.isEmpty()) {
+            emptyList()
+        } else if (state.allEnabledChannels === viewModel.uiState.value.allEnabledChannels) {
+            hiddenIds.mapNotNull(viewModel::lookupEnabledChannelById)
+        } else {
+            state.allEnabledChannels.filter { it.channelId in hiddenIds }
+        }
     }
     LaunchedEffect(hiddenChannels.isEmpty()) {
         if (hiddenChannels.isEmpty()) {
             focusRestore.evict("hidden_manage")
-            if (showAllHiddenDialog) {
-                showAllHiddenDialog = false
+            if (activeModal == SettingsModal.AllHiddenChannels) {
+                activeModal = null
             }
         }
     }
 
     fun openSourceEditor(target: SourceEditorTarget, focusKey: String) {
         markFocus(focusKey, SettingsCardId.SOURCES)
-        editorTarget = target
+        activeModal = SettingsModal.SourceEditor(target)
     }
 
     // Typed Settings category anchor rail mapped strictly via SettingsCardId (P3-05).
@@ -371,7 +360,7 @@ fun SettingsScreen(
     }
 
     val passthrough = state.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH
-    if (searchOpen) {
+    if (activeModal == SettingsModal.Search) {
         SettingsSearchDialog(
             modules = state.enabledModules,
             passthrough = passthrough,
@@ -380,11 +369,11 @@ fun SettingsScreen(
             onQuery = { searchQuery = it; unavailable = false },
             onSelect = {
                 suppressNextFocusRestore = true
-                searchOpen = false
+                activeModal = null
                 pendingJump = it
                 unavailable = false
             },
-            onDismiss = { searchOpen = false; searchQuery = ""; unavailable = false },
+            onDismiss = { activeModal = null; searchQuery = ""; unavailable = false },
             isAndroidPlatform = isAndroidPlatform,
             hasHiddenChannels = hiddenChannels.isNotEmpty(),
         )
@@ -422,7 +411,7 @@ fun SettingsScreen(
             highlightedTarget = target
         } else {
             unavailable = true
-            searchOpen = true
+            activeModal = SettingsModal.Search
         }
     }
 
@@ -500,7 +489,7 @@ fun SettingsScreen(
                             focusRequester = focusRestore.rememberRequester("settings_search"),
                         ) {
                             markFocus("settings_search", SettingsCardId.MODULES)
-                            searchOpen = true
+                            activeModal = SettingsModal.Search
                         }
                     }
                     items(categoryAnchors, key = { "cat_${it.second.gridKey}_${it.first.key}" }, contentType = { "settings_cat" }) { (labelRes, cardId) ->
@@ -558,8 +547,8 @@ fun SettingsScreen(
                             onMarkFocus = ::markFocus,
                             onOpenSourceEditor = ::openSourceEditor,
                             onStartLanOnboarding = { viewModel.startLanOnboarding() },
-                            onFilterGroups = { filterGroupsSource = it },
-                            onRequestDeleteSource = { pendingDeleteSource = it },
+                            onFilterGroups = { activeModal = SettingsModal.FilterGroups(it) },
+                            onRequestDeleteSource = { activeModal = SettingsModal.DeleteSource(it) },
                         )
                     }
                     item(key = SettingsCardId.EXTRA_EPG.gridKey) {
@@ -569,8 +558,8 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.EXTRA_EPG),
                             onMarkFocus = ::markFocus,
-                            onOpenAddModal = { showAddExtraEpgModal = true },
-                            onRequestDeleteExtraEpg = { pendingDeleteExtraEpg = it },
+                            onOpenAddModal = { activeModal = SettingsModal.AddExtraEpg },
+                            onRequestDeleteExtraEpg = { activeModal = SettingsModal.DeleteExtraEpg(it) },
                         )
                     }
                     item(key = SettingsCardId.BG_SYNC.gridKey) {
@@ -596,7 +585,7 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.DVR),
                             onMarkFocus = ::markFocus,
-                            onOpenSmbDvrModal = { showSmbDvrModal = true },
+                            onOpenSmbDvrModal = { activeModal = SettingsModal.SmbDvr },
                         )
                     }
                     item(key = SettingsCardId.PARENTAL.gridKey) {
@@ -606,9 +595,9 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.PARENTAL),
                             onMarkFocus = ::markFocus,
-                            onOpenRestrictions = { restrictionsOpen = true },
-                            onConfirmDisablePin = { confirmDisablePin = true },
-                            onOpenPinDialog = { pinOpen = true },
+                            onOpenRestrictions = { activeModal = SettingsModal.Restrictions },
+                            onConfirmDisablePin = { activeModal = SettingsModal.ConfirmDisablePin },
+                            onOpenPinDialog = { activeModal = SettingsModal.Pin },
                         )
                     }
                     item(key = SettingsCardId.PROFILES.gridKey) {
@@ -618,7 +607,7 @@ fun SettingsScreen(
                             onSwitchProfile = { profile ->
                                 lastMarkedCard = SettingsCardId.PROFILES
                                 if (requiresPinForProfileSwitch(state, profile)) {
-                                    pendingSwitchPinProfile = profile
+                                    activeModal = SettingsModal.SwitchPinProfile(profile)
                                 } else {
                                     viewModel.switchProfileAsync(profile.id, null)
                                 }
@@ -629,15 +618,15 @@ fun SettingsScreen(
                             },
                             onAddProfile = {
                                 markFocus("prof_add", SettingsCardId.PROFILES)
-                                showCreateProfileDialog = true
+                                activeModal = SettingsModal.CreateProfile
                             },
                             onEditProfile = { profile ->
                                 markFocus("prof_edit_${profile.id}", SettingsCardId.PROFILES)
-                                editingProfileTarget = profile
+                                activeModal = SettingsModal.EditProfile(profile)
                             },
                             onDeleteProfile = { profile ->
                                 markFocus("prof_del_${profile.id}", SettingsCardId.PROFILES)
-                                pendingDeleteProfile = profile
+                                activeModal = SettingsModal.DeleteProfile(profile)
                             },
                             onLockKidsSettings = viewModel::lockKidsSettings,
                             focusRestore = focusRestore,
@@ -650,9 +639,9 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.PERSONALIZATION_BACKUP),
                             onMarkFocus = ::markFocus,
-                            onOpenBackup = { showBackupModal = true },
-                            onOpenTvCloneShare = { showTvCloneShareDialog = true },
-                            onOpenTvCloneImport = { showTvCloneImport = true },
+                            onOpenBackup = { activeModal = SettingsModal.Backup },
+                            onOpenTvCloneShare = { activeModal = SettingsModal.TvCloneShare },
+                            onOpenTvCloneImport = { activeModal = SettingsModal.TvCloneImport },
                         )
                     }
                     item(key = SettingsCardId.USER_SYNC.gridKey) {
@@ -668,7 +657,7 @@ fun SettingsScreen(
                             cardModifier = cardMod(SettingsCardId.USER_SYNC),
                             onConfigureSmbDvr = {
                                 lastMarkedCard = SettingsCardId.USER_SYNC
-                                showSmbDvrModal = true
+                                activeModal = SettingsModal.SmbDvr
                             },
                             onSaveSyncConfig = { cfg, pass, phrase ->
                                 viewModel.saveUserSyncConfig(cfg, pass, phrase)
@@ -693,9 +682,9 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.HELP_PRIVACY),
                             onMarkFocus = ::markFocus,
-                            onOpenFeedback = { showFeedback = true },
-                            onOpenPrivacy = { showPrivacy = true },
-                            onOpenLicenses = { showLicenses = true },
+                            onOpenFeedback = { activeModal = SettingsModal.Feedback },
+                            onOpenPrivacy = { activeModal = SettingsModal.Privacy },
+                            onOpenLicenses = { activeModal = SettingsModal.Licenses },
                         )
                     }
                     item(key = SettingsCardId.PLAYBACK.gridKey) {
@@ -705,8 +694,8 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.PLAYBACK),
                             onMarkFocus = ::markFocus,
-                            onOpenRemoteKeys = { showRemoteKeyModal = true },
-                            onOpenCaptionStyle = { showCaptionStyleModal = true },
+                            onOpenRemoteKeys = { activeModal = SettingsModal.RemoteKeys },
+                            onOpenCaptionStyle = { activeModal = SettingsModal.CaptionStyle },
                         )
                     }
                     item(key = SettingsCardId.AUDIO.gridKey) {
@@ -723,8 +712,8 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.CHANNEL_FILTERS),
                             onMarkFocus = ::markFocus,
-                            onOpenCountryFilter = { showCountryFilterModal = true },
-                            onOpenTitleOptimizerWords = { showTitleOptimizerWordsModal = true },
+                            onOpenCountryFilter = { activeModal = SettingsModal.CountryFilter },
+                            onOpenTitleOptimizerWords = { activeModal = SettingsModal.TitleOptimizerWords },
                         )
                     }
                     item(key = SettingsCardId.GUIDE_MV.gridKey) {
@@ -743,8 +732,8 @@ fun SettingsScreen(
                             focusRestore = focusRestore,
                             cardModifier = cardMod(SettingsCardId.ON_DEMAND),
                             onMarkFocus = ::markFocus,
-                            onOpenJellyfinModal = { showJellyfinModal = true },
-                            onConfirmDisconnectJellyfin = { confirmDisconnectJellyfin = true },
+                            onOpenJellyfinModal = { activeModal = SettingsModal.Jellyfin },
+                            onConfirmDisconnectJellyfin = { activeModal = SettingsModal.ConfirmDisconnectJellyfin },
                             onSaveTmdbToken = { token -> jumpScope.launch { viewModel.setTmdbReadTokenOnIo(token) } },
                         )
                     }
@@ -755,15 +744,15 @@ fun SettingsScreen(
                             cardModifier = cardMod(SettingsCardId.PLEX_AV),
                             onOpenSignInModal = {
                                 lastMarkedCard = SettingsCardId.PLEX_AV
-                                showPlexSignInModal = true
+                                activeModal = SettingsModal.PlexSignIn
                             },
                             onOpenHomeUserSwitcher = {
                                 lastMarkedCard = SettingsCardId.PLEX_AV
-                                showPlexHomeSwitcherModal = true
+                                activeModal = SettingsModal.PlexHomeSwitcher
                             },
                             onConfirmDisconnect = {
                                 lastMarkedCard = SettingsCardId.PLEX_AV
-                                confirmDisconnectPlex = true
+                                activeModal = SettingsModal.ConfirmDisconnectPlex
                             },
                             focusRestore = focusRestore,
                         )
@@ -787,7 +776,7 @@ fun SettingsScreen(
                                 onRestoreChannel = { ch ->
                                     viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title)
                                 },
-                                onOpenManageAll = { showAllHiddenDialog = true },
+                                onOpenManageAll = { activeModal = SettingsModal.AllHiddenChannels },
                                 firstRestoreFocusRequester = LocalSettingRequesters.current[SettingTarget.HiddenChannels],
                             )
                         }
@@ -797,33 +786,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showAllHiddenDialog && hiddenChannels.isNotEmpty()) {
-        AllHiddenChannelsDialog(
-            hiddenChannels = hiddenChannels,
-            onRestoreChannel = { ch -> viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title) },
-            onDismiss = { showAllHiddenDialog = false },
-        )
-    }
-
-    if (confirmDisablePin) {
-        DialbirdConfirmDialog(
-            title = stringResource(Res.string.parental_disable_pin_confirm_title),
-            body = stringResource(Res.string.parental_disable_pin_confirm_body),
-            confirmLabel = stringResource(Res.string.parental_turn_off_pin),
-            cancelLabel = stringResource(Res.string.common_cancel),
-            destructive = true,
-            onConfirm = {
-                confirmDisablePin = false
-                focusRestore.evict("parent_off")
-                viewModel.disableParentalControls()
-            },
-            onDismiss = { confirmDisablePin = false },
-        )
-    }
-
-    if (showFeedback) FeedbackDialog { showFeedback = false }
-    if (showPrivacy) PrivacyPolicyDialog { showPrivacy = false }
-    if (showLicenses) OpenSourceLicensesDialog { showLicenses = false }
     if (state.lanSetup.isActive) {
         LanSetupModal(
             lanSetup = state.lanSetup,
@@ -831,130 +793,159 @@ fun SettingsScreen(
         )
     }
 
-    editorTarget?.let { target ->
-        val savedFilter = remember(target) { target.existing?.id?.let(viewModel::getSourceFilterDsl).orEmpty() }
-        SourceEditorDialog(
-            target = target,
-            secretStore = viewModel.secretStore,
-            onDismiss = { editorTarget = null },
-            onSave = viewModel::saveSourceWithFilterAndSync,
-            onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
-            onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
-            onTestDispatcharr = viewModel::testDispatcharrConnection,
-            onDiscoverDispatcharr = viewModel::discoverDispatcharrServers,
-            onProbeHdHomeRun = viewModel::probeHdHomeRunBase,
-            activeTimeZone = activeTimeZone,
-            initialCatchupOffsetMinutes = state.sourceCatchupOffsets[target.existing?.id] ?: 0,
-            initialFilterExpression = savedFilter,
-            onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
-        )
+    val availableProfileGroups = remember(state.buckets, state.availableCustomGroups) {
+        state.buckets + state.availableCustomGroups
     }
 
-    filterGroupsSource?.let { src ->
-        SourceGroupFilterDialog(
-            source = src,
-            onLoadGroups = { viewModel.fetchSourceAvailableGroups(src.id) },
-            onSaveGroups = { chosen -> viewModel.updateSourceIncludedGroups(src.id, chosen) },
-            onDismiss = { filterGroupsSource = null },
-        )
-    }
+    when (val modal = activeModal) {
+        null,
+        SettingsModal.Pin,
+        SettingsModal.KidsUnlockPin,
+        SettingsModal.Restrictions,
+        SettingsModal.Search,
+        -> Unit
 
-    if (showTvCloneImport) {
-        TvCloneImportDialog(
+        SettingsModal.AllHiddenChannels -> if (hiddenChannels.isNotEmpty()) {
+            AllHiddenChannelsDialog(
+                hiddenChannels = hiddenChannels,
+                onRestoreChannel = { ch -> viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title) },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        SettingsModal.ConfirmDisablePin -> DialbirdConfirmDialog(
+            title = stringResource(Res.string.parental_disable_pin_confirm_title),
+            body = stringResource(Res.string.parental_disable_pin_confirm_body),
+            confirmLabel = stringResource(Res.string.parental_turn_off_pin),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            destructive = true,
+            onConfirm = {
+                activeModal = null
+                focusRestore.evict("parent_off")
+                viewModel.disableParentalControls()
+            },
+            onDismiss = { activeModal = null },
+        )
+
+        SettingsModal.Feedback -> FeedbackDialog { activeModal = null }
+        SettingsModal.Privacy -> PrivacyPolicyDialog { activeModal = null }
+        SettingsModal.Licenses -> OpenSourceLicensesDialog { activeModal = null }
+
+        is SettingsModal.SourceEditor -> {
+            val target = modal.target
+            val savedFilter = remember(target) { target.existing?.id?.let(viewModel::getSourceFilterDsl).orEmpty() }
+            SourceEditorDialog(
+                target = target,
+                secretStore = viewModel.secretStore,
+                onDismiss = { activeModal = null },
+                onSave = viewModel::saveSourceWithFilterAndSync,
+                onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
+                onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
+                onTestDispatcharr = viewModel::testDispatcharrConnection,
+                onDiscoverDispatcharr = viewModel::discoverDispatcharrServers,
+                onProbeHdHomeRun = viewModel::probeHdHomeRunBase,
+                activeTimeZone = activeTimeZone,
+                initialCatchupOffsetMinutes = state.sourceCatchupOffsets[target.existing?.id] ?: 0,
+                initialFilterExpression = savedFilter,
+                onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
+            )
+        }
+
+        is SettingsModal.FilterGroups -> {
+            val src = modal.source
+            SourceGroupFilterDialog(
+                source = src,
+                onLoadGroups = { viewModel.fetchSourceAvailableGroups(src.id) },
+                onSaveGroups = { chosen -> viewModel.updateSourceIncludedGroups(src.id, chosen) },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        SettingsModal.TvCloneImport -> TvCloneImportDialog(
             onDiscoverTvs = viewModel::discoverLanCloneTvs,
             onPullAndImport = viewModel::pullLanCloneAndImport,
-            onDismiss = { showTvCloneImport = false },
+            onDismiss = { activeModal = null },
             onProbeFingerprint = viewModel::probeLanCloneFingerprint,
         )
-    }
 
-    if (showTvCloneShareDialog) {
-        val cancelCloneFocus = remember { FocusRequester() }
-        AdaptiveDialogScaffold(
-            title = stringResource(Res.string.tv_clone_share_title),
-            onDismissRequest = { showTvCloneShareDialog = false },
-            maxWidth = 520.dp,
-            initialFocusRequester = cancelCloneFocus,
-            footer = {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.common_cancel),
-                        focusRequester = cancelCloneFocus,
-                        onClick = { showTvCloneShareDialog = false },
-                    )
-                }
-            },
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        SettingsModal.TvCloneShare -> {
+            val cancelCloneFocus = remember { FocusRequester() }
+            AdaptiveDialogScaffold(
+                title = stringResource(Res.string.tv_clone_share_title),
+                onDismissRequest = { activeModal = null },
+                maxWidth = 520.dp,
+                initialFocusRequester = cancelCloneFocus,
+                footer = {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_cancel),
+                            focusRequester = cancelCloneFocus,
+                            onClick = { activeModal = null },
+                        )
+                    }
+                },
             ) {
-                Text(stringResource(Res.string.tv_clone_share_choose_body), color = DialbirdTextMuted, fontSize = 13.sp)
-                DialbirdActionPill(
-                    label = stringResource(Res.string.tv_clone_share_settings_only),
-                    selected = true,
-                    accentTint = DialbirdGold,
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    showTvCloneShareDialog = false
-                    viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = false)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(Res.string.tv_clone_share_choose_body), color = DialbirdTextMuted, fontSize = 13.sp)
                     DialbirdActionPill(
-                        label = stringResource(Res.string.tv_clone_share_with_creds),
-                        accentTint = DialbirdRose,
+                        label = stringResource(Res.string.tv_clone_share_settings_only),
+                        selected = true,
+                        accentTint = DialbirdGold,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        showTvCloneShareDialog = false
-                        viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = true)
+                        activeModal = null
+                        viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = false)
                     }
-                    Text(
-                        stringResource(Res.string.tv_clone_share_creds_warning),
-                        color = DialbirdTextSubtle,
-                        fontSize = 12.sp,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.tv_clone_share_with_creds),
+                            accentTint = DialbirdRose,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            activeModal = null
+                            viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = true)
+                        }
+                        Text(
+                            stringResource(Res.string.tv_clone_share_creds_warning),
+                            color = DialbirdTextSubtle,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
             }
         }
-    }
 
-    if (showBackupModal) {
-        BackupRestoreDialog(
+        SettingsModal.Backup -> BackupRestoreDialog(
             viewModel = viewModel,
-            onDismiss = { showBackupModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showRemoteKeyModal) {
-        RemoteKeyMappingDialog(
+        SettingsModal.RemoteKeys -> RemoteKeyMappingDialog(
             bindings = state.remoteKeyBindings,
             onSave = viewModel::setRemoteKeyBindings,
             onReset = viewModel::resetRemoteKeyBindings,
-            onDismiss = { showRemoteKeyModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showCaptionStyleModal) {
-        CaptionStyleDialog(
+        SettingsModal.CaptionStyle -> CaptionStyleDialog(
             style = state.captionStyle,
             onSave = viewModel::setCaptionStyle,
             onReset = viewModel::resetCaptionStyle,
-            onDismiss = { showCaptionStyleModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showAddExtraEpgModal) {
-        AddExtraEpgDialog(
+        SettingsModal.AddExtraEpg -> AddExtraEpgDialog(
             onAdd = viewModel::addExtraEpgSource,
-            onDismiss = { showAddExtraEpgModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showSmbDvrModal) {
-        SmbDvrConfigDialog(
+        SettingsModal.SmbDvr -> SmbDvrConfigDialog(
             smbState = state.smbDvr,
             onTest = { host, share, subdir, username, password, keepExistingPassword, domain, allowLegacySmb2 ->
                 viewModel.testSmbDvrConnection(
@@ -982,12 +973,10 @@ fun SettingsScreen(
                 )
             },
             onClear = { onCleared -> viewModel.clearSmbDvrConfig(onCleared) },
-            onDismiss = { showSmbDvrModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showJellyfinModal) {
-        JellyfinConfigDialog(
+        SettingsModal.Jellyfin -> JellyfinConfigDialog(
             jellyfinState = state.jellyfin,
             onStartQuickConnect = viewModel::startJellyfinQuickConnect,
             onCancelQuickConnect = viewModel::cancelJellyfinQuickConnect,
@@ -995,78 +984,70 @@ fun SettingsScreen(
             onDiscoverServers = if (state.isMutationRestricted) null else viewModel::discoverJellyfinServers,
             onDismiss = {
                 viewModel.cancelJellyfinQuickConnect()
-                showJellyfinModal = false
+                activeModal = null
             },
         )
-    }
 
-    if (confirmDisconnectJellyfin) {
-        DialbirdConfirmDialog(
+        SettingsModal.ConfirmDisconnectJellyfin -> DialbirdConfirmDialog(
             title = stringResource(Res.string.settings_jellyfin_disconnect_title),
             body = stringResource(Res.string.settings_jellyfin_disconnect_body),
             confirmLabel = stringResource(Res.string.settings_jellyfin_disconnect_btn),
             destructive = true,
             onConfirm = {
-                confirmDisconnectJellyfin = false
+                activeModal = null
                 focusRestore.evict("jellyfin_disconnect")
                 viewModel.disconnectJellyfin()
             },
-            onDismiss = { confirmDisconnectJellyfin = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showPlexSignInModal) {
-        PlexSignInSettingsDialog(
+        SettingsModal.PlexSignIn -> PlexSignInSettingsDialog(
             state = state,
             viewModel = viewModel,
             onDismiss = {
                 if (state.plex.isSigningIn || state.plex.pinCode.isNotBlank()) {
                     viewModel.cancelPlexAuth()
                 }
-                showPlexSignInModal = false
+                activeModal = null
             },
         )
-    }
 
-    if (showPlexHomeSwitcherModal) {
-        val switchableHomeUsers = remember(
-            state.plex.homeUsers,
-            state.activeProfile,
-            state.parent,
-            state.kidsSettingsUnlocked,
-        ) {
-            switchablePlexHomeUsersForSettings(state)
+        SettingsModal.PlexHomeSwitcher -> {
+            val switchableHomeUsers = remember(
+                state.plex.homeUsers,
+                state.activeProfile,
+                state.parent,
+                state.kidsSettingsUnlocked,
+            ) {
+                switchablePlexHomeUsersForSettings(state)
+            }
+            if (switchableHomeUsers.isEmpty()) {
+                LaunchedEffect(Unit) { activeModal = null }
+            } else {
+                PlexHomeUserSwitcherDialog(
+                    users = switchableHomeUsers,
+                    activeUserUuid = state.plex.activeHomeUserUuid,
+                    onSwitchUser = viewModel::switchPlexHomeUser,
+                    onDismiss = { activeModal = null },
+                    homeSessionLocked = state.plex.homeSessionLocked,
+                )
+            }
         }
-        if (switchableHomeUsers.isEmpty()) {
-            LaunchedEffect(Unit) { showPlexHomeSwitcherModal = false }
-        } else {
-            PlexHomeUserSwitcherDialog(
-                users = switchableHomeUsers,
-                activeUserUuid = state.plex.activeHomeUserUuid,
-                onSwitchUser = viewModel::switchPlexHomeUser,
-                onDismiss = { showPlexHomeSwitcherModal = false },
-                homeSessionLocked = state.plex.homeSessionLocked,
-            )
-        }
-    }
 
-    if (confirmDisconnectPlex) {
-        DialbirdConfirmDialog(
+        SettingsModal.ConfirmDisconnectPlex -> DialbirdConfirmDialog(
             title = stringResource(Res.string.settings_plex_disconnect_title),
             body = stringResource(Res.string.settings_plex_disconnect_body),
             confirmLabel = stringResource(Res.string.settings_plex_disconnect_btn),
             destructive = true,
             onConfirm = {
-                confirmDisconnectPlex = false
+                activeModal = null
                 focusRestore.evict("plex_disconnect")
                 viewModel.disconnectPlex()
             },
-            onDismiss = { confirmDisconnectPlex = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showCountryFilterModal) {
-        CountryFilterDialog(
+        SettingsModal.CountryFilter -> CountryFilterDialog(
             selectedCountries = state.allowedCountries,
             includeUntagged = state.countryFilterIncludeUntagged,
             mode = state.countryFilterMode,
@@ -1075,61 +1056,55 @@ fun SettingsScreen(
             onClearAll = { viewModel.setAllowedCountries(emptySet()) },
             onIncludeUntaggedChanged = viewModel::setCountryFilterIncludeUntagged,
             onModeChanged = viewModel::setCountryFilterMode,
-            onDismiss = { showCountryFilterModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    if (showTitleOptimizerWordsModal) {
-        TitleOptimizerWordsDialog(
+        SettingsModal.TitleOptimizerWords -> TitleOptimizerWordsDialog(
             words = state.titleOptimizerWords,
             onSaveWords = viewModel::setTitleOptimizerWords,
             onResetDefaults = viewModel::resetTitleOptimizerWords,
-            onDismiss = { showTitleOptimizerWordsModal = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    pendingDeleteExtraEpg?.let { epg ->
-        DialbirdConfirmDialog(
-            title = stringResource(Res.string.settings_delete_epg_title),
-            body = stringResource(Res.string.settings_delete_epg_body, epg.name),
-            confirmLabel = stringResource(Res.string.common_delete),
-            cancelLabel = stringResource(Res.string.common_cancel),
-            destructive = true,
-            onConfirm = {
-                val id = epg.id
-                pendingDeleteExtraEpg = null
-                focusRestore.evict("epg_del_$id")
-                viewModel.deleteExtraEpgSource(id)
-            },
-            onDismiss = { pendingDeleteExtraEpg = null },
-        )
-    }
+        is SettingsModal.DeleteExtraEpg -> {
+            val epg = modal.epg
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.settings_delete_epg_title),
+                body = stringResource(Res.string.settings_delete_epg_body, epg.name),
+                confirmLabel = stringResource(Res.string.common_delete),
+                cancelLabel = stringResource(Res.string.common_cancel),
+                destructive = true,
+                onConfirm = {
+                    val id = epg.id
+                    activeModal = null
+                    focusRestore.evict("epg_del_$id")
+                    viewModel.deleteExtraEpgSource(id)
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
 
-    pendingDeleteSource?.let { src ->
-        DialbirdConfirmDialog(
-            title = stringResource(Res.string.settings_delete_source_title),
-            body = stringResource(Res.string.settings_delete_source_body, src.name),
-            confirmLabel = stringResource(Res.string.settings_delete_source_confirm),
-            cancelLabel = stringResource(Res.string.common_cancel),
-            destructive = true,
-            onConfirm = {
-                val id = src.id
-                pendingDeleteSource = null
-                focusRestore.evict("src_del_$id")
-                focusRestore.evict("src_edit_$id")
-                focusRestore.evict("src_filter_$id")
-                viewModel.deleteSource(id)
-            },
-            onDismiss = { pendingDeleteSource = null },
-        )
-    }
+        is SettingsModal.DeleteSource -> {
+            val src = modal.source
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.settings_delete_source_title),
+                body = stringResource(Res.string.settings_delete_source_body, src.name),
+                confirmLabel = stringResource(Res.string.settings_delete_source_confirm),
+                cancelLabel = stringResource(Res.string.common_cancel),
+                destructive = true,
+                onConfirm = {
+                    val id = src.id
+                    activeModal = null
+                    focusRestore.evict("src_del_$id")
+                    focusRestore.evict("src_edit_$id")
+                    focusRestore.evict("src_filter_$id")
+                    viewModel.deleteSource(id)
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
 
-    val availableProfileGroups = remember(state.buckets, state.availableCustomGroups) {
-        state.buckets + state.availableCustomGroups
-    }
-
-    if (showCreateProfileDialog) {
-        ProfileEditorDialog(
+        SettingsModal.CreateProfile -> ProfileEditorDialog(
             existing = null,
             availableGroups = availableProfileGroups,
             onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _, _ ->
@@ -1141,103 +1116,107 @@ fun SettingsScreen(
                     countryFilterJson = countryJson,
                     pin = pin,
                 )
-                showCreateProfileDialog = false
+                activeModal = null
             },
-            onDismiss = { showCreateProfileDialog = false },
+            onDismiss = { activeModal = null },
         )
-    }
 
-    editingProfileTarget?.let { target ->
-        ProfileEditorDialog(
-            existing = target,
-            availableGroups = availableProfileGroups,
-            onSave = { name, color, isKids, groupsJson, countryJson, pin, clearPinFlag, clearGroupsFlag, clearCountryFlag, authPin ->
-                viewModel.updateProfile(
-                    profileId = target.id,
-                    name = name,
-                    avatarColor = color,
-                    isKidsProfile = isKids,
-                    allowedGroupsJson = groupsJson,
-                    countryFilterJson = countryJson,
-                    pin = pin,
-                    clearPin = clearPinFlag,
-                    clearAllowedGroups = clearGroupsFlag,
-                    clearCountryFilter = clearCountryFlag,
-                    authPin = authPin,
-                )
-                editingProfileTarget = null
-            },
-            onDismiss = { editingProfileTarget = null },
-            authRequirement = { changesPin, turnsOffKids, widensKidsScope ->
-                ProfileController.manageAuthRequirement(
-                    state = state,
-                    existing = target,
-                    changesPin = changesPin,
-                    turnsOffKids = turnsOffKids,
-                    widensKidsScope = widensKidsScope,
-                    deleting = false,
-                )
-            },
-        )
-    }
+        is SettingsModal.EditProfile -> {
+            val target = modal.profile
+            ProfileEditorDialog(
+                existing = target,
+                availableGroups = availableProfileGroups,
+                onSave = { name, color, isKids, groupsJson, countryJson, pin, clearPinFlag, clearGroupsFlag, clearCountryFlag, authPin ->
+                    viewModel.updateProfile(
+                        profileId = target.id,
+                        name = name,
+                        avatarColor = color,
+                        isKidsProfile = isKids,
+                        allowedGroupsJson = groupsJson,
+                        countryFilterJson = countryJson,
+                        pin = pin,
+                        clearPin = clearPinFlag,
+                        clearAllowedGroups = clearGroupsFlag,
+                        clearCountryFilter = clearCountryFlag,
+                        authPin = authPin,
+                    )
+                    activeModal = null
+                },
+                onDismiss = { activeModal = null },
+                authRequirement = { changesPin, turnsOffKids, widensKidsScope ->
+                    ProfileController.manageAuthRequirement(
+                        state = state,
+                        existing = target,
+                        changesPin = changesPin,
+                        turnsOffKids = turnsOffKids,
+                        widensKidsScope = widensKidsScope,
+                        deleting = false,
+                    )
+                },
+            )
+        }
 
-    pendingDeleteProfile?.let { target ->
-        DialbirdConfirmDialog(
-            title = stringResource(Res.string.profiles_delete_confirm_title),
-            body = stringResource(Res.string.profiles_delete_confirm_body, target.name),
-            confirmLabel = stringResource(Res.string.common_delete),
-            cancelLabel = stringResource(Res.string.common_cancel),
-            destructive = true,
-            onConfirm = {
-                val id = target.id
-                pendingDeleteProfile = null
-                val authRequired = ProfileController.manageAuthRequirement(
-                    state = state,
-                    existing = target,
-                    changesPin = false,
-                    turnsOffKids = false,
-                    deleting = true,
-                ) != ProfileController.ProfileManageAuth.NONE
-                if (authRequired) {
-                    pendingDeleteAuthProfile = target
-                } else {
-                    focusRestore.evict("prof_del_$id")
-                    focusRestore.evict("prof_edit_$id")
-                    focusRestore.evict("prof_switch_$id")
-                    jumpScope.launch { viewModel.deleteProfile(id) }
-                }
-            },
-            onDismiss = { pendingDeleteProfile = null },
-        )
-    }
+        is SettingsModal.DeleteProfile -> {
+            val target = modal.profile
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.profiles_delete_confirm_title),
+                body = stringResource(Res.string.profiles_delete_confirm_body, target.name),
+                confirmLabel = stringResource(Res.string.common_delete),
+                cancelLabel = stringResource(Res.string.common_cancel),
+                destructive = true,
+                onConfirm = {
+                    val id = target.id
+                    val authRequired = ProfileController.manageAuthRequirement(
+                        state = state,
+                        existing = target,
+                        changesPin = false,
+                        turnsOffKids = false,
+                        deleting = true,
+                    ) != ProfileController.ProfileManageAuth.NONE
+                    if (authRequired) {
+                        activeModal = SettingsModal.DeleteAuthProfile(target)
+                    } else {
+                        activeModal = null
+                        focusRestore.evict("prof_del_$id")
+                        focusRestore.evict("prof_edit_$id")
+                        focusRestore.evict("prof_switch_$id")
+                        jumpScope.launch { viewModel.deleteProfile(id) }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
 
-    pendingDeleteAuthProfile?.let { target ->
-        ProfilePinPromptDialog(
-            title = stringResource(Res.string.profiles_delete_confirm_title),
-            subtitle = stringResource(Res.string.profiles_auth_pin_body, target.name),
-            onSubmitPin = { pin -> viewModel.deleteProfile(target.id, pin) },
-            onSuccess = {
-                focusRestore.evict("prof_del_${target.id}")
-                focusRestore.evict("prof_edit_${target.id}")
-                focusRestore.evict("prof_switch_${target.id}")
-                pendingDeleteAuthProfile = null
-            },
-            onDismiss = { pendingDeleteAuthProfile = null },
-            lockoutSeconds = { viewModel.pinLockoutRemainingSeconds(ProfileController.PinGate.PROFILE_MANAGEMENT) },
-        )
-    }
+        is SettingsModal.DeleteAuthProfile -> {
+            val target = modal.profile
+            ProfilePinPromptDialog(
+                title = stringResource(Res.string.profiles_delete_confirm_title),
+                subtitle = stringResource(Res.string.profiles_auth_pin_body, target.name),
+                onSubmitPin = { pin -> viewModel.deleteProfile(target.id, pin) },
+                onSuccess = {
+                    focusRestore.evict("prof_del_${target.id}")
+                    focusRestore.evict("prof_edit_${target.id}")
+                    focusRestore.evict("prof_switch_${target.id}")
+                    activeModal = null
+                },
+                onDismiss = { activeModal = null },
+                lockoutSeconds = { viewModel.pinLockoutRemainingSeconds(ProfileController.PinGate.PROFILE_MANAGEMENT) },
+            )
+        }
 
-    pendingSwitchPinProfile?.let { target ->
-        ProfileSwitchPinFlow(
-            state = state,
-            target = target,
-            onSwitchProfile = { profileId, kidsExitPin, targetPin ->
-                viewModel.switchProfile(profileId, kidsExitPin, targetPin)
-            },
-            onSuccess = { pendingSwitchPinProfile = null },
-            onDismiss = { pendingSwitchPinProfile = null },
-            onVerifyKidsExitPin = { pin -> viewModel.verifyKidsExitPin(pin) },
-            pinLockoutSeconds = { gate -> viewModel.pinLockoutRemainingSeconds(gate) },
-        )
+        is SettingsModal.SwitchPinProfile -> {
+            val target = modal.profile
+            ProfileSwitchPinFlow(
+                state = state,
+                target = target,
+                onSwitchProfile = { profileId, kidsExitPin, targetPin ->
+                    viewModel.switchProfile(profileId, kidsExitPin, targetPin)
+                },
+                onSuccess = { activeModal = null },
+                onDismiss = { activeModal = null },
+                onVerifyKidsExitPin = { pin -> viewModel.verifyKidsExitPin(pin) },
+                pinLockoutSeconds = { gate -> viewModel.pinLockoutRemainingSeconds(gate) },
+            )
+        }
     }
 }

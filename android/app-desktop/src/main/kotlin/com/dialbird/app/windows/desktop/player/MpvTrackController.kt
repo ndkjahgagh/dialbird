@@ -12,10 +12,6 @@ import com.dialbird.app.player.api.ExternalSubtitleConfig
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.util.Locale
 
 /**
@@ -39,96 +35,30 @@ internal object MpvTrackController {
     )
 
     internal fun displayLanguageName(rawCode: String): String {
-        val code = rawCode.trim().lowercase(Locale.ROOT)
-        if (code.isEmpty() || code == "und" || code == "unk") return ""
-        val iso2 = ISO_639_2B_TO_1[code] ?: code
+        val iso2 = MpvTrackList.normalizeLanguageCode(rawCode)
+        if (iso2.isEmpty()) return ""
         val locale = Locale.forLanguageTag(iso2)
         val display = locale.getDisplayLanguage(Locale.getDefault()).trim()
         return if (display.isNotEmpty() && !display.equals(iso2, ignoreCase = true)) {
             display.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
         } else {
-            code.uppercase(Locale.ROOT)
+            rawCode.trim().uppercase(Locale.ROOT)
         }
     }
-
-    private val ISO_639_2B_TO_1 = mapOf(
-        "eng" to "en", "spa" to "es", "fra" to "fr", "fre" to "fr", "deu" to "de", "ger" to "de",
-        "ita" to "it", "por" to "pt", "nld" to "nl", "dut" to "nl", "pol" to "pl", "tur" to "tr",
-        "swe" to "sv", "ell" to "el", "gre" to "el", "ukr" to "uk", "rus" to "ru", "jpn" to "ja",
-        "kor" to "ko", "zho" to "zh", "chi" to "zh", "ara" to "ar", "hin" to "hi", "ces" to "cs",
-        "cze" to "cs", "ron" to "ro", "rum" to "ro", "slk" to "sk", "slo" to "sk", "cym" to "cy",
-        "wel" to "cy", "isl" to "is", "ice" to "is", "nor" to "no", "dan" to "da", "fin" to "fi",
-        "heb" to "he", "hun" to "hu", "vie" to "vi", "tha" to "th", "ind" to "id", "msa" to "ms",
-        "may" to "ms", "fas" to "fa", "per" to "fa", "cat" to "ca", "hrv" to "hr", "srp" to "sr",
-        "bul" to "bg", "lit" to "lt", "lav" to "lv", "est" to "et", "slv" to "sl", "mkd" to "mk",
-        "mac" to "mk", "sqi" to "sq", "alb" to "sq", "kat" to "ka", "geo" to "ka", "hye" to "hy",
-        "arm" to "hy", "eus" to "eu", "baq" to "eu", "glg" to "gl",
-    )
 
     fun parseTrackList(
         arr: JsonArray,
         activeSubtitles: List<ExternalSubtitleConfig>,
     ): ParsedTracks {
-        val audioOpts = ArrayList<MediaTrackOption>()
-        val subOpts = ArrayList<MediaTrackOption>()
-        for ((idx, el) in arr.withIndex()) {
-            val obj = el.jsonObject
-            val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
-            val id = obj["id"]?.jsonPrimitive?.intOrNull ?: continue
-            val selected = obj["selected"]?.jsonPrimitive?.booleanOrNull ?: false
-            val lang = obj["lang"]?.jsonPrimitive?.content.orEmpty()
-            val title = obj["title"]?.jsonPrimitive?.content.orEmpty()
-            val codec = obj["codec"]?.jsonPrimitive?.content.orEmpty()
-            val ch = obj["demux-channel-count"]?.jsonPrimitive?.intOrNull ?: 0
-            val isDefault = obj["default"]?.jsonPrimitive?.booleanOrNull ?: false
-            val langLabel = displayLanguageName(lang)
-            val label = listOfNotNull(
-                title.takeIf { it.isNotBlank() },
-                langLabel.takeIf { it.isNotBlank() },
-                codec.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
-            ).joinToString(" · ").ifBlank { "Track $id" }
-            when (type) {
-                "audio" -> audioOpts.add(
-                    MediaTrackOption(
-                        groupIndex = 0,
-                        trackIndex = idx,
-                        label = label,
-                        language = lang,
-                        isSelected = selected,
-                        trackType = 1,
-                        rawLabel = title,
-                        channelCount = ch,
-                        mimeType = codec,
-                        isDefault = isDefault,
-                        trackId = id.toString(),
-                        streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
-                    ),
-                )
-                "sub" -> subOpts.add(
-                    MediaTrackOption(
-                        groupIndex = 1,
-                        trackIndex = idx,
-                        label = label,
-                        language = lang,
-                        isSelected = selected,
-                        trackType = 3,
-                        rawLabel = title,
-                        channelCount = 0,
-                        mimeType = codec,
-                        isDefault = isDefault,
-                        trackId = id.toString(),
-                        isForced = obj["forced"]?.jsonPrimitive?.booleanOrNull == true,
-                        isHearingImpaired = obj["hearing-impaired"]?.jsonPrimitive?.booleanOrNull == true,
-                        isExternal = obj["external"]?.jsonPrimitive?.booleanOrNull == true,
-                        streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
-                    ),
-                )
-            }
-        }
+        val parsed = MpvTrackList.parse(
+            tracks = arr,
+            activeSubtitles = activeSubtitles,
+            languageLabel = ::displayLanguageName,
+        )
         return ParsedTracks(
-            audioTracks = audioOpts,
-            subtitleTracks = MpvTrackList.attachSidecarRoles(subOpts, activeSubtitles),
-            audioOnly = MpvTrackList.audioOnly(arr),
+            audioTracks = parsed.audioTracks,
+            subtitleTracks = parsed.subtitleTracks,
+            audioOnly = parsed.audioOnly,
         )
     }
 

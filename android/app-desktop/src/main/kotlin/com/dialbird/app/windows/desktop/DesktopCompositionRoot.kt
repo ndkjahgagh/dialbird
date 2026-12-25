@@ -243,6 +243,9 @@ internal class DesktopAppServices(
     val raiseExistingWindowCallback: AtomicReference<(() -> Unit)?>,
     val guiSyncLease: DesktopGuiSyncLease,
     val guiSyncLeaseScope: CoroutineScope,
+    val dbWatchScope: CoroutineScope,
+    private val recordingInvalidatorRef: AtomicReference<CrossProcessRecordingInvalidator?>,
+    private val shutdownStarted: AtomicBoolean,
     private val companionPairingState: DeferredCompanionPairingState,
     val prefs: WindowsPreferencesStore,
     val appScope: CoroutineScope,
@@ -283,6 +286,7 @@ internal class DesktopAppServices(
         onCompleteOnEdt: () -> Unit,
     ) {
         Thread({
+            shutdownStarted.set(true)
             runCatching {
                 runBlocking {
                     runCatching { store.flushShutdownWatchProgress() }
@@ -291,6 +295,8 @@ internal class DesktopAppServices(
             }
             runCatching { rawPlaybackEngine.removeListener(volumeSyncListener) }
             runCatching { periodicSyncScheduler.stop() }
+            runCatching { recordingInvalidatorRef.getAndSet(null)?.close() }
+            runCatching { dbWatchScope.cancel() }
             // VP1-DSK-15: cancel appScope before store.onCleared() so EDT coroutines stop before store teardown.
             runCatching { DesktopSensitiveClipboard.flush() }
             runCatching { appScope.cancel() }
@@ -311,7 +317,12 @@ internal class DesktopAppServices(
             runCatching { guiSyncLeaseScope.cancel() }
             // Do not close the database at exit: closing Room while a screen or Compact is still running
             // crashes natively. Quitting cuts off a running Compact and SQLite rolls it back at the next start.
-            runBlocking { withTimeoutOrNull(3_000L) { appScope.coroutineContext[Job]?.join() } }
+            runBlocking {
+                withTimeoutOrNull(3_000L) {
+                    appScope.coroutineContext[Job]?.join()
+                    dbWatchScope.coroutineContext[Job]?.join()
+                }
+            }
             runCatching { singleInstanceLock?.close() }
             SwingUtilities.invokeLater { onCompleteOnEdt() }
         }, "dialbird-desktop-shutdown").apply {
@@ -490,10 +501,16 @@ internal class DesktopAppServices(
             var dbInstance: DialbirdDatabase? = null
             val dbLock = Any()
             val dbWatchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val recordingInvalidatorRef = AtomicReference<CrossProcessRecordingInvalidator?>(null)
+            val shutdownStarted = AtomicBoolean(false)
             fun getDb(): DialbirdDatabase = synchronized(dbLock) {
                 dbInstance ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { db ->
                     dbInstance = db
-                    CrossProcessRecordingInvalidator(db, paths.databaseFile).start(dbWatchScope)
+                    if (!shutdownStarted.get()) {
+                        val invalidator = CrossProcessRecordingInvalidator(db, paths.databaseFile)
+                        recordingInvalidatorRef.set(invalidator)
+                        invalidator.start(dbWatchScope)
+                    }
                 }
             }
 
@@ -755,6 +772,9 @@ internal class DesktopAppServices(
                 raiseExistingWindowCallback = raiseExistingWindowCallback,
                 guiSyncLease = guiSyncLease,
                 guiSyncLeaseScope = guiSyncLeaseScope,
+                dbWatchScope = dbWatchScope,
+                recordingInvalidatorRef = recordingInvalidatorRef,
+                shutdownStarted = shutdownStarted,
                 companionPairingState = companionPairingState,
                 prefs = prefs,
                 appScope = appScope,

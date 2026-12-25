@@ -1103,8 +1103,6 @@ HSPLcom/dialbird/app/data/ingest/DispatcharrSourceMigrationKt;->**(**)**
 Lcom/dialbird/app/data/ingest/DispatcharrSourceMigrationKt;
 HSPLcom/dialbird/app/data/ingest/DispatcharrUrls;->**(**)**
 Lcom/dialbird/app/data/ingest/DispatcharrUrls;
-HSPLcom/dialbird/app/data/ingest/DispatcharrUrlsBase;->**(**)**
-Lcom/dialbird/app/data/ingest/DispatcharrUrlsBase;
 HSPLcom/dialbird/app/data/ingest/DohProvider;->**(**)**
 Lcom/dialbird/app/data/ingest/DohProvider;
 HSPLcom/dialbird/app/data/ingest/DohProvider$**;->**(**)**

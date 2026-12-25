@@ -55,7 +55,6 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.plex.PlexMediaItem
-import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -221,15 +220,53 @@ fun WatchNowHomeScreen(
     val showJellyfin = mods.jellyfin && state.jellyfin.enabled && state.jellyfin.isConfigured && !vodParentalLocked
 
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
-    val available = remember(showIptv, state.visibleChannels, state.unhealthyChannelIds, state.showUnhealthyFeeds) {
-        if (!showIptv) emptyList()
-        else if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
-        else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
+    val visiblePositions = remember(viewModel, showIptv, state.visibleChannels) {
+        if (!showIptv) emptyMap() else viewModel.visiblePositions(state.visibleChannels)
     }
-    val favorites = remember(available, state.favoriteChannelIds) {
-        ChannelDirectoryPolicy.resolveFavoriteChannels(available, state.favoriteChannelIds, limit = 12)
+    val hideUnhealthy = !state.showUnhealthyFeeds && state.unhealthyChannelIds.isNotEmpty()
+    val availableCount = remember(showIptv, state.visibleChannels, visiblePositions, state.unhealthyChannelIds, hideUnhealthy) {
+        if (!showIptv) {
+            0
+        } else if (!hideUnhealthy) {
+            state.visibleChannels.size
+        } else {
+            (state.visibleChannels.size - state.unhealthyChannelIds.count { it in visiblePositions }).coerceAtLeast(0)
+        }
     }
-    val live = favorites.ifEmpty { available.take(12) }
+    val availablePreview12 = remember(showIptv, state.visibleChannels, state.unhealthyChannelIds, hideUnhealthy) {
+        if (!showIptv) {
+            emptyList()
+        } else if (!hideUnhealthy) {
+            state.visibleChannels.take(12)
+        } else {
+            buildList(12) {
+                for (ch in state.visibleChannels) {
+                    if (ch.channelId !in state.unhealthyChannelIds) {
+                        add(ch)
+                        if (size >= 12) break
+                    }
+                }
+            }
+        }
+    }
+    val hasAvailableLive = availablePreview12.isNotEmpty()
+    // AND-PERF-3: Resolve up to 12 favorites in O(|favorites|) via visiblePositions preserving favoriteChannelIds order.
+    val favorites = remember(showIptv, state.visibleChannels, visiblePositions, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy) {
+        if (!showIptv || state.favoriteChannelIds.isEmpty()) {
+            emptyList()
+        } else {
+            buildList(minOf(state.favoriteChannelIds.size, 12)) {
+                for (id in state.favoriteChannelIds) {
+                    if (hideUnhealthy && id in state.unhealthyChannelIds) continue
+                    val idx = visiblePositions[id] ?: continue
+                    val ch = state.visibleChannels.getOrNull(idx) ?: continue
+                    add(ch)
+                    if (size >= 12) break
+                }
+            }
+        }
+    }
+    val live = favorites.ifEmpty { availablePreview12 }
 
     val plexShelves = remember(showPlex, state.plex.hubs, state.effectiveParentRules, state.activeProfile) {
         if (!showPlex) emptyList()
@@ -419,17 +456,27 @@ fun WatchNowHomeScreen(
     val smartContinuePreview15 = remember(smartContinueItems) { smartContinueItems.take(15) }
     val activeWatchlistPreview12 = remember(activeWatchlist) { activeWatchlist.take(12) }
     val activeWatchlistPreview15 = remember(activeWatchlist) { activeWatchlist.take(15) }
-    val featuredLive = if (reimagined) remember(favorites, available, state.lastChannelId) {
-        favorites.firstOrNull() ?: available.firstOrNull { it.channelId == state.lastChannelId }
-            ?: available.firstOrNull()
+    val featuredLive = if (reimagined) remember(
+        showIptv, favorites, availablePreview12, visiblePositions, state.visibleChannels,
+        state.unhealthyChannelIds, hideUnhealthy, state.lastChannelId,
+    ) {
+        if (!showIptv) {
+            null
+        } else {
+            favorites.firstOrNull()
+                ?: state.lastChannelId
+                    ?.takeIf { !hideUnhealthy || it !in state.unhealthyChannelIds }
+                    ?.let { visiblePositions[it]?.let(state.visibleChannels::getOrNull) }
+                ?: availablePreview12.firstOrNull()
+        }
     } else null
     val newHome = if (reimagined) remember(
         owner, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress, localResume,
-        featuredLive, available, favorites, state.watchedThresholdPercent, viewModel,
+        featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, viewModel,
     ) {
         buildHomeFeed(
             viewModel, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress,
-            localResume, featuredLive, available.take(12), favorites, state.watchedThresholdPercent,
+            localResume, featuredLive, availablePreview12, favorites, state.watchedThresholdPercent,
         )
     } else null
     val newHomeHasEntry = newHome != null && (
@@ -522,7 +569,7 @@ fun WatchNowHomeScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         liveHandoff?.let { bookmark ->
-            item("resume_live_handoff") {
+            item("resume_live_handoff", contentType = "home_handoff") {
                 DisposableEffect(bookmark) {
                     liveHandoffAttached = true
                     onDispose { liveHandoffAttached = false }
@@ -548,14 +595,14 @@ fun WatchNowHomeScreen(
             }
         }
         if (state.simpleTvMode) {
-            item(key = "simple_tv_quick_actions") {
+            item(key = "simple_tv_quick_actions", contentType = "simple_quick_actions") {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     if (showIptv) {
                         val quickChannel = featuredChannel ?: live.firstOrNull()
-                        item(key = "simple_live_tv") {
+                        item(key = "simple_live_tv", contentType = "simple_quick_card") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.bucket_live_tv),
                                 subtitle = quickChannel?.title ?: stringResource(Res.string.guide_watch_live_title),
@@ -568,11 +615,11 @@ fun WatchNowHomeScreen(
                                 },
                             )
                         }
-                        item(key = "simple_guide") {
+                        item(key = "simple_guide", contentType = "simple_quick_card") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.nav_tv_guide),
                                 subtitle = stringResource(Res.string.common_browse_tv_guide),
-                                badge = "${available.size}",
+                                badge = "$availableCount",
                                 badgeColor = DialbirdAccentText,
                                 modifier = Modifier.width(236.dp).assignEntryFocusIfFirst("simple_guide"),
                                 onClick = { viewModel.selectSection(NavSection.TV_GUIDE) },
@@ -580,7 +627,7 @@ fun WatchNowHomeScreen(
                         }
                     }
                     if (canShowVod) {
-                        item(key = "simple_watchlist") {
+                        item(key = "simple_watchlist", contentType = "simple_quick_card") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.vod_watchlist_title),
                                 subtitle = stringResource(DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, mods)),
@@ -592,7 +639,7 @@ fun WatchNowHomeScreen(
                         }
                     }
                     if (showIptv && favorites.isNotEmpty()) {
-                        item(key = "simple_favorites") {
+                        item(key = "simple_favorites", contentType = "simple_quick_card") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.nav_favorites),
                                 subtitle = stringResource(Res.string.guide_favorites_count, favorites.size),
@@ -606,7 +653,7 @@ fun WatchNowHomeScreen(
                 }
             }
             if (smartContinueItems.isNotEmpty()) {
-                item(key = "simple_continue_watching") {
+                item(key = "simple_continue_watching", contentType = "home_poster_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             stringResource(Res.string.vod_continue_watching),
@@ -618,7 +665,7 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(smartContinuePreview12, key = { "simple_ucw:${it.key}" }) { item ->
+                            items(smartContinuePreview12, key = { "simple_ucw:${it.key}" }, contentType = { "vod_poster" }) { item ->
                                 val episode = item.plexItem?.episodeCaption()
                                 val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state.plex)
                                 VodPosterCardBase(
@@ -639,7 +686,7 @@ fun WatchNowHomeScreen(
                 }
             }
             if (activeWatchlist.isNotEmpty()) {
-                item(key = "simple_watchlist_shelf") {
+                item(key = "simple_watchlist_shelf", contentType = "home_poster_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             stringResource(Res.string.vod_watchlist_title),
@@ -651,7 +698,7 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(activeWatchlistPreview12, key = { "simple_wl:${it.itemKey}" }) { entry ->
+                            items(activeWatchlistPreview12, key = { "simple_wl:${it.itemKey}" }, contentType = { "vod_poster" }) { entry ->
                                 VodPosterCardBase(
                                     title = entry.title,
                                     subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
@@ -671,7 +718,7 @@ fun WatchNowHomeScreen(
                 }
             }
             if (showIptv && live.isNotEmpty()) {
-                item(key = "simple_live_channels") {
+                item(key = "simple_live_channels", contentType = "home_channel_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             stringResource(if (favorites.isEmpty()) Res.string.home_on_now else Res.string.home_on_now_favorites),
@@ -683,7 +730,7 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(live.take(8), key = { "simple_ch:${it.channelId}" }) { channel ->
+                            items(live.take(8), key = { "simple_ch:${it.channelId}" }, contentType = { "simple_channel_card" }) { channel ->
                                 DialbirdDoubleRingCard(
                                     modifier = Modifier.width(220.dp).homeFocus("simple_ch:${channel.channelId}"),
                                     onClick = { viewModel.openChannelInSinglePlayer(channel) },
@@ -724,9 +771,10 @@ fun WatchNowHomeScreen(
                 canShowVod = canShowVod,
                 onEntryAttachedChanged = { attached -> setEntryAttached("reimagined", attached) },
                 resumeHandoffFocus = resumeHandoffFocus,
+                topRecordings = topRecordings,
             )
             if (!newHomeHasEntry && firstFocusableKey == null) {
-                item("home_empty") {
+                item("home_empty", contentType = "home_empty") {
                     DisposableEffect(setEntryAttached) {
                         setEntryAttached("home_empty", true)
                         onDispose { setEntryAttached("home_empty", false) }
@@ -748,7 +796,7 @@ fun WatchNowHomeScreen(
             if (!state.plex.isConfigured) {
                 val isPlexSetupEntry = "home_plex_setup" == firstFocusableKey
                 val plexSetupRequester = if (isPlexSetupEntry) entryFocus else requesters.rememberRequester("home_plex_setup")
-                item(key = "home_plex_setup") {
+                item(key = "home_plex_setup", contentType = "home_info_card") {
                     if (isPlexSetupEntry) {
                         DisposableEffect(entryFocus, setEntryAttached) {
                             setEntryAttached("home_plex_setup", true)
@@ -776,8 +824,11 @@ fun WatchNowHomeScreen(
                     }
                 }
             }
-            items(plexHistory,
-                key = { "home_${it.kind.key}" }) { shelf ->
+            items(
+                plexHistory,
+                key = { "home_${it.kind.key}" },
+                contentType = { "home_poster_shelf" },
+            ) { shelf ->
                 val headingRes = when (shelf.kind) {
                     PlexShelfKind.CONTINUE -> Res.string.home_plex_continue_watching
                     PlexShelfKind.HISTORY -> Res.string.home_plex_watch_history
@@ -811,7 +862,7 @@ fun WatchNowHomeScreen(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(shelf.items, key = shelf::cardKey) { item ->
+                        items(shelf.items, key = shelf::cardKey, contentType = { "plex_poster" }) { item ->
                             PlexPosterCard(
                                 item = item,
                                 plex = state.plex,
@@ -833,7 +884,7 @@ fun WatchNowHomeScreen(
                 }
             }
             if (plexDownloads.isNotEmpty()) {
-                item(key = "home_plex_downloads") {
+                item(key = "home_plex_downloads", contentType = "home_downloads_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             stringResource(Res.string.home_plex_downloads),
@@ -845,7 +896,7 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            items(plexDownloads, key = { "plex_dl:${it.downloadId}" }) { dl ->
+                            items(plexDownloads, key = { "plex_dl:${it.downloadId}" }, contentType = { "plex_download" }) { dl ->
                                 DialbirdDoubleRingCard(
                                     modifier = Modifier.width(168.dp).assignEntryFocusIfFirst("plex_dl:${dl.downloadId}"),
                                     onClick = { viewModel.playOfflineDownload(dl.downloadId) },
@@ -876,8 +927,8 @@ fun WatchNowHomeScreen(
         }
 
         // IPTV Live Shelves (strictly gated by enabledModules.iptvLive)
-        if (showIptv && available.isEmpty()) {
-            item(key = "home_live_heading") {
+        if (showIptv && !hasAvailableLive) {
+            item(key = "home_live_heading", contentType = "home_heading") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -896,7 +947,7 @@ fun WatchNowHomeScreen(
                     )
                 }
             }
-            item(key = "home_live_empty") {
+            item(key = "home_live_empty", contentType = "home_empty") {
                 if (!state.isSyncing && hasEnabledSource && failingSources.isNotEmpty()) {
                     Column(
                         modifier = Modifier
@@ -937,7 +988,7 @@ fun WatchNowHomeScreen(
 
         // Sports Hub Shelf (gated by effectiveSports)
         if (showSports && topGames.isNotEmpty()) {
-            item(key = "home_sports_shelf") {
+            item(key = "home_sports_shelf", contentType = "home_sports_shelf") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -960,7 +1011,7 @@ fun WatchNowHomeScreen(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(topGames, key = { "sport:${it.gameId}" }) { game ->
+                        items(topGames, key = { "sport:${it.gameId}" }, contentType = { "sport_card" }) { game ->
                             DialbirdDoubleRingCard(
                                 modifier = Modifier.width(204.dp).homeFocus("sport:${game.gameId}"),
                                 onClick = { viewModel.selectSection(NavSection.SPORTS) },
@@ -995,7 +1046,7 @@ fun WatchNowHomeScreen(
 
         // Synced VOD Watchlist Shelf
         if (activeWatchlist.isNotEmpty()) {
-            item(key = "home_vod_watchlist") {
+            item(key = "home_vod_watchlist", contentType = "home_poster_shelf") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -1020,7 +1071,7 @@ fun WatchNowHomeScreen(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(activeWatchlistPreview15, key = { "wl:${it.itemKey}" }) { entry ->
+                        items(activeWatchlistPreview15, key = { "wl:${it.itemKey}" }, contentType = { "vod_poster" }) { entry ->
                             VodPosterCardBase(
                                 title = entry.title,
                                 subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },

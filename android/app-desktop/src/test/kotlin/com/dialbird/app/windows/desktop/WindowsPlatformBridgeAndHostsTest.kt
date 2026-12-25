@@ -254,20 +254,43 @@ class WindowsPlatformBridgeAndHostsTest {
     }
 
     @Test
-    fun folderPickerScriptIncludesOwnerHwndAndParsesLastResultLine() {
-        val withOwner = Win32WindowStyle.buildDirectoryPickerPowerShellLines(hasInitialDir = true, hasOwnerHwnd = true)
-            .joinToString("\n")
-        assertTrue(withOwner.contains("IWin32Window"))
-        assertTrue(withOwner.contains("DIALBIRD_OWNER_HWND"))
+    fun folderPickerComDialogUsesPickFoldersOptionsAndDistinguishesCancelFromError() {
+        val opts = Win32WindowStyle.requiredFolderDialogOptions(0)
+        assertTrue((opts and Win32WindowStyle.FOS_PICKFOLDERS) != 0)
+        assertTrue((opts and Win32WindowStyle.FOS_FORCEFILESYSTEM) != 0)
+        assertTrue((opts and Win32WindowStyle.FOS_PATHMUSTEXIST) != 0)
+        assertTrue((opts and Win32WindowStyle.FOS_NOCHANGEDIR) != 0)
 
-        val noisyStdout = "WARNING: Profile initialized\nSome module banner\nOK:C:\\Recordings\\Dialbird\n"
-        val (completed, dir) = Win32WindowStyle.parseDirectoryPickerOutput(noisyStdout)
-        assertTrue(completed)
-        assertEquals(File("C:\\Recordings\\Dialbird"), dir)
+        val ok = Win32WindowStyle.interpretDialogShowHresult(Win32WindowStyle.S_OK, "C:\\Recordings\\Dialbird")
+        assertTrue(ok.completed)
+        assertEquals(File("C:\\Recordings\\Dialbird"), ok.selectedFile)
 
-        val (cancelled, cancelDir) = Win32WindowStyle.parseDirectoryPickerOutput("banner\nCANCEL\n")
-        assertTrue(cancelled)
-        assertNull(cancelDir)
+        val cancelled = Win32WindowStyle.interpretDialogShowHresult(Win32WindowStyle.HRESULT_ERROR_CANCELLED, null)
+        assertTrue("User cancel must complete cleanly without fallback dialog", cancelled.completed)
+        assertNull(cancelled.selectedFile)
+
+        val failed = Win32WindowStyle.interpretDialogShowHresult(0x80004005.toInt(), null)
+        assertFalse("COM failure must return completed=false so JFileChooser fallback runs", failed.completed)
+        assertNull(failed.selectedFile)
+
+        var capturedOwner: Long? = null
+        var capturedTitle: String? = null
+        val bridged = Win32WindowStyle.pickDirectoryWindowsCom(
+            initialDir = File("C:\\Temp"),
+            title = "Sélectionner le dossier d'enregistrements",
+            ownerHwnd = 12345L,
+            bridge = object : Win32WindowStyle.Win32FolderDialogBridge {
+                override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): Win32WindowStyle.ComFolderPickOutcome {
+                    capturedOwner = ownerHwnd
+                    capturedTitle = title
+                    return Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = File("C:\\Picked"))
+                }
+            },
+        )
+        assertEquals(12345L, capturedOwner)
+        assertEquals("Sélectionner le dossier d'enregistrements", capturedTitle)
+        assertTrue(bridged.completed)
+        assertEquals(File("C:\\Picked"), bridged.selectedFile)
     }
 
     @Test

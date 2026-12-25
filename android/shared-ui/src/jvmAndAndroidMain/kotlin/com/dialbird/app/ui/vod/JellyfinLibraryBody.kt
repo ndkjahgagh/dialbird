@@ -1,13 +1,10 @@
 package com.dialbird.app.ui.vod
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,11 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -32,13 +24,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -46,7 +36,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -63,7 +52,6 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
@@ -115,7 +103,7 @@ internal fun filterJellyfinItemsByPerson(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun JellyfinLibraryBody(
     state: MainUiState,
@@ -173,6 +161,10 @@ internal fun JellyfinLibraryBody(
     val showGrid = jf.selectedViewId != null || jf.searchQuery.isNotBlank()
     val homeShowingSpinner = jf.isLoadingHome && jf.resumeItems.isEmpty() && jf.latestItems.isEmpty()
     val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
+    val watchlistIndex = rememberVodWatchlistIndex(state.vodWatchlist)
+    val isJellyfinInWatchlist: (JellyfinItem) -> Boolean = remember(watchlistIndex) {
+        { item -> watchlistIndex.containsJellyfin(item) }
+    }
     val personFilteredResume = remember(jf.resumeItems, state.personFilterQuery, state.tmdbMetadataByKey, showGrid) {
         if (showGrid) emptyList()
         else filterJellyfinItemsByPerson(jf.resumeItems, state.personFilterQuery, state.tmdbMetadataByKey)
@@ -392,9 +384,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_resume",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
-                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
-                            },
+                            isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
@@ -419,9 +409,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_nextup",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
-                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
-                            },
+                            isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
@@ -446,9 +434,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_latest",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
-                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
-                            },
+                            isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
@@ -504,95 +490,38 @@ internal fun JellyfinLibraryBody(
                 }
             } else {
                 val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
-                // M260: Keep focused "Load more" pill mounted while loading and continue focus onto the first appended item.
-                val browseGridState = rememberLazyGridState()
-                var loadMoreFocused by remember { mutableStateOf(false) }
-                var loadMoreRequestedFrom by remember { mutableStateOf<Int?>(null) }
-                LaunchedEffect(jf.isLoadingItems, visibleBrowseItems.size) {
-                    if (jf.isLoadingItems) return@LaunchedEffect
-                    val previousSize = loadMoreRequestedFrom ?: return@LaunchedEffect
-                    loadMoreRequestedFrom = null
-                    if (visibleBrowseItems.isEmpty() || (visibleBrowseItems.size <= previousSize && jf.browseHasMore)) {
-                        return@LaunchedEffect
-                    }
-                    val target = previousSize.coerceAtMost(visibleBrowseItems.lastIndex)
-                    browseGridState.scrollToItem(target)
-                    withFrameNanos { }
-                    focusRestore.rememberRequester("jf_browse_${visibleBrowseItems[target].id}").requestFocusSafely()
-                }
-                val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
-                val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
-                val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
-                    if (state.isTvDevice) TvPosterGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
-                }
-                BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    val gridSpacing = 10.dp
-                    val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
-                    CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
-                        LazyVerticalGrid(
-                            state = browseGridState,
-                            columns = GridCells.Fixed(columns),
-                            horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                            contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = if (state.isTvDevice) 72.dp else 24.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .focusRequester(bodyContentEntryRequester)
-                                .focusGroup(),
-                        ) {
-                        gridItemsIndexed(visibleBrowseItems, key = { _, it -> it.id }, contentType = { _, _ -> "jf_poster" }) { idx, item ->
-                            val isFirstCol = (idx % columns) == 0
-                            val isLastCol = (idx % columns) == (columns - 1) || idx == visibleBrowseItems.lastIndex
-                            val inWatchlist = remember(item, state.vodWatchlist) { viewModel.isInJellyfinWatchlist(item) }
-                            JellyfinPosterCard(
-                                item = item,
-                                serverUrl = serverUrl,
-                                cacheAccountKey = cacheAccountKey,
-                                imageLoader = imageLoader,
-                                retryGeneration = retryGeneration,
-                                isInWatchlist = inWatchlist,
-                                onToggleWatchlist = {
-                                    viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
-                                },
-                                onPosterTerminalResult = onPosterTerminalResult,
-                                modifier = Modifier
-                                    .focusRequester(focusRestore.rememberRequester("jf_browse_${item.id}"))
-                                    .focusProperties {
-                                        start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
-                                        end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
-                                    },
-                                onClick = {
-                                    focusRestore.mark("jf_browse_${item.id}")
-                                    viewModel.openJellyfinDetail(item)
-                                },
-                            )
-                        }
-                        if (jf.browseHasMore) {
-                            item(span = { GridItemSpan(maxLineSpan) }, key = "jf_load_more") {
-                                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                    DialbirdActionPill(
-                                        label = stringResource(if (jf.isLoadingItems) Res.string.common_loading else Res.string.vod_load_more),
-                                        accentTint = DialbirdGold,
-                                        onPillFocusChanged = { focused ->
-                                            loadMoreFocused = focused
-                                            if (!focused && jf.isLoadingItems) loadMoreRequestedFrom = null
-                                        },
-                                        modifier = Modifier.focusProperties {
-                                            start = FocusRequester.Cancel
-                                            end = FocusRequester.Cancel
-                                        },
-                                        onClick = {
-                                            if (!jf.isLoadingItems) {
-                                                if (loadMoreFocused) loadMoreRequestedFrom = visibleBrowseItems.size
-                                                viewModel.loadMoreJellyfinBrowseItems()
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        }
-                    }
+                VodPosterGridScaffold(
+                    items = visibleBrowseItems,
+                    itemKey = { it.id },
+                    itemFocusKey = { "jf_browse_${it.id}" },
+                    itemContentType = "jf_poster",
+                    isTvDevice = state.isTvDevice,
+                    minCellWidth = minCell,
+                    hasMore = jf.browseHasMore,
+                    isLoading = jf.isLoadingItems,
+                    loadMoreKey = "jf_load_more",
+                    onLoadMore = { viewModel.loadMoreJellyfinBrowseItems() },
+                    focusRestore = focusRestore,
+                    entryFocusRequester = bodyContentEntryRequester,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { _, item, itemModifier ->
+                    JellyfinPosterCard(
+                        item = item,
+                        serverUrl = serverUrl,
+                        cacheAccountKey = cacheAccountKey,
+                        imageLoader = imageLoader,
+                        retryGeneration = retryGeneration,
+                        isInWatchlist = watchlistIndex.containsJellyfin(item),
+                        onToggleWatchlist = {
+                            viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
+                        },
+                        onPosterTerminalResult = onPosterTerminalResult,
+                        modifier = itemModifier,
+                        onClick = {
+                            focusRestore.mark("jf_browse_${item.id}")
+                            viewModel.openJellyfinDetail(item)
+                        },
+                    )
                 }
             }
         }
@@ -748,29 +677,40 @@ fun JellyfinPosterCard(
             rawOriginal = false,
         )
     }
-    val rawOriginalUrl = remember(serverUrl, targetId, imageType, imageTag, imageWidth) {
-        JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = imageTag,
-            maxWidth = imageWidth,
-            allowTagless = true,
-            forceJpg = false,
-            rawOriginal = true,
-        )
+    val hasLoader = imageLoader != null
+    val rawOriginalUrlProvider: (() -> String)? = remember(hasLoader, serverUrl, targetId, imageType, imageTag, imageWidth) {
+        if (!hasLoader) null
+        else {
+            {
+                JellyfinClient.buildItemImageUrl(
+                    serverUrl = serverUrl,
+                    itemId = targetId,
+                    imageType = imageType,
+                    tag = imageTag,
+                    maxWidth = imageWidth,
+                    allowTagless = true,
+                    forceJpg = false,
+                    rawOriginal = true,
+                )
+            }
+        }
     }
-    val forceJpgUrl = remember(serverUrl, targetId, imageType, imageTag, imageWidth) {
-        JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = imageTag,
-            maxWidth = imageWidth,
-            allowTagless = true,
-            forceJpg = true,
-            rawOriginal = false,
-        )
+    val forceJpgUrlProvider: (() -> String)? = remember(hasLoader, serverUrl, targetId, imageType, imageTag, imageWidth) {
+        if (!hasLoader) null
+        else {
+            {
+                JellyfinClient.buildItemImageUrl(
+                    serverUrl = serverUrl,
+                    itemId = targetId,
+                    imageType = imageType,
+                    tag = imageTag,
+                    maxWidth = imageWidth,
+                    allowTagless = true,
+                    forceJpg = true,
+                    rawOriginal = false,
+                )
+            }
+        }
     }
     val stableCacheKey = remember(cacheAccountKey, targetId, imageType, imageTag, imageWidth) {
         if (imageTag.isNotBlank()) {
@@ -801,9 +741,9 @@ fun JellyfinPosterCard(
         title = item.name,
         subtitle = subtitle,
         rating = item.communityRating?.let { String.format(Locale.US, "%.1f", it) }.orEmpty(),
-        posterUrl = if (imageLoader != null) imageUrl else "",
-        rawOriginalUrl = if (imageLoader != null) rawOriginalUrl else "",
-        forceJpgUrl = if (imageLoader != null) forceJpgUrl else "",
+        posterUrl = if (hasLoader) imageUrl else "",
+        rawOriginalUrlProvider = rawOriginalUrlProvider,
+        forceJpgUrlProvider = forceJpgUrlProvider,
         imageLoader = imageLoader,
         retryGeneration = retryGeneration,
         progressFraction = if (item.played) 0f else progressFrac,

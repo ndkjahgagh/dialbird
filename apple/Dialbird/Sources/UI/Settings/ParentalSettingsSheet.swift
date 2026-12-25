@@ -9,13 +9,14 @@ struct ParentalSheet: View {
     @State private var errorMsg = ""
     @State private var filterText = ""
     @State private var showDisablePinConfirm = false
-    @State private var cachedSearchRevision: Int64 = -1
-    @State private var cachedSearchCount: Int = -1
-    @State private var cachedSearchEntries: [(channel: ChannelEntity, lowerTitle: String, lowerBucket: String)] = []
+    @State private var matchingChannels: [ChannelEntity] = []
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.settingsSlice
+        let _ = model.catalogSlice.catalogRevision
+        let st = model.currentState
         let p = st.parent
+        let channelSearchTaskKey = "\(st.catalogRevision)|\(st.enabledChannelCount)|\(filterText)"
         NavigationStack {
             Form {
                 if !p.enabled {
@@ -61,52 +62,18 @@ struct ParentalSheet: View {
                     Section {
                         Toggle(model.loc("parental_lock_sports_replays"), isOn: Binding(
                             get: { p.lockReplays },
-                            set: { val in
-                                model.store.changeParentRules(
-                                    rules: ParentRules(
-                                        enabled: p.enabled,
-                                        unlocked: p.unlocked,
-                                        channels: p.channels,
-                                        groups: p.groups,
-                                        lockReplays: val,
-                                        blockAdult: p.blockAdult,
-                                        maxRating: p.maxRating
-                                    )
-                                )
-                            }
+                            set: { model.store.changeParentRules(rules: p.updating(lockReplays: $0)) }
                         ))
                         // D-44: content limits enforced by ParentalGate while locked.
                         Toggle(model.loc("parental_block_adult_title"), isOn: Binding(
                             get: { p.blockAdult },
-                            set: { val in
-                                model.store.changeParentRules(
-                                    rules: ParentRules(
-                                        enabled: p.enabled,
-                                        unlocked: p.unlocked,
-                                        channels: p.channels,
-                                        groups: p.groups,
-                                        lockReplays: p.lockReplays,
-                                        blockAdult: val,
-                                        maxRating: p.maxRating
-                                    )
-                                )
-                            }
+                            set: { model.store.changeParentRules(rules: p.updating(blockAdult: $0)) }
                         ))
                         Text(model.loc("parental_block_adult_sub")).font(.caption).foregroundStyle(.secondary)
                         Picker(model.loc("parental_max_rating_title"), selection: Binding<String>(
                             get: { ParentalGate.shared.normalizeMaxRatingChoice(raw: p.maxRating) ?? "" },
                             set: { val in
-                                model.store.changeParentRules(
-                                    rules: ParentRules(
-                                        enabled: p.enabled,
-                                        unlocked: p.unlocked,
-                                        channels: p.channels,
-                                        groups: p.groups,
-                                        lockReplays: p.lockReplays,
-                                        blockAdult: p.blockAdult,
-                                        maxRating: val.isEmpty ? nil : val
-                                    )
-                                )
+                                model.store.changeParentRules(rules: p.updating(maxRating: val.isEmpty ? nil : val))
                             }
                         )) {
                             Text(model.loc("parental_max_rating_off")).tag("")
@@ -116,6 +83,24 @@ struct ParentalSheet: View {
                             Text("R / TV-MA").tag("R")
                         }
                         Text(model.loc("parental_max_rating_sub")).font(.caption).foregroundStyle(.secondary)
+
+                        // A-PARITY-2: Idle auto re-lock & Biometric parental unlock.
+                        Picker(model.loc("settings_parental_idle_relock_title"), selection: Binding<Int>(
+                            get: { Int(st.parentalIdleRelockMinutes) },
+                            set: { model.store.setParentalIdleRelockMinutes(minutes: Int32($0)) }
+                        )) {
+                            Text(model.loc("common_off")).tag(0)
+                            ForEach([5, 15, 30, 60], id: \.self) { mins in
+                                Text(model.loc("common_minutes_short", Int64(mins))).tag(mins)
+                            }
+                        }
+                        #if !os(tvOS)
+                        Toggle(model.loc("parental_biometric_toggle_title"), isOn: Binding(
+                            get: { st.biometricParentalEnabled },
+                            set: { model.store.setBiometricParentalEnabled(enabled: $0) }
+                        ))
+                        #endif
+
                         Button(model.loc("parental_lock_now")) {
                             model.store.lockParentalControls()
                             dismiss()
@@ -132,17 +117,7 @@ struct ParentalSheet: View {
                                 Button {
                                     var next = p.groups
                                     if locked { next.remove(group) } else { next.insert(group) }
-                                    model.store.changeParentRules(
-                                        rules: ParentRules(
-                                            enabled: p.enabled,
-                                            unlocked: p.unlocked,
-                                            channels: p.channels,
-                                            groups: next,
-                                            lockReplays: p.lockReplays,
-                                            blockAdult: p.blockAdult,
-                                            maxRating: p.maxRating
-                                        )
-                                    )
+                                    model.store.changeParentRules(rules: p.updating(groups: next))
                                 } label: {
                                     HStack {
                                         Text(group)
@@ -159,28 +134,12 @@ struct ParentalSheet: View {
                     if st.enabledChannelCount > 0 {
                         Section(model.loc("nav_all_channels")) {
                             TextField(model.loc("parental_filter_list"), text: $filterText)
-                            let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let list: [ChannelEntity] = q.isEmpty
-                                ? Array(cachedSearchEntries.prefix(60).map(\.channel))
-                                : Array(cachedSearchEntries.lazy.filter {
-                                    $0.lowerTitle.contains(q) || $0.lowerBucket.contains(q)
-                                }.prefix(60).map(\.channel))
-                            ForEach(list, id: \.channelId) { ch in
+                            ForEach(matchingChannels, id: \.channelId) { ch in
                                 let locked = p.channels.contains(ch.channelId)
                                 Button {
                                     var next = p.channels
                                     if locked { next.remove(ch.channelId) } else { next.insert(ch.channelId) }
-                                    model.store.changeParentRules(
-                                        rules: ParentRules(
-                                            enabled: p.enabled,
-                                            unlocked: p.unlocked,
-                                            channels: next,
-                                            groups: p.groups,
-                                            lockReplays: p.lockReplays,
-                                            blockAdult: p.blockAdult,
-                                            maxRating: p.maxRating
-                                        )
-                                    )
+                                    model.store.changeParentRules(rules: p.updating(channels: next))
                                 } label: {
                                     HStack {
                                         Text(ch.title)
@@ -210,24 +169,29 @@ struct ParentalSheet: View {
             } message: {
                 Text(model.loc("parental_disable_pin_confirm_body"))
             }
-            .onAppear {
-                ensureSearchIndex(st)
-            }
-            .onChange(of: "\(st.catalogRevision)|\(st.enabledChannelCount)") { _, _ in
-                ensureSearchIndex(model.uiState)
+            .task(id: channelSearchTaskKey) {
+                // A-PERF-2: Bounded Kotlin-side search avoids bridging 40k allEnabledChannels on sheet appear.
+                let snapshot = UncheckedSendable(value: model.currentState)
+                let q = filterText
+                let worker = Task.detached(priority: .userInitiated) {
+                    UncheckedSendable(
+                        value: AppleModelBuilders.shared.searchAllEnabledChannels(
+                            state: snapshot.value,
+                            query: q,
+                            limit: 60
+                        )
+                    )
+                }
+                let result = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                if !Task.isCancelled {
+                    matchingChannels = result.value
+                }
             }
         }
-    }
-
-    private func ensureSearchIndex(_ st: MainUiState) {
-        let rev = st.catalogRevision
-        let cnt = Int(st.enabledChannelCount)
-        if cachedSearchRevision == rev && cachedSearchCount == cnt {
-            return
-        }
-        cachedSearchEntries = st.allEnabledChannels.map { ($0, $0.title.lowercased(), $0.bucket.lowercased()) }
-        cachedSearchRevision = rev
-        cachedSearchCount = cnt
     }
 
     private func submitPin(create: Bool) {

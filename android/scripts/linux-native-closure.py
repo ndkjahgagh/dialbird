@@ -54,7 +54,7 @@ HOST_ABI_PACKAGES = {
     "libsystemd0": ("libsystemd.so.",),
     "libudev1": ("libudev.so.",),
 }
-ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6", "xdg-utils")
+ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6", "python3", "python3-gi", "xdg-utils")
 # RPM equivalents: RPM distributions name library packages differently (and per distribution), so the portable
 # form is the soname capability each library package provides, one per HOST_ABI_PACKAGES entry.
 RPM_SONAME_BY_PACKAGE = {
@@ -100,7 +100,7 @@ RPM_SONAME_BY_PACKAGE = {
     "libxtst6": "libXtst.so.6",
 }
 # Same package names on Fedora/RHEL and openSUSE.
-ADDITIONAL_RPM_PACKAGES = ("ca-certificates", "xdg-utils")
+ADDITIONAL_RPM_PACKAGES = ("ca-certificates", "python3", "python3-gobject", "xdg-utils")
 RPM_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64", "ppc64", "ppc64le", "s390x", "riscv64"})
 RPM_SCRIPTLETS = (("PRETRANS", "%pretrans"), ("PREIN", "%pre"), ("POSTIN", "%post"),
                   ("PREUN", "%preun"), ("POSTUN", "%postun"), ("POSTTRANS", "%posttrans"))

@@ -13,10 +13,26 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
     }
 
 
-    func testShelfRejectsUnroutableResumeTargetsAndExpiresUnrefreshedGames() throws {
-        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "offline_vod:123"))
-        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "iptv_vod:123"))
+    func testShelfRoutesSupportedResumeTargetsRejectsUnknownAndExpiresUnrefreshedGames() throws {
+        // A-BUG-4: Plex, Jellyfin, offline VOD, IPTV VOD, and recordings all deep-link cleanly.
+        let plexUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "plex:srv1:42"))
+        XCTAssertEqual(plexUrl.host, "plex")
+        let jellyfinUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "jellyfin:item-99"))
+        XCTAssertEqual(jellyfinUrl.absoluteString, "dialbird://jellyfin/item-99")
+        let offlineUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "offline_vod:123"))
+        XCTAssertEqual(offlineUrl.absoluteString, "dialbird://offline_vod/123")
+        let iptvVodUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "iptv_vod:123"))
+        XCTAssertEqual(iptvVodUrl.host, "vod")
         XCTAssertNotNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "recording:123"))
+
+        // Unroutable schemes and malformed keys are still rejected.
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "unknown:123"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "plex:"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "plex:srv:"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "jellyfin:"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "offline_vod:"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "catchup:missingstart"))
+
         let suite = "shelf-expiry-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }

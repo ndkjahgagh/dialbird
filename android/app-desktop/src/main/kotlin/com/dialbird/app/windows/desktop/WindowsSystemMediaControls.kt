@@ -3,8 +3,10 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.DialbirdStore
 import com.sun.jna.CallbackReference
 import com.sun.jna.Function
+import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
+import com.sun.jna.NativeLibrary
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.WString
@@ -79,7 +81,7 @@ class WindowsSystemMediaControls(
         val hwnd = when {
             window == null || !window.isDisplayable -> 0L
             Platform.isWindows() -> runCatching { Pointer.nativeValue(Native.getWindowPointer(window)) }.getOrNull() ?: 0L
-            Platform.isLinux() -> runCatching { Pointer.nativeValue(Native.getWindowPointer(window)) }
+            Platform.isLinux() || Platform.isMac() -> runCatching { Pointer.nativeValue(Native.getWindowPointer(window)) }
                 .getOrNull()
                 ?.takeIf { it != 0L }
                 ?: System.identityHashCode(window).toLong().let { if (it == 0L) 1L else it }
@@ -164,6 +166,7 @@ class WindowsSystemMediaControls(
             return when {
                 Platform.isWindows() -> WinRtSmtcBackend()
                 Platform.isLinux() -> MprisDbusBackend()
+                Platform.isMac() -> MacOsNowPlayingBackend()
                 else -> null
             }
         }
@@ -672,6 +675,8 @@ internal class MprisDbusBackend(
             return """{"active":${state.active},"status":"$status","title":"${jsonEsc(state.title)}","subtitle":"${jsonEsc(state.subtitle)}","canSkip":${state.canSkip}}"""
         }
 
+        internal const val DESKTOP_ENTRY_NAME = "dialbird-desktop"
+
         private val MPRIS_PYTHON_SCRIPT = """
             import json, os, sys, threading
             try:
@@ -739,7 +744,7 @@ internal class MprisDbusBackend(
             def on_get_property(conn, sender, obj_path, iface, prop):
                 if iface == 'org.mpris.MediaPlayer2':
                     if prop == 'Identity': return GLib.Variant('s', 'Dialbird')
-                    if prop == 'DesktopEntry': return GLib.Variant('s', 'dialbird')
+                    if prop == 'DesktopEntry': return GLib.Variant('s', '$DESKTOP_ENTRY_NAME')
                     if prop in ('CanQuit', 'CanRaise', 'HasTrackList'): return GLib.Variant('b', False)
                     if prop in ('SupportedUriSchemes', 'SupportedMimeTypes'): return GLib.Variant('as', [])
                 if iface == 'org.mpris.MediaPlayer2.Player':
@@ -824,5 +829,160 @@ internal class MprisDbusBackend(
             except Exception:
                 sys.exit(1)
         """.trimIndent()
+
+        internal fun mprisScriptForTest(): String = MPRIS_PYTHON_SCRIPT
+    }
+}
+
+/**
+ * macOS Now Playing integration (`MPNowPlayingInfoCenter`) via JNA Objective-C runtime (`libobjc`).
+ * Publishes active channel/program title, subtitle/artist, playback rate, and `MPNowPlayingPlaybackState`
+ * to macOS Control Center / Now Playing menu bar item without launching external processes.
+ */
+internal class MacOsNowPlayingBackend(
+    private val bridgeFactory: () -> ObjcNowPlayingBridge? = { JnaMacOsNowPlayingBridge.create() },
+) : WindowsSystemMediaControls.Backend {
+
+    internal enum class PlaybackState(val nativeValue: Long) {
+        PLAYING(1L),
+        PAUSED(2L),
+        STOPPED(3L),
+    }
+
+    internal interface ObjcNowPlayingBridge : Closeable {
+        fun updateNowPlaying(
+            active: Boolean,
+            title: String,
+            subtitle: String,
+            playbackRate: Double,
+            playbackState: PlaybackState,
+        )
+    }
+
+    private var bridge: ObjcNowPlayingBridge? = null
+
+    override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean {
+        val created = runCatching { bridgeFactory() }.getOrNull() ?: return false
+        bridge = created
+        return true
+    }
+
+    override fun apply(state: WindowsSystemMediaControls.MediaState) {
+        val activeBridge = bridge ?: return
+        val pbState = when {
+            !state.active -> PlaybackState.STOPPED
+            state.isPlaying -> PlaybackState.PLAYING
+            else -> PlaybackState.PAUSED
+        }
+        val rate = if (state.active && state.isPlaying) 1.0 else 0.0
+        runCatching {
+            activeBridge.updateNowPlaying(
+                active = state.active,
+                title = state.title.take(256),
+                subtitle = state.subtitle.take(256),
+                playbackRate = rate,
+                playbackState = pbState,
+            )
+        }
+    }
+
+    override fun close() {
+        val activeBridge = bridge
+        bridge = null
+        if (activeBridge != null) {
+            runCatching {
+                activeBridge.updateNowPlaying(
+                    active = false,
+                    title = "",
+                    subtitle = "",
+                    playbackRate = 0.0,
+                    playbackState = PlaybackState.STOPPED,
+                )
+            }
+            runCatching { activeBridge.close() }
+        }
+    }
+
+    private interface ObjcRuntime : Library {
+        fun objc_getClass(name: String): Pointer?
+        fun sel_registerName(name: String): Pointer?
+    }
+
+    private class JnaMacOsNowPlayingBridge(
+        private val objc: ObjcRuntime,
+        private val msgSendFn: Function,
+        private val defaultCenter: Pointer,
+        private val clsNsMutableDict: Pointer,
+        private val clsNsString: Pointer,
+        private val clsNsNumber: Pointer,
+    ) : ObjcNowPlayingBridge {
+        private val selDictionary = objc.sel_registerName("dictionary")!!
+        private val selStringWithUtf8 = objc.sel_registerName("stringWithUTF8String:")!!
+        private val selNumberWithDouble = objc.sel_registerName("numberWithDouble:")!!
+        private val selSetObjectForKey = objc.sel_registerName("setObject:forKey:")!!
+        private val selSetNowPlayingInfo = objc.sel_registerName("setNowPlayingInfo:")!!
+        private val selSetPlaybackState = objc.sel_registerName("setPlaybackState:")!!
+
+        private fun nsString(text: String): Pointer? =
+            msgSendFn.invokePointer(arrayOf<Any?>(clsNsString, selStringWithUtf8, text))
+
+        private fun nsNumber(value: Double): Pointer? =
+            msgSendFn.invokePointer(arrayOf<Any?>(clsNsNumber, selNumberWithDouble, value))
+
+        override fun updateNowPlaying(
+            active: Boolean,
+            title: String,
+            subtitle: String,
+            playbackRate: Double,
+            playbackState: PlaybackState,
+        ) {
+            if (!active) {
+                msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetNowPlayingInfo, null))
+                msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetPlaybackState, playbackState.nativeValue))
+                return
+            }
+            val dict = msgSendFn.invokePointer(arrayOf<Any?>(clsNsMutableDict, selDictionary)) ?: return
+            val titleKey = nsString("title")
+            val titleVal = nsString(title.ifBlank { "Dialbird" })
+            if (titleKey != null && titleVal != null) {
+                msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, titleVal, titleKey))
+            }
+            if (subtitle.isNotBlank()) {
+                val artistKey = nsString("artist")
+                val artistVal = nsString(subtitle)
+                if (artistKey != null && artistVal != null) {
+                    msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, artistVal, artistKey))
+                }
+            }
+            val rateKey = nsString("MPNowPlayingInfoPropertyPlaybackRate")
+            val rateVal = nsNumber(playbackRate)
+            if (rateKey != null && rateVal != null) {
+                msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, rateVal, rateKey))
+            }
+            msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetNowPlayingInfo, dict))
+            msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetPlaybackState, playbackState.nativeValue))
+        }
+
+        override fun close() = Unit
+
+        companion object {
+            fun create(): ObjcNowPlayingBridge? {
+                if (!Platform.isMac()) return null
+                return runCatching {
+                    NativeLibrary.getInstance("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
+                    val objcLib = NativeLibrary.getInstance("objc")
+                    val objc = Native.load("objc", ObjcRuntime::class.java)
+                    val msgSend = objcLib.getFunction("objc_msgSend")
+                    val clsCenter = objc.objc_getClass("MPNowPlayingInfoCenter") ?: return@runCatching null
+                    val clsDict = objc.objc_getClass("NSMutableDictionary") ?: return@runCatching null
+                    val clsStr = objc.objc_getClass("NSString") ?: return@runCatching null
+                    val clsNum = objc.objc_getClass("NSNumber") ?: return@runCatching null
+                    val selDefaultCenter = objc.sel_registerName("defaultCenter") ?: return@runCatching null
+                    val center = msgSend.invokePointer(arrayOf<Any?>(clsCenter, selDefaultCenter))
+                        ?: return@runCatching null
+                    JnaMacOsNowPlayingBridge(objc, msgSend, center, clsDict, clsStr, clsNum)
+                }.getOrNull()
+            }
+        }
     }
 }

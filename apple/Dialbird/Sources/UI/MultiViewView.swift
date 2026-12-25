@@ -554,7 +554,13 @@ struct MultiViewView: View {
             cachedSwapMatches = []
             let snapshot = UncheckedSendable(value: st)
             let worker = Task.detached(priority: .userInitiated) {
-                UncheckedSendable(value: Self.swapPickerChannels(snapshot.value.visibleChannels, query: q))
+                UncheckedSendable(
+                    value: AppleModelBuilders.shared.searchVisibleChannels(
+                        state: snapshot.value,
+                        query: q,
+                        limit: 120
+                    )
+                )
             }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             if !Task.isCancelled { cachedSwapChannels = result.value }

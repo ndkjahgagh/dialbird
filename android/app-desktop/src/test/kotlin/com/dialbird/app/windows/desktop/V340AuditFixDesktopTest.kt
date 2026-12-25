@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class V340AuditFixDesktopTest {
 
@@ -168,12 +169,22 @@ class V340AuditFixDesktopTest {
         assertTrue(ar.dvrRecordingFmt(1, 5).contains("1"))
         assertTrue(ar.dvrRecordingFmt(1, 5).contains("5"))
 
-        // Verify French apostrophe title is never interpolated into PowerShell script text
-        val psLines = Win32WindowStyle.buildDirectoryPickerPowerShellLines(hasInitialDir = true)
-        val psScript = psLines.joinToString("\n")
-        assertTrue(psScript.contains("\$env:DIALBIRD_DLG_TITLE"))
-        assertFalse(psScript.contains("Select Dialbird DVR Recordings Folder"))
-        assertFalse(psScript.contains("Sélectionner"))
+        // Verify French apostrophe title passes directly to in-process COM IFileOpenDialog without shell interpolation
+        val frenchTitle = DesktopTrayAndDialogStrings.forLanguageTag("fr").selectDvrFolderTitle
+        var receivedTitle = ""
+        val comResult = Win32WindowStyle.pickDirectoryWindowsCom(
+            initialDir = null,
+            title = frenchTitle,
+            ownerHwnd = null,
+            bridge = object : Win32WindowStyle.Win32FolderDialogBridge {
+                override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): Win32WindowStyle.ComFolderPickOutcome {
+                    receivedTitle = title
+                    return Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = null)
+                }
+            },
+        )
+        assertTrue(comResult.completed)
+        assertEquals(frenchTitle, receivedTitle)
 
         // Verify headless tray locale/state calls are safe no-ops without AWT SystemTray
         val mgr = DesktopTrayManager(isTraySupportedProvider = { false })

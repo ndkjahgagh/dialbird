@@ -20,6 +20,7 @@ FORBIDDEN_GPL_LICENSE_NAME = "GPL-3.0.txt"
 DEFAULT_INVENTORY_PATH = DEFAULT_LICENSES_DIR / INVENTORY_NAME
 DEFAULT_NOTICES_PATH = DEFAULT_LICENSES_DIR / NOTICES_NAME
 DEFAULT_DLL_PATH = REPO_ROOT / "windows/.tools/mpv-lgpl/libmpv-2.dll"
+GPL_MARKERS_CONFIG_PATH = REPO_ROOT / "android/scripts/gpl-prohibited-markers.json"
 EXPECTED_RELEASE_CHANNEL_URL = "https://github.com/ndkjahgagh/dialbird/releases"
 
 REQUIRED_BASE_NOTICES = (
@@ -31,28 +32,17 @@ REQUIRED_BASE_NOTICES = (
     "THIRD-PARTY-NOTICES.txt",
 )
 
-FORBIDDEN_GPL_MARKERS = (
-    b"--enable-gpl",
-    b"--enable-nonfree",
-    b"-Dgpl=true",
-    b"libx264",
-    b"x264_encoder_open",
-    b"libx265",
-    b"x265_encoder_open",
-    b"librubberband",
-    b"rubberband_new",
-    b"libfdk_aac",
-    b"aacEncoder_Open",
-    b"fdk-aac",
-    b"libdvdcss",
-    b"dvdcss_open",
-    b"libvidstab",
-    b"libxvid",
-    b"libdavs2",
-    b"libxavs2",
-    b"libfrei0r",
-    b"This build of mpv is licensed under the GPL",
-)
+
+def _load_gpl_markers_config():
+    data = json.loads(GPL_MARKERS_CONFIG_PATH.read_text(encoding="utf-8"))
+    markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
+    if not markers:
+        raise ValueError(f"Empty forbidden_gpl_markers in {GPL_MARKERS_CONFIG_PATH}")
+    foreign = frozenset(name.casefold() for name in data.get("foreign_windows_offer_files", ()))
+    return markers, foreign
+
+
+FORBIDDEN_GPL_MARKERS, FOREIGN_WINDOWS_OFFER_FILES = _load_gpl_markers_config()
 
 ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
 MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
@@ -431,9 +421,14 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
     with ZipFile(msix_path) as archive:
         members = zip_members(archive)
         for member in members:
+            leaf_lower = PurePosixPath(member).name.casefold()
             require(
-                PurePosixPath(member).name.casefold() != FORBIDDEN_GPL_LICENSE_NAME.casefold(),
+                leaf_lower != FORBIDDEN_GPL_LICENSE_NAME.casefold(),
                 f"{msix_path.name}!/{member}: forbidden {FORBIDDEN_GPL_LICENSE_NAME} packaged in MSIX",
+            )
+            require(
+                leaf_lower not in FOREIGN_WINDOWS_OFFER_FILES,
+                f"{msix_path.name}!/{member}: forbidden foreign-OS source offer/inventory packaged in Windows archive",
             )
         prefix = "DialbirdDesktop/" if msix_path.suffix.lower() == ".zip" else ""
         require(all(member.startswith(prefix) and "\\" not in member and ".." not in member.split("/")

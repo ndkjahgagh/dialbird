@@ -1,5 +1,6 @@
 """Shared CI guardrails for GitHub Actions."""
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -60,28 +61,18 @@ TEST_ALLOWED_TOKENS = {
     "url-secret-888",
 }
 
-FORBIDDEN_NATIVE_MARKERS = (
-    b"--enable-gpl",
-    b"--enable-nonfree",
-    b"-Dgpl=true",
-    b"libx264",
-    b"x264_encoder_open",
-    b"libx265",
-    b"x265_encoder_open",
-    b"librubberband",
-    b"rubberband_new",
-    b"libfdk_aac",
-    b"aacEncoder_Open",
-    b"fdk-aac",
-    b"libdvdcss",
-    b"dvdcss_open",
-    b"libvidstab",
-    b"libxvid",
-    b"libdavs2",
-    b"libxavs2",
-    b"libfrei0r",
-    b"This build of mpv is licensed under the GPL",
-)
+_GPL_MARKERS_CONFIG = pathlib.Path(__file__).resolve().with_name("gpl-prohibited-markers.json")
+
+
+def _load_forbidden_native_markers() -> tuple[bytes, ...]:
+    data = json.loads(_GPL_MARKERS_CONFIG.read_text(encoding="utf-8"))
+    markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
+    if not markers:
+        raise ValueError(f"Empty forbidden_gpl_markers in {_GPL_MARKERS_CONFIG}")
+    return markers
+
+
+FORBIDDEN_NATIVE_MARKERS = _load_forbidden_native_markers()
 FORBIDDEN_NATIVE_MARKERS_LOWER = tuple(m.lower() for m in FORBIDDEN_NATIVE_MARKERS)
 ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
 MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")

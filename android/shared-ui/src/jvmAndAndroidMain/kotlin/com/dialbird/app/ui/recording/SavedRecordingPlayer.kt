@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -49,12 +50,9 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
@@ -113,18 +111,20 @@ import com.dialbird.app.ui.isMediaRewindKey
 import com.dialbird.app.ui.isSpaceKey
 import com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs
 import com.dialbird.app.ui.theme.*
+import com.dialbird.app.ui.player.CoalescedSeekController
+import com.dialbird.app.ui.player.TvFocusableScrubBar
+import com.dialbird.app.ui.player.awaitKeepAliveOrDelay
 import com.dialbird.app.ui.player.rememberVideoPalette
 import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -161,9 +161,14 @@ private data class SavedPlayerLifecycleFlags(
 )
 
 @Immutable
-private data class SavedPlayerTransportSnapshot(
-    val isPlaying: Boolean = false,
+private data class SavedPlayerTransportButtonState(
     val playWhenReady: Boolean = false,
+    val currentPartIndex: Int = 0,
+    val canRestartCurrentPart: Boolean = false,
+)
+
+@Immutable
+private data class SavedPlayerTimelineSnapshot(
     val currentPartIndex: Int = 0,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -641,6 +646,11 @@ internal fun SavedPlayer(
         runCatching { player.setPlaybackSpeed(playbackSpeed) }
     }
 
+    val scope = rememberCoroutineScope()
+    val seekCoalescer = remember(sessionKey) { CoalescedSeekController() }
+    var coalescedSeekTargetCumMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
+    var coalescedSeekJob by remember(sessionKey) { mutableStateOf<Job?>(null) }
+    val tvTimelineFocusRequester = remember { FocusRequester() }
     var controlsVisible by remember(sessionKey) { mutableStateOf(true) }
     val surfaceFocusRequester = remember { FocusRequester() }
     val playPauseFocus = remember { FocusRequester() }
@@ -653,16 +663,73 @@ internal fun SavedPlayer(
         osdKeepAlive.trySend(Unit)
     }
 
+    fun flushCoalescedSeek() {
+        coalescedSeekJob?.cancel()
+        coalescedSeekJob = null
+        if (!seekCoalescer.isActive) {
+            coalescedSeekTargetCumMs = null
+            return
+        }
+        val wasRelativeMode = seekCoalescer.isLiveTimeshift
+        if (wasRelativeMode) {
+            val delta = seekCoalescer.consumeCommitDelta()
+            coalescedSeekTargetCumMs = null
+            if (delta != null) {
+                seekRelativeCumulativeMs(delta)
+            }
+        } else {
+            val target = seekCoalescer.consumeCommitTarget()
+            coalescedSeekTargetCumMs = null
+            if (target != null) {
+                seekToCumulativeMs(target)
+            }
+        }
+    }
+
+    fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
+        bumpOsd()
+        val snap = player.state.value
+        multipartTimeline.syncFromPartDurations(snap.partDurationsMs)
+        val partIdx = snap.currentPartIndex.coerceIn(0, (latestTrackedUris.value.size - 1).coerceAtLeast(0))
+        val partDur = snap.durationMs.takeIf { it > 0L } ?: 0L
+        if (partDur > 0L) multipartTimeline.updatePartDuration(partIdx, partDur)
+        val curCumMs = multipartTimeline.cumulativePositionMsOrNull(partIdx, snap.currentPositionMs.coerceAtLeast(0L))
+            ?: snap.currentPositionMs.coerceAtLeast(0L)
+        val totalDurMs = multipartTimeline.totalDurationMs()
+        val useRelative = totalDurMs <= 0L
+        val previewTarget = seekCoalescer.step(
+            currentPosMs = curCumMs,
+            durationMs = totalDurMs,
+            deltaMs = deltaMs,
+            isLiveTimeshift = useRelative,
+        )
+        coalescedSeekTargetCumMs = if (useRelative) null else previewTarget
+        coalescedSeekJob?.cancel()
+        val delayMs = if (isRepeat) 240L else 420L
+        coalescedSeekJob = scope.launch {
+            delay(delayMs)
+            flushCoalescedSeek()
+        }
+    }
+
+    DisposableEffect(sessionKey) {
+        onDispose {
+            coalescedSeekJob?.cancel()
+            coalescedSeekJob = null
+            seekCoalescer.cancel()
+        }
+    }
+
     // Only suspend auto-hide for active modal/scrubbing/pause/error — never merely because
     // default TV focus sits on playPauseFocus inside the bottom controls.
-    val suspendAutoHide = showSpeedPicker || isScrubbing || !isPlaying || playbackError
-    val showControls = controlsVisible || showSpeedPicker || isScrubbing
+    val suspendAutoHide = showSpeedPicker || isScrubbing || coalescedSeekTargetCumMs != null || !isPlaying || playbackError
+    val showControls = controlsVisible || showSpeedPicker || isScrubbing || coalescedSeekTargetCumMs != null
     val osdTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(4_000)
     LaunchedEffect(controlsVisible, suspendAutoHide, osdTimeoutMs) {
         if (controlsVisible && !suspendAutoHide) {
             while (osdKeepAlive.tryReceive().isSuccess) { }
             while (true) {
-                val sig = awaitSavedPlayerKeepAliveOrDelay(osdTimeoutMs, osdKeepAlive)
+                val sig = awaitKeepAliveOrDelay(osdTimeoutMs, osdKeepAlive)
                 if (sig == null) {
                     topBarFocused = false
                     bottomControlsFocused = false
@@ -760,16 +827,20 @@ internal fun SavedPlayer(
                         true
                     }
                     ev.isMediaFastForwardKey() -> {
-                        if (isDown && !playbackError) {
-                            seekRelativeCumulativeMs(15_000L)
-                            bumpOsd()
+                        if (!playbackError) {
+                            when {
+                                isDown -> stepCoalescedSeek(15_000L, isRepeat = repeatCount > 0)
+                                isUp && !isCanceled -> flushCoalescedSeek()
+                            }
                         }
                         true
                     }
                     ev.isMediaRewindKey() -> {
-                        if (isDown && !playbackError) {
-                            seekRelativeCumulativeMs(-15_000L)
-                            bumpOsd()
+                        if (!playbackError) {
+                            when {
+                                isDown -> stepCoalescedSeek(-15_000L, isRepeat = repeatCount > 0)
+                                isUp && !isCanceled -> flushCoalescedSeek()
+                            }
                         }
                         true
                     }
@@ -896,6 +967,8 @@ internal fun SavedPlayer(
                     isRtl = isRtl,
                     playbackPalette = playbackPalette,
                     playPauseFocus = playPauseFocus,
+                    tvTimelineFocusRequester = tvTimelineFocusRequester,
+                    coalescedSeekTargetCumMs = coalescedSeekTargetCumMs,
                     tvSafeX = tvSafeX,
                     tvSafeY = tvSafeY,
                     osdKeepAlive = osdKeepAlive,
@@ -904,7 +977,10 @@ internal fun SavedPlayer(
                     onScrubbingChanged = { isScrubbing = it },
                     onSeekToCumulativeMs = ::seekToCumulativeMs,
                     onSeekRelativeCumulativeMs = ::seekRelativeCumulativeMs,
+                    onCoalescedSeekStep = ::stepCoalescedSeek,
+                    onCoalescedSeekFlush = ::flushCoalescedSeek,
                     onSeekToPartStart = { partIdx ->
+                        flushCoalescedSeek()
                         bookmarkTracker?.markExplicitSeek()
                         player.seekTo(partIdx, 0L)
                         bumpOsd()
@@ -1357,6 +1433,8 @@ private fun SavedPlayerTransportBar(
     isRtl: Boolean,
     playbackPalette: DialbirdPalette,
     playPauseFocus: FocusRequester,
+    tvTimelineFocusRequester: FocusRequester,
+    coalescedSeekTargetCumMs: Long?,
     tvSafeX: Dp,
     tvSafeY: Dp,
     osdKeepAlive: Channel<Unit>,
@@ -1365,55 +1443,37 @@ private fun SavedPlayerTransportBar(
     onScrubbingChanged: (Boolean) -> Unit,
     onSeekToCumulativeMs: (Long) -> Boolean,
     onSeekRelativeCumulativeMs: (Long) -> Unit,
+    onCoalescedSeekStep: (deltaMs: Long, isRepeat: Boolean) -> Unit,
+    onCoalescedSeekFlush: () -> Unit,
     onSeekToPartStart: (Int) -> Unit,
     onTogglePlayPause: (Boolean) -> Unit,
     onBumpOsd: () -> Unit,
 ) {
-    val overlayFg = LocalDialbirdColors.current.overlayText
-    val overlayMuted = LocalDialbirdColors.current.overlayTextMuted
-    val transportFlow = remember(player) {
+    // AND-PERF-4: Collect only low-frequency button state here; the 4 Hz position tick lives in
+    // SavedPlayerTimelineScrubSection so transport pills never recompose 4×/sec.
+    val buttonsFlow = remember(player) {
         player.state
             .map { s ->
-                SavedPlayerTransportSnapshot(
-                    isPlaying = s.isPlaying,
+                SavedPlayerTransportButtonState(
                     playWhenReady = s.playWhenReady,
                     currentPartIndex = s.currentPartIndex,
-                    currentPositionMs = s.currentPositionMs,
-                    durationMs = s.durationMs,
-                    partDurationsMs = s.partDurationsMs,
+                    canRestartCurrentPart = s.currentPositionMs > 3_000L,
                 )
             }
             .distinctUntilChanged()
     }
-    val transport by transportFlow.collectAsStateMultiplatform(
+    val buttons by buttonsFlow.collectAsStateMultiplatform(
         initial = remember(player) {
             val s = player.state.value
-            SavedPlayerTransportSnapshot(
-                isPlaying = s.isPlaying,
+            SavedPlayerTransportButtonState(
                 playWhenReady = s.playWhenReady,
                 currentPartIndex = s.currentPartIndex,
-                currentPositionMs = s.currentPositionMs,
-                durationMs = s.durationMs,
-                partDurationsMs = s.partDurationsMs,
+                canRestartCurrentPart = s.currentPositionMs > 3_000L,
             )
         },
     )
-    var scrubCumMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
-
     val partCount = trackedPartCount.coerceAtLeast(1)
-    val currentPartIdx = transport.currentPartIndex.coerceIn(0, partCount - 1)
-    val cumPosMs = multipartTimeline.cumulativePositionMsOrNull(
-        currentPartIdx,
-        transport.currentPositionMs.coerceAtLeast(0L),
-    ) ?: transport.currentPositionMs.coerceAtLeast(0L)
-    val totalDurMs = multipartTimeline.totalDurationMs()
-    val displayCumMs = (scrubCumMs ?: cumPosMs).coerceAtLeast(0L)
-    val sliderFraction = if (totalDurMs > 0L) {
-        (displayCumMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
+    val currentPartIdx = buttons.currentPartIndex.coerceIn(0, partCount - 1)
 
     Box(
         modifier = modifier
@@ -1436,85 +1496,22 @@ private fun SavedPlayerTransportBar(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = LocaleFormatters.formatDuration(displayCumMs, isRtl = isRtl),
-                        color = overlayFg,
-                        style = TabularTextStyle,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (trackedPartCount > 1) {
-                        Text(
-                            text = "${currentPartIdx + 1}/$trackedPartCount",
-                            color = overlayMuted,
-                            style = TabularTextStyle,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    if (totalDurMs > 0L) {
-                        Text(
-                            text = LocaleFormatters.formatDuration(totalDurMs, isRtl = isRtl),
-                            color = overlayMuted,
-                            style = TabularTextStyle,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-                if (!isTvDevice) {
-                    Slider(
-                        value = sliderFraction,
-                        onValueChange = { frac ->
-                            if (totalDurMs > 0L) {
-                                onScrubbingChanged(true)
-                                scrubCumMs = (frac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
-                                onBumpOsd()
-                            }
-                        },
-                        onValueChangeFinished = {
-                            scrubCumMs?.let { onSeekToCumulativeMs(it) }
-                            onScrubbingChanged(false)
-                            scrubCumMs = null
-                            onBumpOsd()
-                        },
-                        enabled = totalDurMs > 0L,
-                        colors = SliderDefaults.colors(
-                            thumbColor = DialbirdGold,
-                            activeTrackColor = DialbirdGold,
-                            inactiveTrackColor = Color(0x48FFFFFF),
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .semantics { contentDescription = timelineA11y },
-                    )
-                } else {
-                    val barTrack = Color(0x48FFFFFF)
-                    val barFill = DialbirdGold
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(10.dp)
-                            .padding(vertical = 3.dp)
-                            .semantics { contentDescription = timelineA11y }
-                            .drawBehind {
-                                val r = size.height / 2f
-                                drawRoundRect(barTrack, cornerRadius = CornerRadius(r, r))
-                                if (sliderFraction > 0f) {
-                                    drawRoundRect(
-                                        barFill,
-                                        size = Size(size.width * sliderFraction, size.height),
-                                        cornerRadius = CornerRadius(r, r),
-                                    )
-                                }
-                            },
-                    )
-                }
-            }
+            SavedPlayerTimelineScrubSection(
+                player = player,
+                sessionKey = sessionKey,
+                multipartTimeline = multipartTimeline,
+                trackedPartCount = trackedPartCount,
+                isTvDevice = isTvDevice,
+                isRtl = isRtl,
+                tvTimelineFocusRequester = tvTimelineFocusRequester,
+                playPauseFocus = playPauseFocus,
+                coalescedSeekTargetCumMs = coalescedSeekTargetCumMs,
+                onScrubbingChanged = onScrubbingChanged,
+                onSeekToCumulativeMs = onSeekToCumulativeMs,
+                onCoalescedSeekStep = onCoalescedSeekStep,
+                onCoalescedSeekFlush = onCoalescedSeekFlush,
+                onBumpOsd = onBumpOsd,
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1523,13 +1520,13 @@ private fun SavedPlayerTransportBar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (trackedPartCount > 1) {
-                    val prevPartNum = if (transport.currentPositionMs > 3_000L) currentPartIdx + 1 else currentPartIdx.coerceAtLeast(1)
+                    val prevPartNum = if (buttons.canRestartCurrentPart) currentPartIdx + 1 else currentPartIdx.coerceAtLeast(1)
                     DialbirdActionPill(
                         label = "|<",
-                        enabled = currentPartIdx > 0 || transport.currentPositionMs > 3_000L,
+                        enabled = currentPartIdx > 0 || buttons.canRestartCurrentPart,
                         contentDescription = stringResource(Res.string.a11y_previous_part, prevPartNum, trackedPartCount),
                     ) {
-                        val prevIdx = if (transport.currentPositionMs > 3_000L) currentPartIdx else (currentPartIdx - 1).coerceAtLeast(0)
+                        val prevIdx = if (buttons.canRestartCurrentPart) currentPartIdx else (currentPartIdx - 1).coerceAtLeast(0)
                         onSeekToPartStart(prevIdx)
                     }
                 }
@@ -1538,12 +1535,12 @@ private fun SavedPlayerTransportBar(
                     onBumpOsd()
                 }
                 DialbirdActionPill(
-                    label = stringResource(if (transport.playWhenReady) Res.string.common_pause else Res.string.common_play),
+                    label = stringResource(if (buttons.playWhenReady) Res.string.common_pause else Res.string.common_play),
                     selected = true,
                     accentTint = DialbirdGold,
                     focusRequester = playPauseFocus,
                 ) {
-                    onTogglePlayPause(transport.playWhenReady)
+                    onTogglePlayPause(buttons.playWhenReady)
                 }
                 DialbirdActionPill(stringResource(Res.string.player_seek_plus_15s)) {
                     onSeekRelativeCumulativeMs(15_000L)
@@ -1566,10 +1563,149 @@ private fun SavedPlayerTransportBar(
 }
 
 /**
- * Waits for a keep-alive signal on [channel] or [timeoutMs] using [delay] instead of
- * `withTimeoutOrNull` so Compose Desktop virtual clocks (`FlushCoroutineDispatcher`) advance
- * OSD auto-hide timeouts deterministically in tests as well as on Android/JVM.
+ * Isolated 4 Hz timeline & scrub leaf for [SavedPlayerTransportBar] (`AND-PERF-4`, `AND-BUG-6`).
+ * Reuses [TvFocusableScrubBar] on TV for D-pad scrubbing and coalesced seek preview.
  */
+@Composable
+private fun SavedPlayerTimelineScrubSection(
+    player: PlatformSavedRecordingPlayer,
+    sessionKey: Any,
+    multipartTimeline: MultipartTimeline,
+    trackedPartCount: Int,
+    isTvDevice: Boolean,
+    isRtl: Boolean,
+    tvTimelineFocusRequester: FocusRequester,
+    playPauseFocus: FocusRequester,
+    coalescedSeekTargetCumMs: Long?,
+    onScrubbingChanged: (Boolean) -> Unit,
+    onSeekToCumulativeMs: (Long) -> Boolean,
+    onCoalescedSeekStep: (deltaMs: Long, isRepeat: Boolean) -> Unit,
+    onCoalescedSeekFlush: () -> Unit,
+    onBumpOsd: () -> Unit,
+) {
+    val overlayFg = LocalDialbirdColors.current.overlayText
+    val overlayMuted = LocalDialbirdColors.current.overlayTextMuted
+    val timelineFlow = remember(player) {
+        player.state
+            .map { s ->
+                SavedPlayerTimelineSnapshot(
+                    currentPartIndex = s.currentPartIndex,
+                    currentPositionMs = s.currentPositionMs,
+                    durationMs = s.durationMs,
+                    partDurationsMs = s.partDurationsMs,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val timeline by timelineFlow.collectAsStateMultiplatform(
+        initial = remember(player) {
+            val s = player.state.value
+            SavedPlayerTimelineSnapshot(
+                currentPartIndex = s.currentPartIndex,
+                currentPositionMs = s.currentPositionMs,
+                durationMs = s.durationMs,
+                partDurationsMs = s.partDurationsMs,
+            )
+        },
+    )
+    var scrubCumMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
+
+    val partCount = trackedPartCount.coerceAtLeast(1)
+    val currentPartIdx = timeline.currentPartIndex.coerceIn(0, partCount - 1)
+    val cumPosMs = multipartTimeline.cumulativePositionMsOrNull(
+        currentPartIdx,
+        timeline.currentPositionMs.coerceAtLeast(0L),
+    ) ?: timeline.currentPositionMs.coerceAtLeast(0L)
+    val totalDurMs = multipartTimeline.totalDurationMs()
+    val displayCumMs = (scrubCumMs ?: coalescedSeekTargetCumMs ?: cumPosMs).coerceAtLeast(0L)
+    val sliderFraction = if (totalDurMs > 0L) {
+        (displayCumMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = LocaleFormatters.formatDuration(displayCumMs, isRtl = isRtl),
+                color = overlayFg,
+                style = TabularTextStyle,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (trackedPartCount > 1) {
+                Text(
+                    text = "${currentPartIdx + 1}/$trackedPartCount",
+                    color = overlayMuted,
+                    style = TabularTextStyle,
+                    fontSize = 11.sp,
+                )
+            }
+            if (totalDurMs > 0L) {
+                Text(
+                    text = LocaleFormatters.formatDuration(totalDurMs, isRtl = isRtl),
+                    color = overlayMuted,
+                    style = TabularTextStyle,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+        if (!isTvDevice) {
+            Slider(
+                value = sliderFraction,
+                onValueChange = { frac ->
+                    if (totalDurMs > 0L) {
+                        onScrubbingChanged(true)
+                        scrubCumMs = (frac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
+                        onBumpOsd()
+                    }
+                },
+                onValueChangeFinished = {
+                    scrubCumMs?.let { onSeekToCumulativeMs(it) }
+                    onScrubbingChanged(false)
+                    scrubCumMs = null
+                    onBumpOsd()
+                },
+                enabled = totalDurMs > 0L,
+                colors = SliderDefaults.colors(
+                    thumbColor = DialbirdGold,
+                    activeTrackColor = DialbirdGold,
+                    inactiveTrackColor = Color(0x48FFFFFF),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = timelineA11y },
+            )
+        } else {
+            TvFocusableScrubBar(
+                fraction = sliderFraction,
+                idleFillColor = DialbirdGold,
+                timelineA11y = timelineA11y,
+                tvTimelineFocusRequester = tvTimelineFocusRequester,
+                playPauseFocusRequester = playPauseFocus,
+                onSeekLeft = { isRepeat -> onCoalescedSeekStep(-15_000L, isRepeat) },
+                onSeekRight = { isRepeat -> onCoalescedSeekStep(15_000L, isRepeat) },
+                onSeekKeyUp = onCoalescedSeekFlush,
+                onFocusLost = onCoalescedSeekFlush,
+                onSetFraction = if (totalDurMs > 0L) {
+                    { targetFrac ->
+                        val targetMs = (targetFrac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
+                        onSeekToCumulativeMs(targetMs)
+                        onBumpOsd()
+                    }
+                } else {
+                    null
+                },
+            )
+        }
+    }
+}
+
 /**
  * M117: Anchors chase-play part discovery on the last committed URI rather than list size so
  * a transient NAS lead part appearing or disappearing never duplicates, skips, or shifts parts.
@@ -1589,16 +1725,4 @@ internal fun computeAppendedParts(
         if (seen.add(candidate)) added.add(candidate)
     }
     return added
-}
-
-private suspend fun awaitSavedPlayerKeepAliveOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
-    val timer = launch { delay(timeoutMs) }
-    try {
-        select<Unit?> {
-            channel.onReceiveCatching { res -> if (res.isSuccess) Unit else null }
-            timer.onJoin { null }
-        }
-    } finally {
-        timer.cancel()
-    }
 }

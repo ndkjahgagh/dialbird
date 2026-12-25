@@ -1,28 +1,13 @@
 package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.sun.jna.Pointer
 import java.util.Locale
 
-data class DesktopPictureSettings(
-    val contrast: Int = 0,
-    val brightness: Int = 0,
-    val saturation: Int = 0,
-    val gamma: Int = 0,
-    val hue: Int = 0,
-    val sharpen: Float = 0f,
-) {
-    fun normalized(): DesktopPictureSettings = copy(
-        contrast = contrast.coerceIn(-100, 100),
-        brightness = brightness.coerceIn(-100, 100),
-        saturation = saturation.coerceIn(-100, 100),
-        gamma = gamma.coerceIn(-100, 100),
-        hue = hue.coerceIn(-100, 100),
-        sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, 2f) else 0f,
-    )
-}
+typealias DesktopPictureSettings = PictureAdjustments
 
 data class DesktopVideoEnhancementConfig(
     val d3d11VsrEnabled: Boolean = false,

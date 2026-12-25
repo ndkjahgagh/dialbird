@@ -530,6 +530,14 @@ internal fun GuideProgramSearchDialog(
                 }
                 else -> {
                     var resultsFocused by remember { mutableStateOf(false) }
+                    val liveBadgeLabel = stringResource(Res.string.common_live)
+                    val verifiedGameBadgeLabel = stringResource(Res.string.search_verified_game_badge)
+                    val guideShortLabel = stringResource(Res.string.nav_guide_short)
+                    val catchupBadgeLabel = stringResource(Res.string.common_catchup)
+                    val upcomingBadgeLabel = stringResource(Res.string.common_upcoming)
+                    val liveNowSectionLabel = stringResource(Res.string.search_live_now_section)
+                    val channelsShortLabel = stringResource(Res.string.nav_channels_short)
+                    val upcomingSectionLabel = stringResource(Res.string.search_upcoming_section)
                     PlatformBackHandler(enabled = tv && resultsFocused) {
                         pending = null
                         runCatching { tabTargets.getValue(selectedTab).requestFocus() }
@@ -576,15 +584,15 @@ internal fun GuideProgramSearchDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (liveNowResults.isNotEmpty()) {
-                            item(key = "gs_hdr_live_now") {
+                            item(key = "gs_hdr_live_now", contentType = "gs_header") {
                                 Text(
-                                    text = "${stringResource(Res.string.search_live_now_section)} (${liveNowResults.size})",
+                                    text = "$liveNowSectionLabel (${liveNowResults.size})",
                                     color = DialbirdLiveGreen,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            items(liveNowResults, key = { "gs_live_${it.channel.channelId}" }) { hit ->
+                            items(liveNowResults, key = { "gs_live_${it.channel.channelId}" }, contentType = { "gs_live_now" }) { hit ->
                                 val ch = hit.channel
                                 val pref = channelPrefs[ch.channelId]
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
@@ -626,9 +634,9 @@ internal fun GuideProgramSearchDialog(
                                                 if (qualityTag != null) {
                                                     DialbirdMetadataTag(qualityTag, DialbirdAccentText)
                                                 }
-                                                DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                                                DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
                                                 if (hit.isVerifiedLiveGame) {
-                                                    DialbirdMetadataTag(stringResource(Res.string.search_verified_game_badge), DialbirdGold)
+                                                    DialbirdMetadataTag(verifiedGameBadgeLabel, DialbirdGold)
                                                 }
                                             }
                                             Text(
@@ -641,7 +649,7 @@ internal fun GuideProgramSearchDialog(
                                         }
                                         if (onJumpToGuideChannel != null) {
                                             DialbirdActionPill(
-                                                label = stringResource(Res.string.nav_guide_short),
+                                                label = guideShortLabel,
                                                 maxLines = 1,
                                                 onClick = { onJumpToGuideChannel(ch) },
                                             )
@@ -651,15 +659,15 @@ internal fun GuideProgramSearchDialog(
                             }
                         }
                         if (channelResults.isNotEmpty()) {
-                            if (!tv) item(key = "gs_hdr_channels") {
+                            if (!tv) item(key = "gs_hdr_channels", contentType = "gs_header") {
                                 Text(
-                                    text = "${stringResource(Res.string.nav_channels_short)} (${channelResults.size})",
+                                    text = "$channelsShortLabel (${channelResults.size})",
                                     color = DialbirdAccentText,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            items(channelResults, key = { "gs_ch_${it.channelId}" }) { ch ->
+                            items(channelResults, key = { "gs_ch_${it.channelId}" }, contentType = { "gs_channel" }) { ch ->
                                 val pref = channelPrefs[ch.channelId]
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
                                     ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
@@ -695,7 +703,7 @@ internal fun GuideProgramSearchDialog(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f, fill = false),
                                                 )
-                                                DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                                                DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
                                             }
                                             if (subText.isNotBlank()) {
                                                 Text(
@@ -709,7 +717,7 @@ internal fun GuideProgramSearchDialog(
                                         }
                                         if (onJumpToGuideChannel != null) {
                                             DialbirdActionPill(
-                                                label = stringResource(Res.string.nav_guide_short),
+                                                label = guideShortLabel,
                                                 maxLines = 1,
                                                 onClick = { onJumpToGuideChannel(ch) },
                                             )
@@ -718,7 +726,7 @@ internal fun GuideProgramSearchDialog(
                                 }
                             }
                         }
-                        items(library, key = { it.key }) { hit ->
+                        items(library, key = { it.key }, contentType = { "gs_library" }) { hit ->
                             DialbirdDoubleRingCard(
                                 modifier = rowModifier(hit.key),
                                 onFocused = { positions.focused(selectedTab, keys, hit.key) },
@@ -731,9 +739,9 @@ internal fun GuideProgramSearchDialog(
                             }
                         }
                         if (results.isNotEmpty() && (!tv || liveNowResults.isNotEmpty())) {
-                            item(key = "gs_hdr_programs") {
+                            item(key = "gs_hdr_programs", contentType = "gs_header") {
                                 Text(
-                                    text = "${stringResource(if (liveNowResults.isNotEmpty()) Res.string.search_upcoming_section else Res.string.nav_guide_short)} (${results.size})",
+                                    text = "${if (liveNowResults.isNotEmpty()) upcomingSectionLabel else guideShortLabel} (${results.size})",
                                     color = DialbirdAccentText,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
@@ -741,7 +749,7 @@ internal fun GuideProgramSearchDialog(
                                 )
                             }
                         }
-                        items(results, key = { "gs_${it.channel.channelId}_${it.program.startEpochSec}" }) { hit ->
+                        items(results, key = { "gs_${it.channel.channelId}_${it.program.startEpochSec}" }, contentType = { "gs_program" }) { hit ->
                             val prog = hit.program
                             val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
                             val syntheticEligible = isProgramSyntheticCatchupEligible(
@@ -793,9 +801,9 @@ internal fun GuideProgramSearchDialog(
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
                                             when {
-                                                isLive -> DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
-                                                isPastCatchup -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdAccentText)
-                                                else -> DialbirdMetadataTag(stringResource(Res.string.common_upcoming), DialbirdTextMuted)
+                                                isLive -> DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
+                                                isPastCatchup -> DialbirdMetadataTag(catchupBadgeLabel, DialbirdAccentText)
+                                                else -> DialbirdMetadataTag(upcomingBadgeLabel, DialbirdTextMuted)
                                             }
                                         }
                                         Text(

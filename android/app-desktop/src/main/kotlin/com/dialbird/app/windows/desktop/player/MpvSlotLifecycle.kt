@@ -189,7 +189,7 @@ internal object MpvParallelShutdown {
  * routing, and error attribution for [LibMpvPlaybackEngine].
  */
 internal object MpvSlotSecurity {
-    const val PLEX_SMB_FALLBACK_URL_HEADER = "X-Dialbird-Smb-Fallback-Url"
+    const val PLEX_SMB_FALLBACK_URL_HEADER = com.dialbird.app.player.PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER
     private const val PLEX_SMB_SCHEME = "plexsmb"
 
     private val SMB_FORBIDDEN_CHARS = Regex("""[*?"<>|:\u0000-\u001F]""")
@@ -746,7 +746,7 @@ internal object MpvSlotSecurity {
     /**
      * Routes `plexsmb://` targets by desktop OS:
      * - Windows: native UNC (`\\host\share\relative\path`)
-     * - Linux & macOS: [LocalhostSmbRangeProxy] backed by [SmbRecordingStorage.openReadSession]
+     * - Linux & macOS: [com.dialbird.app.data.smb.SmbLoopbackHttpProxy] backed by [SmbRecordingStorage.openReadSession]
      */
     internal fun routePlexSmbForOs(
         plexSmbUrl: String,

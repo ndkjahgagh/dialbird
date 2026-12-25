@@ -1,7 +1,6 @@
 package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.CommercialSkipMode
-import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -12,7 +11,6 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.windows.WindowsPlatformPaths
-import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
@@ -22,7 +20,6 @@ import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbTestResult
-import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.DvrScheduleRejectedException
@@ -180,10 +177,9 @@ class WindowsRecordingScheduler(
             rejectUnless(sources.any { it.id == updated.sourceId }, DvrScheduleErrorReason.SOURCE_DISABLED) {
                 "Enable the playlist source before scheduling a recording."
             }
-            val groups = MultiViewBudgetPolicy.groupAccounts(sources) { srcId ->
+            val quota = DvrSchedulePlanner.resolveProviderQuota(updated.sourceId, sources) { srcId ->
                 secretProvider?.getSecrets(srcId) ?: SourceSecrets()
             }
-            val (account, accountLimit) = ProviderQuota.forSource(updated.sourceId, sources, groups)
 
             var rearmedSucceeded: List<Recording> = emptyList()
             DvrSchedulePlanner.beginScheduleInProgress(updated.id)
@@ -194,28 +190,43 @@ class WindowsRecordingScheduler(
                     for (trim in trims) {
                         val cur = dao.find(trim.recordingId) ?: continue
                         if (cur.status != Recording.SCHEDULED) continue
-                        val effStart = if (trim.trimStart) maxOf(cur.startMs, trim.startMs) else cur.startMs
-                        val effEnd = if (trim.trimEnd) minOf(cur.endMs, trim.endMs) else cur.endMs
-                        val effPre = if (trim.trimStart) DvrPaddingPolicy.clampPre(minOf(cur.prePaddingMinutes, trim.prePaddingMinutes)) else cur.prePaddingMinutes
-                        val effPost = if (trim.trimEnd) DvrPaddingPolicy.clampPost(minOf(cur.postPaddingMinutes, trim.postPaddingMinutes)) else cur.postPaddingMinutes
-                        if (effEnd <= effStart) {
+                        val clamped = DvrSchedulePlanner.computeClampedTrimWindow(
+                            target = cur,
+                            trimStart = trim.trimStart,
+                            trimEnd = trim.trimEnd,
+                            requestedStartMs = trim.startMs,
+                            requestedEndMs = trim.endMs,
+                            requestedPrePaddingMinutes = trim.prePaddingMinutes,
+                            requestedPostPaddingMinutes = trim.postPaddingMinutes,
+                        )
+                        if (clamped.isEmpty) {
                             if (dao.deleteIdle(cur.id) == 1) {
                                 tasksToDelete.add(cur.id)
                                 deletedTrimRows.add(cur)
                             }
-                        } else if (effStart != cur.startMs || effEnd != cur.endMs || effPre != cur.prePaddingMinutes || effPost != cur.postPaddingMinutes) {
-                            if (dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost) == 1) {
+                        } else if (clamped.startMs != cur.startMs || clamped.endMs != cur.endMs ||
+                            clamped.prePaddingMinutes != cur.prePaddingMinutes ||
+                            clamped.postPaddingMinutes != cur.postPaddingMinutes
+                        ) {
+                            if (dao.updateScheduledWindow(
+                                    cur.id,
+                                    clamped.startMs,
+                                    clamped.endMs,
+                                    clamped.prePaddingMinutes,
+                                    clamped.postPaddingMinutes,
+                                ) == 1
+                            ) {
                                 if (modifiedOriginalRows.none { it.id == cur.id }) {
                                     modifiedOriginalRows.add(cur)
                                 }
-                                if (effStart != cur.startMs) {
+                                if (clamped.startMs != cur.startMs) {
                                     tasksToRearm.removeAll { it.id == cur.id }
                                     tasksToRearm.add(
                                         cur.copy(
-                                            startMs = effStart,
-                                            endMs = effEnd,
-                                            prePaddingMinutes = effPre,
-                                            postPaddingMinutes = effPost,
+                                            startMs = clamped.startMs,
+                                            endMs = clamped.endMs,
+                                            prePaddingMinutes = clamped.prePaddingMinutes,
+                                            postPaddingMinutes = clamped.postPaddingMinutes,
                                         ),
                                     )
                                 }
@@ -223,29 +234,33 @@ class WindowsRecordingScheduler(
                         }
                     }
 
-                    val allPending = dao.pending()
-                    val overlappingAny = allPending.filter {
-                        it.id != updated.id && it.startMs < updated.endMs && updated.startMs < it.endMs
-                    }
-                    rejectUnless(overlappingAny.none { it.channelId == updated.channelId }, DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN) {
-                        "Another recording is already scheduled on this channel at that time."
-                    }
-                    val accountIntervals = overlappingAny
-                        .filter { (groups[it.sourceId] ?: it.sourceId) == account }
-                        .map { it.startMs to it.endMs }
-                    rejectUnless(
-                        DvrSchedulePlanner.peakConcurrentInWindow(accountIntervals, updated.startMs, updated.endMs) < accountLimit,
-                        DvrScheduleErrorReason.CONNECTION_OVERLAP,
+                    when (
+                        DvrSchedulePlanner.detectOverlapConflict(
+                            pendingRecordings = dao.pending(),
+                            candidateRecordingId = updated.id,
+                            candidateChannelId = updated.channelId,
+                            windowStartMs = updated.startMs,
+                            windowEndMs = updated.endMs,
+                            quota = quota,
+                        )
                     ) {
-                        "This recording overlaps another recording using all available connections for this provider."
-                    }
-                    val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
-                    rejectUnless(
-                        DvrSchedulePlanner.peakConcurrentInWindow(deviceIntervals, updated.startMs, updated.endMs) < ProviderQuota.DEVICE_LIMIT,
-                        DvrScheduleErrorReason.DEVICE_LIMIT,
-                        limit = ProviderQuota.DEVICE_LIMIT,
-                    ) {
-                        "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported."
+                        DvrSchedulePlanner.OverlapConflictKind.CHANNEL_OVERLAP ->
+                            throw DvrScheduleRejectedException(
+                                DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
+                                "Another recording is already scheduled on this channel at that time.",
+                            )
+                        DvrSchedulePlanner.OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED ->
+                            throw DvrScheduleRejectedException(
+                                DvrScheduleErrorReason.CONNECTION_OVERLAP,
+                                "This recording overlaps another recording using all available connections for this provider.",
+                            )
+                        DvrSchedulePlanner.OverlapConflictKind.DEVICE_LIMIT_EXCEEDED ->
+                            throw DvrScheduleRejectedException(
+                                DvrScheduleErrorReason.DEVICE_LIMIT,
+                                "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported.",
+                                limit = ProviderQuota.DEVICE_LIMIT,
+                            )
+                        null -> Unit
                     }
 
                     dao.deleteDismissedAtSlot(updated.channelId, updated.startMs)

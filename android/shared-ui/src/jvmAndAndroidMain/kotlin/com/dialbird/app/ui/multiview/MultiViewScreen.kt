@@ -93,16 +93,15 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdShimmerBox
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.player.awaitKeepAliveOrDelay
 import com.dialbird.app.ui.player.rememberVideoPalette
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.ProvideSharedShimmerPhase
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
@@ -116,18 +115,6 @@ private val MvHudFadeLeft = Brush.horizontalGradient(listOf(MvHudBackdrop, Color
 private val MvHudFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, MvHudBackdrop))
 private val MvNoticeBackdrop = CinemaGlassDarkPalette.warning.copy(alpha = 0.14f)
 private val MvNoticeBorder = CinemaGlassDarkPalette.warning.copy(alpha = 0.33f)
-
-private suspend fun awaitMultiViewKeepAliveOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
-    val timer = launch { delay(timeoutMs) }
-    try {
-        select<Unit?> {
-            channel.onReceiveCatching { res -> if (res.isSuccess) Unit else null }
-            timer.onJoin { null }
-        }
-    } finally {
-        timer.cancel()
-    }
-}
 
 private class MultiViewBookkeepingState(
     var prevHasTiles: Boolean,
@@ -205,9 +192,11 @@ fun MultiViewScreen(
     val availablePresets = remember(budget) {
         viewModel.availableMultiViewLayoutPresets(budget)
     }
-    // UI-PB-P2-1: Offload O(20k) channel/live-match projection off the main thread.
+    // UI-PB-P2-1 / AND-PERF-4: Defer O(20k) live-match scan until HUD/tile-picker is open or empty state is shown.
+    val needLiveMatches = showControlsHud || liveMatchTargetTileIndex != null || mv.tileChannels.isEmpty()
     val liveMatches by produceState(
         initialValue = emptyList<GameEventItem>(),
+        needLiveMatches,
         state.games,
         state.myTeams,
         state.enabledModules,
@@ -218,6 +207,7 @@ fun MultiViewScreen(
         state.sources,
         state.channelPrefs,
     ) {
+        if (!needLiveMatches) return@produceState
         value = withContext(Dispatchers.Default) {
             viewModel.liveMatchOptionsForTilePicker()
         }
@@ -294,7 +284,7 @@ fun MultiViewScreen(
         if (showControlsHud && !toolbarHasFocus && mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
             while (hudKeepAlive.tryReceive().isSuccess) { }
             while (true) {
-                val signal = awaitMultiViewKeepAliveOrDelay(hudTimeoutMs, hudKeepAlive)
+                val signal = awaitKeepAliveOrDelay(hudTimeoutMs, hudKeepAlive)
                 if (signal == null) {
                     showControlsHud = false
                     break

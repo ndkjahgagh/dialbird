@@ -1,0 +1,38 @@
+name: Set up Dialbird JDK
+description: Installs JDK 17 using Amazon Corretto by default with an automatic Eclipse Temurin fallback.
+
+inputs:
+  java-version:
+    description: Java version to install
+    required: false
+    default: "17"
+  distribution:
+    description: Primary JDK distribution passed to actions/setup-java
+    required: false
+    default: corretto
+  fallback-distribution:
+    description: Fallback JDK distribution if the primary distribution fails to install
+    required: false
+    default: temurin
+
+runs:
+  using: composite
+  steps:
+    - name: Set up primary JDK (${{ inputs.distribution }} ${{ inputs.java-version }})
+      id: primary
+      continue-on-error: true
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      with:
+        distribution: ${{ inputs.distribution }}
+        java-version: ${{ inputs.java-version }}
+
+    - name: Set up fallback JDK (${{ inputs.fallback-distribution }} ${{ inputs.java-version }})
+      if: steps.primary.outcome != 'success'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      with:
+        distribution: ${{ inputs.fallback-distribution }}
+        java-version: ${{ inputs.java-version }}
+
+    - name: Verify installed JDK
+      shell: bash
+      run: java -version

@@ -5,6 +5,7 @@ import androidx.room.RoomDatabase
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.sizeOf
@@ -15,7 +16,25 @@ internal const val APPLE_DEFAULT_CACHE_SIZE_KB = -32_000
 internal const val APPLE_MMAP_SIZE_BYTES_64BIT = 67_108_864L // 64 MiB
 private const val APPLE_BUSY_TIMEOUT_MS = 10_000
 
-internal actual fun platformAvailableRamBytes(): Long = -1L
+/** Swift-registered memory headroom probe backed by Darwin `os_proc_available_memory()`. */
+interface AppleMemoryInfoProvider {
+    fun availableRamBytes(): Long
+}
+
+object AppleMemoryBridge {
+    private val providerRef = atomic<AppleMemoryInfoProvider?>(null)
+
+    fun register(provider: AppleMemoryInfoProvider?) {
+        providerRef.value = provider
+    }
+
+    fun availableRamBytes(): Long {
+        val reported = providerRef.value?.availableRamBytes() ?: -1L
+        return if (reported > 0L) reported else -1L
+    }
+}
+
+internal actual fun platformAvailableRamBytes(): Long = AppleMemoryBridge.availableRamBytes()
 
 internal actual val platformPreferTempStoreFileForVacuum: Boolean = false
 

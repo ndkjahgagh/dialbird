@@ -37,6 +37,8 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -161,6 +163,13 @@ internal class DesktopFullscreenToggleState(
         ev.type == KeyEventType.KeyDown &&
             ev.isAltPressed &&
             (ev.key == Key.Enter || ev.key == Key.NumPadEnter) -> {
+            toggleFullscreen()
+            true
+        }
+        ev.type == KeyEventType.KeyDown &&
+            ev.isCtrlPressed &&
+            ev.isMetaPressed &&
+            ev.key == Key.F -> {
             toggleFullscreen()
             true
         }

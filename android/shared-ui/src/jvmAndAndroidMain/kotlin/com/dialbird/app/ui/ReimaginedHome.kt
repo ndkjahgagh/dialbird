@@ -14,10 +14,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -190,22 +192,23 @@ internal fun LazyListScope.reimaginedHomeItems(
     canShowVod: Boolean,
     onEntryAttachedChanged: (Boolean) -> Unit = {},
     resumeHandoffFocus: FocusRequester? = null,
+    topRecordings: List<Recording>? = null,
 ) {
     val recordings = if (state.enabledModules.effectiveDvr) {
-        state.recordings
+        val sourceRecordings = topRecordings ?: state.recordings
             .filterNot { it.id in state.trashedRecordingIds }
             .filter(::isDirectlyOpenableHomeRecording)
             .take(8)
-            .map { rec ->
-                HomeTile("rec:${rec.id}", rec.title, rec.channelTitle, recording = rec) {
-                    store.openRecording(rec.id)
-                }
+        sourceRecordings.map { rec ->
+            HomeTile("rec:${rec.id}", rec.title, rec.channelTitle, recording = rec) {
+                store.openRecording(rec.id)
             }
+        }
     } else emptyList()
     var first = true
     feed.hero?.let { hero ->
         first = false
-        item("home_featured") {
+        item("home_featured", contentType = "home_hero") {
             DisposableEffect(Unit) {
                 onEntryAttachedChanged(true)
                 onDispose { onEntryAttachedChanged(false) }
@@ -231,7 +234,7 @@ internal fun LazyListScope.reimaginedHomeItems(
         if (cards.isEmpty()) return
         val firstRow = first
         first = false
-        item(key) {
+        item(key, contentType = "home_row") {
             val palette = LocalDialbirdColors.current
             val nav = LocalTopNavigation.current
             val upTarget = resumeHandoffFocus ?: nav
@@ -266,7 +269,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                         contentPadding = PaddingValues(horizontal = inset, vertical = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(gap),
                     ) {
-                        itemsIndexed(cards, key = { _, card -> card.key }) { index, card ->
+                        itemsIndexed(cards, key = { _, card -> card.key }, contentType = { _, _ -> "home_media_card" }) { index, card ->
                             val firstItem = index == 0 && firstRow
                             if (firstItem) {
                                 DisposableEffect(Unit) {
@@ -399,7 +402,8 @@ private fun HomeTile.artwork(
     val h = (w * 9 / 16).coerceAtLeast(1)
     val (url, cache) = remember(plex, jellyfin, program?.iconUrl, state.plex.activeBaseUrl, state.plex.artworkScope,
         state.plex.artworkProfileId, state.plex.activeHomeUserUuid, state.plex.sessionRevision, state.plex.serverMachineId,
-        state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username, hero, w, h,
+        state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username,
+        state.hideUnstartedEpisodeSpoilers, hero, w, h,
     ) {
         resolveArtworkUrlAndCache(state, program, jfLoader, w, h)
     }
@@ -461,7 +465,7 @@ private fun HomeFeature(
         tile.position > 0 -> Res.string.common_resume
         else -> Res.string.common_play
     })
-    val hasHeroVisual = remember(tile, state.plex, state.jellyfin, program?.iconUrl, jfLoader) {
+    val hasHeroVisual = remember(tile, state.plex, state.jellyfin, state.hideUnstartedEpisodeSpoilers, program?.iconUrl, jfLoader) {
         tile.hasHeroVisual(state, program, jfLoader)
     }
     BoxWithConstraints(Modifier.fillMaxWidth().background(palette.canvas), contentAlignment = Alignment.CenterStart) {
@@ -593,6 +597,98 @@ private fun HomeButton(text: String, primary: Boolean, modifier: Modifier, onCli
     }
 }
 
+private fun computeHomeMediaProgress(
+    program: EpgProgramEntity?,
+    position: Long,
+    duration: Long,
+    nowSec: Long,
+): Float {
+    val total = if (program != null) program.endEpochSec - program.startEpochSec else duration
+    if (total <= 0L) return 0f
+    val offset = if (program != null) nowSec - program.startEpochSec else position
+    return (offset.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+}
+
+private fun computeHomeMediaMinutesLeft(
+    program: EpgProgramEntity?,
+    position: Long,
+    duration: Long,
+    nowSec: Long,
+): Int? {
+    val total = if (program != null) program.endEpochSec - program.startEpochSec else duration
+    if (total <= 0L) return null
+    val offset = if (program != null) nowSec - program.startEpochSec else position
+    val progress = (offset.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    if (progress <= 0f || progress >= 1f) return null
+    val unit = if (program != null) 60L else 60_000L
+    return (1L + (total - offset - 1L) / unit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+}
+
+@Composable
+private fun HomeMediaCardProgressBar(
+    program: EpgProgramEntity?,
+    position: Long,
+    duration: Long,
+    now: State<Long>,
+    modifier: Modifier = Modifier,
+) {
+    // AND-PERF-3: Read now.value only in draw/semantics phases so 30s clock ticks never recompose HomeMediaCard.
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(4.dp)
+            .semantics {
+                val progress = computeHomeMediaProgress(program, position, duration, now.value)
+                if (progress > 0f && progress < 1f) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
+                }
+            }
+            .drawBehind {
+                drawRect(color = CinemaGlassDarkPalette.overlayCard)
+                val progress = computeHomeMediaProgress(program, position, duration, now.value)
+                if (progress > 0f) {
+                    drawRect(
+                        color = CinemaGlassDarkPalette.accent,
+                        size = Size(width = size.width * progress, height = size.height),
+                    )
+                }
+            },
+    )
+}
+
+@Composable
+private fun HomeMediaCardSubtitle(
+    baseSubtitle: String,
+    program: EpgProgramEntity?,
+    position: Long,
+    duration: Long,
+    now: State<Long>,
+    color: Color,
+) {
+    // AND-PERF-3: Isolate minute countdown into a leaf keyed on integer minutes left.
+    val minutesLeft by remember(program, position, duration, now) {
+        derivedStateOf { computeHomeMediaMinutesLeft(program, position, duration, now.value) }
+    }
+    val minutesLeftText = minutesLeft?.let { stringResource(Res.string.library_minutes_left, it) }
+    val subtitle = when {
+        baseSubtitle.isBlank() -> minutesLeftText.orEmpty()
+        minutesLeftText.isNullOrBlank() -> baseSubtitle
+        else -> "$baseSubtitle · $minutesLeftText"
+    }
+    Text(
+        text = subtitle,
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .semantics {
+                if (minutesLeftText != null) stateDescription = minutesLeftText
+            },
+        color = color,
+        fontSize = 13.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
 @Composable
 private fun HomeMediaCard(
     tile: HomeTile,
@@ -606,15 +702,13 @@ private fun HomeMediaCard(
     val palette = LocalDialbirdColors.current
     var focused by remember { mutableStateOf(false) }
     val program = tile.program(state, now)
-    val duration = if (program != null) program.endEpochSec - program.startEpochSec else tile.duration
-    val offset = if (program != null) now.value - program.startEpochSec else tile.position
-    val progress = if (duration > 0) (offset.toFloat() / duration).coerceIn(0f, 1f) else 0f
-    val hasProgress = progress > 0f && progress < 1f
-    val minutesLeftText = if (hasProgress) {
-        val unit = if (program != null) 60L else 60_000L
-        val minutes = (1L + (duration - offset - 1L) / unit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        stringResource(Res.string.library_minutes_left, minutes)
-    } else null
+    // AND-PERF-3: Derive boolean hasProgress so 30s EPG clock ticks never recompose artwork/title/border.
+    val hasProgress by remember(program, tile.position, tile.duration, now) {
+        derivedStateOf {
+            val progress = computeHomeMediaProgress(program, tile.position, tile.duration, now.value)
+            progress > 0f && progress < 1f
+        }
+    }
     val title = program?.title?.takeIf { it.isNotBlank() } ?: tile.title
     val source = when {
         tile.recording != null -> stringResource(DialbirdStringMappers.recordingStatusLabelRes(tile.recording))
@@ -623,19 +717,13 @@ private fun HomeMediaCard(
         tile.channel != null -> if (tile.title != title) tile.title else stringResource(Res.string.bucket_live_tv)
         else -> ""
     }
-    val subtitle = listOfNotNull(source, tile.subtitle, minutesLeftText)
+    val baseSubtitle = listOf(source, tile.subtitle)
         .filter(String::isNotBlank)
         .joinToString(" · ")
     val isDark = palette.isDark
     val cardShape = RoundedCornerShape(CinemaTokens.RadiusHeaderTab)
     Column(
         modifier.width(width).onFocusChanged { focused = it.isFocused }
-            .semantics {
-                if (hasProgress) {
-                    progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
-                    if (minutesLeftText != null) stateDescription = minutesLeftText
-                }
-            }
             .clickable(role = Role.Button, onClick = tile.activate),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
@@ -657,27 +745,24 @@ private fun HomeMediaCard(
             // H02 / H04: Fixed dark track + overlay teal in both modes (10.43:1+ on dark art plate),
             // LTR direction matching VOD progress bars, and minutes-left shown once in the subtitle instead of over the logo.
             if (hasProgress) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .background(CinemaGlassDarkPalette.overlayCard),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(progress)
-                                .background(CinemaGlassDarkPalette.accent),
-                        )
-                    }
-                }
+                HomeMediaCardProgressBar(
+                    program = program,
+                    position = tile.position,
+                    duration = tile.duration,
+                    now = now,
+                    modifier = Modifier.align(Alignment.BottomStart),
+                )
             }
         }
         Text(title, Modifier.padding(horizontal = 4.dp), color = if (focused) palette.focusRing else palette.textPrimary,
             fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(subtitle, Modifier.padding(horizontal = 4.dp), color = palette.textMuted,
-            fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        HomeMediaCardSubtitle(
+            baseSubtitle = baseSubtitle,
+            program = program,
+            position = tile.position,
+            duration = tile.duration,
+            now = now,
+            color = palette.textMuted,
+        )
     }
 }

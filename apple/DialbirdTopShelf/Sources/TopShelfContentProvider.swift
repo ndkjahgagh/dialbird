@@ -21,6 +21,7 @@ private struct SharedTopShelfSnapshot: Codable {
     var favoriteChannels: [SharedTopShelfChannelEntry]
     var continueWatching: [SharedTopShelfResumeEntry]
     var updatedAtEpochSec: Int64
+    var hasFavorites: Bool?
     var sportsEnabled: Bool?
     var liveGames: [TopShelfSportsEntry]?
 }
@@ -49,7 +50,8 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
         if let snapshot, !snapshot.favoriteChannels.isEmpty {
             let items = snapshot.favoriteChannels.map { ch in
                 let item = TVTopShelfSectionedItem(identifier: "ch:\(ch.channelId)")
-                item.title = ch.title
+                let cleanBadge = ch.badge.trimmingCharacters(in: .whitespacesAndNewlines)
+                item.title = cleanBadge.isEmpty ? ch.title : "\(ch.title) · \(cleanBadge)"
                 item.imageShape = .hdtv
                 if let logoStr = ch.logoUrl,
                    let imageUrl = Self.validatedHttpImageUrl(logoStr) {
@@ -63,7 +65,8 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 return item
             }
             let section = TVTopShelfItemCollection(items: items)
-            section.title = Self.localized("nav_favorites")
+            // A-BUG-4: Avoid labeling fallback non-favorite channels as Favorites.
+            section.title = Self.localized(snapshot.hasFavorites == false ? "nav_tv_guide" : "nav_favorites")
             sections.append(section)
         }
 
@@ -90,9 +93,12 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
             }
         }
 
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let sportsFresh = sportsSnapshot.map { !$0.expired(at: nowSec) } ?? false
         let sportsAllowed = (sportsSnapshot?.sportsEnabled ?? snapshot?.sportsEnabled ?? false)
             && !(sportsSnapshot?.parentalRestricted ?? false)
             && !(snapshot?.parentalRestricted ?? false)
+            && sportsFresh
         let liveSports = sportsAllowed ? (sportsSnapshot?.liveGames ?? []) : []
         if !liveSports.isEmpty {
             let items = liveSports.map { game in

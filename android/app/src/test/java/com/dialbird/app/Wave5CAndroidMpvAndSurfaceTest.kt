@@ -10,11 +10,11 @@ import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MpvOptionsBuilder
+import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.ui.SurfaceResizeSyncKey
-import com.dialbird.app.ui.shouldSyncSurfaceBoundsTransition
+import com.dialbird.app.ui.clampSavedRecordingSeekPositionMs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -150,7 +150,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
 
     @Test
     fun pictureControlsDeinterlaceAndVc1VvcHwdecCodecsWorkCleanly() {
-        val pic = AndroidMpvPlaybackEngine.PictureControls(
+        val pic = PictureAdjustments(
             contrast = 120,
             brightness = -150,
             saturation = 25,
@@ -170,7 +170,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
             request = baseRequest,
             config = SlotPlaybackConfig(channelId = "ch-pic"),
             deinterlaceActive = true,
-            pictureControls = AndroidMpvPlaybackEngine.PictureControls(
+            pictureControls = PictureAdjustments(
                 contrast = 12,
                 brightness = -5,
                 saturation = 8,
@@ -413,11 +413,12 @@ class Wave5CAndroidMpvAndSurfaceTest {
         AndroidMpvPlaybackEngine.notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         AndroidMpvPlaybackEngine.notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
 
-        val initial = SurfaceResizeSyncKey(1920, 1080, "FIT:1.7777778")
-        assertFalse(shouldSyncSurfaceBoundsTransition(null, initial))
-        assertFalse(shouldSyncSurfaceBoundsTransition(initial, initial))
-        assertFalse(shouldSyncSurfaceBoundsTransition(initial, SurfaceResizeSyncKey(0, 1080, "FIT:1.7777778")))
-        assertTrue(shouldSyncSurfaceBoundsTransition(initial, SurfaceResizeSyncKey(1440, 1080, "RATIO_4_3:1.7777778")))
-        assertTrue(shouldSyncSurfaceBoundsTransition(initial, SurfaceResizeSyncKey(1920, 1080, "FILL:1.7777778")))
+        // RD-18: sub-1s seek clamp preserves valid in-clip seeks without collapsing to 0 or crossing EOF.
+        assertEquals(500L, clampSavedRecordingSeekPositionMs(500L, partDurationMs = 800L, isLastPart = true))
+        assertEquals(799L, clampSavedRecordingSeekPositionMs(2_000L, partDurationMs = 800L, isLastPart = true))
+        assertEquals(59_000L, clampSavedRecordingSeekPositionMs(59_500L, partDurationMs = 60_000L, isLastPart = true))
+        assertEquals(59_500L, clampSavedRecordingSeekPositionMs(59_500L, partDurationMs = 60_000L, isLastPart = false))
+        assertEquals(0L, clampSavedRecordingSeekPositionMs(-50L, partDurationMs = 60_000L, isLastPart = true))
+        assertEquals(12_345L, clampSavedRecordingSeekPositionMs(12_345L, partDurationMs = 0L, isLastPart = true))
     }
 }

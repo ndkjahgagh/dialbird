@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "positive_lgpl_marker": "-Dgpl=false",
+  "enabled_features_header": "List of enabled features:",
+  "mpv_configuration_header": "Configuration:",
+  "forbidden_gpl_markers": [
+    "--enable-gpl",
+    "--enable-nonfree",
+    "-Dgpl=true",
+    "libx264",
+    "x264_encoder_open",
+    "libx265",
+    "x265_encoder_open",
+    "librubberband",
+    "rubberband_new",
+    "libfdk_aac",
+    "aacEncoder_Open",
+    "fdk-aac",
+    "libdvdcss",
+    "dvdcss_open",
+    "libvidstab",
+    "libxvid",
+    "libdavs2",
+    "libxavs2",
+    "libfrei0r",
+    "This build of mpv is licensed under the GPL"
+  ],
+  "foreign_windows_offer_files": [
+    "LINUX-NATIVE-SOURCE-OFFER.txt",
+    "MACOS-NATIVE-SOURCE-OFFER.txt",
+    "ANDROID-NATIVE-SOURCE-OFFER.txt",
+    "LINUX-NATIVE-INVENTORY.json",
+    "MACOS-NATIVE-INVENTORY.json",
+    "ANDROID-NATIVE-INVENTORY.json"
+  ]
+}

@@ -1071,98 +1071,63 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
     private static let maxHeaderBytes = 16 * 1024
     private static let headerReadTimeoutSec: TimeInterval = 5.0
 
-    private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.dialbird.companion.proxy")
-    private var port: UInt16 = 0
+    private var server: AppleLoopbackHttpServer!
     private var isStopped = false
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var targets: [String: (server: CompanionServerRecord, recordingId: String, partIndex: Int)] = [:]
     private var targetOrder: [String] = []
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeRelays: [ObjectIdentifier: CompanionStreamingRelayDelegate] = [:]
     private let condition = NSCondition()
 
+    init() {
+        self.server = AppleLoopbackHttpServer(
+            queueLabel: "com.dialbird.companion.proxy",
+            qos: .userInitiated,
+            maxHeaderBytes: Self.maxHeaderBytes,
+            headerReadTimeoutSec: Self.headerReadTimeoutSec,
+            maxConcurrentConnections: Self.maxConcurrentConnections,
+            onConnectionClosed: { [weak self] connId in
+                self?.removeTrackedRelay(connId)
+            },
+            onRequest: { [weak self] conn, connId, headerData in
+                self?.dispatchParsedRequest(conn: conn, connId: connId, headerData: headerData)
+            }
+        )
+    }
+
     func start() {
         condition.lock()
-        guard !isStopped, listener == nil else {
-            condition.unlock()
-            return
-        }
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        guard let nwListener = try? NWListener(using: params) else {
-            condition.unlock()
-            return
-        }
-        listener = nwListener
+        let stopped = isStopped
         condition.unlock()
-
-        nwListener.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .ready:
-                let actual = nwListener.port?.rawValue ?? 0
-                self.condition.lock()
-                let stopped = self.isStopped
-                if !stopped && self.listener === nwListener {
-                    self.port = actual
-                }
-                self.condition.broadcast()
-                self.condition.unlock()
-                if stopped {
-                    nwListener.cancel()
-                }
-            case .failed, .cancelled:
-                self.condition.lock()
-                if self.listener === nwListener {
-                    self.listener = nil
-                    self.port = 0
-                }
-                self.condition.broadcast()
-                self.condition.unlock()
-            default:
-                break
-            }
-        }
-        nwListener.newConnectionHandler = { [weak self] conn in
-            self?.handleConnection(conn)
-        }
-        nwListener.start(queue: queue)
+        guard !stopped else { return }
+        server.start()
     }
 
     func stop() {
         condition.lock()
         isStopped = true
-        let activeListener = listener
-        listener = nil
-        port = 0
         targets.removeAll()
         targetOrder.removeAll()
         let relays = Array(activeRelays.values)
         activeRelays.removeAll()
-        let conns = Array(activeConnections.values)
-        activeConnections.removeAll()
-        condition.broadcast()
         condition.unlock()
 
-        activeListener?.cancel()
+        server.stop()
         relays.forEach { $0.cancelRelay() }
-        conns.forEach { $0.cancel() }
     }
 
-    func registerStreamUrl(server: CompanionServerRecord, recordingId: String, partIndex: Int) -> String? {
-        // Recover cleanly if iOS background suspension cancelled/failed the previous NWListener.
-        start()
-
-        let deadline = Date().addingTimeInterval(1.0)
+    func registerStreamUrl(server record: CompanionServerRecord, recordingId: String, partIndex: Int) -> String? {
         condition.lock()
-        while !isStopped && port == 0 && listener != nil {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        let p = port
-        guard !isStopped, p != 0 else {
+        let stopped = isStopped
+        condition.unlock()
+        guard !stopped else { return nil }
+
+        // Recover cleanly if iOS background suspension cancelled/failed the previous NWListener.
+        let p = self.server.ensureBoundPort(timeoutSeconds: 5.0)
+        guard p != 0 else { return nil }
+
+        condition.lock()
+        guard !isStopped else {
             condition.unlock()
             return nil
         }
@@ -1174,7 +1139,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             }
             targetOrder.append(key)
         }
-        targets[key] = (server, recordingId, partIndex)
+        targets[key] = (record, recordingId, partIndex)
         condition.unlock()
         return "http://127.0.0.1:\(p)/\(key)/stream.ts"
     }
@@ -1184,8 +1149,8 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         let comps = url.path.split(separator: "/").map(String.init)
         guard comps.count >= 4 else { return false }
         let key = "\(comps[0])/\(comps[1])/\(comps[2])"
+        let activePort = server.currentPort
         condition.lock()
-        let activePort = port
         let matches = !isStopped && activePort != 0 && url.port == Int(activePort) &&
             AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) &&
             targets[key] != nil
@@ -1193,112 +1158,24 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         return matches
     }
 
-    private func removeTrackedConnection(_ connId: ObjectIdentifier) {
+    private func removeTrackedRelay(_ connId: ObjectIdentifier) {
         condition.lock()
-        activeConnections.removeValue(forKey: connId)
         let relay = activeRelays.removeValue(forKey: connId)
         condition.unlock()
         relay?.cancelRelay()
     }
 
-    private func handleConnection(_ conn: NWConnection) {
-        let connId = ObjectIdentifier(conn)
-        condition.lock()
-        if isStopped {
-            condition.unlock()
-            conn.cancel()
-            return
-        }
-        if activeConnections.count >= Self.maxConcurrentConnections {
-            condition.unlock()
-            conn.start(queue: queue)
-            let busy = Data("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".utf8)
-            conn.send(content: busy, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                conn.cancel()
-            })
-            return
-        }
-        activeConnections[connId] = conn
-        condition.unlock()
-
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .cancelled, .failed:
-                self?.removeTrackedConnection(connId)
-            default:
-                break
-            }
-        }
-        conn.start(queue: queue)
-        let timeoutWork = DispatchWorkItem { [weak conn] in
-            conn?.cancel()
-        }
-        queue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSec, execute: timeoutWork)
-        receiveHeaderBlock(conn: conn, connId: connId, accumulated: Data(), timeoutWork: timeoutWork)
-    }
-
-    private func receiveHeaderBlock(
-        conn: NWConnection,
-        connId: ObjectIdentifier,
-        accumulated: Data,
-        timeoutWork: DispatchWorkItem
-    ) {
-        let delimiter = Data("\r\n\r\n".utf8)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.maxHeaderBytes) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            if error != nil {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            var buffer = accumulated
-            if let data {
-                buffer.append(data)
-            }
-            if buffer.count > Self.maxHeaderBytes {
-                timeoutWork.cancel()
-                conn.send(content: Data("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
-                return
-            }
-            if let range = buffer.range(of: delimiter) {
-                timeoutWork.cancel()
-                self.dispatchParsedRequest(conn: conn, connId: connId, headerData: Data(buffer[..<range.lowerBound]))
-                return
-            }
-            if isComplete {
-                timeoutWork.cancel()
-                conn.cancel()
-                return
-            }
-            self.receiveHeaderBlock(conn: conn, connId: connId, accumulated: buffer, timeoutWork: timeoutWork)
-        }
-    }
-
     private func dispatchParsedRequest(conn: NWConnection, connId: ObjectIdentifier, headerData: Data) {
-        guard let raw = String(data: headerData, encoding: .utf8) else {
+        guard let parsed = AppleLoopbackHttpServer.parseRequest(from: headerData) else {
             conn.cancel()
             return
         }
-        let lines = raw.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
-            conn.cancel()
-            return
-        }
-        let method = String(requestLine[0]).uppercased()
-        let rawTarget = String(requestLine[1])
-        let reqPath = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first
+        let method = parsed.method
+        let reqPath = parsed.rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "/")) } ?? ""
         let pathParts = reqPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard pathParts.count >= 4, AppleNetworkAddressPolicy.constantTimeEqual(pathParts[0], token) else {
-            conn.send(content: Data("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: "403 Forbidden")
             return
         }
         let key = "\(pathParts[0])/\(pathParts[1])/\(pathParts[2])"
@@ -1313,9 +1190,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
                     !(seg.removingPercentEncoding?.contains("\\") ?? true)
             }
             guard safe else {
-                conn.send(content: Data("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
+                AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: "400 Bad Request")
                 return
             }
             nestedRelPath = tailSegments.joined(separator: "/")
@@ -1326,15 +1201,10 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         condition.unlock()
         guard let entry, (method == "GET" || method == "HEAD") else {
             let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
-            conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: status)
             return
         }
-        let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })?
-            .split(separator: ":", maxSplits: 1)
-            .last?
-            .trimmingCharacters(in: .whitespaces)
+        let rangeHeader = parsed.headerValue("range")
         relayRemoteStream(
             conn: conn,
             connId: connId,

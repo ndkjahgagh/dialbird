@@ -1,15 +1,22 @@
 package com.dialbird.app.ui.browse
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.ui.LocalCastChannel
@@ -109,6 +116,33 @@ internal fun BrowseChannelContextMenuHost(
         }),
         onDismiss = onDismiss,
     )
+}
+
+/**
+ * Shared pull-to-refresh wrapper for Live Guide, All Channels, and Favorites screens (`AND-MOD-2`).
+ * Remembers `hasEnabledSources` instead of re-scanning `sources` on every recomposition.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun DialbirdPullToRefreshBox(
+    isTvDevice: Boolean,
+    sources: List<PlaylistSourceEntity>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val hasEnabledSources = remember(sources) { sources.any { it.enabled } }
+    if (!isTvDevice && hasEnabledSources) {
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
+            modifier = modifier,
+            content = content,
+        )
+    } else {
+        Box(modifier = modifier, content = content)
+    }
 }
 
 internal class DirectoryFilterKey(

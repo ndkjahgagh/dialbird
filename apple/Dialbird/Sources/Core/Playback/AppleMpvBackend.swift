@@ -1001,6 +1001,12 @@ extension ApplePlayerSlotHandle {
             mpv_observe_property(mpv, 11, "audio-codec-name", MPV_FORMAT_STRING)
             mpv_observe_property(mpv, 12, "aid", MPV_FORMAT_INT64)
             mpv_observe_property(mpv, 13, "track-list/count", MPV_FORMAT_INT64)
+            // A-BUG-1: Observe timing & demuxer cache properties asynchronously on the mpv event thread
+            // so @MainActor readers never block on `mpv_get_property`.
+            mpv_observe_property(mpv, 14, "time-pos", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(mpv, 15, "duration", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(mpv, 16, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(mpv, 17, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
         }
 
         coordinator.runEventLoop(generation: lifecycleGeneration) { [weak self, weak coordinator] mpv, shouldContinue in
@@ -1011,6 +1017,10 @@ extension ApplePlayerSlotHandle {
                 let id = event.pointee.event_id
                 switch id {
                 case MPV_EVENT_NONE:
+                    if let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                       self.isCurrentGeneration(eventOpenGen) {
+                        self.refreshCachedMpvDiagnosticsIfDue(mpv, generation: eventOpenGen, minIntervalSec: 0.75)
+                    }
                     continue
                 case MPV_EVENT_COMMAND_REPLY:
                     guard event.pointee.reply_userdata != 0 else { break }
@@ -1081,6 +1091,7 @@ extension ApplePlayerSlotHandle {
                     self.engine?.updateSlotFirstFrame(slotId: self.slotId, streamUrl: urlSnapshot)
                     self.refreshMpvTracks(mpv)
                     self.refreshMpvFormatTelemetry(mpv, bumpRevision: true)
+                    self.refreshCachedMpvDiagnosticsIfDue(mpv, generation: eventOpenGen, minIntervalSec: 0)
                     self.updateNowPlayingInfo(isPlaying: !paused)
                 case MPV_EVENT_END_FILE:
                     guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
@@ -1252,9 +1263,60 @@ extension ApplePlayerSlotHandle {
             refreshMpvTracks(mpv)
         case "audio-codec-name", "aid":
             _ = refreshMpvFormatTelemetry(mpv, bumpRevision: false)
+            refreshCachedMpvDiagnosticsIfDue(mpv, generation: generation, minIntervalSec: 0)
+        case "time-pos", "duration", "demuxer-cache-time", "demuxer-cache-duration":
+            if prop.format == MPV_FORMAT_DOUBLE, let data = prop.data {
+                let sec = data.assumingMemoryBound(to: Double.self).pointee
+                if sec.isFinite && sec >= 0 {
+                    rememberMpvTime(name, Int64(sec * 1000.0), generation: generation)
+                }
+            }
+            if name == "time-pos" {
+                refreshCachedMpvDiagnosticsIfDue(mpv, generation: generation, minIntervalSec: 0.75)
+            }
         default:
             break
         }
+    }
+
+    private func refreshCachedMpvDiagnosticsIfDue(_ mpv: OpaquePointer, generation: UInt64, minIntervalSec: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let elapsed = now - lastMpvDiagSampleUptime
+        let matchesGen = (openGeneration == generation)
+        if !matchesGen || (minIntervalSec > 0 && elapsed < minIntervalSec) {
+            stateLock.unlock()
+            return
+        }
+        lastMpvDiagSampleUptime = now
+        stateLock.unlock()
+
+        var diag = MpvCachedDiagnostics()
+        diag.bufferAheadMs = Self.bufferMilliseconds(mpvGetDouble(mpv, "demuxer-cache-duration"))
+        if let vc = mpvGetString(mpv, "video-codec"), !vc.isEmpty {
+            diag.videoCodec = vc
+        }
+        if let ac = mpvGetString(mpv, "audio-codec-name"), !ac.isEmpty {
+            diag.audioMime = ac
+        }
+        let ch = mpvGetInt64(mpv, "audio-params/channel-count")
+        if ch > 0 { diag.audioChannels = Int32(ch) }
+        let sr = mpvGetInt64(mpv, "audio-params/samplerate")
+        if sr > 0 { diag.audioSampleRate = Int32(sr) }
+        let vb = mpvGetDouble(mpv, "video-bitrate")
+        if vb > 0 { diag.videoBitrateKbps = Int32(vb / 1000.0) }
+        let drops = mpvGetInt64(mpv, "frame-drop-count")
+        if drops >= 0 { diag.droppedFrames = Int32(drops) }
+
+        var liveBehindMs: Int64? = nil
+        if let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
+           let seekableEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson) {
+            var posSec: Double = 0
+            if mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &posSec) >= 0, posSec.isFinite {
+                liveBehindMs = max(0, Int64((seekableEnd - posSec) * 1000.0))
+            }
+        }
+        updateCachedMpvDiagnostics(diag, liveBehindMs: liveBehindMs, generation: generation)
     }
 
     /// mpv reports an observed property it cannot read yet without a value. That is not the same as `false`.

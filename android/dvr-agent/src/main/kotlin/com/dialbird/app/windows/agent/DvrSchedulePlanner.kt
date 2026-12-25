@@ -1,10 +1,15 @@
 package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
+import com.dialbird.app.recording.forSource
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -34,6 +39,27 @@ object DvrSchedulePlanner {
         val prePaddingMinutes: Int,
         val postPaddingMinutes: Int,
     )
+
+    data class ClampedTrimWindow(
+        val startMs: Long,
+        val endMs: Long,
+        val prePaddingMinutes: Int,
+        val postPaddingMinutes: Int,
+    ) {
+        val isEmpty: Boolean get() = endMs <= startMs
+    }
+
+    data class ResolvedProviderQuota(
+        val accountKey: String,
+        val accountLimit: Int,
+        val sourceToAccountGroups: Map<String, String>,
+    )
+
+    enum class OverlapConflictKind {
+        CHANNEL_OVERLAP,
+        PROVIDER_QUOTA_EXCEEDED,
+        DEVICE_LIMIT_EXCEEDED,
+    }
 
     data class ScheduledWindowTaskRollback(
         val succeeded: List<Recording>,
@@ -126,6 +152,90 @@ object DvrSchedulePlanner {
             if (active > peak) peak = active
         }
         return peak
+    }
+
+    /**
+     * Clamps a neighbor-recording padding trim request to narrow (never widen) [target]'s scheduled
+     * window and padding minutes. Shared by [WindowsRecordingScheduler] and [CompanionScheduleHandler].
+     */
+    fun computeClampedTrimWindow(
+        target: Recording,
+        trimStart: Boolean,
+        trimEnd: Boolean,
+        requestedStartMs: Long,
+        requestedEndMs: Long,
+        requestedPrePaddingMinutes: Int,
+        requestedPostPaddingMinutes: Int,
+    ): ClampedTrimWindow {
+        val effStart = if (trimStart) maxOf(target.startMs, requestedStartMs) else target.startMs
+        val effEnd = if (trimEnd) minOf(target.endMs, requestedEndMs) else target.endMs
+        val effPre = if (trimStart) {
+            DvrPaddingPolicy.clampPre(minOf(target.prePaddingMinutes, requestedPrePaddingMinutes))
+        } else {
+            target.prePaddingMinutes
+        }
+        val effPost = if (trimEnd) {
+            DvrPaddingPolicy.clampPost(minOf(target.postPaddingMinutes, requestedPostPaddingMinutes))
+        } else {
+            target.postPaddingMinutes
+        }
+        return ClampedTrimWindow(
+            startMs = effStart,
+            endMs = effEnd,
+            prePaddingMinutes = effPre,
+            postPaddingMinutes = effPost,
+        )
+    }
+
+    /**
+     * Groups enabled playlist sources by shared provider account credentials and resolves the
+     * concurrent-stream quota for [sourceId].
+     */
+    fun resolveProviderQuota(
+        sourceId: String,
+        enabledSources: List<PlaylistSourceEntity>,
+        secretLoader: (String) -> SourceSecrets,
+    ): ResolvedProviderQuota {
+        val groups = MultiViewBudgetPolicy.groupAccounts(enabledSources, secretLoader)
+        val (account, accountLimit) = ProviderQuota.forSource(sourceId, enabledSources, groups)
+        return ResolvedProviderQuota(
+            accountKey = account,
+            accountLimit = accountLimit,
+            sourceToAccountGroups = groups,
+        )
+    }
+
+    /**
+     * Checks whether scheduling [candidateRecordingId] on [candidateChannelId] for
+     * `[windowStartMs, windowEndMs]` violates same-channel overlap, per-provider account connection
+     * quota, or device-wide concurrent recording limit against [pendingRecordings].
+     */
+    fun detectOverlapConflict(
+        pendingRecordings: List<Recording>,
+        candidateRecordingId: String,
+        candidateChannelId: String,
+        windowStartMs: Long,
+        windowEndMs: Long,
+        quota: ResolvedProviderQuota,
+        deviceLimit: Int = ProviderQuota.DEVICE_LIMIT,
+    ): OverlapConflictKind? {
+        val overlappingAny = pendingRecordings.filter {
+            it.id != candidateRecordingId && it.startMs < windowEndMs && windowStartMs < it.endMs
+        }
+        if (overlappingAny.any { it.channelId == candidateChannelId }) {
+            return OverlapConflictKind.CHANNEL_OVERLAP
+        }
+        val accountIntervals = overlappingAny
+            .filter { (quota.sourceToAccountGroups[it.sourceId] ?: it.sourceId) == quota.accountKey }
+            .map { it.startMs to it.endMs }
+        if (peakConcurrentInWindow(accountIntervals, windowStartMs, windowEndMs) >= quota.accountLimit) {
+            return OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED
+        }
+        val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
+        if (peakConcurrentInWindow(deviceIntervals, windowStartMs, windowEndMs) >= deviceLimit) {
+            return OverlapConflictKind.DEVICE_LIMIT_EXCEEDED
+        }
+        return null
     }
 
     /**

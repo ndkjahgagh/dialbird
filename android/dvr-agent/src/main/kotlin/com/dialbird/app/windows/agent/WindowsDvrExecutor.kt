@@ -94,13 +94,18 @@ class WindowsDvrExecutor(
         }
     }
 
-    private fun openDatabase(): DialbirdDatabase = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+    private fun openDatabase(): DialbirdDatabase = DialbirdDatabase.buildJvmDatabase(
+        dbFile = paths.databaseFile,
+        cacheSizeKb = DialbirdDatabase.DVR_AGENT_CACHE_SIZE_KB,
+        mmapSizeBytes = DialbirdDatabase.DVR_AGENT_MMAP_SIZE_BYTES,
+    )
 
     suspend fun executeRecording(
         recordingId: String,
         showToast: Boolean = true,
         scheduler: DesktopDvrScheduler = DesktopDvrSchedulers.forCurrentOs(paths),
         dbOverride: DialbirdDatabase? = null,
+        awaitToast: Boolean = false,
     ): ExecutionResult {
         paths.ensureDirectories()
         val recLock = when (val lockResult = acquireRecordingLockWithRetry(recordingId)) {
@@ -625,7 +630,11 @@ class WindowsDvrExecutor(
                             diagnostic.isBlank() -> activeRec.title
                             else -> "${activeRec.title}: $diagnostic"
                         }
-                        WindowsToastNotifier.notifyAsync(toastTitle, toastBody)
+                        if (awaitToast) {
+                            WindowsToastNotifier.notifyAndAwait(toastTitle, toastBody)
+                        } else {
+                            WindowsToastNotifier.notifyAsync(toastTitle, toastBody)
+                        }
                     }
 
                     shouldCleanupFallback = !daemonShutdownMidWindow

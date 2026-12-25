@@ -153,21 +153,34 @@ class ChannelListPreviewController {
     }
 }
 
+private fun stripBrowseItemKeyPrefix(raw: String): String = when {
+    raw.startsWith("fav_") -> raw.removePrefix("fav_")
+    raw.startsWith("all_") -> raw.removePrefix("all_")
+    else -> raw
+}
+
 private fun resolveVisibleChannel(
     rawKey: Any?,
     itemIndex: Int,
     channels: List<ChannelEntity>,
-    byId: Map<String, ChannelEntity>,
+    positions: Map<String, Int>?,
 ): ChannelEntity? {
     val raw = rawKey?.toString()
     if (raw != null) {
-        byId[raw]?.let { return it }
-        val stripped = when {
-            raw.startsWith("fav_") -> raw.removePrefix("fav_")
-            raw.startsWith("all_") -> raw.removePrefix("all_")
-            else -> raw
+        val stripped = stripBrowseItemKeyPrefix(raw)
+        val atIdx = channels.getOrNull(itemIndex)
+        if (atIdx != null && (atIdx.channelId == raw || atIdx.channelId == stripped)) {
+            return atIdx
         }
-        return byId[stripped]
+        if (positions != null) {
+            positions[raw]?.let(channels::getOrNull)?.let { return it }
+            if (stripped != raw) {
+                positions[stripped]?.let(channels::getOrNull)?.let { return it }
+            }
+            return null
+        }
+        // Only reached when a list has non-channel headers shifting indices AND no position index was passed.
+        return channels.firstOrNull { it.channelId == raw || it.channelId == stripped }
     }
     return channels.getOrNull(itemIndex)
 }
@@ -175,7 +188,7 @@ private fun resolveVisibleChannel(
 private inline fun <T> pickSettledVisibleChannel(
     visibleItems: List<T>,
     channels: List<ChannelEntity>,
-    channelsById: Map<String, ChannelEntity>,
+    positions: Map<String, Int>?,
     keyOf: (T) -> Any?,
     indexOf: (T) -> Int,
     midpointOf: (T) -> Int,
@@ -183,7 +196,7 @@ private inline fun <T> pickSettledVisibleChannel(
 ): ChannelEntity? {
     var fallback: ChannelEntity? = null
     for (item in visibleItems) {
-        val ch = resolveVisibleChannel(keyOf(item), indexOf(item), channels, channelsById) ?: continue
+        val ch = resolveVisibleChannel(keyOf(item), indexOf(item), channels, positions) ?: continue
         if (fallback == null) fallback = ch
         if (midpointOf(item) >= minBottom) return ch
     }
@@ -198,12 +211,10 @@ fun BindLazyListScrollPreviewEffect(
     autoPreviewEnabled: Boolean,
     isTvDevice: Boolean,
     controller: ChannelListPreviewController,
+    positions: Map<String, Int>? = null,
 ) {
     val eligibleForScrollSettle = !isTvDevice && canShowPreview && autoPreviewEnabled && channels.isNotEmpty()
-    val channelsById = remember(channels, eligibleForScrollSettle) {
-        if (eligibleForScrollSettle) channels.associateBy { it.channelId } else emptyMap()
-    }
-    LaunchedEffect(listState, channels, eligibleForScrollSettle) {
+    LaunchedEffect(listState, channels, positions, eligibleForScrollSettle) {
         if (!eligibleForScrollSettle) return@LaunchedEffect
         var wasScrolling = listState.isScrollInProgress
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
@@ -212,7 +223,7 @@ fun BindLazyListScrollPreviewEffect(
                 val settled = pickSettledVisibleChannel(
                     visibleItems = info.visibleItemsInfo,
                     channels = channels,
-                    channelsById = channelsById,
+                    positions = positions,
                     keyOf = { it.key },
                     indexOf = { it.index },
                     midpointOf = { it.offset + it.size / 2 },
@@ -235,12 +246,10 @@ fun BindLazyGridScrollPreviewEffect(
     autoPreviewEnabled: Boolean,
     isTvDevice: Boolean,
     controller: ChannelListPreviewController,
+    positions: Map<String, Int>? = null,
 ) {
     val eligibleForScrollSettle = !isTvDevice && canShowPreview && autoPreviewEnabled && channels.isNotEmpty()
-    val channelsById = remember(channels, eligibleForScrollSettle) {
-        if (eligibleForScrollSettle) channels.associateBy { it.channelId } else emptyMap()
-    }
-    LaunchedEffect(gridState, channels, eligibleForScrollSettle) {
+    LaunchedEffect(gridState, channels, positions, eligibleForScrollSettle) {
         if (!eligibleForScrollSettle) return@LaunchedEffect
         var wasScrolling = gridState.isScrollInProgress
         snapshotFlow { gridState.isScrollInProgress }.collect { scrolling ->
@@ -249,7 +258,7 @@ fun BindLazyGridScrollPreviewEffect(
                 val settled = pickSettledVisibleChannel(
                     visibleItems = info.visibleItemsInfo,
                     channels = channels,
-                    channelsById = channelsById,
+                    positions = positions,
                     keyOf = { it.key },
                     indexOf = { it.index },
                     midpointOf = { it.offset.y + it.size.height / 2 },
@@ -289,6 +298,7 @@ fun ChannelListPreviewSection(
     onToggleFavorite: (ChannelEntity) -> Unit,
     isReorderMode: Boolean = false,
     onRestoreFocusAfterStop: (() -> Unit)? = null,
+    positions: Map<String, Int>? = null,
     modifier: Modifier = Modifier,
 ) {
     val isTv = state.isTvDevice || LocalIsTvDevice.current
@@ -302,11 +312,33 @@ fun ChannelListPreviewSection(
         isCastActive = state.cast.isConnectingOrConnected,
     )
 
-    val previewableById = remember(previewableChannels) {
-        previewableChannels.associateBy { it.channelId }
+    // AND-PERF-3: Never build a 20k associateBy map on Main when preview is disabled or when
+    // pre-indexed visiblePositions / caller positions already provide O(1) lookup.
+    val lookupPreviewable: (String) -> ChannelEntity? = remember(
+        viewModel,
+        previewableChannels,
+        state.visibleChannels,
+        positions,
+        canShowPreview,
+    ) {
+        val effectivePositions = positions ?: if (previewableChannels === state.visibleChannels) {
+            viewModel.visiblePositions(previewableChannels)
+        } else {
+            null
+        }
+        val lookup: (String) -> ChannelEntity? = when {
+            effectivePositions != null -> ({ id: String -> effectivePositions[id]?.let(previewableChannels::getOrNull) })
+            !canShowPreview -> ({ id: String -> previewableChannels.firstOrNull { it.channelId == id } })
+            else -> {
+                val map = previewableChannels.associateBy { it.channelId }
+                val byId: (String) -> ChannelEntity? = { id -> map[id] }
+                byId
+            }
+        }
+        lookup
     }
-    val activePreview = remember(state.guidePreviewChannelId, previewableById) {
-        state.guidePreviewChannelId?.let { id -> previewableById[id] }
+    val activePreview = remember(state.guidePreviewChannelId, lookupPreviewable) {
+        state.guidePreviewChannelId?.let(lookupPreviewable)
     }
 
     LaunchedEffect(canShowPreview, state.guidePreviewChannelId, activePreview?.channelId) {
@@ -315,11 +347,15 @@ fun ChannelListPreviewSection(
         }
     }
 
-    LaunchedEffect(previewableChannels, previewableById, defaultBannerChannels, targetChannelId, state.guidePreviewChannelId) {
+    if (!canShowPreview) {
+        return
+    }
+
+    LaunchedEffect(previewableChannels, lookupPreviewable, defaultBannerChannels, targetChannelId, state.guidePreviewChannelId) {
         val currentId = controller.focusedChannelId
-        if (currentId == null || currentId !in previewableById) {
-            controller.focusedChannelId = state.guidePreviewChannelId?.takeIf { it in previewableById }
-                ?: targetChannelId?.takeIf { it in previewableById }
+        if (currentId == null || lookupPreviewable(currentId) == null) {
+            controller.focusedChannelId = state.guidePreviewChannelId?.takeIf { lookupPreviewable(it) != null }
+                ?: targetChannelId?.takeIf { lookupPreviewable(it) != null }
                 ?: defaultBannerChannels.firstOrNull()?.channelId
                 ?: previewableChannels.firstOrNull()?.channelId
         }
@@ -333,13 +369,13 @@ fun ChannelListPreviewSection(
         if (focusedId != failedPreviewChannelId) failedPreviewChannelId = null
         if (focusedId != userStoppedPreviewChannelId) userStoppedPreviewChannelId = null
     }
-    LaunchedEffect(state.guidePreviewChannelId, canShowPreview, state.singlePlayer.isSinglePlayerOpen, state.isHostForeground, previewableById) {
+    LaunchedEffect(state.guidePreviewChannelId, canShowPreview, state.singlePlayer.isSinglePlayerOpen, state.isHostForeground, lookupPreviewable) {
         val prev = lastObservedPreviewChannelId
         val curr = state.guidePreviewChannelId
         lastObservedPreviewChannelId = curr
         if (prev != null && curr == null && prev != userStoppedPreviewChannelId &&
             prev == controller.focusedChannelId && canShowPreview &&
-            !state.singlePlayer.isSinglePlayerOpen && state.isHostForeground && prev in previewableById
+            !state.singlePlayer.isSinglePlayerOpen && state.isHostForeground && lookupPreviewable(prev) != null
         ) {
             failedPreviewChannelId = prev
         }
@@ -359,10 +395,10 @@ fun ChannelListPreviewSection(
         isCompactKeyboardOpen = isCompactKeyboardOpen,
         isReorderMode = isReorderMode,
     )?.takeIf { it != failedPreviewChannelId && it != userStoppedPreviewChannelId }
-    LaunchedEffect(dwellTargetChannelId, previewableById) {
+    LaunchedEffect(dwellTargetChannelId, lookupPreviewable) {
         val id = dwellTargetChannelId ?: return@LaunchedEffect
         delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
-        val ch = previewableById[id] ?: return@LaunchedEffect
+        val ch = lookupPreviewable(id) ?: return@LaunchedEffect
         viewModel.previewChannelInGuide(ch)
     }
 
@@ -376,7 +412,7 @@ fun ChannelListPreviewSection(
         isCastActive = state.cast.isConnectingOrConnected,
     )
     // UI-SH-P2-03: Avoid subscribing to playbackEngine.slots when preview banner is inactive/hidden.
-    if (!canShowPreview || previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null && failedPreviewChannelId == null)) {
+    if (previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null && failedPreviewChannelId == null)) {
         return
     }
     val initialSlotProjection = remember(viewModel.playbackEngine) {
@@ -403,12 +439,12 @@ fun ChannelListPreviewSection(
     val bannerChannel = remember(
         controller.focusedChannelId,
         activePreview?.channelId,
-        previewableById,
+        lookupPreviewable,
         previewableChannels,
         defaultBannerChannels,
     ) {
         val fId = controller.focusedChannelId
-        (fId?.let { previewableById[it] })
+        (fId?.let(lookupPreviewable))
             ?: activePreview
             ?: defaultBannerChannels.firstOrNull()
             ?: previewableChannels.firstOrNull()

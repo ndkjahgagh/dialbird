@@ -17,9 +17,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,7 +58,9 @@ import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
+import com.dialbird.app.ui.guide.rememberChannelGuideRowLabels
 import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
+import com.dialbird.app.ui.isDesktopRefreshShortcut
 import com.dialbird.app.ui.isDirectoryFindShortcut
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
@@ -103,7 +103,7 @@ private fun DirectoryFilterKey.filteredChannels(): List<ChannelEntity> = filterD
     showUnhealthyFeeds = showUnhealthyFeeds,
 )
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun AllChannelsScreen(
     state: MainUiState,
@@ -137,9 +137,12 @@ fun AllChannelsScreen(
         val cId = contextChannel?.channelId
         val dId = selectedEpgHit?.first?.channelId
         val rId = recordingEpgHit?.first?.channelId
-        if (cId != null && state.visibleChannels.none { it.channelId == cId }) contextChannel = null
-        if (dId != null && state.visibleChannels.none { it.channelId == dId }) selectedEpgHit = null
-        if (rId != null && state.visibleChannels.none { it.channelId == rId }) recordingEpgHit = null
+        if (cId != null || dId != null || rId != null) {
+            val visiblePos = viewModel.visiblePositions(state.visibleChannels)
+            if (cId != null && cId !in visiblePos) contextChannel = null
+            if (dId != null && dId !in visiblePos) selectedEpgHit = null
+            if (rId != null && rId !in visiblePos) recordingEpgHit = null
+        }
     }
 
     val filterKey = remember(
@@ -212,6 +215,7 @@ fun AllChannelsScreen(
         autoPreviewEnabled = state.autoPreviewInGuide,
         isTvDevice = state.isTvDevice,
         controller = allPreviewController,
+        positions = filterState.positions,
     )
 
     RestoreChannelFocusEffect(
@@ -226,15 +230,27 @@ fun AllChannelsScreen(
         deferRestore = isFilteringInFlight,
     )
 
+    val hasEnabledSources = remember(state.sources) { state.sources.any { it.enabled } }
     val searchFocus = remember { FocusRequester() }
     val desktopSearch = LocalDesktopDirectorySearch.current
     val searchAvailable = !showGroupsDialog && contextChannel == null && selectedEpgHit == null &&
         recordingEpgHit == null && !state.isProfilePickerVisible && !state.isProfileSelectionRequired
-    if (desktopSearch != null && searchAvailable) {
-        DisposableEffect(desktopSearch, searchFocus) {
-            desktopSearch.target = searchFocus
+    val refreshShortcutAvailable = searchAvailable && hasEnabledSources && !state.isSyncing
+    if (desktopSearch != null) {
+        val targetForSearch = if (searchAvailable) searchFocus else null
+        val refreshAction = remember(refreshShortcutAvailable, viewModel) {
+            if (refreshShortcutAvailable) {
+                { viewModel.syncAllSources() }
+            } else {
+                null
+            }
+        }
+        DisposableEffect(desktopSearch, targetForSearch, refreshAction) {
+            desktopSearch.target = targetForSearch
+            desktopSearch.onRefresh = refreshAction
             onDispose {
-                if (desktopSearch.target === searchFocus) desktopSearch.target = null
+                if (targetForSearch != null && desktopSearch.target === targetForSearch) desktopSearch.target = null
+                if (refreshAction != null && desktopSearch.onRefresh === refreshAction) desktopSearch.onRefresh = null
             }
         }
     }
@@ -256,10 +272,17 @@ fun AllChannelsScreen(
         enabled = state.isTvDevice,
     )
 
+    val rowLabels = rememberChannelGuideRowLabels()
     val allContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxSize().onPreviewKeyEvent {
-                // UI-P1-10: Ctrl+F focuses search AND enters TV Edit Mode directly.
+                if (searchAvailable && it.isDesktopRefreshShortcut()) {
+                    if (refreshShortcutAvailable) {
+                        viewModel.syncAllSources()
+                    }
+                    return@onPreviewKeyEvent refreshShortcutAvailable
+                }
+                // UI-P1-10: Ctrl+F / Cmd+F focuses search AND enters TV Edit Mode directly.
                 if (desktopSearch == null && searchAvailable && it.isDirectoryFindShortcut()) {
                     searchFocus.requestFocusSafely()
                     searchEditTrigger++
@@ -520,6 +543,7 @@ fun AllChannelsScreen(
                 onRestoreFocusAfterStop = {
                     restoreChannelOrFallbackFocus(targetFocusRequester, filterPillFocusRequester)
                 },
+                positions = filterState.positions,
             )
 
             if ((!state.hasLoadedCatalog || isFilteringInFlight) && filtered.isEmpty() && state.epgSearchResults.isEmpty() && state.liveNowSearchResults.isEmpty()) {
@@ -616,6 +640,7 @@ fun AllChannelsScreen(
                             isPreviewing = state.guidePreviewChannelId == ch.channelId,
                             isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                             verifiedBadge = verifiedBadge,
+                            labels = rowLabels,
                             cardFocusRequester = rowFocus,
                             onFocused = { allPreviewController.onChannelFocused(ch.channelId) },
                             onPointerEnter = {
@@ -649,15 +674,13 @@ fun AllChannelsScreen(
             }
         }
     }
-    if (!state.isTvDevice && state.sources.any { it.enabled }) {
-        PullToRefreshBox(
-            isRefreshing = state.isSyncing,
-            onRefresh = { viewModel.syncAllSources() },
-            modifier = Modifier.fillMaxSize(),
-        ) { allContent() }
-    } else {
-        allContent()
-    }
+    DialbirdPullToRefreshBox(
+        isTvDevice = state.isTvDevice,
+        sources = state.sources,
+        isRefreshing = state.isSyncing,
+        onRefresh = { viewModel.syncAllSources() },
+        modifier = Modifier.fillMaxSize(),
+    ) { allContent() }
 
     if (state.enabledModules.effectiveDvr && !state.isMutationRestricted) {
         recordingEpgHit?.let { (ch, prog) ->

@@ -33,9 +33,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -167,20 +169,78 @@ internal data class LoadedGuideSlice(
         windowStartSec >= range.first && windowEndSec <= range.last
 }
 
+@Immutable
+internal data class GuideSliceLoadStatus(
+    val pendingWindowStart: Long = Long.MIN_VALUE,
+    val pendingWindowEnd: Long = Long.MIN_VALUE,
+    val failedWindowStart: Long = Long.MIN_VALUE,
+    val failedWindowEnd: Long = Long.MIN_VALUE,
+) {
+    fun isPendingFor(windowStartSec: Long, windowEndSec: Long): Boolean =
+        pendingWindowStart == windowStartSec && pendingWindowEnd == windowEndSec
+
+    fun isFailedFor(windowStartSec: Long, windowEndSec: Long): Boolean =
+        failedWindowStart == windowStartSec && failedWindowEnd == windowEndSec
+
+    companion object {
+        val IDLE = GuideSliceLoadStatus()
+    }
+}
+
+@Immutable
+internal data class PendingRowFocus(
+    val rowIdx: Int,
+    val inChannelColumn: Boolean,
+)
+
+@Stable
+internal class GuideRowJumpFocusState {
+    var pending by mutableStateOf<PendingRowFocus?>(null)
+}
+
+internal enum class GuideEdgeRestoreTarget {
+    FIRST_CELL,
+    LAST_CELL,
+    CHANNEL_COLUMN,
+}
+
+@Immutable
+internal data class PendingEdgeRestore(
+    val channelId: String,
+    val target: GuideEdgeRestoreTarget,
+)
+
+@Stable
+internal class GuideEdgeRestoreState {
+    var pending by mutableStateOf<PendingEdgeRestore?>(null)
+}
+
+internal fun resolveEdgeRestoreTarget(
+    delta: Int,
+    fromChannelColumn: Boolean,
+): GuideEdgeRestoreTarget = when {
+    fromChannelColumn -> GuideEdgeRestoreTarget.CHANNEL_COLUMN
+    delta > 0 -> GuideEdgeRestoreTarget.LAST_CELL
+    else -> GuideEdgeRestoreTarget.FIRST_CELL
+}
+
 /**
- * Bounded 180-channel LRU cache storing per-channel snapshot-backed [LoadedGuideSlice] state.
+ * Bounded 180-channel LRU cache storing per-channel snapshot-backed [LoadedGuideSlice] state
+ * and per-channel loading/failure flags (`AND-PERF-2`).
  */
 internal class GuideWindowSliceCache(
     private val maxEntries: Int = 180,
 ) {
     private val maxSlotEntries: Int = maxEntries.coerceAtLeast(1) * 2
     private val slots = LinkedHashMap<String, MutableState<LoadedGuideSlice?>>(256, 0.75f, true)
+    private val statusSlots = LinkedHashMap<String, MutableState<GuideSliceLoadStatus>>(256, 0.75f, true)
     private var nextRevision: Int = 0
     private val lru = object : LinkedHashMap<String, LoadedGuideSlice>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LoadedGuideSlice>?): Boolean {
             val evict = size > maxEntries
             if (evict && eldest != null) {
                 slots.remove(eldest.key)?.value = null
+                statusSlots.remove(eldest.key)?.value = GuideSliceLoadStatus.IDLE
             }
             return evict
         }
@@ -196,12 +256,59 @@ internal class GuideWindowSliceCache(
         return created
     }
 
+    fun loadStatusSlot(channelId: String): MutableState<GuideSliceLoadStatus> {
+        statusSlots[channelId]?.let { return it }
+        val created = mutableStateOf(GuideSliceLoadStatus.IDLE)
+        statusSlots[channelId] = created
+        if (statusSlots.size > maxSlotEntries) {
+            pruneUnloadedSlots(preserveKey = channelId)
+        }
+        return created
+    }
+
+    fun markPending(channelIds: Set<String>, windowStartSec: Long, windowEndSec: Long, pending: Boolean) {
+        for (id in channelIds) {
+            val st = loadStatusSlot(id)
+            val cur = st.value
+            val next = if (pending) {
+                cur.copy(pendingWindowStart = windowStartSec, pendingWindowEnd = windowEndSec)
+            } else if (cur.isPendingFor(windowStartSec, windowEndSec)) {
+                cur.copy(pendingWindowStart = Long.MIN_VALUE, pendingWindowEnd = Long.MIN_VALUE)
+            } else {
+                cur
+            }
+            if (next != cur) st.value = next
+        }
+    }
+
+    fun markFailed(channelIds: Set<String>, windowStartSec: Long, windowEndSec: Long, failed: Boolean) {
+        for (id in channelIds) {
+            val st = loadStatusSlot(id)
+            val cur = st.value
+            val next = if (failed) {
+                cur.copy(failedWindowStart = windowStartSec, failedWindowEnd = windowEndSec)
+            } else if (cur.isFailedFor(windowStartSec, windowEndSec)) {
+                cur.copy(failedWindowStart = Long.MIN_VALUE, failedWindowEnd = Long.MIN_VALUE)
+            } else {
+                cur
+            }
+            if (next != cur) st.value = next
+        }
+    }
+
     private fun pruneUnloadedSlots(preserveKey: String) {
         val iter = slots.entries.iterator()
         while (slots.size > maxSlotEntries && iter.hasNext()) {
             val entry = iter.next()
             if (entry.key != preserveKey && entry.value.value == null && entry.key !in lru) {
                 iter.remove()
+            }
+        }
+        val statusIter = statusSlots.entries.iterator()
+        while (statusSlots.size > maxSlotEntries && statusIter.hasNext()) {
+            val entry = statusIter.next()
+            if (entry.key != preserveKey && entry.key !in lru && entry.value.value == GuideSliceLoadStatus.IDLE) {
+                statusIter.remove()
             }
         }
     }
@@ -488,6 +595,7 @@ internal fun VirtualizedTimelineEpgView(
     targetFocusRequester: FocusRequester,
     fallbackFocusRequester: FocusRequester,
     filterBarFocusRequester: FocusRequester? = null,
+    healthBannerFocusRequester: FocusRequester? = null,
     spotlightActionFocusRequester: FocusRequester? = null,
     modalRestoreTarget: GuideFocusRestoreTarget? = null,
     modalRestoreSeq: Int = 0,
@@ -565,8 +673,7 @@ internal fun VirtualizedTimelineEpgView(
                 var fallbackRow: Int? = null
                 var settledRow: Int? = null
                 for (item in info.visibleItemsInfo) {
-                    val keyStr = item.key?.toString()
-                    if (keyStr == null || keyStr == "guide_spotlight_header") continue
+                    val keyStr = item.key?.toString() ?: continue
                     val row = rowIndexById[keyStr] ?: continue
                     if (fallbackRow == null) fallbackRow = row
                     if (item.offset + item.size / 2 >= minBottom) {
@@ -608,9 +715,6 @@ internal fun VirtualizedTimelineEpgView(
     ) {
         GuideWindowSliceCache(maxEntries = 180)
     }
-    // Keyed like the loading effect below, so a cancelled load cannot clear the ids of its replacement.
-    var pendingSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec, channels) { mutableStateOf<Set<String>>(emptySet()) }
-    var failedSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec) { mutableStateOf<Set<String>>(emptySet()) }
     var failedPreviewChannelId by remember { mutableStateOf<String?>(null) }
     var userStoppedPreviewChannelId by remember { mutableStateOf<String?>(null) }
     var lastObservedPreviewChannelId by remember { mutableStateOf(state.guidePreviewChannelId) }
@@ -662,10 +766,10 @@ internal fun VirtualizedTimelineEpgView(
             windowStartSec = windowStartSec,
             windowEndSec = windowEndSec,
             onPendingChanged = { ids, pending ->
-                pendingSliceChannelIds = if (pending) pendingSliceChannelIds + ids else pendingSliceChannelIds - ids
+                sliceCache.markPending(ids, windowStartSec, windowEndSec, pending)
             },
             onLoadFinished = { ids, failed ->
-                failedSliceChannelIds = if (failed) failedSliceChannelIds + ids else failedSliceChannelIds - ids
+                sliceCache.markFailed(ids, windowStartSec, windowEndSec, failed)
             },
             load = viewModel::loadProgramsForWindow,
         )
@@ -775,11 +879,8 @@ internal fun VirtualizedTimelineEpgView(
             )
 
         val navigateFromSpotlightUp: () -> Boolean = {
-            if (filterBarFocusRequester != null) {
-                runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false)
-            } else {
-                false
-            }
+            (healthBannerFocusRequester != null && runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)) ||
+                (filterBarFocusRequester != null && runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false))
         }
         val navigateFromSpotlightDown: () -> Boolean = {
             runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false) ||
@@ -878,6 +979,11 @@ internal fun VirtualizedTimelineEpgView(
         val loadingScheduleLabel = stringResource(Res.string.common_loading)
         val unavailableScheduleLabel = stringResource(Res.string.guide_schedule_unavailable)
         val channelOptionsActionLabel = stringResource(Res.string.guide_channel_options)
+        val liveBadgeLabel = stringResource(Res.string.common_live)
+        val catchupBadgeLabel = stringResource(Res.string.common_catchup)
+        val offlineBadgeLabel = stringResource(Res.string.common_offline)
+        val nowPlayingBadgeLabel = stringResource(Res.string.guide_now_playing_badge)
+        val guideCatchupBadgeLabel = stringResource(Res.string.guide_catchup_badge)
         val gridLongPressScope = rememberCoroutineScope()
         val activeDayDateLabel = remember(windowStepOffset, windowStartSec, guideZoneId, activeLocale) {
             if (windowStepOffset == 0) {
@@ -1050,7 +1156,6 @@ internal fun VirtualizedTimelineEpgView(
         }
 
         // Virtualized Channel + Program Grid with isolated Now Line overlay
-        val headerItemOffset = 0
         var activeModalRestore by remember { mutableStateOf<GuideFocusRestoreTarget?>(null) }
         // The target is set when opening a dialog. Only the dismissal sequence triggers a return.
         LaunchedEffect(modalRestoreSeq) {
@@ -1112,7 +1217,7 @@ internal fun VirtualizedTimelineEpgView(
                 spotlightState.anchorTimeEpoch = retStart.coerceIn(windowStartSec, windowEndSec - 1L)
             }
             if (listState.layoutInfo.visibleItemsInfo.none { it.key == retChId }) {
-                listState.scrollToItem(rowIdx + headerItemOffset)
+                listState.scrollToItem(rowIdx)
             }
             if (!channelOnly && retChId != null && restoreTime != null) {
                 val targetSlot = sliceCache.slot(retChId)
@@ -1168,47 +1273,65 @@ internal fun VirtualizedTimelineEpgView(
                 }
             }
         }
-        var pendingEdgeRestore by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-        var pendingRowFocusIdx by remember { mutableStateOf<Int?>(null) }
+        val edgeRestoreState = remember { GuideEdgeRestoreState() }
+        val rowJumpState = remember { GuideRowJumpFocusState() }
         val edgeRestoreRequester = remember { FocusRequester() }
         val rowJumpFocusRequester = remember { FocusRequester() }
-        LaunchedEffect(pendingEdgeRestore, windowStartSec, windowEndSec, sliceCache) {
-            val pending = pendingEdgeRestore ?: return@LaunchedEffect
-            val pendingSlot = sliceCache.slot(pending.first)
-            withTimeoutOrNull(600L) {
-                snapshotFlow {
-                    val slice = pendingSlot.value
-                    slice != null && slice.covers(windowStartSec, windowEndSec)
-                }.first { it }
+        LaunchedEffect(edgeRestoreState, windowStartSec, windowEndSec, sliceCache) {
+            snapshotFlow { edgeRestoreState.pending }.collectLatest { pending ->
+                if (pending == null) return@collectLatest
+                if (pending.target != GuideEdgeRestoreTarget.CHANNEL_COLUMN) {
+                    val pendingSlot = sliceCache.slot(pending.channelId)
+                    withTimeoutOrNull(600L) {
+                        snapshotFlow {
+                            val slice = pendingSlot.value
+                            slice != null && slice.covers(windowStartSec, windowEndSec)
+                        }.first { it }
+                    }
+                    delay(16L)
+                }
+                // Wait for the target row's scoped derivedStateOf to attach edgeRestoreRequester.
+                withFrameNanos { }
+                // A row change clears the request before this effect is cancelled by recomposition.
+                if (edgeRestoreState.pending != pending) return@collectLatest
+                runCatching { edgeRestoreRequester.requestFocus() }
+                edgeRestoreState.pending = null
             }
-            delay(16L)
-            // A row change clears the request before this effect is cancelled by recomposition.
-            if (pendingEdgeRestore != pending) return@LaunchedEffect
-            runCatching { edgeRestoreRequester.requestFocus() }
-            pendingEdgeRestore = null
         }
-        // UI-P0-04 / UI-PB-P1-9: Transfer TV focus reliably on CH±/PG± and anchored Up/Down row hops.
-        LaunchedEffect(pendingRowFocusIdx, channels.size) {
-            val targetIdx = pendingRowFocusIdx ?: return@LaunchedEffect
-            if (targetIdx !in channels.indices) {
-                pendingRowFocusIdx = null
-                return@LaunchedEffect
+        // UI-P0-04 / UI-PB-P1-9 / AND-BUG-4 / AND-PERF-2: Scoped TV focus transfer on CH±/PG± and Up/Down row hops.
+        LaunchedEffect(rowJumpState, channels) {
+            snapshotFlow { rowJumpState.pending }.collectLatest { pending ->
+                val targetIdx = pending?.rowIdx ?: return@collectLatest
+                if (targetIdx !in channels.indices) {
+                    rowJumpState.pending = null
+                    return@collectLatest
+                }
+                val jumpChannelId = channels[targetIdx].channelId
+                val needsScroll = listState.layoutInfo.visibleItemsInfo.none { it.key == jumpChannelId }
+                if (needsScroll) {
+                    listState.scrollToItem(targetIdx)
+                    delay(32L)
+                }
+                // Wait for the target row's scoped derivedStateOf to recompose and attach rowJumpFocusRequester.
+                withFrameNanos { }
+                if (rowJumpState.pending != pending) return@collectLatest
+                spotlightState.isVerticalJumping = true
+                try {
+                    val focused = runCatching { rowJumpFocusRequester.requestFocus() }.getOrDefault(false)
+                    if (!focused) {
+                        withFrameNanos { }
+                        if (rowJumpState.pending == pending) {
+                            runCatching { rowJumpFocusRequester.requestFocus() }
+                        }
+                    }
+                    if (needsScroll) delay(16L)
+                } finally {
+                    spotlightState.isVerticalJumping = false
+                }
+                if (rowJumpState.pending == pending) {
+                    rowJumpState.pending = null
+                }
             }
-            val listTarget = targetIdx + headerItemOffset
-            val jumpChannelId = channels[targetIdx].channelId
-            val needsScroll = listState.layoutInfo.visibleItemsInfo.none { it.key == jumpChannelId }
-            if (needsScroll) {
-                listState.scrollToItem(listTarget)
-                delay(32L)
-            }
-            spotlightState.isVerticalJumping = true
-            try {
-                runCatching { rowJumpFocusRequester.requestFocus() }
-                if (needsScroll) delay(16L)
-            } finally {
-                spotlightState.isVerticalJumping = false
-            }
-            pendingRowFocusIdx = null
         }
         BoxWithConstraints(
             modifier = Modifier
@@ -1267,7 +1390,7 @@ internal fun VirtualizedTimelineEpgView(
                     }
                     if (!visibleInTimeline) return@Canvas
                     val visibleItems = listState.layoutInfo.visibleItemsInfo
-                    val firstChannelRow = visibleItems.firstOrNull { it.key != "guide_spotlight_header" } ?: return@Canvas
+                    val firstChannelRow = visibleItems.firstOrNull() ?: return@Canvas
                     val startY = firstChannelRow.offset.toFloat().coerceIn(0f, size.height)
                     val endY = (visibleItems.lastOrNull()?.let { it.offset + it.size } ?: 0)
                         .toFloat()
@@ -1292,16 +1415,16 @@ internal fun VirtualizedTimelineEpgView(
                 if (rawH >= minRowH && rawH <= minRowH * 1.35f) rawH.dp else null
             } else null
             val navigateAboveTopRow: () -> Boolean = {
-                pendingEdgeRestore = null
+                edgeRestoreState.pending = null
                 val spotShown = showPinnedSpotlight
-                if (spotShown && spotlightActionFocusRequester != null &&
-                    runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
-                ) {
-                    true
-                } else if (filterBarFocusRequester != null) {
-                    runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false)
-                } else {
-                    false
+                when {
+                    spotShown && spotlightActionFocusRequester != null &&
+                        runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false) -> true
+                    healthBannerFocusRequester != null &&
+                        runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false) -> true
+                    filterBarFocusRequester != null ->
+                        runCatching { filterBarFocusRequester.requestFocus() }.getOrDefault(false)
+                    else -> false
                 }
             }
 
@@ -1319,36 +1442,48 @@ internal fun VirtualizedTimelineEpgView(
                             val vpStart = info.viewportStartOffset
                             val vpEnd = info.viewportEndOffset
                             info.visibleItemsInfo.count { item ->
-                                item.key != "guide_spotlight_header" && item.offset >= vpStart && (item.offset + item.size) <= vpEnd
+                                item.offset >= vpStart && (item.offset + item.size) <= vpEnd
                             }.coerceAtLeast(1)
                         }
+                        val focusedInChannelColumn = rowJumpState.pending?.inChannelColumn
+                            ?: (spotlightState.focusedProgramStart == null && spotlightState.focusedGapStartSec == null)
                         when {
                             ev.isChannelUpKey() || ev.isPageUpKey() -> {
-                                val baseIdx = pendingRowFocusIdx ?: spotlightState.focusedRowIndex
+                                val baseIdx = rowJumpState.pending?.rowIdx ?: spotlightState.focusedRowIndex
                                 val target = computePageJumpTargetRow(baseIdx, -1, visibleFullRows, channels.size)
                                 spotlightState.focusedRowIndex = target
                                 channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
-                                pendingEdgeRestore = null
-                                pendingRowFocusIdx = target
+                                edgeRestoreState.pending = null
+                                rowJumpState.pending = PendingRowFocus(target, inChannelColumn = focusedInChannelColumn)
                                 true
                             }
                             ev.isChannelDownKey() || ev.isPageDownKey() -> {
-                                val baseIdx = pendingRowFocusIdx ?: spotlightState.focusedRowIndex
+                                val baseIdx = rowJumpState.pending?.rowIdx ?: spotlightState.focusedRowIndex
                                 val target = computePageJumpTargetRow(baseIdx, 1, visibleFullRows, channels.size)
                                 spotlightState.focusedRowIndex = target
                                 channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
-                                pendingEdgeRestore = null
-                                pendingRowFocusIdx = target
+                                edgeRestoreState.pending = null
+                                rowJumpState.pending = PendingRowFocus(target, inChannelColumn = focusedInChannelColumn)
                                 true
                             }
                             ev.isMediaFastForwardKey() -> {
                                 windowStepOffset = (windowStepOffset + 2).coerceAtMost(MAX_GUIDE_STEP_OFFSET)
-                                spotlightState.focusedChannelId?.let { pendingEdgeRestore = it to true }
+                                spotlightState.focusedChannelId?.let {
+                                    edgeRestoreState.pending = PendingEdgeRestore(
+                                        channelId = it,
+                                        target = resolveEdgeRestoreTarget(delta = 2, fromChannelColumn = focusedInChannelColumn),
+                                    )
+                                }
                                 true
                             }
                             ev.isMediaRewindKey() -> {
                                 windowStepOffset = (windowStepOffset - 2).coerceAtLeast(MIN_GUIDE_STEP_OFFSET)
-                                spotlightState.focusedChannelId?.let { pendingEdgeRestore = it to false }
+                                spotlightState.focusedChannelId?.let {
+                                    edgeRestoreState.pending = PendingEdgeRestore(
+                                        channelId = it,
+                                        target = resolveEdgeRestoreTarget(delta = -2, fromChannelColumn = focusedInChannelColumn),
+                                    )
+                                }
                                 true
                             }
                             else -> false
@@ -1397,12 +1532,17 @@ internal fun VirtualizedTimelineEpgView(
                         }
                     }
                     val isSliceCovered = rowLazySlice != null && rowLazySlice.covers(windowStartSec, windowEndSec)
-                    val isRowSliceLoading = !isSliceCovered && (ch.channelId in pendingSliceChannelIds)
-                    val isRowSliceUnavailable = !isSliceCovered && (ch.channelId in failedSliceChannelIds)
-                    val edgeRestoreForRow = pendingEdgeRestore?.takeIf { it.first == ch.channelId }?.second
-                    val isRowJumpTarget by remember(rowIdx) {
-                        derivedStateOf { pendingRowFocusIdx == rowIdx }
+                    val rowLoadStatus = sliceCache.loadStatusSlot(ch.channelId).value
+                    val isRowSliceLoading = !isSliceCovered && rowLoadStatus.isPendingFor(windowStartSec, windowEndSec)
+                    val isRowSliceUnavailable = !isSliceCovered && rowLoadStatus.isFailedFor(windowStartSec, windowEndSec)
+                    val edgeRestoreTargetForRow by remember(ch.channelId, edgeRestoreState) {
+                        derivedStateOf { edgeRestoreState.pending?.takeIf { it.channelId == ch.channelId }?.target }
                     }
+                    val rowJumpTarget by remember(rowIdx, rowJumpState) {
+                        derivedStateOf { rowJumpState.pending?.takeIf { it.rowIdx == rowIdx } }
+                    }
+                    val isRowJumpTarget = rowJumpTarget != null
+                    val rowJumpInChannelColumn = rowJumpTarget?.inChannelColumn == true
                     val rowModalRestore = activeModalRestore?.takeIf { it.channelId == ch.channelId }
                     val isTargetRow = ch.channelId == restoreChannelId
                     val desiredRestoreStart = when {
@@ -1450,6 +1590,7 @@ internal fun VirtualizedTimelineEpgView(
                         },
                         channelCardRestoreRequester = if (isChannelRestoreRow) channelRestoreRequester else null,
                         rowJumpFocusRequester = if (isRowJumpTarget) rowJumpFocusRequester else null,
+                        rowJumpInChannelColumn = rowJumpInChannelColumn,
                         restoreStart = desiredRestoreStart,
                         restoreGapStart = desiredRestoreGapStart,
                         isTallScript = isTallScript,
@@ -1458,22 +1599,30 @@ internal fun VirtualizedTimelineEpgView(
                         loadingScheduleLabel = loadingScheduleLabel,
                         unavailableScheduleLabel = unavailableScheduleLabel,
                         channelOptionsActionLabel = channelOptionsActionLabel,
+                        liveBadgeLabel = liveBadgeLabel,
+                        catchupBadgeLabel = catchupBadgeLabel,
+                        offlineBadgeLabel = offlineBadgeLabel,
+                        nowPlayingBadgeLabel = nowPlayingBadgeLabel,
+                        guideCatchupBadgeLabel = guideCatchupBadgeLabel,
                         longPressScope = gridLongPressScope,
-                        edgeRestoreFocusRequester = if (edgeRestoreForRow != null) edgeRestoreRequester else null,
-                        edgeRestoreAtEnd = edgeRestoreForRow == true,
+                        edgeRestoreFocusRequester = if (edgeRestoreTargetForRow != null) edgeRestoreRequester else null,
+                        edgeRestoreTarget = edgeRestoreTargetForRow,
                         // UI-P0-04: Allow Left catch-up paging via channel column / rewind all the way down to MIN_GUIDE_STEP_OFFSET (-144).
                         canPageEarlier = windowStepOffset > MIN_GUIDE_STEP_OFFSET,
                         canPageLater = windowStepOffset < MAX_GUIDE_STEP_OFFSET,
-                        onPageTimeWindow = { delta ->
+                        onPageTimeWindow = { delta, fromChannelColumn ->
                             val next = (windowStepOffset + delta).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
                             if (next != windowStepOffset) {
                                 windowStepOffset = next
-                                pendingEdgeRestore = ch.channelId to (delta > 0)
+                                edgeRestoreState.pending = PendingEdgeRestore(
+                                    channelId = ch.channelId,
+                                    target = resolveEdgeRestoreTarget(delta = delta, fromChannelColumn = fromChannelColumn),
+                                )
                             }
                         },
-                        onVerticalStepRow = { deltaRow ->
+                        onVerticalStepRow = { deltaRow, fromChannelColumn ->
                             val target = computeVerticalStepTarget(
-                                pendingRowFocusIdx = pendingRowFocusIdx,
+                                pendingRowFocusIdx = rowJumpState.pending?.rowIdx,
                                 currentRowIdx = rowIdx,
                                 deltaRow = deltaRow,
                                 channelCount = channels.size,
@@ -1481,8 +1630,8 @@ internal fun VirtualizedTimelineEpgView(
                             if (target != null) {
                                 spotlightState.focusedRowIndex = target
                                 spotlightState.focusedChannelId = channels[target].channelId
-                                pendingEdgeRestore = null
-                                pendingRowFocusIdx = target
+                                edgeRestoreState.pending = null
+                                rowJumpState.pending = PendingRowFocus(target, inChannelColumn = fromChannelColumn)
                                 true
                             } else {
                                 false
@@ -1950,6 +2099,7 @@ private fun TimelineChannelRowVirtualized(
     focusRequester: FocusRequester?,
     channelCardRestoreRequester: FocusRequester? = null,
     rowJumpFocusRequester: FocusRequester? = null,
+    rowJumpInChannelColumn: Boolean = false,
     restoreStart: Long?,
     restoreGapStart: Long? = null,
     isTallScript: Boolean = false,
@@ -1958,13 +2108,18 @@ private fun TimelineChannelRowVirtualized(
     loadingScheduleLabel: String = "",
     unavailableScheduleLabel: String = "",
     channelOptionsActionLabel: String = "",
+    liveBadgeLabel: String = "",
+    catchupBadgeLabel: String = "",
+    offlineBadgeLabel: String = "",
+    nowPlayingBadgeLabel: String = "",
+    guideCatchupBadgeLabel: String = "",
     longPressScope: CoroutineScope,
     edgeRestoreFocusRequester: FocusRequester? = null,
-    edgeRestoreAtEnd: Boolean = false,
+    edgeRestoreTarget: GuideEdgeRestoreTarget? = null,
     canPageEarlier: Boolean = false,
     canPageLater: Boolean = true,
-    onPageTimeWindow: (Int) -> Unit = {},
-    onVerticalStepRow: (Int) -> Boolean = { false },
+    onPageTimeWindow: (Int, Boolean) -> Unit = { _, _ -> },
+    onVerticalStepRow: (Int, Boolean) -> Boolean = { _, _ -> false },
     onNavigateAboveTopRow: () -> Boolean = { false },
     onFocusItem: (EpgProgramEntity?, Long?, Long?, Long?, GuideGapState) -> Unit,
     onHoverEnter: (EpgProgramEntity?, Long?, Long?, GuideGapState) -> Unit = { _, _, _, _ -> },
@@ -1999,14 +2154,17 @@ private fun TimelineChannelRowVirtualized(
             maxOf(measuredLineDp, (minBase * fontScale).dp)
         }
     }
-    val liveBroadcastFallback = stringResource(Res.string.guide_no_schedule_info)
     val resolvedNoScheduleLabel = noScheduleLabel.ifEmpty { stringResource(Res.string.guide_no_schedule_info) }
+    val liveBroadcastFallback = resolvedNoScheduleLabel
     val resolvedSchedulePendingLabel = schedulePendingLabel.ifEmpty { stringResource(Res.string.guide_schedule_pending) }
     val resolvedLoadingLabel = loadingScheduleLabel.ifEmpty { stringResource(Res.string.common_loading) }
     val resolvedUnavailableLabel = unavailableScheduleLabel.ifEmpty { stringResource(Res.string.guide_schedule_unavailable) }
     val resolvedOptionsLabel = channelOptionsActionLabel.ifEmpty { stringResource(Res.string.guide_channel_options) }
-    val liveBadgeText = stringResource(Res.string.common_live)
-    val catchupBadgeText = stringResource(Res.string.common_catchup)
+    val liveBadgeText = liveBadgeLabel.ifEmpty { stringResource(Res.string.common_live) }
+    val catchupBadgeText = catchupBadgeLabel.ifEmpty { stringResource(Res.string.common_catchup) }
+    val resolvedOfflineBadge = offlineBadgeLabel.ifEmpty { stringResource(Res.string.common_offline) }
+    val resolvedNowPlayingBadge = nowPlayingBadgeLabel.ifEmpty { stringResource(Res.string.guide_now_playing_badge) }
+    val resolvedGuideCatchupBadge = guideCatchupBadgeLabel.ifEmpty { stringResource(Res.string.guide_catchup_badge) }
 
     val bucketToken by remember(programs, windowStartSec, windowEndSec, nowSecState, channel.hasCatchup, channel.catchupDays, allowCatchup) {
         derivedStateOf {
@@ -2096,18 +2254,26 @@ private fun TimelineChannelRowVirtualized(
                     .semantics(mergeDescendants = true) {}
                     .then(if (focusRequester != null && restoreStart == null && restoreGapStart == null) Modifier.focusRequester(focusRequester) else Modifier)
                     .then(if (channelCardRestoreRequester != null) Modifier.focusRequester(channelCardRestoreRequester) else Modifier)
+                    .then(if (rowJumpFocusRequester != null && rowJumpInChannelColumn) Modifier.focusRequester(rowJumpFocusRequester) else Modifier)
+                    .then(
+                        if (edgeRestoreFocusRequester != null && edgeRestoreTarget == GuideEdgeRestoreTarget.CHANNEL_COLUMN) {
+                            Modifier.focusRequester(edgeRestoreFocusRequester)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         val isBackward = if (isRtl) ev.isDpadRightKey() else ev.isDpadLeftKey()
                         if (isBackward && canPageEarlier) {
-                            onPageTimeWindow(-1)
+                            onPageTimeWindow(-1, true)
                             return@onPreviewKeyEvent true
                         }
                         if (ev.isDpadUpKey()) {
-                            return@onPreviewKeyEvent if (rowIndex > 0) onVerticalStepRow(-1) else onNavigateAboveTopRow()
+                            return@onPreviewKeyEvent if (rowIndex > 0) onVerticalStepRow(-1, true) else onNavigateAboveTopRow()
                         }
                         if (ev.isDpadDownKey() && rowIndex < totalRows - 1) {
-                            return@onPreviewKeyEvent onVerticalStepRow(1)
+                            return@onPreviewKeyEvent onVerticalStepRow(1, true)
                         }
                         false
                     }
@@ -2180,9 +2346,9 @@ private fun TimelineChannelRowVirtualized(
                         // P1-G10: Show at most one prioritized state badge on line 2.
                         when (prioritizedBadge) {
                             GuideChannelLine2Badge.OFFLINE ->
-                                DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
+                                DialbirdMetadataTag(resolvedOfflineBadge, DialbirdRose)
                             GuideChannelLine2Badge.NOW_PLAYING ->
-                                DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
+                                DialbirdMetadataTag(resolvedNowPlayingBadge, DialbirdLiveGreen)
                             GuideChannelLine2Badge.VERIFIED ->
                                 Text(
                                     text = verifiedBadge.orEmpty(),
@@ -2205,7 +2371,7 @@ private fun TimelineChannelRowVirtualized(
                                 )
                             GuideChannelLine2Badge.CATCHUP ->
                                 Text(
-                                    text = stringResource(Res.string.guide_catchup_badge),
+                                    text = resolvedGuideCatchupBadge,
                                     color = DialbirdLiveGreen,
                                     fontSize = if (isTv) 12.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -2289,8 +2455,10 @@ private fun TimelineChannelRowVirtualized(
                             )
                         val matchesRestoreGap = restoreGapStart != null && cell.program == null && cell.startSec == restoreGapStart
                         val requester = when {
-                            rowJumpFocusRequester != null && idx == anchorCellIndex -> rowJumpFocusRequester
-                            edgeRestoreFocusRequester != null && ((edgeRestoreAtEnd && isLast) || (!edgeRestoreAtEnd && isFirst)) -> edgeRestoreFocusRequester
+                            rowJumpFocusRequester != null && !rowJumpInChannelColumn && idx == anchorCellIndex -> rowJumpFocusRequester
+                            edgeRestoreFocusRequester != null &&
+                                ((edgeRestoreTarget == GuideEdgeRestoreTarget.LAST_CELL && isLast) ||
+                                    (edgeRestoreTarget == GuideEdgeRestoreTarget.FIRST_CELL && isFirst)) -> edgeRestoreFocusRequester
                             matchesRestoreProgram || matchesRestoreGap -> focusRequester
                             transferCellIdx == idx -> cellReplacementRequester
                             else -> null
@@ -2349,8 +2517,8 @@ private fun TimelineChannelRowVirtualized(
                             canStepDown = rowIndex < totalRows - 1,
                             isRtl = isRtl,
                             canPageLater = canPageLater,
-                            onPageTimeWindow = onPageTimeWindow,
-                            onVerticalStepRow = onVerticalStepRow,
+                            onPageTimeWindow = { delta -> onPageTimeWindow(delta, false) },
+                            onVerticalStepRow = { delta -> onVerticalStepRow(delta, false) },
                             onNavigateAboveTopRow = onNavigateAboveTopRow,
                             onFocused = {
                                 restoredChildStart = child?.startEpochSec?.takeIf { it == preferredStart }

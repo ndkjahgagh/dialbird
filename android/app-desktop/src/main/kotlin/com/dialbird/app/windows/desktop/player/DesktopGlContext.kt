@@ -34,6 +34,9 @@ interface DesktopGlContext : AutoCloseable {
 
     fun requestImmediateReadback() {}
 
+    /** Releases offscreen FBO/texture/PBO allocations while keeping the GL context alive for fast resume. */
+    fun releaseTargets() {}
+
     fun renderAndCopyBgra(
         w: Int,
         h: Int,

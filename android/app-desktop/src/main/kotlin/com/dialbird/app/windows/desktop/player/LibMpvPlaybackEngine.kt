@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
+import com.dialbird.app.data.smb.SmbLoopbackHttpProxy
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -153,7 +154,7 @@ class LibMpvPlaybackEngine(
     @Volatile
     private var ownedPlaybackProxy: OriginBoundPlaybackProxy? = null
     @Volatile
-    private var plexSmbProxy: LocalhostSmbRangeProxy? = null
+    private var plexSmbProxy: SmbLoopbackHttpProxy? = null
 
     private val hotplugMonitor = WinMmAudioHotplugMonitor(
         monitor = audioEndpointMonitor,
@@ -186,10 +187,11 @@ class LibMpvPlaybackEngine(
         }
     }
 
-    private fun getOrCreatePlexSmbProxy(): LocalhostSmbRangeProxy = synchronized(proxyLock) {
+    private fun getOrCreatePlexSmbProxy(): SmbLoopbackHttpProxy = synchronized(proxyLock) {
         check(!engineReleased.get()) { "PlaybackEngine is released" }
-        plexSmbProxy ?: LocalhostSmbRangeProxy().also {
-            it.start()
+        plexSmbProxy ?: SmbLoopbackHttpProxy(
+            openRetryBackoffsMs = longArrayOf(0L, 200L, 500L),
+        ).also {
             plexSmbProxy = it
         }
     }
@@ -263,18 +265,7 @@ class LibMpvPlaybackEngine(
     }
 
     override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
-        val norm = adjustments.normalized()
-        updatePictureSettings(
-            slotId = slotId,
-            settings = DesktopPictureSettings(
-                contrast = norm.contrast,
-                brightness = norm.brightness,
-                saturation = norm.saturation,
-                gamma = norm.gamma,
-                hue = norm.hue,
-                sharpen = norm.sharpen,
-            ),
-        )
+        updatePictureSettings(slotId = slotId, settings = adjustments)
     }
 
     private class ReleasedSlotHandle(private val slotId: Int) : PlayerSlotHandle {
@@ -1727,7 +1718,7 @@ class LibMpvPlaybackEngine(
             activeProxySessionUrl = null
             activeProxyAccount = null
             activeSmbProxyTargetUrl?.let { smbUrl ->
-                runCatching { plexSmbProxy?.unregisterTarget(smbUrl) }
+                runCatching { plexSmbProxy?.revokeUrl(smbUrl) }
             }
             activeSmbProxyTargetUrl = null
             val subUrls = activeSubtitleProxySessionUrls.toList()
@@ -1794,6 +1785,7 @@ class LibMpvPlaybackEngine(
                     expectedOpenGen + 1L
                 }
             }
+            renderPipeline.cancelIdleBufferReclaim()
             val hasPortalResolver = request.resolvePortalLink != null || request.resolvePortalLinkSuspend != null
             val resolvedReq = if (hasPortalResolver) {
                 val materialized = try {
@@ -2023,11 +2015,11 @@ class LibMpvPlaybackEngine(
                     val smbRes = withContext(Dispatchers.IO) {
                         val smbProxy = runCatching { getOrCreatePlexSmbProxy() }.getOrNull()
                             ?: return@withContext null to "Failed to start local SMB stream bridge."
-                        val proxiedSmbUrl = smbProxy.registerDirectTarget(
+                        val proxiedSmbUrl = smbProxy.registerTarget(
                             config = target.smbConfig,
                             relativePath = target.relativePathWindows,
                             fileName = target.fileName,
-                        )
+                        ).orEmpty()
                         if (proxiedSmbUrl.isBlank()) {
                             null to "Failed to register local SMB stream target."
                         } else {
@@ -2425,6 +2417,13 @@ class LibMpvPlaybackEngine(
             if (changed) interruptVideoObservation()
             renderPaused = paused
             if (!changed) return
+            if (paused) {
+                if (!initializedInWidMode) {
+                    renderPipeline.scheduleIdleBufferReclaim()
+                }
+            } else {
+                renderPipeline.cancelIdleBufferReclaim()
+            }
             // P26 / P61: Stop decoding video frames while hidden to tray for background audio-only playback.
             withLiveMpv { mpv ->
                 val suppress = renderPaused && backgroundAudioOnly && slots.value[slotId]?.isRadio != true
@@ -2615,6 +2614,7 @@ class LibMpvPlaybackEngine(
             }
             unregisterAllProxySessions()
             clearPublishedFrames()
+            renderPipeline.scheduleIdleBufferReclaim()
             withLiveMpv(expectedGen = stopGen) { mpv -> LibMpvNative.command(mpv, "stop") }
             displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
             synchronized(openGenerationLock) {

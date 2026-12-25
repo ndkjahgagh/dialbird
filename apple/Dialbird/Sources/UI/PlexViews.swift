@@ -270,7 +270,7 @@ struct PlexQuickSignInCard: View {
     @State private var cachedQrUrl = ""
 
     var body: some View {
-        let plex = model.uiState.plex
+        let plex = model.plexSlice.plex
         DialbirdSurfaceCard(padding: 18) {
             VStack(alignment: .leading, spacing: 14) {
                 Text(model.loc("plex_sign_in_title"))
@@ -539,7 +539,7 @@ struct PlexPosterCard: View {
     }
 
     var body: some View {
-        let hideEpSpoiler = model.uiState.hideUnstartedEpisodeSpoilers
+        let hideEpSpoiler = model.plexSlice.hideUnstartedEpisodeSpoilers
             && item.type.caseInsensitiveCompare("episode") == .orderedSame
             && !item.isWatched
             && item.viewOffsetMs <= 0
@@ -682,14 +682,16 @@ struct PlexLibraryContentView: View {
     private func navigatePlexSection(_ section: String?) {
         showDownloadsOnly = false
         searchDraft = ""
-        if !model.uiState.plex.searchQuery.isEmpty {
+        if !model.currentState.plex.searchQuery.isEmpty {
             model.searchPlex("")
         }
         model.selectPlexSection(section)
     }
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.plexSlice
+        let _ = model.shellSlice.isSinglePlayerOpen
+        let st = model.currentState
         let plex = st.plex
         let plexDownloads = st.vodDownloads.filter { $0.sourceId == "plex" }
         let route = plex.selectedSectionKey
@@ -1158,89 +1160,15 @@ struct PlexLibraryContentView: View {
 }
 
 struct PlexOfflineDownloadRowCard: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dialbirdTheme) private var theme
     let download: VodDownloadEntity
     let isMutationRestricted: Bool
-    @State private var pendingDelete: VodDownloadEntity?
 
     var body: some View {
-        let isCompleted = download.status == VodDownloadEntity.companion.STATUS_COMPLETED
-        let isFailed = download.status == VodDownloadEntity.companion.STATUS_FAILED
-        let isActive = download.status == VodDownloadEntity.companion.STATUS_DOWNLOADING
-            || download.status == VodDownloadEntity.companion.STATUS_QUEUED
-        let modeLabel: String = {
-            switch download.downloadMode {
-            case "TRANSCODED_1080P_8M": return model.loc("plex_download_qsv_1080p")
-            case "TRANSCODED_720P_4M": return model.loc("plex_download_qsv_720p")
-            case "TRANSCODED_480P_2M": return model.loc("plex_download_480p")
-            default: return model.loc("plex_download_original")
-            }
-        }()
-        let statusLabel = OfflineDownloadPresentation.statusKey(download.status).map { model.loc($0) } ?? download.status
-        let bytesStr = ByteCountFormatter.string(fromByteCount: download.bytesDownloaded, countStyle: .file)
-        let totalStr = download.totalBytes > 0
-            ? ByteCountFormatter.string(fromByteCount: download.totalBytes, countStyle: .file)
-            : ""
-
-        DialbirdSurfaceCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(download.title)
-                        .font(DialbirdTheme.font(13, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(statusLabel)
-                        .font(DialbirdTheme.font(10, weight: .bold))
-                        .foregroundStyle(isFailed ? theme.error : theme.accentText)
-                }
-                Text(modeLabel)
-                    .font(DialbirdTheme.font(10))
-                    .foregroundStyle(theme.textMuted)
-                if download.totalBytes > 0 && !isCompleted {
-                    ProgressView(value: Double(min(download.bytesDownloaded, download.totalBytes)), total: Double(download.totalBytes))
-                        .tint(theme.accent)
-                }
-                Text(totalStr.isEmpty ? bytesStr : "\(bytesStr) / \(totalStr)")
-                    .font(DialbirdTheme.font(11))
-                    .foregroundStyle(theme.textMuted)
-                if let errKey = PlexBadgeHelper.downloadErrorKey(for: download) {
-                    Text(model.loc(errKey))
-                        .font(DialbirdTheme.font(11))
-                        .foregroundStyle(download.status == VodDownloadEntity.companion.STATUS_PAUSED ? theme.warning : theme.error)
-                        .lineLimit(2)
-                }
-                HStack(spacing: 8) {
-                    if isCompleted {
-                        Button(model.loc("vod_play_offline_btn")) {
-                            model.playOfflineDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    } else if isActive {
-                        Button(model.loc("vod_download_pause_btn")) {
-                            model.pauseVodDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button(model.loc(isFailed ? "common_retry" : "common_resume")) {
-                            model.resumeVodDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    }
-                    if !isMutationRestricted {
-                        Button(model.loc("common_delete"), role: .destructive) {
-                            pendingDelete = download
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .offlineDownloadDeleteAlert(pending: $pendingDelete)
+        DialbirdOfflineDownloadCard(
+            download: download,
+            isMutationRestricted: isMutationRestricted,
+            showPlexModeAndError: true
+        )
     }
 }
 
@@ -1270,7 +1198,8 @@ struct PlexDetailSheet: View {
     }
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.plexSlice
+        let st = model.currentState
         let plex = st.plex
         let isShowOrSeason = item.type.caseInsensitiveCompare("show") == .orderedSame
             || item.type.caseInsensitiveCompare("season") == .orderedSame
@@ -1510,13 +1439,23 @@ struct PlexDetailSheet: View {
                     .buttonStyle(.bordered)
                 }
 
-                ForEach([PlexPlaybackMode.auto, .forceDirectPlay, .forceDirectStream, .controlledTranscode], id: \.self) { mode in
-                    Button {
-                        selectedMode = mode
-                    } label: {
-                        DialbirdPill(title: model.loc(PlexBadgeHelper.playbackModeLabelKey(mode)), isSelected: selectedMode == mode)
+                // RD-18: Hide streaming playback-mode picker when a completed offline download already exists.
+                let hasCompletedOffline = OfflineDownloadPresentation.hasCompletedPlexDownload(
+                    for: target,
+                    in: st.vodDownloads,
+                    profileId: st.activeProfile.id,
+                    serverMachineId: st.plex.serverMachineId,
+                    plexUserUuid: st.plex.activeHomeUserUuid
+                )
+                if !hasCompletedOffline {
+                    ForEach([PlexPlaybackMode.auto, .forceDirectPlay, .forceDirectStream, .controlledTranscode], id: \.self) { mode in
+                        Button {
+                            selectedMode = mode
+                        } label: {
+                            DialbirdPill(title: model.loc(PlexBadgeHelper.playbackModeLabelKey(mode)), isSelected: selectedMode == mode)
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
                     }
-                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
         }

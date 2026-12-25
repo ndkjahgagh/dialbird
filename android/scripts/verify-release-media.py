@@ -2,6 +2,7 @@
 import argparse
 import base64
 import io
+import json
 import re
 import sys
 import zipfile
@@ -9,15 +10,18 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 
-FORBIDDEN = (
-    b"--enable-gpl", b"--enable-nonfree", b"-Dgpl=true",
-    b"libx264", b"x264_encoder_open", b"libx265", b"x265_encoder_open",
-    b"librubberband", b"rubberband_new",
-    b"libfdk_aac", b"aacEncoder_Open", b"fdk-aac",
-    b"libdvdcss", b"dvdcss_open",
-    b"libvidstab", b"libxvid", b"libdavs2", b"libxavs2", b"libfrei0r",
-    b"This build of mpv is licensed under the GPL",
-)
+_GPL_MARKERS_CONFIG = Path(__file__).resolve().with_name("gpl-prohibited-markers.json")
+
+
+def _load_forbidden_markers() -> tuple[bytes, ...]:
+    data = json.loads(_GPL_MARKERS_CONFIG.read_text(encoding="utf-8"))
+    markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
+    if not markers:
+        raise ValueError(f"Empty forbidden_gpl_markers in {_GPL_MARKERS_CONFIG}")
+    return markers
+
+
+FORBIDDEN = _load_forbidden_markers()
 ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
 MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
 CODEC_NAME = re.compile(rb"x26[45]", re.I)

@@ -318,7 +318,11 @@ class LanDvrCompanionServer(
     )
 
     private fun getDatabase(): DialbirdDatabase = synchronized(dbLock) {
-        sharedDb ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { sharedDb = it }
+        sharedDb ?: DialbirdDatabase.buildJvmDatabase(
+            dbFile = paths.databaseFile,
+            cacheSizeKb = DialbirdDatabase.DVR_AGENT_CACHE_SIZE_KB,
+            mmapSizeBytes = DialbirdDatabase.DVR_AGENT_MMAP_SIZE_BYTES,
+        ).also { sharedDb = it }
     }
 
     fun pairingSecret(): String = authLimiter.pairingSecret()
@@ -761,7 +765,14 @@ class LanDvrCompanionServer(
                     runBlocking { visibleRecordings(db) }
                 }
                 val storageRoots = WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
-                val dtos = all.map { rec -> scheduleHandler.toCompanionDto(rec, precomputedRoots = storageRoots) }
+                val smbConfig = creds.getSmbDvrConfig()
+                val dtos = all.map { rec ->
+                    scheduleHandler.toCompanionDto(
+                        rec = rec,
+                        precomputedRoots = storageRoots,
+                        precomputedSmbConfig = smbConfig,
+                    )
+                }
                 CompanionHttpCodec.writeJsonResponse(
                     output,
                     200,

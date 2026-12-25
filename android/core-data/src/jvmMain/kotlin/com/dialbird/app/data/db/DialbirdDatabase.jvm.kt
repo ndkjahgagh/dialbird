@@ -3,6 +3,7 @@ package com.dialbird.app.data.db
 import androidx.sqlite.SQLiteDriver
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.useReaderConnection
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import java.io.File
@@ -65,6 +66,9 @@ private class DesktopSqliteDriver(
             )) {
                 runCatching { connection.prepare(sql).use { it.step() } }
             }
+            if (effectiveMmap == 0L) {
+                runCatching { connection.prepare("PRAGMA mmap_size = 0").use { it.step() } }
+            }
             return connection
         } catch (error: Throwable) {
             connection.close()
@@ -75,16 +79,23 @@ private class DesktopSqliteDriver(
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class DialbirdDatabaseCompanionBase {
+    /** Lighter SQLite page-cache budget (~8 MiB) for the 24/7 headless `dvr-agent` daemon & `--record` workers. */
+    val DVR_AGENT_CACHE_SIZE_KB: Int = -8_000
+
+    /** Disables SQLite mmap on `dvr-agent` so the background daemon does not map up to 256 MiB of DB pages into RSS. */
+    val DVR_AGENT_MMAP_SIZE_BYTES: Long = 0L
+
     fun buildJvmDatabase(
         dbFile: File,
         cacheSizeKb: Int = DESKTOP_DEFAULT_CACHE_SIZE_KB,
+        mmapSizeBytes: Long = desktopSqliteMmapSizeBytes(),
     ): DialbirdDatabase {
         dbFile.parentFile?.mkdirs()
         return Room.databaseBuilder<DialbirdDatabase>(name = dbFile.absolutePath)
             .setDriver(
                 DesktopSqliteDriver(
                     cacheSizeKb = cacheSizeKb,
-                    mmapSizeBytes = desktopSqliteMmapSizeBytes(),
+                    mmapSizeBytes = mmapSizeBytes,
                 ),
             )
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
@@ -125,4 +136,15 @@ actual open class DialbirdDatabaseCompanionBase {
                 }
             })
             .build()
+
+    suspend fun queryJvmPragmaLong(db: DialbirdDatabase, pragmaName: String): Long {
+        require(PRAGMA_NAME_RE.matches(pragmaName)) { "Invalid SQLite pragma name: $pragmaName" }
+        return db.useReaderConnection { transactor ->
+            transactor.usePrepared("PRAGMA $pragmaName") { stmt ->
+                if (stmt.step()) stmt.getLong(0) else 0L
+            }
+        }
+    }
+
+    private val PRAGMA_NAME_RE = Regex("^[a-z_]+$")
 }

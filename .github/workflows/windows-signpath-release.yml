@@ -226,10 +226,7 @@ jobs:
           Write-Host "Verified Windows LGPL companion archive: $dstLgpl (SHA-256 $lgplSha)"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: corretto
-          java-version: "17"
+        uses: ./.github/actions/setup-dialbird-jdk
 
       - name: Set up Gradle (clean-room, cache disabled)
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -316,6 +313,16 @@ jobs:
           path: ${{ steps.lgpl.outputs.lgpl_zip_path }}
           retention-days: 30
           if-no-files-found: error
+
+      - name: Warn if SignPath signing is unconfigured on a release event
+        if: ${{ github.event_name == 'release' && vars.SIGNPATH_ORGANIZATION_ID == '' }}
+        run: |
+          Write-Host "::warning::SIGNPATH_ORGANIZATION_ID is empty on a 'release' event; SignPath signing and GitHub Release publication will be skipped."
+          @(
+            '### SignPath Signing Skipped',
+            '- Repository variable `SIGNPATH_ORGANIZATION_ID` is empty on this `release` event.',
+            '- Unsigned Windows Portable ZIP, MSIX, and LGPL companion source archive were built and uploaded to this workflow run, but `sign-and-publish` will be skipped.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
   sign-and-publish:
     name: SignPath Sign, Verify & Publish Windows Release
