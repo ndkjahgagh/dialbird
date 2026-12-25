@@ -16,9 +16,13 @@ final class DialbirdSharedCIContext: @unchecked Sendable {
     }
 }
 
-struct DialbirdTheme {
+struct DialbirdTheme: Equatable {
     let tokens: DialbirdPaletteTokenSet
     let isTv: Bool
+
+    static func == (lhs: DialbirdTheme, rhs: DialbirdTheme) -> Bool {
+        lhs.isTv == rhs.isTv && lhs.tokens == rhs.tokens
+    }
 
     var isDark: Bool { tokens.isDark }
     var canvas: Color { Self.color(tokens.canvas) }
