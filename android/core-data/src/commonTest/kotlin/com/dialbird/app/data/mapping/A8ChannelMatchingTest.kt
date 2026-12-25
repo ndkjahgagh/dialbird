@@ -64,7 +64,13 @@ class A8ChannelMatchingTest {
         assertEquals(frColon, frPipe, "FR: W9 ($frColon) vs FR| W9 ($frPipe)")
         assertEquals(vip, bare, "VIP: W9 ($vip) vs W9 ($bare)")
         assertEquals(ukDash, ukPipe, "UK-Gold ($ukDash) vs UK| Gold ($ukPipe)")
+        assertEquals("lin:TV8", tvSp, "TV 8 -> $tvSp")
         assertEquals(tvSp, tvNo, "TV 8 ($tvSp) vs TV8 ($tvNo)")
+        assertEquals("HBO", SmartChannelMapper.stripLeadingLinearPrefix("TV- HBO"))
+        assertEquals("HBO", SmartChannelMapper.stripLeadingLinearPrefix("TV - HBO"))
+        assertEquals("ESPN", SmartChannelMapper.stripLeadingLinearPrefix("US-P| |US| ESPN"))
+        assertEquals("BBC", SmartChannelMapper.stripLeadingLinearPrefix("UK.VIP: BBC"))
+        assertEquals("TV 8", SmartChannelMapper.stripLeadingLinearPrefix("TV 8"))
         assertEquals(skyPl, skySg, "Sky Sports ($skyPl) vs Sky Sport ($skySg)")
         assertEquals(noWord, noPipe, "NO V SPORT 1 ($noWord) vs NO| V Sport 1 ($noPipe)")
     }

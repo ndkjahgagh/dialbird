@@ -413,10 +413,47 @@ object SmartChannelMapper {
         """\bFOX\s+(?:NEWS|BUSINESS|WEATHER|SOUL)(?:\s+(?:CHANNEL|NETWORK|MEDIA))?\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val LINEAR_PREFIX_RE = Regex(
-        """^(?:\|(?:US-[PSB]|CA-P|UK\.VIP|USA|US|UK|CA|EN)\|\s*|(?:US-[PSB]|CA-P|UK\.VIP|SLING|PRIME|USA|US|TV|UK|CA|EN|4K|NOW)\s*(?:\||:|-\s)\s*)+""",
-        RegexOption.IGNORE_CASE,
+    private val LINEAR_PIPE_PREFIXES = setOf("US-P", "US-S", "US-B", "CA-P", "UK.VIP", "USA", "US", "UK", "CA", "EN")
+    private val LINEAR_DELIM_PREFIXES = listOf(
+        "UK.VIP", "SLING", "PRIME", "US-P", "US-S", "US-B", "CA-P", "USA", "NOW", "US", "TV", "UK", "CA", "EN", "4K",
     )
+
+    /**
+     * Pure-Kotlin replacement for the former `LINEAR_PREFIX_RE` (`(?:\||:|-\s)`),
+     * avoiding a Kotlin/Native 2.5.0 regex bug that stripped `"TV "` from `"TV 8"`.
+     */
+    internal fun stripLeadingLinearPrefix(text: String): String {
+        val n = text.length
+        var idx = 0
+        while (idx < n) {
+            var matched = false
+            if (text[idx] == '|') {
+                val close = text.indexOf('|', startIndex = idx + 1)
+                if (close > idx + 1 && close - (idx + 1) in 2..6 &&
+                    text.substring(idx + 1, close).uppercase() in LINEAR_PIPE_PREFIXES
+                ) {
+                    idx = close + 1
+                    while (idx < n && text[idx].isWhitespace()) idx++
+                    matched = true
+                }
+            } else {
+                for (tok in LINEAR_DELIM_PREFIXES) {
+                    if (text.startsWith(tok, startIndex = idx, ignoreCase = true)) {
+                        var d = idx + tok.length
+                        while (d < n && text[d].isWhitespace()) d++
+                        if (d < n && (text[d] == '|' || text[d] == ':' || (text[d] == '-' && d + 1 < n && text[d + 1].isWhitespace()))) {
+                            idx = d + (if (text[d] == '-') 2 else 1)
+                            while (idx < n && text[idx].isWhitespace()) idx++
+                            matched = true
+                            break
+                        }
+                    }
+                }
+            }
+            if (!matched) break
+        }
+        return if (idx == 0) text else text.substring(idx)
+    }
     private val TRAILING_VARIANT_TAG_RE = Regex("""\(\s*(?:S|P|B|BK|BACKUP|\d+)\s*\)""", RegexOption.IGNORE_CASE)
     private val PRE_NOISE_PHRASE_RE = Regex("""\b(?:(?:60|50|30|25)\s*FPS|BACK[\s-]*UP)\b""", RegexOption.IGNORE_CASE)
     private val QUALITY_NOISE_WORDS = setOf(
@@ -454,7 +491,7 @@ object SmartChannelMapper {
     internal fun stripLinearPrefixLayers(cleaned: String): String {
         var cur = cleaned
         repeat(3) {
-            val afterLinear = LINEAR_PREFIX_RE.replace(cur, "")
+            val afterLinear = stripLeadingLinearPrefix(cur)
             val afterCountry = CountryChannelFilter.stripLeadingCountryPrefix(afterLinear)
             val next = afterCountry.trimStart()
             if (next == cur) return cur
@@ -1278,10 +1315,6 @@ object SmartChannelMapper {
      * Source-agnostic canonical key pair `(primaryCanonicalKey, secondaryNetworkKey)` enabling
      * deduplication AND cross-source failover linking between enabled playlists and providers.
      */
-    private val LEGACY_LINEAR_PREFIX_RE = Regex(
-        """^(?:\|(?:US-[PSB]|CA-P|UK\.VIP|USA|US|UK|CA|EN)\|\s*|(?:US-[PSB]|CA-P|UK\.VIP|SLING|PRIME|USA|US|TV|UK|CA|EN|4K|NOW)\s*(?:\||:|-\s)\s*)+""",
-        RegexOption.IGNORE_CASE,
-    )
     private val LEGACY_QUALITY_NOISE_WORDS = setOf(
         "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
         "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
@@ -1334,7 +1367,7 @@ object SmartChannelMapper {
             }?.value?.substringAfterLast("-D")
             return if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region"
         }
-        var cleaned = LEGACY_LINEAR_PREFIX_RE.replace(normalizeProviderText(ch.title).uppercase(), "")
+        var cleaned = stripLeadingLinearPrefix(normalizeProviderText(ch.title).uppercase())
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
         cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
