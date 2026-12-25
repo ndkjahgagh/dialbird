@@ -1281,13 +1281,13 @@ class OriginBoundPlaybackProxy internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val ended = sessions.values.toList()
+        val ended = ArrayList(sessions.values)
         ended.forEach { it.cookieJar.clear() }
         sessions.clear()
         sessionFailures.clear()
         manifestTargets.clear()
         manifestLineages.clear()
-        for (sid in activeCalls.keys.toList()) {
+        for (sid in activeCalls.keys) {
             cancelSessionCalls(sid)
         }
         ended.forEach { it.upstreamConnections.closeIdle() }

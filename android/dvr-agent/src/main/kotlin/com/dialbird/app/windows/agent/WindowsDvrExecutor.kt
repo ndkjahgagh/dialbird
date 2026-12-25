@@ -89,7 +89,7 @@ class WindowsDvrExecutor(
     }
 
     fun stopAllActiveCaptures(reason: CaptureStopReason = CaptureStopReason.DAEMON_SHUTDOWN) {
-        for (id in activeLiveCaptures.keys.toList()) {
+        for (id in activeLiveCaptures.keys) {
             stopRecordingCapture(id, reason)
         }
     }
@@ -1113,7 +1113,7 @@ class WindowsDvrExecutor(
         }
 
         fun shutdownAllActiveCaptures() {
-            for ((id, capture) in globalLiveCaptures.entries.toList()) {
+            for ((id, capture) in globalLiveCaptures.entries) {
                 globalStopReasons[id] = CaptureStopReason.DAEMON_SHUTDOWN
                 if (globalLiveCaptures.remove(id, capture)) {
                     runCatching { capture.stop() }

@@ -44,6 +44,7 @@ import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -497,6 +498,52 @@ class DesktopOsBridgesHardeningTest {
                 runCatching { idleClient.close() }
             } finally {
                 coord.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun singleInstanceCloseDoesNotThrowWhenLastClientRemovedBetweenSizeAndIteration() {
+        val tempDir = Files.createTempDirectory("dialbird-si-race-").toFile()
+        try {
+            val wakeupFile = File(tempDir, "desktop-ui.wakeup")
+            val lockFile = File(tempDir, "test.lock")
+            val ch = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+            val fl = ch.tryLock()!!
+            val server = ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+            val coord = DesktopSingleInstanceCoordinator.createForTest(
+                channel = ch,
+                lock = fl,
+                wakeupFile = wakeupFile,
+                serverSocket = server,
+                nonce = "0123456789abcdef0123456789abcdef",
+                onRaiseRequested = {},
+                dispatchOnEdt = false,
+            )
+            try {
+                Socket().use { clientSock ->
+                    // Force Kotlin Collection.toList()'s size==1 race (removes element on size check).
+                    val adversarialClients = object : ConcurrentHashMap<Socket, Boolean>() {
+                        override val size: Int
+                            get() = super.size.also {
+                                if (remove(clientSock) != null) clientSock.close()
+                            }
+                    }.keySet(true)
+                    adversarialClients.add(clientSock)
+
+                    DesktopSingleInstanceCoordinator::class.java
+                        .getDeclaredField("activeClients")
+                        .apply { isAccessible = true }
+                        .set(coord, adversarialClients)
+
+                    coord.close()
+                    assertTrue("Client socket must be closed on coordinator.close()", clientSock.isClosed)
+                    assertEquals(0, coord.activeClientCountForTest)
+                }
+            } finally {
+                runCatching { coord.close() }
             }
         } finally {
             tempDir.deleteRecursively()

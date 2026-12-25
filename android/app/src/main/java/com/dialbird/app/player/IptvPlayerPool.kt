@@ -399,7 +399,7 @@ class IptvPlayerPool(
     fun stopStream(slot: ManagedSlot, clearItems: Boolean = true) = ext_stopStream(slot, clearItems, keepDecoders = false)
     /** `PL-P1-6`: Enforces Main-Looper execution for `ExoPlayer`/`MediaSession`/`LoudnessEnhancer` teardown. */
     fun releaseSlot(slotIndex: Int) = ext_releaseSlot(slotIndex)
-    internal fun activeSlotIndices(): List<Int> = slots.keys.toList()
+    internal fun activeSlotIndices(): List<Int> = ArrayList(slots.keys)
     fun releaseMultiViewSlots() = ext_releaseMultiViewSlots()
     /** `PL-P1-6`: Enforces Main-Looper execution for full pool teardown, guarding stale background posts. */
     fun releaseAll() = ext_releaseAll()

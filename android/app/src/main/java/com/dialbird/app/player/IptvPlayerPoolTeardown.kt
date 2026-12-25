@@ -216,7 +216,7 @@ internal fun IptvPlayerPool.ext_releaseAll() {
                 ext_releaseAllOnMain()
             } else {
                 val staleIds = synchronized(lifecycleLock) {
-                    slotLifecycleCoordinator.staleSlotsAfterReleaseAll(slots.keys.toList(), token)
+                    slotLifecycleCoordinator.staleSlotsAfterReleaseAll(ArrayList(slots.keys), token)
                 }
                 staleIds.forEach { ext_releaseSlotOnMain(it, staggerReleaseDelayMs = 0L) }
             }
@@ -234,7 +234,7 @@ internal fun IptvPlayerPool.ext_releaseAllOnMain() {
     pendingAudioHotplugRunnable?.let { mainHandler.removeCallbacks(it) }
     pendingAudioHotplugRunnable = null
     // Drain any staggered player releases synchronously on Main before finishing teardown.
-    val pendingStaggered = pendingStaggeredReleaseRunnables.toList()
+    val pendingStaggered = ArrayList(pendingStaggeredReleaseRunnables)
     pendingStaggeredReleaseRunnables.clear()
     for (task in pendingStaggered) {
         mainHandler.removeCallbacks(task)
@@ -242,7 +242,7 @@ internal fun IptvPlayerPool.ext_releaseAllOnMain() {
     }
     poolScope.coroutineContext[Job]?.cancel()
     poolScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    for (idx in slots.keys.toList()) {
+    for (idx in ArrayList(slots.keys)) {
         ext_releaseSlotOnMain(idx, staggerReleaseDelayMs = 0L)
     }
     boundAssOverlayController?.bindAssHandler(null)

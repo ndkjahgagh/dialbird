@@ -155,7 +155,7 @@ internal fun IptvPlayerPool.ext_resolveHotplugOrRebuildResumePositionMs(slot: Ma
 
 internal fun IptvPlayerPool.ext_renegotiateActiveSlotsOnAudioHotplug() {
     if (poolReleased || slots.isEmpty()) return
-    for (slotIndex in slots.keys.toList()) {
+    for (slotIndex in ArrayList(slots.keys)) {
         val slot = slots[slotIndex] ?: continue
         if (slot.released || slot.isMultiViewMode) continue
         val savedReq = slot.lastPlaybackRequest ?: continue

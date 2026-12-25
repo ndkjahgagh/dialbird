@@ -168,8 +168,12 @@ class DesktopViewerCapacityLeases(
     fun releaseAll() {
         leaseRequired.clear()
         // Supersede every open still waiting for the owner thread too, not only the slots that already hold a lease.
-        slotGenerations.keys.toList().forEach(::bumpGeneration)
-        held.toList().forEach(::release)
+        for (slotId in slotGenerations.keys) {
+            bumpGeneration(slotId)
+        }
+        for (slotId in held) {
+            release(slotId)
+        }
     }
 
     /** Mirrors Android's `ownsCapacityLease`: true when the current open holds its lease or never needed one. */
@@ -325,7 +329,7 @@ class DesktopRecordingCapacityMirror(
             .minOrNull()
     }
 
-    fun heldRecordingIds(): Set<String> = held.keys.toSet()
+    fun heldRecordingIds(): Set<String> = LinkedHashSet(held.keys)
 
     fun releaseAll() {
         held.values.forEach(capacity::release)

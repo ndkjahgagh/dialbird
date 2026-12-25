@@ -124,7 +124,7 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
     val videoDecoderChanged = config.videoDecoderMode != slot.lastEngineConfig.videoDecoderMode
     if (videoDecoderChanged) {
         if (slot.isMultiViewMode) {
-            for (mvSlot in slots.values.toList()) {
+            for (mvSlot in ArrayList(slots.values)) {
                 if (mvSlot.released || !mvSlot.isMultiViewMode) continue
                 val targetCfg = mvSlot.lastEngineConfig.copy(
                     videoDecoderMode = config.videoDecoderMode,

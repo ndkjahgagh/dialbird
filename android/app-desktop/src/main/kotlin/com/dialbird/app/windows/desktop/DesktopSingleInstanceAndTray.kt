@@ -105,6 +105,11 @@ class DesktopSingleInstanceCoordinator private constructor(
                     break
                 }
                 activeClients.add(client)
+                if (closed.get()) {
+                    activeClients.remove(client)
+                    runCatching { client.close() }
+                    break
+                }
                 try {
                     client.use { sock ->
                         sock.soTimeout = 1_000
@@ -145,9 +150,9 @@ class DesktopSingleInstanceCoordinator private constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { serverSocket.close() }
-        val openClients = activeClients.toList()
-        activeClients.clear()
-        for (sock in openClients) {
+        // Weakly-consistent direct iteration avoids Kotlin Collection.toList()'s size==1 race.
+        for (sock in activeClients) {
+            activeClients.remove(sock)
             runCatching { sock.close() }
         }
         runCatching { wakeupFile.delete() }

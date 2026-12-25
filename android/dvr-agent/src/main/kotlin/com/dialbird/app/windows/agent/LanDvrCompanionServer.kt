@@ -804,7 +804,10 @@ class LanDvrCompanionServer(
         acceptJob?.cancel()
         runCatching { serverSocket?.close() }
         scope.cancel()
-        activeSockets.toList().forEach(::closeClient)
+        // Weakly-consistent direct iteration avoids Kotlin Collection.toList()'s size==1 race.
+        for (socket in activeSockets) {
+            closeClient(socket)
+        }
         workerPool.shutdownNow()
         streamPool.shutdownNow()
         runCatching { workerPool.awaitTermination(2, TimeUnit.SECONDS) }

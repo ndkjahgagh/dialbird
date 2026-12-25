@@ -305,6 +305,11 @@ internal class WindowsSessionLockMonitor private constructor(
                         break
                     }
                     processes.add(proc)
+                    if (closed.get()) {
+                        processes.remove(proc)
+                        destroyProcess(proc)
+                        break
+                    }
                     runCatching { proc.outputStream.close() }
                     val parser = LinuxDbusEventParser(path)
                     val startedAt = System.nanoTime()
@@ -337,9 +342,9 @@ internal class WindowsSessionLockMonitor private constructor(
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            val snapshot = processes.toList()
-            processes.clear()
-            for (proc in snapshot) {
+            // Direct CopyOnWriteArrayList iteration snapshots atomically and avoids Kotlin toList() size==1 race.
+            for (proc in processes) {
+                processes.remove(proc)
                 destroyProcess(proc)
             }
             for (t in threads) {

@@ -110,9 +110,11 @@ private class OkHttpEditorProbeRunner(
     }
 
     override fun cancelAll() {
-        val calls = activeProbeCalls.toList()
-        activeProbeCalls.clear()
-        calls.forEach { runCatching { it.cancel() } }
+        // Weakly-consistent direct iteration avoids Kotlin Collection.toList()'s size==1 race.
+        for (call in activeProbeCalls) {
+            activeProbeCalls.remove(call)
+            runCatching { call.cancel() }
+        }
     }
 }
 

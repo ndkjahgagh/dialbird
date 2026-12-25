@@ -419,8 +419,10 @@ class LibMpvPlaybackEngine(
     }
 
     private fun releaseAllSlotsAndTransientResources() {
-        val removedPlayers = slotPlayers.keys.toList().mapNotNull { id ->
-            slotPlayers.remove(id)?.let { id to it }
+        val removedPlayers = buildList {
+            for (id in slotPlayers.keys) {
+                slotPlayers.remove(id)?.let { add(id to it) }
+            }
         }
         // Tear down all active slots concurrently within a single bounded 5s global shutdown deadline.
         MpvParallelShutdown.releaseAllBounded(
@@ -1722,7 +1724,7 @@ class LibMpvPlaybackEngine(
                 runCatching { plexSmbProxy?.revokeUrl(smbUrl) }
             }
             activeSmbProxyTargetUrl = null
-            val subUrls = activeSubtitleProxySessionUrls.toList()
+            val subUrls = ArrayList(activeSubtitleProxySessionUrls)
             activeSubtitleProxySessionUrls.clear()
             for (subProxyUrl in subUrls) {
                 runCatching { activePlaybackProxy?.unregisterSession(subProxyUrl) }
