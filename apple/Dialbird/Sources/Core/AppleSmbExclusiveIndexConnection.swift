@@ -283,19 +283,17 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
                 workQueue.async { [self] in
                     self.mutex.lock()
                     let closed = self.isClosed
-                    let ctx = self.context
                     let hasLock = (self.lockHandle != nil)
-                    if !closed, let ctx {
-                        self.activeOpsCount += 1
-                        self.mutex.unlock()
-                        self.fdLock.lock()
-                        self.activeFd = smb2_get_fd(ctx)
-                        self.fdLock.unlock()
-                    } else {
+                    guard !closed, let ctx = self.context else {
                         self.mutex.unlock()
                         cont.resume(throwing: POSIXError(.ENOTCONN))
                         return
                     }
+                    self.activeOpsCount += 1
+                    self.mutex.unlock()
+                    self.fdLock.lock()
+                    self.activeFd = smb2_get_fd(ctx)
+                    self.fdLock.unlock()
                     defer {
                         self.mutex.lock()
                         self.activeOpsCount = max(0, self.activeOpsCount - 1)
