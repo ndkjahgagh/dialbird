@@ -38,6 +38,8 @@ struct AppleGuideChannelListKey: Equatable {
     let catalogRevision: Int64
     let channelsCount: Int
     let favoriteIds: Set<String>
+    var favoriteOrder: [String] = []
+    var hiddenUnhealthy: Set<String> = []
     let section: String
     let favoritesOnly: Bool
     let replaysOnly: Bool
@@ -193,11 +195,10 @@ struct GuideTimelineGeometry: Equatable {
             cal.timeZone = timeZone
             let base = Date(timeIntervalSince1970: TimeInterval(slotFloorSec))
             let target = cal.date(byAdding: .day, value: dayDelta, to: base) ?? base
-            let df = DateFormatter()
-            df.locale = locale
-            df.timeZone = timeZone
-            df.setLocalizedDateFormatFromTemplate("EEEd")
-            return df.string(from: target)
+            return target.formatted(
+                Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, timeZone: timeZone)
+                    .weekday(.abbreviated).day()
+            )
         }
     }
 
@@ -207,6 +208,18 @@ struct GuideTimelineGeometry: Equatable {
 
     func x(for epochSec: Int64, windowStart: Int64) -> CGFloat {
         timelineOriginX + offsetX(for: epochSec, windowStart: windowStart)
+    }
+
+    /// Inset from the semantic leading edge, shared by the header dot and each row.
+    func markerInset(at point: CGFloat, width: CGFloat) -> CGFloat {
+        max(0, min(totalGridWidth - width, point - width / 2))
+    }
+
+    // The horizontal scroll viewport in the column's local coordinates. Do not
+    // pin if there would be no usable space left for an adjacent programme.
+    static func channelPinOffset(viewport: CGRect?, columnWidth: CGFloat, rightToLeft: Bool) -> CGFloat {
+        guard let viewport, viewport.width >= columnWidth + AppleGuideTimelineSegment.minimumTouchWidth else { return 0 }
+        return rightToLeft ? min(0, viewport.maxX - columnWidth) : max(0, viewport.minX)
     }
 
     func slotHeaderX(slotIndex: Int) -> CGFloat {
@@ -241,13 +254,16 @@ struct AppleGuideReplayReturn: Equatable {
     let profileId: String
     let sequence: Int32
     let target: AppleGuideProgramFocusKey
+    var hasProgram: Bool { target.programStartEpochSec != AppleGuideProgramFocusKey.emptyRow }
 
     func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry) -> Int {
-        geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec)
+        guard hasProgram else { return 0 }
+        return geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec)
     }
 
     func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry, timeZone: TimeZone) -> Int {
-        geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec, timeZone: timeZone)
+        guard hasProgram else { return 0 }
+        return geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec, timeZone: timeZone)
     }
 
     enum Destination: Equatable {
@@ -263,6 +279,16 @@ struct AppleGuideReplayReturn: Equatable {
         }
         return catalogReady ? .unavailable : .waiting
     }
+}
+
+struct AppleGuideListReturn: Equatable {
+    let request: AppleGuideReplayReturn
+    let destination: AppleGuideReplayReturn.Destination
+}
+
+// A live search match can share a channel ID with its full directory row.
+struct AppleGuideListAnchor: Hashable {
+    let channelId: String
 }
 
 struct AppleGuideWindowLoad: Equatable {
@@ -393,6 +419,16 @@ enum AppleGuideTimelineSegment: Identifiable {
         case .gap(let id, _): return id
         case .program(let id, _, _): return id
         }
+    }
+
+    static let minimumTouchWidth: CGFloat = 44
+
+    // Keep the true duration in the grid while also offering a full-size menu action.
+    var compactProgram: EpgProgramEntity? {
+        if case let .program(_, programme, width) = self, width < Self.minimumTouchWidth {
+            return programme
+        }
+        return nil
     }
 
     var width: CGFloat {

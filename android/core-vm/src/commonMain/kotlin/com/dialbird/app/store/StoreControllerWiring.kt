@@ -260,8 +260,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                 }
                 // VP2-05: Clear profile-scoped projection caches before activeProfile publishes.
                 uxPersonalization.cancelFollowedEvaluation()
-                catalogProjection.enabledChannelsById = emptyMap()
-                catalogProjection.manualFeedGroups = emptyMap()
+                catalogProjection.clearProfileIndexes()
                 singlePlayback.previousPlayedChannelId = null
                 castBridge.cancelPendingCastLoad()
                 plexController.cancelPendingPlaybackPlan()
@@ -618,6 +617,13 @@ internal fun DialbirdStore.createReminders(): ReminderController = ReminderContr
         override fun isSavedRecordingOpen(): Boolean = hostLifecycle.savedRecordingOpen
         override fun enabledChannel(channelId: String): ChannelEntity? = catalogProjection.enabledChannelsById[channelId]
         override fun hasEnabledChannel(channelId: String): Boolean = catalogProjection.enabledChannelsById.containsKey(channelId)
+        override suspend fun allowsProgramme(
+            reminder: com.dialbird.app.data.db.ReminderEntity,
+            rules: com.dialbird.app.data.config.ParentRules,
+        ): Boolean = com.dialbird.app.vm.ReminderProgrammePolicy.allows(
+            db, reminder, catalogProjection.enabledChannelsById[reminder.channelId],
+            uiStateHolder.value.channelPrefs[reminder.channelId], rules, rules,
+        )
         override fun allowsChannelId(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
         override fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean =
             parentalSession.allowsChannelWithPrefs(

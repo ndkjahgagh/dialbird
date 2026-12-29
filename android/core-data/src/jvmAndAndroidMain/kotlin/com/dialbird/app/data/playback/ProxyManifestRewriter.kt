@@ -61,10 +61,23 @@ internal class ProxyManifestRewriter(
             OriginBoundPlaybackProxy.OriginKey.from(playlistBaseUrl),
             session,
         ),
-    ): String {
-        // A UTF-8 BOM is not whitespace for trim(): strip it so it is not taken for a relative URI line.
-        val lines = manifestText.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').split('\n')
-        val out = ArrayList<String>(lines.size)
+    ): okio.Buffer? {
+        val lines = manifestText.removePrefix("\uFEFF").lineSequence()
+        val body = okio.Buffer()
+        val out = ArrayList<String>(4)
+        var emitted = false
+        var uriCount = 0
+        var expansion = 0L
+        fun flushLines(): Boolean {
+            for (line in out) {
+                if (emitted) body.writeByte(10)
+                body.writeUtf8(line)
+                if (body.size > MAX_REWRITTEN_BYTES) return false
+                emitted = true
+            }
+            out.clear()
+            return true
+        }
         // Indices in [out] of tags that describe only the next URI line (#EXTINF, #EXT-X-STREAM-INF, ...). When that
         // URI is dropped they are dropped too, so they cannot attach to the following entry.
         val pendingEntryTagIdx = ArrayList<Int>(4)
@@ -73,6 +86,9 @@ internal class ProxyManifestRewriter(
         // The next URI line is a variant playlist (#EXT-X-STREAM-INF), not a media segment.
         var nextEntryIsPlaylist = false
         for (rawLine in lines) {
+            // Retain only tags whose segment might still need to be dropped.
+            if (pendingEntryTagIdx.isEmpty() && !flushLines()) return null
+            if (out.size >= 256 || rawLine.length > 64 * 1024) return null
             val trimmed = rawLine.trim()
             if (trimmed.isEmpty()) {
                 out.add(rawLine)
@@ -89,9 +105,14 @@ internal class ProxyManifestRewriter(
                     continue
                 }
                 if (trimmed.contains("URI=\"", ignoreCase = true)) {
+                    var tooLarge = false
                     var blockedUri = false
                     val playlistTag = isHlsPlaylistUriTag(trimmed)
                     val rewrittenTag = URI_ATTR_RE.replace(rawLine) { mr ->
+                        if (tooLarge || ++uriCount > MAX_HLS_ENTRIES) {
+                            tooLarge = true
+                            return@replace ""
+                        }
                         val rawUri = mr.groupValues[1]
                         // FFmpeg unescapes backslashes inside quoted values, so its view of where the value ends
                         // would differ from this rewriter's: never emit such a tag.
@@ -111,9 +132,13 @@ internal class ProxyManifestRewriter(
                             "URI=\"\""
                         } else {
                             if (playlistTag) onManifestTarget(session.sessionId, resolved.url.toString())
-                            "URI=\"${buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)}\""
+                            val url = buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)
+                            expansion += url.length
+                            if (expansion > MAX_REWRITTEN_BYTES) tooLarge = true
+                            "URI=\"$url\""
                         }
                     }
+                    if (tooLarge) return null
                     // A blocked URI is dropped with its whole tag: an empty URI="" would resolve to the playlist
                     // itself in FFmpeg (rendition/key/init-section fetched from the manifest URL).
                     if (blockedUri) {
@@ -141,7 +166,11 @@ internal class ProxyManifestRewriter(
                 }
                 if (resolved != null) {
                     if (nextEntryIsPlaylist) onManifestTarget(session.sessionId, resolved.url.toString())
-                    out.add(buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage))
+                    if (++uriCount > MAX_HLS_ENTRIES) return null
+                    val url = buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)
+                    expansion += url.length
+                    if (expansion > MAX_REWRITTEN_BYTES) return null
+                    out.add(url)
                 } else {
                     for (i in pendingEntryTagIdx.indices.reversed()) {
                         out.removeAt(pendingEntryTagIdx[i])
@@ -152,7 +181,7 @@ internal class ProxyManifestRewriter(
                 nextEntryIsPlaylist = false
             }
         }
-        return out.joinToString("\n")
+        return body.takeIf { flushLines() }
     }
 
     /**
@@ -588,6 +617,8 @@ internal class ProxyManifestRewriter(
         el.localName ?: el.tagName.substringAfter(':')
 
     companion object {
+        private const val MAX_HLS_ENTRIES = 32_768
+        private const val MAX_REWRITTEN_BYTES = 8L * 1024L * 1024L
         internal const val HLS_SNIFF_BYTES = 1024L
         internal const val HLS_PLAYLIST_CONTENT_TYPE = "application/vnd.apple.mpegurl"
 

@@ -210,12 +210,17 @@ class V340RemediationCoreDataTest {
             assertEquals(0, puts)
             assertEquals(concurrentEnvelope, envelope)
 
-            // A present document on a server without ETags is an update, even with no validator.
+            // An update must be conditional. Retry with a strong validator after a refused write.
             advertiseEtag = false
             envelope = ConfigBackupCodec.encryptBackupJson(legacy, config.syncPassphrase)
+            val unversioned = envelope
+            assertTrue(repo.syncNow(deviceId = "local") is UserSyncResult.Failed)
+            assertEquals(0, puts)
+            assertEquals(unversioned, envelope)
+            advertiseEtag = true
             assertTrue(repo.syncNow(deviceId = "local") is UserSyncResult.Success)
             assertEquals(1, puts)
-            assertEquals(null to null, writeConditions.last())
+            assertEquals(null to "\"stored\"", writeConditions.last())
             val upgraded = ConfigBackupCodec.decryptBackupJson(envelope, config.syncPassphrase)
             assertTrue(""""schemaVersion":3""" in upgraded)
         } finally {
@@ -334,7 +339,7 @@ class V340RemediationCoreDataTest {
                     assertEquals(0L, stmt.getLong(1))
                 }
             }
-            assertEquals(20, userVersion) // 9 -> ... -> 19 -> 20 (EPG covering indexes + rawLineupDigest; v19: unused indexes; v18: progress rating; v17: recording guide rating; v16: XMLTV metadata, backup chain, artwork paths, auto-DVR, drop P136 index)
+            assertEquals(21, userVersion)
             assertEquals("wal", journalMode)
             assertEquals(-4_000, cacheSize)
             assertEquals(10_000, busyTimeout)

@@ -688,10 +688,15 @@ class V343DvrSchedulerRecoveryTest {
         assertEquals(DaemonEpgRefresher.Outcome.DISABLED, refresher.refreshIfDue())
         prefs.edit { putBoolean(DaemonEpgRefresher.PREF_BG_SYNC_ENABLED, true) }
         assertTrue(plans.isEmpty())
+        prefs.edit { putInt(DaemonEpgRefresher.PREF_EPG_REFRESH_HOURS, 2) }
+        db.playlistSourceDao().upsert(source().copy(id = "newer", lastSyncEpochSec = nowSec - 3600L))
+        db.playlistSourceDao().upsert(source().copy(id = "uninitialized", lastSyncEpochSec = 0L))
 
         db.extraEpgSourceDao().upsert(ExtraEpgSourceEntity(id = "x-1", name = "Extra", epgUrl = "", lastSyncEpochSec = nowSec - 60L))
         assertEquals(DaemonEpgRefresher.Outcome.REFRESHED, refresher.refreshIfDue())
         assertTrue(plans.single().playlistGuides)
+        assertEquals(setOf(source().id), plans.single().playlistIds)
+        assertTrue(refresher.nextDelayMs() in 3_599_000L..3_600_000L)
         assertTrue("A fresh extra feed is not refetched", plans.single().extraSources.isEmpty())
 
         // Fresh guide: nothing to do.

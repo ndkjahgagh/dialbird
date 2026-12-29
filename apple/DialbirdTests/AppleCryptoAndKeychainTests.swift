@@ -1,5 +1,6 @@
 import XCTest
 import Security
+import UIKit
 import DialbirdCore
 @testable import Dialbird
 
@@ -288,6 +289,22 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertEqual(hdr.token, "tok-a")
         XCTAssertEqual(hdr.epoch, epoch1)
 
+        let cache = ApplePlexArtworkAuthStore.shared
+        let logo = UIImage()
+        cache.storeCachedPublicImage(logo, forUrl: "public")
+        cache.storeCachedImage(logo, forUrl: "private", epoch: epoch1)
+        cache.invalidatePrivateImages()
+        XCTAssertGreaterThan(cache.currentEpoch, epoch1)
+        XCTAssertNil(cache.cachedImage(forUrl: "private", epoch: epoch1))
+        cache.storeCachedImage(logo, forUrl: "private", epoch: epoch1)
+        XCTAssertNil(cache.cachedImage(forUrl: "private", epoch: epoch1))
+        XCTAssertTrue(cache.cachedPublicImage(forUrl: "public") === logo)
+        let beforeClean = cache.currentEpoch
+        cache.cleanArtworkCaches()
+        XCTAssertNil(cache.cachedPublicImage(forUrl: "public"))
+        XCTAssertGreaterThan(cache.currentEpoch, beforeClean)
+        XCTAssertEqual(cache.tokenHeader(for: thumbUrl)?.token, "tok-a")
+
         ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
         XCTAssertGreaterThan(ApplePlexArtworkAuthStore.shared.currentEpoch, epoch1)
         XCTAssertNil(ApplePlexArtworkAuthStore.shared.tokenHeader(for: thumbUrl))
@@ -322,7 +339,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             failoverCount: 0,
             originDevice: "iPhone",
             smbTargetId: nil,
-            contentRating: "TV-14"
+            contentRating: "TV-14",
+            autoRuleId: nil
         )
         let trim = ScheduledWindowTrim(
             recordingId: "rec-prev",

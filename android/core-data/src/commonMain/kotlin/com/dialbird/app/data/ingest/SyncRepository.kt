@@ -849,7 +849,7 @@ class SyncRepository(
                     }
                 }
                 if (epgRefreshed.isNotEmpty()) {
-                    pruneExpiredEpgInBatches((Clock.System.now().toEpochMilliseconds() / 1000L) - 14L * 86_400L)
+                    pruneExpiredEpgInBatches((Clock.System.now().toEpochMilliseconds() / 1000L) - 30L * 86_400L - 14L * 3600L)
                 }
                 if (refreshed.isNotEmpty() || epgRefreshed.isNotEmpty()) {
                     DialbirdDatabase.runWalMaintenance(db, truncate = true)
@@ -943,6 +943,7 @@ class SyncRepository(
                 futureHours = guideCtx.futureHours,
                 preferredXtreamDnsIndex = metaInfo.preferredXtreamDnsIndex,
                 catchupDaysById = guideCtx.catchupDaysById,
+                sharedScope = guideCtx.sharedScope,
             )
         }
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
@@ -1062,6 +1063,7 @@ class SyncRepository(
                         maxCatchupDays = maxCatchupDays,
                         futureHours = futureHours,
                         catchupDaysById = guideCtx.catchupDaysById,
+                sharedScope = guideCtx.sharedScope,
                     )
                 }
 
@@ -1392,27 +1394,33 @@ class SyncRepository(
 
     suspend fun reclassifyLocalChannelsForMarkets(marketPrefs: UserMarketPrefs) = globalSyncMutex.withLock {
         withContext(platformIoDispatcher) {
-            val sources = db.playlistSourceDao().getAll()
-            val reboundBySource = ArrayList<Pair<String, List<com.dialbird.app.data.db.ChannelEntity>>>()
-            for (src in sources) {
-                val existing = db.channelDao().getBySource(src.id)
-                if (existing.isEmpty()) continue
-                val rebound = SmartChannelMapper.reclassifyExistingChannels(src, existing, marketPrefs)
-                if (rebound.isNotEmpty()) {
-                    reboundBySource.add(src.id to rebound)
-                }
+            val sources = db.playlistSourceDao().getAll().filter {
+                it.enabled && !SmartChannelMapper.isDispatcharrSource(it) &&
+                    ClassificationMode.fromString(it.classificationMode) == ClassificationMode.RAW_PROVIDER_SMART_FILTER
             }
-            if (reboundBySource.isEmpty()) {
-                db.runInWriteTransaction { deduplicateLocked(publish = false) }
-            } else {
-                db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                    for ((srcId, rebound) in reboundBySource) {
-                        db.channelDao().updateReclassifiedChannels(rebound)
-                        db.playlistSourceDao().clearLineupDigest(srcId)
+            if (sources.isEmpty()) return@withContext
+            val matcher = SmartChannelMapper.compileMarketMatcher(marketPrefs)
+            val buckets = SmartChannelMapper.AFFILIATE_BUCKETS.toList()
+            db.runInWriteTransaction {
+                for (source in sources) {
+                    var cursor = Long.MIN_VALUE
+                    var changed = false
+                    while (true) {
+                        val page = db.channelDao().getMarketPage(source.id, buckets, cursor)
+                        if (page.isEmpty()) break
+                        cursor = page.last().pageKey
+                        val rebound = SmartChannelMapper.reclassifyExistingChannels(source, page.map { it.channel }, marketPrefs, matcher)
+                        if (rebound.isNotEmpty()) {
+                            db.channelDao().updateReclassifiedChannels(rebound)
+                            changed = true
+                        }
                     }
-                    catalogChangesPending = true
-                    deduplicateLocked(publish = false)
+                    if (changed) {
+                        db.playlistSourceDao().clearLineupDigest(source.id)
+                        catalogChangesPending = true
+                    }
                 }
+                deduplicateLocked(publish = false)
             }
             publishCatalogChangesLocked()
         }
@@ -1606,7 +1614,7 @@ class SyncRepository(
                 playlistLastModified = outcome.newPlaylistLastMod,
                 serverTimezone = outcome.newServerTz,
             )
-            if (freshCatalog) {
+            if (freshCatalog || (sType == SourceType.DISPATCHARR && updatedSrc.playlistEtag != source.playlistEtag)) {
                 withContext(NonCancellable) {
                     runCatching {
                         db.playlistSourceDao().updateSyncMeta(
@@ -1682,6 +1690,7 @@ class SyncRepository(
         futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
         catchupDaysById: Map<String, Int> = emptyMap(),
+        sharedScope: String,
     ): EpgSyncOutcome = if (source.sourceType == SourceType.JELLYFIN_LIVE.name && epgUrls.isEmpty()) {
         syncJellyfinGuideLocked(source, futureHours)
     } else EpgSyncCoordinator.syncEpgForSourceLocked(
@@ -1696,6 +1705,7 @@ class SyncRepository(
         displayNameToTvgIdLower = displayNameToTvgIdLower,
         fallbackTargets = fallbackTargets,
         sourceLocalIds = sourceLocalIds,
+        sharedScope = sharedScope,
         maxCatchupDays = maxCatchupDays,
         futureHours = futureHours,
         preferredXtreamDnsIndex = preferredXtreamDnsIndex,
@@ -1955,14 +1965,14 @@ class SyncRepository(
 
     /** A7: Shrink past guide rows per effective guide ID without hitting SQLite's 999 variable limit. */
     private suspend fun pruneExpiredEpgByChannel(nowSec: Long, catchupDaysById: Map<String, Int>) {
-        pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
+        pruneExpiredEpgInBatches(nowSec - 30L * 86_400L - 14L * 3600L)
         val defaultCutoff = nowSec - 86_400L - 14L * 3600L
         val oldIds = db.epgProgramDao().getDistinctTvgIdsOlderThan(defaultCutoff)
         if (oldIds.isEmpty()) return
         val groupedByDays = HashMap<Int, MutableList<String>>()
         for (id in oldIds) {
-            val days = (catchupDaysById[id] ?: 1).coerceIn(1, 14)
-            if (days < 14) groupedByDays.getOrPut(days) { ArrayList() }.add(id)
+            val days = (catchupDaysById[id] ?: 1).coerceIn(1, 30)
+            if (days < 30) groupedByDays.getOrPut(days) { ArrayList() }.add(id)
         }
         for ((days, ids) in groupedByDays) {
             val cutoff = nowSec - (days * 86_400L) - 14L * 3600L
@@ -2004,9 +2014,15 @@ class SyncRepository(
         val maxCatchupDays: Int,
         /** How far ahead guides are kept, before the margin for time offsets. */
         val futureHours: Int,
-        /** A7: Effective guide ID -> max catch-up retention days (1..14). */
+        /** A7: Effective guide ID -> max catch-up retention days (1..30). */
         val catchupDaysById: Map<String, Int> = emptyMap(),
     ) {
+        val sharedScope: String by lazy {
+            EpgSyncCoordinator.computeEpgCatalogScopeHash(
+                day = 0L, catchupDays = maxCatchupDays, ids = activeTvgIdsLower,
+                displayNameToTvgLower = emptyMap(), catchupDaysById = catchupDaysById,
+            )
+        }
         val aliasesBySource: Map<String, List<ChannelGuideAliasRow>> by lazy {
             aliasRows.groupBy { it.sourceId }
         }
@@ -2029,14 +2045,14 @@ class SyncRepository(
             .toSet()
         val catchupDaysById = HashMap<String, Int>()
         for (row in aliasRows) {
-            val days = row.catchupDays.coerceIn(0, 14)
+            val days = row.catchupDays.coerceIn(0, 30)
             if (days <= 0) continue
             val effId = prefsByChannel[row.channelId] ?: row.tvgIdLower
             if (effId.isEmpty()) continue
             val cur = catchupDaysById[effId] ?: 0
             if (days > cur) catchupDaysById[effId] = days
         }
-        val maxCatchupDays = aliasRows.maxOfOrNull { it.catchupDays }?.coerceIn(0, 14) ?: 0
+        val maxCatchupDays = aliasRows.maxOfOrNull { it.catchupDays }?.coerceIn(0, 30) ?: 0
         val futureHours = if (!lowMemoryDevice && activeTvgIdsLower.size <= MAX_WEEK_GUIDE_IDS) 168 else 48
         return ActiveGuideContext(aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours, catchupDaysById)
     }

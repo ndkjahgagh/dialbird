@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +29,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -84,7 +91,7 @@ private val SETTINGS_CAPTION_COLOR_OPTIONS = listOf(
 )
 private val SettingsCaptionPreviewChipShape = RoundedCornerShape(4.dp)
 private val SettingsCinemaPreviewBrush = Brush.verticalGradient(
-    listOf(Color(0xFF162635), Color(0xFF0C1219), Color(0xFF000000)),
+    listOf(Color(0xFF61839B), Color(0xFFA9B6B5), Color(0xFF476558)),
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -173,7 +180,7 @@ internal fun PlaybackSettingsCard(
             }
         }
 
-        OptionChipGroup(
+        if (SettingTarget.Buffer.available(state.enabledModules)) OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Buffer],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Buffer),
             title = stringResource(Res.string.settings_live_buffer_title),
@@ -185,7 +192,7 @@ internal fun PlaybackSettingsCard(
             }
         }
 
-        OptionChipGroup(
+        if (SettingTarget.Timeshift.available(state.enabledModules)) OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Timeshift],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Timeshift),
             title = stringResource(Res.string.settings_timeshift_title),
@@ -337,6 +344,8 @@ internal fun PlaybackSettingsCard(
 
         if (!state.isTvDevice) {
             SettingToggleRow(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.BackgroundAudio],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.BackgroundAudio),
                 title = stringResource(Res.string.settings_bg_audio_title),
                 subtitle = stringResource(
                     if (PlatformSystemInfo.sdkInt > 0) Res.string.settings_bg_audio_subtitle
@@ -604,6 +613,58 @@ internal fun RemoteKeyMappingDialog(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+internal fun CaptionStylePreview(style: CaptionStylePrefs, label: String, modifier: Modifier = Modifier) {
+    val norm = style.normalized()
+    val density = LocalDensity.current
+    val fontSize = 16f * norm.textScalePercent / 100f
+    val type = TextStyle(
+        fontSize = fontSize.sp,
+        lineHeight = (fontSize * 1.25f).sp,
+        textAlign = TextAlign.Center,
+    )
+    // Reserve two lines at the maximum scale. This sample scrolls with its controls on short displays.
+    val maxScale = CaptionStylePresets.TEXT_SCALE_PERCENTS.max()
+    val reserved = with(density) { (2 * 20f * maxScale / 100f).sp.toDp() } + 8.dp
+    Box(
+        modifier = modifier.fillMaxWidth()
+            .clip(SettingsInsetShape)
+            .background(SettingsCinemaPreviewBrush)
+            .border(1.dp, DialbirdBorderSubtle, SettingsInsetShape)
+            .padding(12.dp)
+            .heightIn(min = reserved),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.clip(SettingsCaptionPreviewChipShape)
+                .background(Color.Black.copy(alpha = norm.bgAlphaPercent / 100f))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (norm.edgeType == 1) {
+                Text(
+                    text = label,
+                    modifier = Modifier.clearAndSetSemantics { },
+                    color = Color.Black,
+                    style = type.copy(drawStyle = Stroke(width = 3.5f * density.density, join = StrokeJoin.Round)),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val shadow = if (norm.edgeType == 2) with(density) {
+                Shadow(Color.Black, Offset(1.5.dp.toPx(), 1.5.dp.toPx()), 3.dp.toPx())
+            } else null
+            Text(
+                text = label,
+                color = Color(norm.textColorArgb),
+                style = type.copy(shadow = shadow),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 internal fun CaptionStyleDialog(
     style: CaptionStylePrefs,
     onSave: (CaptionStylePrefs) -> Unit,
@@ -612,13 +673,6 @@ internal fun CaptionStyleDialog(
 ) {
     val norm = style.normalized()
     val firstFocus = remember { FocusRequester() }
-    val previewFontSp = (16f * (norm.textScalePercent / 100f)).coerceIn(11f, 30f).sp
-    val previewBg = Color.Black.copy(alpha = (norm.bgAlphaPercent / 100f).coerceIn(0f, 1f))
-    val previewShadow = when (norm.edgeType) {
-        1 -> Shadow(color = Color.Black, offset = Offset(0f, 0f), blurRadius = 6f)
-        2 -> Shadow(color = Color.Black, offset = Offset(2f, 2f), blurRadius = 4f)
-        else -> null
-    }
     val offsetLabel = if (norm.offsetMs > 0L) {
         stringResource(Res.string.common_ms_plus_short, norm.offsetMs.toInt())
     } else {
@@ -631,26 +685,6 @@ internal fun CaptionStyleDialog(
         maxWidth = 600.dp,
         initialFocusRequester = firstFocus,
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(SettingsInsetShape)
-                .background(SettingsCinemaPreviewBrush)
-                .border(1.dp, DialbirdBorderSubtle, SettingsInsetShape)
-                .padding(14.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = stringResource(Res.string.caption_live_preview),
-                color = Color(norm.textColorArgb),
-                fontSize = previewFontSp,
-                style = TextStyle(shadow = previewShadow),
-                modifier = Modifier
-                    .clip(SettingsCaptionPreviewChipShape)
-                    .background(previewBg)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -658,6 +692,7 @@ internal fun CaptionStyleDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            CaptionStylePreview(norm, stringResource(Res.string.caption_live_preview))
             OptionChipGroup(title = stringResource(Res.string.caption_text_size, norm.textScalePercent)) {
                 CaptionStylePresets.TEXT_SCALE_PERCENTS.forEachIndexed { idx, pct ->
                     DialbirdActionPill(

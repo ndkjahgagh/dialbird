@@ -1013,6 +1013,24 @@ class JellyfinControllerTest {
         db.close()
     }
 
+    @Test fun explicitUnwatchRetiresOnlyTheMatchingOfflineOwner() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val e = mockEnv(
+                initial = configuredUi { it.copy(userId = "u1") }.let { it.copy(enabledModules = it.enabledModules.copy(jellyfin = true)) },
+                dbProvider = { db },
+            ) { req, _ -> json(req, "{}", 200) }
+            val profile = e.ui.value.activeProfile.id
+            for (user in listOf("u1", "u2")) {
+                e.c.queueOfflineProgress(profile, configured.serverUrl, user, "m1", 60_000L, 60_000L, true)
+            }
+            assertTrue(e.c.setItemWatched(item(), false))
+            assertEquals(listOf("u2"), db.plexOfflineProgressOutboxDao().getPending().map { it.plexUserUuid })
+        } finally {
+            closeAfterWork(db)
+        }
+    }
+
     @Test fun stopThatCannotBeDeliveredIsQueuedAndSentLater() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
@@ -1064,7 +1082,7 @@ class JellyfinControllerTest {
         }
     }
 
-    @Test fun aDeliveredStopReplacesOlderQueuedPositionsButNotAWatchedMark() = runTest(dispatcher) {
+    @Test fun aDeliveredRewatchStopRetiresTheOlderCompletion() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
             val stops = CopyOnWriteArrayList<String>()
@@ -1095,8 +1113,12 @@ class JellyfinControllerTest {
             queue(own, watched = true)
             e.c.stopActiveJellyfinSessionIfNeeded(target("second"), posMs = 60_000L)
             awaitCondition { stops.size == 2 }
-            awaitPending(own)
-            assertTrue(dao.getPending().single().markedWatched)
+            awaitPending()
+            assertTrue(stops.last().contains("600000000"))
+            val saved = dao.getByKey(own, "u1",
+                com.dialbird.app.plex.PlexOfflineOutboxSyncer.jellyfinServerId(configured.serverUrl), "m1")
+            assertEquals(60_000L, saved?.positionMs)
+            assertEquals(false, saved?.markedWatched)
         } finally {
             closeAfterWork(db)
         }
@@ -1159,6 +1181,28 @@ class JellyfinControllerTest {
             else -> """{"TotalRecordCount":0,"Items":[]}"""
         },
     )
+
+    @Test fun malformedRefreshKeepsKnownHomeRowsAndRetriesOnReturn() = runTest(dispatcher) {
+        val response = java.util.concurrent.atomic.AtomicReference(
+            """{"Items":[{"Id":"m1","Name":"Saved film","Type":"Movie"}]}""",
+        )
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            if (req.url.encodedPath.endsWith("/Resume")) json(req, response.get()) else libraryResponse(req)
+        }
+        e.c.loadJellyfinHome()
+        awaitCondition { e.ui.value.jellyfin.resumeItems.isNotEmpty() && !e.ui.value.jellyfin.isLoadingHome }
+        response.set("""{"Items":[{"Id":"m1"}]}""")
+        e.c.loadJellyfinHome(forceRefresh = true)
+        awaitCondition { e.ui.value.jellyfin.homeError != null && !e.ui.value.jellyfin.isLoadingHome }
+        assertEquals(listOf("m1"), e.ui.value.jellyfin.resumeItems.map { it.id })
+        assertTrue(e.c.jellyfinHomeStale)
+
+        response.set("""{"Items":[]}""")
+        e.c.selectJellyfinView(null)
+        awaitCondition { !e.ui.value.jellyfin.isLoadingHome && !e.c.jellyfinHomeStale }
+        assertTrue(e.ui.value.jellyfin.resumeItems.isEmpty())
+        assertNull(e.ui.value.jellyfin.homeError)
+    }
 
     @Test fun homeRefreshDuringSearchDebounceKeepsBothResults() = runTest(dispatcher) {
         val e = mockEnv(initial = configuredUi()) { req, _ -> libraryResponse(req) }

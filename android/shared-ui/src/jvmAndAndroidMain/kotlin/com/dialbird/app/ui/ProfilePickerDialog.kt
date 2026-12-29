@@ -11,6 +11,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -35,11 +40,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.foundation.text.KeyboardActions
+
 import androidx.compose.ui.text.input.ImeAction
 import com.dialbird.app.data.mapping.CountryPreset
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -69,7 +70,9 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.avatarColors
 import com.dialbird.app.ui.theme.parseHexColor
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vm.ProfileController
@@ -111,6 +114,8 @@ fun ProfileAvatarBadge(
     modifier: Modifier = Modifier,
 ) {
     val bgColor = remember(avatarColorHex) { parseHexColor(avatarColorHex, Color(0xFF38BDF8)) }
+    val palette = LocalDialbirdColors.current
+    val colors = remember(palette, bgColor) { avatarColors(palette, bgColor) }
     val initial = remember(name) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) {
@@ -131,13 +136,13 @@ fun ProfileAvatarBadge(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(bgColor.copy(alpha = 0.22f))
+            .background(colors.fill)
             .border(1.5.dp, bgColor, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = initial,
-            color = bgColor,
+            color = colors.ink,
             fontSize = scaledFontSize,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -199,6 +204,7 @@ fun ProfilePickerDialog(
     val switchFailedMsg = stringResource(Res.string.common_error_prefix, stringResource(Res.string.recordings_status_failed))
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.profiles_picker_title),
         onDismissRequest = { if (!busy && !selectionRequired) onDismiss() },
         maxWidth = 560.dp,
@@ -229,7 +235,6 @@ fun ProfilePickerDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -321,24 +326,31 @@ fun ProfilePickerDialog(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                        if (profile.isKidsProfile) {
-                            DialbirdMetadataTag(
-                                text = stringResource(Res.string.profiles_kids_badge),
-                                tint = DialbirdLiveGreen,
-                            )
-                        }
-                        if (profile.pinHash.isNotBlank()) {
-                            DialbirdMetadataTag(
-                                text = stringResource(Res.string.parental_pin_label),
-                                tint = DialbirdAccentText,
-                            )
-                        }
-                        if (isActive) {
-                            DialbirdMetadataTag(
-                                text = stringResource(Res.string.profiles_active_badge),
-                                tint = DialbirdGold,
-                            )
+                            if (profile.isKidsProfile || profile.pinHash.isNotBlank() || isActive) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (profile.isKidsProfile) {
+                                        DialbirdMetadataTag(
+                                            text = stringResource(Res.string.profiles_kids_badge),
+                                            tint = DialbirdLiveGreen,
+                                        )
+                                    }
+                                    if (profile.pinHash.isNotBlank()) {
+                                        DialbirdMetadataTag(
+                                            text = stringResource(Res.string.parental_pin_label),
+                                            tint = DialbirdAccentText,
+                                        )
+                                    }
+                                    if (isActive) {
+                                        DialbirdMetadataTag(
+                                            text = stringResource(Res.string.profiles_active_badge),
+                                            tint = DialbirdGold,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -482,6 +494,7 @@ fun ProfilePinPromptDialog(
     val scope = rememberCoroutineScope()
     val initialFocus = remember { FocusRequester() }
     val submitFocus = remember { FocusRequester() }
+    val cancelFocus = remember { FocusRequester() }
     val incorrectPinText = stringResource(Res.string.parental_incorrect_pin)
     val lockedOut = (lockoutRemaining ?: 0) > 0
 
@@ -559,10 +572,13 @@ fun ProfilePinPromptDialog(
 
     // The keypad is disabled while the request runs or locked out. Wait for the enabled keys to be mounted.
     var wasLockedOut by remember(stepKey) { mutableStateOf(false) }
-    LaunchedEffect(lockoutCheck, stepKey, lockedOut) {
+    LaunchedEffect(lockoutCheck, stepKey, lockedOut, busy) {
         val unlockedFromLockout = wasLockedOut && !lockedOut
         wasLockedOut = lockedOut
-        if ((lockoutCheck > 0 || unlockedFromLockout) && !lockedOut && !busy && pin.isEmpty()) {
+        if (isTv && lockedOut && !busy) {
+            withFrameNanos { }
+            cancelFocus.requestFocusSafely()
+        } else if ((lockoutCheck > 0 || unlockedFromLockout) && !lockedOut && !busy && pin.isEmpty()) {
             withFrameNanos { }
             focusPinEntry()
         }
@@ -573,6 +589,7 @@ fun ProfilePinPromptDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = title,
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 440.dp,
@@ -600,7 +617,10 @@ fun ProfilePinPromptDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !busy, onClick = onDismiss)
+                DialbirdActionPill(
+                    stringResource(Res.string.common_cancel), enabled = !busy,
+                    focusRequester = cancelFocus, onClick = onDismiss,
+                )
                 if (autoSubmitOnComplete) {
                     if (busy) CircularProgressIndicator(Modifier.size(24.dp), color = DialbirdAccentText)
                 } else {
@@ -616,7 +636,6 @@ fun ProfilePinPromptDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         // Inside the dialog's own back host (Android dialog window / desktop dialog registry), so it runs before
         // the dialog's dismiss-on-back.
         if (onBack != null) {
@@ -668,12 +687,8 @@ fun ProfilePinPromptDialog(
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Done,
                     ),
-                    keyboardActions = KeyboardActions(onDone = { submitNow() }),
-                    modifier = Modifier.fillMaxWidth().focusRequester(initialFocus).onPreviewKeyEvent { event ->
-                        if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
-                        if (event.type == KeyEventType.KeyUp) submitNow()
-                        true
-                    },
+                    onDone = ::submitNow,
+                    modifier = Modifier.fillMaxWidth().focusRequester(initialFocus),
                 )
             }
             error?.let { err ->
@@ -777,10 +792,12 @@ fun ProfileEditorDialog(
     val groupCandidates = remember(availableGroups, selectedGroups) {
         profileGroupCandidates(availableGroups, selectedGroups)
     }
-    val groupLabels = mutableMapOf<String, String>()
-    groupCandidates.forEach { group -> groupLabels[group] = DialbirdStringMappers.localizedBucketLabel(group) }
-    val labelCounts = groupLabels.values.groupingBy { it }.eachCount()
     val activeLocale = rememberActiveDialbirdLocale()
+    val selectedKeys = remember(selectedGroups) { selectedGroups.mapTo(hashSetOf()) { it.lowercase() } }
+    var groupSearch by remember(existing?.id) { mutableStateOf("") }
+    val matchingGroups = remember(groupCandidates, groupSearch, activeLocale) {
+        groupCandidates.filter { it.contains(groupSearch.trim(), ignoreCase = true) }
+    }
     val countryPresets = remember(initialCountryFilter, activeLocale) {
         val presets = CountryChannelFilter.POPULAR_COUNTRIES
         val extra = initialCountryFilter.allowedCountries - presets.map { it.code }.toSet()
@@ -788,6 +805,7 @@ fun ProfileEditorDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(if (existing == null) Res.string.profiles_create_title else Res.string.profiles_edit_title),
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 600.dp,
@@ -860,156 +878,167 @@ fun ProfileEditorDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ClubhouseTextField(
-                value = nameDraft,
-                onValueChange = { nameDraft = it.take(40) },
-                label = { Text(stringResource(Res.string.profiles_name_label)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
-            )
+            item("profile_fields") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ClubhouseTextField(
+                        value = nameDraft,
+                        onValueChange = { nameDraft = it.take(40) },
+                        label = { Text(stringResource(Res.string.profiles_name_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+                    )
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(stringResource(Res.string.profiles_avatar_color_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PROFILE_AVATAR_COLORS.forEach { hex ->
-                        val chipColor = parseHexColor(hex, DialbirdGold)
-                        val colorLabel = profileAvatarColorLabel(hex)
-                        DialbirdActionPill(
-                            label = colorLabel,
-                            selected = avatarColor.equals(hex, ignoreCase = true),
-                            accentTint = chipColor,
-                            selectable = true,
-                            leadingIcon = { _ ->
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(chipColor),
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(Res.string.profiles_avatar_color_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PROFILE_AVATAR_COLORS.forEach { hex ->
+                                val chipColor = parseHexColor(hex, DialbirdGold)
+                                val colorLabel = profileAvatarColorLabel(hex)
+                                DialbirdActionPill(
+                                    label = colorLabel,
+                                    selected = avatarColor.equals(hex, ignoreCase = true),
+                                    accentTint = chipColor,
+                                    selectable = true,
+                                    leadingIcon = { ink ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(chipColor)
+                                                .border(1.dp, ink, CircleShape),
+                                        )
+                                    },
+                                    onClick = { avatarColor = hex },
                                 )
-                            },
-                            onClick = { avatarColor = hex },
+                            }
+                        }
+                    }
+
+                    if (existing?.id != UserProfileEntity.DEFAULT_ID) {
+                        SettingToggleRow(
+                            title = stringResource(Res.string.profiles_kids_mode_title),
+                            subtitle = stringResource(Res.string.profiles_kids_mode_subtitle),
+                            checked = isKidsProfile,
+                            onCheckedChange = { isKidsProfile = it },
                         )
                     }
-                }
-            }
 
-            if (existing?.id != UserProfileEntity.DEFAULT_ID) {
-                SettingToggleRow(
-                    title = stringResource(Res.string.profiles_kids_mode_title),
-                    subtitle = stringResource(Res.string.profiles_kids_mode_subtitle),
-                    checked = isKidsProfile,
-                    onCheckedChange = { isKidsProfile = it },
-                )
-            }
-
-            ClubhouseTextField(
-                value = pinDraft,
-                onValueChange = { input ->
-                    input.normalizedPinOrNull(8)?.let {
-                        pinDraft = it
-                        clearPin = false
-                        error = null
-                    }
-                },
-                label = { Text(stringResource(Res.string.profiles_pin_optional_label)) },
-                singleLine = true,
-                forceLtr = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.NumberPassword,
-                    autoCorrectEnabled = false,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (existing != null && existing.pinHash.isNotBlank() && pinDraft.isEmpty()) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.profiles_pin_clear),
-                    selected = clearPin,
-                    accentTint = DialbirdRose,
-                    onClick = { clearPin = !clearPin },
-                )
-            }
-            if (authHint != null) {
-                Text(authHint, color = DialbirdTextMuted, fontSize = 12.sp)
-                ClubhouseTextField(
-                    value = authPinDraft,
-                    onValueChange = { input ->
-                        input.normalizedPinOrNull(8)?.let {
-                            authPinDraft = it
-                            error = null
-                        }
-                    },
-                    label = { Text(stringResource(Res.string.profiles_auth_pin_label)) },
-                    singleLine = true,
-                    forceLtr = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.NumberPassword,
-                        autoCorrectEnabled = false,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(stringResource(Res.string.profiles_allowed_groups_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.profiles_allowed_groups_all),
-                        selected = selectedGroups.isEmpty(),
-                        accentTint = DialbirdGold,
-                        onClick = { selectedGroups = emptySet() },
+                    ClubhouseTextField(
+                        value = pinDraft,
+                        onValueChange = { input ->
+                            input.normalizedPinOrNull(8)?.let {
+                                pinDraft = it
+                                clearPin = false
+                                error = null
+                            }
+                        },
+                        label = { Text(stringResource(Res.string.profiles_pin_optional_label)) },
+                        singleLine = true,
+                        forceLtr = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.NumberPassword,
+                            autoCorrectEnabled = false,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    groupCandidates.forEach { group ->
-                        val active = selectedGroups.any { it.equals(group, ignoreCase = true) }
+                    if (existing != null && existing.pinHash.isNotBlank() && pinDraft.isEmpty()) {
                         DialbirdActionPill(
-                            label = groupLabels.getValue(group).let { label ->
-                                if (labelCounts[label] == 1 || label == group) label else "$label ($group)"
-                            },
-                            selected = active,
-                            accentTint = DialbirdLiveGreen,
-                            onClick = {
-                                selectedGroups = if (active) {
-                                    selectedGroups.filterNot { it.equals(group, ignoreCase = true) }.toSet()
-                                } else {
-                                    selectedGroups + group
+                            label = stringResource(Res.string.profiles_pin_clear),
+                            selected = clearPin,
+                            accentTint = DialbirdRose,
+                            onClick = { clearPin = !clearPin },
+                        )
+                    }
+                    if (authHint != null) {
+                        Text(authHint, color = DialbirdTextMuted, fontSize = 12.sp)
+                        ClubhouseTextField(
+                            value = authPinDraft,
+                            onValueChange = { input ->
+                                input.normalizedPinOrNull(8)?.let {
+                                    authPinDraft = it
+                                    error = null
                                 }
                             },
+                            label = { Text(stringResource(Res.string.profiles_auth_pin_label)) },
+                            singleLine = true,
+                            forceLtr = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.NumberPassword,
+                                autoCorrectEnabled = false,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
                         )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(Res.string.profiles_allowed_groups_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.profiles_allowed_groups_all),
+                                selected = selectedGroups.isEmpty(),
+                                accentTint = DialbirdGold,
+                                onClick = { selectedGroups = emptySet() },
+                            )
+                        if (groupCandidates.size > 12) {
+                            ClubhouseTextField(
+                                value = groupSearch, onValueChange = { groupSearch = it }, singleLine = true,
+                                label = { Text(stringResource(Res.string.profiles_group_search)) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
             }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(stringResource(Res.string.profiles_country_preset_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.profiles_country_preset_all),
-                        selected = selectedCountries.isEmpty(),
-                        accentTint = DialbirdGold,
-                        onClick = { selectedCountries = emptySet() },
-                    )
-                    countryPresets.forEach { preset ->
-                        val active = preset.code in selectedCountries
+            items(matchingGroups, key = { "group_$it" }) { group ->
+                val active = group.lowercase() in selectedKeys
+                val translated = DialbirdStringMappers.localizedBucketLabel(group)
+                DialbirdActionPill(
+                    label = if (translated == group) group else "$translated ($group)",
+                    selected = active,
+                    role = Role.Checkbox,
+                    modifier = Modifier.semantics { toggleableState = ToggleableState(active) },
+                    accentTint = DialbirdLiveGreen,
+                    onClick = {
+                        selectedGroups = if (active) {
+                            selectedGroups.filterNot { it.equals(group, ignoreCase = true) }.toSet()
+                        } else {
+                            selectedGroups + group
+                        }
+                    },
+                )
+            }
+            item("profile_countries") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(stringResource(Res.string.profiles_country_preset_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DialbirdActionPill(
-                            label = "${preset.code} · ${preset.label}",
-                            selected = active,
-                            accentTint = DialbirdAccentText,
-                            onClick = {
-                                selectedCountries = if (active) selectedCountries - preset.code else selectedCountries + preset.code
-                            },
+                            label = stringResource(Res.string.profiles_country_preset_all),
+                            selected = selectedCountries.isEmpty(),
+                            accentTint = DialbirdGold,
+                            onClick = { selectedCountries = emptySet() },
                         )
+                        countryPresets.forEach { preset ->
+                            val active = preset.code in selectedCountries
+                            DialbirdActionPill(
+                                label = "${preset.code} · ${preset.label}",
+                                selected = active,
+                                role = Role.Checkbox,
+                                modifier = Modifier.semantics { toggleableState = ToggleableState(active) },
+                                accentTint = DialbirdAccentText,
+                                onClick = {
+                                    selectedCountries = if (active) selectedCountries - preset.code else selectedCountries + preset.code
+                                },
+                            )
+                        }
                     }
                 }
             }

@@ -2,10 +2,25 @@ import SwiftUI
 import AVKit
 import DialbirdCore
 
+enum TimelineExitTarget { case back, playPause }
+
+enum TimelineScrubGeometry {
+    // Leading padding already mirrors in SwiftUI. Mirror physical remote keys only.
+    static func leadingInset(trackWidth: CGFloat, diameter: CGFloat, fraction: CGFloat) -> CGFloat {
+        let center = max(0, min(1, fraction)) * trackWidth
+        return max(0, min(trackWidth - diameter, center - diameter / 2))
+    }
+
+    static func deltaMs(left: Bool, direction: LayoutDirection) -> Double {
+        left == (direction == .rightToLeft) ? 15_000 : -15_000
+    }
+}
+
 /// Shared timeline scrubber reused by `PlayerOverlayView` and `SavedRecordingPlayerSheet` (`A-MOD-2`).
 struct PlayerTimelineScrubber: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.layoutDirection) private var timelineDirection
 
     let currentPosMs: Int64
     let totalDurMs: Int64
@@ -14,6 +29,7 @@ struct PlayerTimelineScrubber: View {
     let onCommitScrub: () -> Void
     let onTogglePlayPause: () -> Void
     let onFocusActivity: () -> Void
+    let onVerticalMove: (TimelineExitTarget) -> Void
 
     #if os(tvOS)
     @FocusState private var tvTimelineFocused: Bool
@@ -28,7 +44,10 @@ struct PlayerTimelineScrubber: View {
             if totalDurMs > 0 {
                 #if !os(tvOS)
                 Slider(
-                    value: $scrubPosMs,
+                    value: Binding(
+                        get: { min(Double(totalDurMs), max(0, scrubPosMs)) },
+                        set: { scrubPosMs = min(Double(totalDurMs), max(0, $0)) }
+                    ),
                     in: 0...Double(totalDurMs),
                     onEditingChanged: { editing in
                         if editing { isScrubbing = true } else { onCommitScrub() }
@@ -51,7 +70,9 @@ struct PlayerTimelineScrubber: View {
                         Circle()
                             .fill(tvTimelineFocused ? Color.white : theme.darkOverlayTheme.accent)
                             .frame(width: tvTimelineFocused ? 18 : 12, height: tvTimelineFocused ? 18 : 12)
-                            .offset(x: max(0, min(geo.size.width - (tvTimelineFocused ? 18 : 12), geo.size.width * CGFloat(fraction) - (tvTimelineFocused ? 9 : 6))))
+                            .padding(.leading, TimelineScrubGeometry.leadingInset(
+                                trackWidth: geo.size.width, diameter: tvTimelineFocused ? 18 : 12, fraction: CGFloat(fraction)
+                            ))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
@@ -65,9 +86,11 @@ struct PlayerTimelineScrubber: View {
                 .focused($tvTimelineFocused)
                 .onMoveCommand { direction in
                     switch direction {
-                    case .left: nudgeTvScrub(-15_000)
-                    case .right: nudgeTvScrub(15_000)
-                    default: break
+                    case .left: nudgeTvScrub(TimelineScrubGeometry.deltaMs(left: true, direction: timelineDirection))
+                    case .right: nudgeTvScrub(TimelineScrubGeometry.deltaMs(left: false, direction: timelineDirection))
+                    case .up: onVerticalMove(.back)
+                    case .down: onVerticalMove(.playPause)
+                    @unknown default: break
                     }
                 }
                 .accessibilityElement()
@@ -227,7 +250,7 @@ extension PlayerOverlayView {
                         topBarLeading(sp, state: st, dark: dark)
                         Spacer(minLength: 0)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    DialbirdShelf {
                         HStack(spacing: 8) {
                             topBarTrailing(sp, state: st, dark: dark)
                         }
@@ -237,7 +260,9 @@ extension PlayerOverlayView {
             .padding(18)
             .background(dark.overlayCard)
 
-            Spacer()
+            Spacer(minLength: 0)
+
+            playbackPrompt(sp, state: st)
 
             VStack(spacing: 12) {
                 let activeTrickplaySpec: JellyfinTrickplayTileSpec? = {
@@ -254,6 +279,7 @@ extension PlayerOverlayView {
                     TrickplayTilePreviewView(
                         spec: tileSpec,
                         timestampMs: Int64(scrubPosMs),
+                        mediaIdentity: [st.activeProfile.id, sp.activeSourceId, sp.activeChannelId, sp.activeEpisodeId],
                         isPlex: sp.isPlexPlayback
                     )
                     .transition(.opacity)
@@ -272,11 +298,16 @@ extension PlayerOverlayView {
                         },
                         onFocusActivity: {
                             scheduleOsdAutoHide(for: model.currentState.singlePlayer)
+                        },
+                        onVerticalMove: { destination in
+                            #if os(tvOS)
+                            tvChromeFocus = destination == .back ? "back" : "play_pause"
+                            #endif
                         }
                     )
                 }
 
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 10) {
                         transportControlPills(sp, state: st)
                     }
@@ -304,6 +335,8 @@ extension PlayerOverlayView {
         .buttonStyle(.dialbirdPillFocus)
         #if os(tvOS)
         .focused($tvChromeFocus, equals: "play_pause")
+        #elseif os(iOS)
+        .keyboardShortcut(.space, modifiers: [])
         #endif
 
         if sp.isLiveStream {
@@ -348,6 +381,8 @@ extension PlayerOverlayView {
                 }.buttonStyle(.dialbirdPillFocus)
                 #if os(tvOS)
                 .focused($tvChromeFocus, equals: "live_back_15")
+                #elseif os(iOS)
+                .keyboardShortcut(.leftArrow, modifiers: [])
                 #endif
 
                 Button {
@@ -358,6 +393,8 @@ extension PlayerOverlayView {
                 }.buttonStyle(.dialbirdPillFocus)
                 #if os(tvOS)
                 .focused($tvChromeFocus, equals: "live_fwd_15")
+                #elseif os(iOS)
+                .keyboardShortcut(.rightArrow, modifiers: [])
                 #endif
 
                 if liveBehindMs > 5_000 {
@@ -397,6 +434,8 @@ extension PlayerOverlayView {
             }.buttonStyle(.dialbirdPillFocus)
             #if os(tvOS)
             .focused($tvChromeFocus, equals: "vod_back_15")
+            #elseif os(iOS)
+            .keyboardShortcut(.leftArrow, modifiers: [])
             #endif
 
             Button {
@@ -407,6 +446,8 @@ extension PlayerOverlayView {
             }.buttonStyle(.dialbirdPillFocus)
             #if os(tvOS)
             .focused($tvChromeFocus, equals: "vod_fwd_30")
+            #elseif os(iOS)
+            .keyboardShortcut(.rightArrow, modifiers: [])
             #endif
         }
 
@@ -415,7 +456,7 @@ extension PlayerOverlayView {
            (sp.isLiveStream || sp.isCatchupPlayback),
            (activeCh.hasCatchup || sp.canStartOverCurrentProgram) {
             Button {
-                showManualCatchupSheet = true
+                panel = .manualCatchup
             } label: {
                 DialbirdPill(title: model.loc("catchup_go_back_to_btn"), icon: "clock.arrow.2.circlepath")
             }.buttonStyle(.dialbirdPillFocus)
@@ -436,7 +477,7 @@ extension PlayerOverlayView {
 
         Button {
             model.store.refreshTrackOptions(slotIndex: 0)
-            showTracksSheet = true
+            panel = .tracks
         } label: {
             DialbirdPill(title: model.loc("player_audio_tracks"), icon: "captions.bubble")
         }.buttonStyle(.dialbirdPillFocus)
@@ -451,7 +492,7 @@ extension PlayerOverlayView {
                     model.store.switchFeedInPlayer(feedIndex: Int32(idx))
                 } label: {
                     DialbirdPill(
-                        title: feed.badge.isEmpty ? "Feed \(idx + 1)" : feed.badge,
+                        title: feed.badge.isEmpty ? "\(model.loc("player_stream_variants")) \((idx + 1).formatted(.number.locale(model.activeLocale)))" : feed.badge,
                         isSelected: idx == Int(sp.activeFeedIndex)
                     )
                 }
@@ -464,7 +505,7 @@ extension PlayerOverlayView {
 
         if sp.streamVariants.count > 1 {
             Button {
-                showVariantsSheet = true
+                panel = .variants
             } label: {
                 DialbirdPill(title: model.loc("player_stream_variants"), icon: "arrow.triangle.branch")
             }.buttonStyle(.dialbirdPillFocus)
@@ -473,10 +514,9 @@ extension PlayerOverlayView {
             #endif
         }
 
-        let episodes = sp.adjacentEpisodes.isEmpty ? model.store.getAdjacentSeriesEpisodes() : sp.adjacentEpisodes
-        if episodes.count > 1 {
+        if model.playerSlice.hasEpisodeChoices {
             Button {
-                showEpisodesSheet = true
+                panel = .episodes
             } label: {
                 DialbirdPill(title: model.loc("player_episodes"), icon: "list.number")
             }.buttonStyle(.dialbirdPillFocus)
@@ -487,7 +527,7 @@ extension PlayerOverlayView {
 
         if !sp.jellyfinChapters.isEmpty {
             Button {
-                showChaptersSheet = true
+                panel = .chapters
             } label: {
                 DialbirdPill(title: model.loc("player_chapters"), icon: "bookmark")
             }.buttonStyle(.dialbirdPillFocus)
@@ -542,14 +582,17 @@ extension PlayerOverlayView {
                 model.store.closeSinglePlayer(resumeGuidePreview: true)
             }
         } label: {
-            Image(systemName: "chevron.left.circle.fill")
+            Image(systemName: "chevron.backward.circle.fill")
                 .font(.system(size: 26))
+                .frame(minWidth: 44, minHeight: 44)
                 .foregroundStyle(dark.overlayText)
         }
         .accessibilityLabel(model.loc("common_back"))
         .buttonStyle(.dialbirdFocus(cornerRadius: 16))
         #if os(tvOS)
         .focused($tvChromeFocus, equals: "back")
+        #elseif os(iOS)
+        .keyboardShortcut(.escape, modifiers: [])
         #endif
 
         VStack(alignment: .leading, spacing: 2) {
@@ -630,7 +673,7 @@ extension PlayerOverlayView {
         }
 
         #if !os(tvOS)
-        if st.supportsHandheldPip && model.playbackEngine.canStartPictureInPicture(slotId: 0) {
+        if st.supportsHandheldPip && model.isPictureInPictureAvailable {
             Button {
                 scheduleOsdAutoHide(for: sp)
                 model.playbackEngine.togglePictureInPicture(slotId: 0)
@@ -642,7 +685,7 @@ extension PlayerOverlayView {
         if ParentalGate.shared.allowsExternalHandoff(rules: st.effectiveParentRules),
            model.playbackEngine.allowsAirPlayVideo(slotId: 0) {
             AirPlayRoutePickerRepresentable()
-                .frame(width: 32, height: 32)
+                .frame(width: 44, height: 44)
         }
         #endif
 
@@ -695,7 +738,7 @@ extension PlayerOverlayView {
                     .foregroundStyle(dark.overlayTextMuted)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            DialbirdShelf {
                 HStack(spacing: 10) {
                     Button {
                         model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
@@ -703,7 +746,7 @@ extension PlayerOverlayView {
                         Text(model.loc("common_retry"))
                             .foregroundStyle(dark.onAccent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(dark.accent)
                     #if os(tvOS)
                     .focused($tvChromeFocus, equals: PlayerPromptFocus.retry)
@@ -719,7 +762,7 @@ extension PlayerOverlayView {
 
                     if offersUserAgentOverride {
                         Button(model.loc("source_ua_override_label", fallback: "Change User-Agent")) {
-                            showUserAgentPicker = true
+                            panel = .userAgent
                         }
                         .buttonStyle(.bordered)
                         .foregroundStyle(dark.overlayText)
@@ -807,7 +850,7 @@ extension PlayerOverlayView {
                         .foregroundStyle(theme.darkOverlayTheme.accentText)
                     subSyncDoneButton
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         subSyncOffsetControls(curOffset: curOffset, showCenterValue: false)
                     }
@@ -840,6 +883,9 @@ extension PlayerOverlayView {
             model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 50)
         }
         .buttonStyle(.bordered)
+        #if os(tvOS)
+        .focused($tvChromeFocus, equals: PlayerPromptFocus.subSync)
+        #endif
         if showCenterValue {
             Text("\(curOffset >= 0 ? "+" : "")\(curOffset)ms")
                 .font(DialbirdTheme.font(12, weight: .bold).monospacedDigit())
@@ -870,7 +916,7 @@ extension PlayerOverlayView {
             Text(model.loc("common_done"))
                 .foregroundStyle(theme.onAccent)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.dialbirdPrimary)
         .tint(theme.darkOverlayTheme.accent)
     }
 }

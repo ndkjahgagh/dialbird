@@ -12,6 +12,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
@@ -206,6 +207,7 @@ class OnDemandTvFocusTest {
         compose.waitForIdle()
         val vm = vmRef!!
         compose.runOnUiThread {
+            if (vm.uiState.value.isProfilePickerVisible) vm.store.dismissProfilePicker()
             setHomeStale(vm, false)
             setUiState(vm) { cur ->
                 val resolvedModules = if (!jellyfinConfigured && !withXtreamSource) {
@@ -989,6 +991,20 @@ class OnDemandTvFocusTest {
 
     @Test
     fun tvGuideReplaysFilterRestoresExactProgramFocusOnBack() {
+        verifyReplayGuide(grid = true)
+    }
+
+    @Test
+    fun tvGuideListCanSelectAnEndedReplayAndReturnToItsChannel() {
+        verifyReplayGuide(grid = false)
+    }
+
+    @Test
+    fun tvGuideRemoteActivatesTheSelectedArchiveStart() {
+        verifyReplayGuide(grid = false, playSelection = true)
+    }
+
+    private fun verifyReplayGuide(grid: Boolean, playSelection: Boolean = false) {
         val sourceId = "replay-focus-${UUID.randomUUID()}"
         val source = PlaylistSourceEntity(sourceId, "Main IPTV", "M3U_PLAYLIST", "STANDARD", enabled = true)
         val nowSec = System.currentTimeMillis() / 1000L
@@ -1040,7 +1056,7 @@ class OnDemandTvFocusTest {
                 setUiState(vm) { cur ->
                     cur.copy(
                         hasLoadedCatalog = true,
-                        tvGuideGridMode = true,
+                        tvGuideGridMode = grid,
                         tvGuideReplaysOnly = true,
                         sources = listOf(source),
                         visibleChannels = listOf(catchupCh, liveOnlyCh),
@@ -1061,6 +1077,28 @@ class OnDemandTvFocusTest {
                 "Expected focus restored on Championship Encore, got: ${focusedText()}",
                 focusedText().contains("Championship Encore"),
             )
+            if (!grid) {
+                pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+                compose.waitUntil(timeoutMillis = 3_000L) {
+                    compose.onAllNodes(isDialog()).fetchSemanticsNodes().isNotEmpty() &&
+                        focusedText().contains("Championship Encore")
+                }
+                pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+                compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Play Catch-Up Replay") }
+                compose.onNodeWithText("Play Catch-Up Replay").assertIsDisplayed()
+                if (playSelection) {
+                    pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+                    compose.waitUntil(timeoutMillis = 5_000L) { vm.uiState.value.singlePlayer.isCatchupPlayback }
+                    val player = vm.uiState.value.singlePlayer
+                    assertEquals(catchupCh.channelId, player.activeChannelId)
+                    assertEquals(pastStart, player.currentProgramStartSec)
+                    assertEquals(pastProgram.title, player.currentProgramTitle)
+                    return
+                }
+                pressKey(KeyEvent.KEYCODE_BACK)
+                compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Replay Sports 1") }
+                compose.onNode(hasText("Championship Encore", substring = true) and isFocused()).assertIsDisplayed()
+            }
         } finally {
             runBlocking {
                 db.epgProgramDao().deleteBySource(sourceId)
@@ -1117,6 +1155,7 @@ class OnDemandTvFocusTest {
         }
     }
 
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
     @Test
     fun and04_focusedMovieTitleStaysVisibleInsideViewportWithContinueWatching() {
         val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY, jellyfinConfigured = false, withXtreamSource = true)
@@ -1167,6 +1206,13 @@ class OnDemandTvFocusTest {
         val focusedMovieNode = compose.onNode(
             isFocused() and hasText("Feature Film", substring = true) and inVerticalGrid and !inHorizontalRail,
         ).assertIsDisplayed().fetchSemanticsNode()
-        assertEquals("Focused grid tile must be fully visible", focusedMovieNode.size.height.toFloat(), focusedMovieNode.boundsInRoot.height, 1f)
+        compose.runOnIdle {
+            // The TV focus animation scales the card. Transform both edges without clipping
+            // so the expected height uses the same root pixels as the visible bounds.
+            val coords = focusedMovieNode.layoutInfo.coordinates
+            val top = coords.localToRoot(Offset.Zero).y
+            val bottom = coords.localToRoot(Offset(0f, focusedMovieNode.size.height.toFloat())).y
+            assertEquals("Focused grid tile must be fully visible", bottom - top, focusedMovieNode.boundsInRoot.height, 1f)
+        }
     }
 }

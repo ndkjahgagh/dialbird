@@ -7,6 +7,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -62,6 +67,7 @@ internal fun shouldShowHeaderAppearanceShortcut(
     isMutationRestricted: Boolean,
     hasCastButton: Boolean,
     hasProfileButton: Boolean,
+    brandMarkOnly: Boolean = false,
 ): Boolean {
     if (isMutationRestricted) return false
     // Drop the redundant appearance shortcut first when tabs compress on narrow/large-text layouts,
@@ -71,7 +77,10 @@ internal fun shouldShowHeaderAppearanceShortcut(
         (if (hasCastButton) 48f else 0f) +
         (if (hasProfileButton) 48f else 0f) +
         212f
-    val estimatedTabsDp = visibleTabCount * (92f * fontScale.coerceAtLeast(1f))
+    // With the TV wordmark collapsed, keep two large tabs visible. The others remain
+    // composed and scroll into view on D-pad focus without changing the selected section.
+    val tabCount = if (brandMarkOnly) visibleTabCount.coerceAtMost(2) else visibleTabCount
+    val estimatedTabsDp = tabCount * (92f * fontScale.coerceAtLeast(1f))
     return maxWidthDp - fixedChromeDp >= estimatedTabsDp
 }
 
@@ -121,6 +130,9 @@ internal fun ReimaginedHeader(
     val dark = colors.isDark
     val displayFont = rememberDialbirdDisplayFontFamily()
     val visibleTabSections = remember(sections) { DialbirdNavPolicy.headerTabSectionsFor(sections) }
+    val activeTab = if (state.simpleTvMode && selected == NavSection.FAVORITES &&
+        NavSection.FAVORITES !in visibleTabSections && NavSection.HOME in visibleTabSections
+    ) NavSection.HOME else selected
     val tabScrollState = rememberScrollState()
     val tabBounds = remember { mutableStateMapOf<NavSection, Triple<Float, Float, Int>>() }
     var tabViewportWidthPx by remember { mutableIntStateOf(0) }
@@ -128,21 +140,9 @@ internal fun ReimaginedHeader(
     val fontScale = LocalDensity.current.fontScale
     var showAppearanceDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        // VP2-12: Do not steal TV focus out of Settings when toggling Reimagined <-> Classic live.
-        if (state.isTvDevice &&
-            selected != NavSection.SETTINGS &&
-            !state.pendingContentFocusRestore &&
-            !state.pendingDirectoryFocusRestore
-        ) {
-            withFrameNanos { }
-            val entered = selected == NavSection.HOME && entry?.requestFocusSafely() == true
-            if (!entered) requesters[selected]?.requestFocusSafely()
-        }
-    }
-    val selectedTabBounds = tabBounds[selected]
-    LaunchedEffect(selected, selectedTabBounds, tabViewportWidthPx, tabScrollState.maxValue, layoutDirection, fontScale) {
-        if (selected in visibleTabSections && selectedTabBounds != null && tabScrollState.maxValue > 0) {
+    val selectedTabBounds = tabBounds[activeTab]
+    LaunchedEffect(activeTab, selectedTabBounds, tabViewportWidthPx, tabScrollState.maxValue, layoutDirection, fontScale) {
+        if (activeTab in visibleTabSections && selectedTabBounds != null && tabScrollState.maxValue > 0) {
             val (leftPx, widthPx, contentWidthPx) = selectedTabBounds
             val target = computeHeaderTabTargetScrollPx(
                 tabLeftPx = leftPx,
@@ -165,6 +165,21 @@ internal fun ReimaginedHeader(
     val showProfileButton = state.profiles.size > 1 || state.activeProfile.isKidsProfile
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // The tabs are subcomposed during measurement. Start the one-shot entry request
+        // here so it cannot run a frame before their focus requesters are attached.
+        LaunchedEffect(Unit) {
+            // VP2-12: Do not steal TV focus out of Settings when toggling Reimagined <-> Classic live.
+            if (state.isTvDevice &&
+                selected != NavSection.SETTINGS &&
+                !state.pendingContentFocusRestore &&
+                !state.pendingDirectoryFocusRestore
+            ) {
+                withFrameNanos { }
+                val entered = selected == NavSection.HOME && entry?.requestFocusSafely() == true
+                if (!entered) requesters[activeTab]?.requestFocusSafely()
+            }
+        }
+        val brandMarkOnly = state.isTvDevice && compact && (fontScale >= 1.3f || maxWidth < 780.dp)
         val showAppearanceShortcut = shouldShowHeaderAppearanceShortcut(
             maxWidthDp = maxWidth.value,
             fontScale = fontScale,
@@ -173,36 +188,63 @@ internal fun ReimaginedHeader(
             isMutationRestricted = state.isMutationRestricted,
             hasCastButton = showCastButton,
             hasProfileButton = showProfileButton,
+            brandMarkOnly = brandMarkOnly,
         )
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp),
         ) {
-            PlayBird(Modifier.size(if (compact) 32.dp else 38.dp))
-            Text(
-                stringResource(Res.string.app_name),
-                fontFamily = displayFont,
-                fontSize = if (compact) 20.sp else 24.sp,
-                letterSpacing = (-0.5).sp,
-                fontWeight = FontWeight.Bold,
-                color = colors.textPrimary,
-                maxLines = 1,
-                modifier = Modifier.padding(end = if (compact) 6.dp else 16.dp),
-            )
+            val brand = stringResource(Res.string.app_name)
+            PlayBird(Modifier.size(if (compact) 32.dp else 38.dp), if (brandMarkOnly) brand else null)
+            if (!brandMarkOnly) {
+                Text(
+                    brand,
+                    fontFamily = displayFont,
+                    fontSize = if (compact) 20.sp else 24.sp,
+                    letterSpacing = (-0.5).sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(end = if (compact) 6.dp else 16.dp),
+                )
+            }
             // All visible tabs remain composed so focus requesters also work off-screen at large font scales.
             val focusManager = LocalFocusManager.current
             Row(
                 Modifier
                     .weight(1f)
                     .onSizeChanged { tabViewportWidthPx = it.width }
+                    .drawWithContent {
+                        drawContent()
+                        val range = tabScrollState.maxValue
+                        if (range in 1 until Int.MAX_VALUE && size.width > 0f) {
+                            val thumb = size.width * size.width / (size.width + range)
+                            val x = (size.width - thumb) * tabScrollState.value / range
+                            val start = if (layoutDirection == LayoutDirection.Rtl) size.width - thumb - x else x
+                            val y = size.height - 1.dp.toPx()
+                            drawLine(colors.textMuted, Offset(start, y), Offset(start + thumb, y), 2.dp.toPx())
+                        }
+                    }
+                    .pointerInput(tabScrollState) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type != PointerEventType.Scroll) continue
+                                val change = event.changes.firstOrNull() ?: continue
+                                if (change.isConsumed || change.scrollDelta.x != 0f) continue
+                                val delta = change.scrollDelta.y * 48.dp.toPx()
+                                if (tabScrollState.dispatchRawDelta(delta) != 0f) change.consume()
+                            }
+                        }
+                    }
                     .horizontalScroll(tabScrollState)
                     .selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 visibleTabSections.forEach { section ->
-                    val active = selected == section
+                    val active = activeTab == section
                     val label = when {
                         section == NavSection.TV_GUIDE -> Res.string.re_ui_live_tv
                         section == NavSection.VOD_LIBRARY && !DialbirdNavPolicy.usePlexLabelForVod(state.enabledModules) ->
@@ -225,7 +267,7 @@ internal fun ReimaginedHeader(
                                 }
                             },
                         ) {
-                            if (active) {
+                            if (selected == section) {
                                 if (entry?.takeIf { entryAttached() }?.requestFocusSafely() != true) {
                                     focusManager.moveFocus(FocusDirection.Down)
                                 }
@@ -289,11 +331,17 @@ internal fun ReimaginedHeader(
                 stringResource(Res.string.nav_settings),
                 modifier = Modifier
                     .focusRequester(requesters.getValue(NavSection.SETTINGS))
+                    .semantics { this.selected = settingsActive }
                     .focusProperties {
                         up = FocusRequester.Cancel
                         if (settingsActive && entry != null && entryAttached()) down = entry
                     },
-                onClick = { store.selectSection(NavSection.SETTINGS) },
+                onClick = {
+                    if (!settingsActive) store.selectSection(NavSection.SETTINGS)
+                    else if (entry?.takeIf { entryAttached() }?.requestFocusSafely() != true) {
+                        focusManager.moveFocus(FocusDirection.Down)
+                    }
+                },
             ) {
                 DialbirdSectionIcon(NavSection.SETTINGS, if (settingsActive) colors.focusRing else colors.textPrimary, 22.dp, active = settingsActive)
             }
@@ -307,20 +355,29 @@ internal fun ReimaginedHeader(
                     if (state.activeProfile.isKidsProfile) {
                         Box(
                             Modifier
-                                .background(LocalDialbirdColors.current.liveGreen, CircleShape)
-                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                                .size(36.dp)
+                                .background(colors.liveGreen, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 takeGraphemes(stringResource(Res.string.profiles_kids_badge), 1),
                                 color = colors.onAccent,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
+                                fontSize = 14.sp,
+                                maxLines = 1,
                             )
                         }
                     } else {
-                        Box(Modifier.size(30.dp).background(colors.card, CircleShape), contentAlignment = Alignment.Center) {
-                            Text(takeGraphemes(state.activeProfile.name, 1).uppercase(), color = colors.textPrimary, fontWeight = FontWeight.Bold)
+                        Box(
+                            Modifier.size(36.dp).background(colors.card, CircleShape)
+                                .border(1.5.dp, colors.textMuted, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                takeGraphemes(state.activeProfile.name.uppercase(), 1),
+                                color = colors.textPrimary, fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp, maxLines = 1,
+                            )
                         }
                     }
                 }
@@ -330,11 +387,12 @@ internal fun ReimaginedHeader(
             var clockFocused by remember { mutableStateOf(false) }
             val clock = if (hasSources) Modifier
                 .heightIn(min = 48.dp)
+                .focusProperties { up = FocusRequester.Cancel }
                 .onFocusChanged { clockFocused = it.isFocused }
                 .then(if (clockFocused) Modifier.border(CinemaTokens.FocusWidthCompact, colors.focusRing, CircleShape) else Modifier)
                 .clip(CircleShape)
                 .semantics { if (state.isSyncing) stateDescription = syncing }
-                .clickable(onClickLabel = sync, role = Role.Button) { if (!state.isSyncing) store.syncAllSources() }
+                .clickable(enabled = !state.isSyncing, onClickLabel = sync, role = Role.Button) { store.syncAllSources() }
                 .padding(horizontal = 4.dp, vertical = 4.dp) else Modifier
             Box(clock, contentAlignment = Alignment.Center) {
                 ClubhouseStatusClock(activeTimeZone, state.use24HourTime, state.isSyncing, hasSyncError, hasSources, compact)
@@ -376,7 +434,7 @@ private fun HeaderAppearanceDialog(
         initialFocusRequester = initialFocus,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).selectableGroup(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             DialbirdActionPill(
@@ -489,7 +547,7 @@ private fun HeaderButton(
     var focused by remember { mutableStateOf(false) }
     val colors = LocalDialbirdColors.current
     Box(
-        modifier.size(48.dp).onFocusChanged { focused = it.isFocused }
+        modifier.size(48.dp).focusProperties { up = FocusRequester.Cancel }.onFocusChanged { focused = it.isFocused }
             .clip(CircleShape)
             .then(if (focused) Modifier.border(CinemaTokens.FocusWidthCompact, colors.focusRing, CircleShape) else Modifier)
             .semantics {

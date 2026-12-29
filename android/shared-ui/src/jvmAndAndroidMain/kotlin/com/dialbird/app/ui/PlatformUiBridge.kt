@@ -1,8 +1,6 @@
 package com.dialbird.app.ui
 
 import com.dialbird.app.DialbirdBuildConstants
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.composed
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,12 +11,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeJoin
@@ -34,7 +40,9 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.TextCue
+import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
@@ -61,8 +69,18 @@ data class SavedRecordingPlaybackState(
     val playWhenReady: Boolean = isPlaying,
 )
 
+data class SavedRecordingTracks(
+    val audio: List<MediaTrackOption> = emptyList(),
+    val subtitles: List<MediaTrackOption> = emptyList(),
+)
+
+private val noRecordingTracks: StateFlow<SavedRecordingTracks> = MutableStateFlow(SavedRecordingTracks())
+
 interface PlatformSavedRecordingPlayer {
     val state: StateFlow<SavedRecordingPlaybackState>
+    val tracks: StateFlow<SavedRecordingTracks> get() = noRecordingTracks
+    val displayAspectRatio: Float? get() = null
+    fun selectTrack(type: TrackType, option: MediaTrackOption?) = Unit
     fun setMediaItems(uriStrings: List<String>, startPartIndex: Int, startPositionMs: Long)
     fun appendMediaItems(uriStrings: List<String>)
     fun prepareAndPlay()
@@ -198,11 +216,21 @@ interface PlatformArtworkHost {
 }
 
 interface PlatformUiBridge {
+    val supportsSavedPip: Boolean get() = false
+    fun setSavedPipPlayer(player: PlatformSavedRecordingPlayer, attached: Boolean) = Unit
+    fun enterSavedPip() = Unit
+
     /** The host scheduler cannot resume a sleeping computer for a future capture. */
     val recordingRequiresAwakeHost: Boolean get() = false
 
     /** Fresh app-owned local file, within the platform player's allowed roots. */
     fun createDemoClipFile(): java.io.File? = null
+
+    /** Pass the exact file from this invocation, even when preparations overlap. */
+    fun createDemoPlayer(
+        file: java.io.File,
+        factory: SavedRecordingPlayerFactory?,
+    ): PlatformSavedRecordingPlayer = checkNotNull(factory).create(null, "", "", { false }, emptyMap(), null)
 
     val versionName: String get() = DialbirdBuildConstants.VERSION_NAME
     fun activeLocale(): Locale = Locale.getDefault()
@@ -214,6 +242,9 @@ interface PlatformUiBridge {
      * so an arbitrary typed `file:` URI never bypasses the editor's http(s) validation.
      */
     fun hasPersistedReadPermission(uriString: String): Boolean = false
+
+    /** Optional label for an explicitly picked or previously granted playlist. Called on IO. */
+    fun playlistDocumentName(uriString: String): String? = null
 
     /** Persists read access to a document the user picked or typed; false when it cannot be read. */
     fun takePersistableReadPermission(uriString: String): Boolean = false
@@ -332,45 +363,54 @@ fun PlatformSavedVideoSurface(
     }
 }
 
+// Keep the renderer contract stable while allowing Android to apply the same
+// transform after replacing the default foreground with the user's OS color.
+val LocalCaptionHdr = staticCompositionLocalOf { false }
+
+fun captionForegroundForOutput(argb: Int, isHdr: Boolean): Int {
+    if (!isHdr) return argb
+    fun channel(shift: Int, factor: Float) =
+        (((argb ushr shift) and 0xff) * factor).roundToInt() shl shift
+    return channel(24, 0.88f) or channel(16, 0.78f) or channel(8, 0.78f) or channel(0, 0.78f)
+}
+
 @Composable
 fun PlatformSubtitleOverlay(
     cues: List<TextCue>,
     captionStyle: CaptionStylePrefs,
     systemCaptionStyleEnabled: Boolean,
     modifier: Modifier = Modifier,
+    isHdr: Boolean = false,
 ) {
     val overrideRenderer = LocalPlatformSubtitleOverlay.current
     if (overrideRenderer != null) {
-        overrideRenderer(cues, captionStyle, systemCaptionStyleEnabled, modifier)
+        CompositionLocalProvider(LocalCaptionHdr provides isHdr) {
+            overrideRenderer(cues, captionStyle, systemCaptionStyleEnabled, modifier)
+        }
         return
     }
     if (cues.isEmpty()) return
-    val normalized = if (systemCaptionStyleEnabled) {
-        // Desktop/fallback has no OS captioning manager API; apply neutral high-contrast system defaults.
-        CaptionStylePrefs().normalized()
-    } else {
-        captionStyle.normalized()
-    }
+    // The incoming style already includes the output transform, even when following OS defaults.
+    val normalized = captionStyle.normalized()
+    val density = LocalDensity.current.density
     val fgColor = Color(normalized.textColorArgb)
     val bgColor = Color.Black.copy(alpha = (normalized.bgAlphaPercent / 100f).coerceIn(0f, 1f))
     val fontSize = (18f * (normalized.textScalePercent / 100f)).sp
     val edgeShadow = when (normalized.edgeType) {
         2 -> Shadow(
             color = Color.Black.copy(alpha = 0.85f),
-            offset = Offset(1.5f, 1.5f),
-            blurRadius = 3f,
+            offset = Offset(1.5f * density, 1.5f * density),
+            blurRadius = 3f * density,
         )
         1 -> Shadow(
             color = Color.Black,
             offset = Offset(0f, 0f),
-            blurRadius = 2f,
+            blurRadius = 2f * density,
         )
         else -> null
     }
     Box(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 20.dp),
+        modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Column(
@@ -389,12 +429,13 @@ fun PlatformSubtitleOverlay(
                         if (normalized.edgeType == 1) {
                             Text(
                                 text = text,
+                                modifier = Modifier.clearAndSetSemantics { },
                                 color = Color.Black,
                                 fontSize = fontSize,
                                 fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center,
                                 style = TextStyle(
-                                    drawStyle = Stroke(width = 3.5f, join = StrokeJoin.Round),
+                                    drawStyle = Stroke(width = 3.5f * density, join = StrokeJoin.Round),
                                 ),
                             )
                         }
@@ -431,20 +472,24 @@ fun rememberDialbirdLocale(appLanguageTag: String = ""): Locale {
 }
 
 /** Triggers [onSecondaryClick] on mouse right-click (`PointerEventType.Press` + secondary button). */
-fun Modifier.dialbirdSecondaryClick(onSecondaryClick: (() -> Unit)?): Modifier {
-    if (onSecondaryClick == null) return this
-    return composed {
-        val currentClick = rememberUpdatedState(onSecondaryClick)
-        pointerInput(Unit) {
-            awaitPointerEventScope {
-                while (true) {
-                    val event = awaitPointerEvent()
-                    if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
-                        event.changes.forEach { it.consume() }
-                        currentClick.value()
-                    }
-                }
-            }
-        }
+fun Modifier.dialbirdSecondaryClick(onSecondaryClick: (() -> Unit)?): Modifier =
+    if (onSecondaryClick == null) this else then(SecondaryClickElement(onSecondaryClick))
+
+private data class SecondaryClickElement(val click: () -> Unit) : ModifierNodeElement<SecondaryClickNode>() {
+    override fun create() = SecondaryClickNode(click)
+    override fun update(node: SecondaryClickNode) {
+        node.click = click
     }
+}
+
+private class SecondaryClickNode(var click: () -> Unit) : Modifier.Node(), PointerInputModifierNode {
+    override fun onPointerEvent(pointerEvent: PointerEvent, pass: PointerEventPass, bounds: IntSize) {
+        if (pass != PointerEventPass.Main || pointerEvent.type != PointerEventType.Press ||
+            !pointerEvent.buttons.isSecondaryPressed || pointerEvent.changes.any { it.isConsumed }
+        ) return
+        pointerEvent.changes.forEach { it.consume() }
+        click()
+    }
+
+    override fun onCancelPointerInput() = Unit
 }

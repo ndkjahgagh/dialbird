@@ -163,15 +163,17 @@ class XtreamClient(
         // even when dozens of live TV categories exist. Buffer small radio-only prefixes (<= 500)
         // so normal TV responses still stream with near-zero RAM, and retry once before emitting.
         val radioBufferCap = 500
-        var sawNonRadio = false
+        var prefixFlushed = false
+        val stagedRadioIds = HashSet<String>()
         val radioOnlyBuffer = ArrayList<MappedChannelCandidate>(64)
         var emittedCount = 0
         val (firstTotal, firstNonRadio) = fetchLiveBatch { cand, isRadio ->
-            if (!sawNonRadio && isRadio && radioOnlyBuffer.size < radioBufferCap) {
+            if (isRadio && scopedIds.isEmpty() && liveCats.size >= 20) stagedRadioIds.add(cand.streamRef)
+            if (!prefixFlushed && isRadio && radioOnlyBuffer.size < radioBufferCap) {
                 radioOnlyBuffer.add(cand)
             } else {
-                if (!sawNonRadio) {
-                    sawNonRadio = true
+                if (!prefixFlushed) {
+                    prefixFlushed = true
                     for (buffered in radioOnlyBuffer) {
                         emittedCount++
                         onLiveCandidate(buffered)
@@ -182,7 +184,19 @@ class XtreamClient(
                 onLiveCandidate(cand)
             }
         }
-        val liveCount = if (scopedIds.isEmpty() && firstNonRadio == 0 && firstTotal > 0 && radioOnlyBuffer.isNotEmpty() && !sawNonRadio && liveCats.size >= 20) {
+        val needsConfirmation = scopedIds.isEmpty() && firstNonRadio == 0 && firstTotal > 0 && liveCats.size >= 20
+        val liveCount = if (needsConfirmation && prefixFlushed) {
+            // Large radio prefixes have already streamed to the source's staging
+            // table. Never publish or append a different catalog over that prefix.
+            kotlinx.coroutines.delay(300L)
+            val (confirmed, tv) = fetchLiveBatch { row, _ ->
+                if (!stagedRadioIds.remove(row.streamRef)) throw IOException("Xtream lineup changed during confirmation")
+            }
+            if (confirmed != firstTotal || tv != 0 || stagedRadioIds.isNotEmpty()) {
+                throw IOException("Xtream radio-only catalog could not be confirmed")
+            }
+            emittedCount
+        } else if (needsConfirmation) {
             kotlinx.coroutines.delay(300L)
             var retrySawNonRadio = false
             val retryRadioBuffer = ArrayList<MappedChannelCandidate>(64)
@@ -850,7 +864,7 @@ class XtreamClient(
                     "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
                     "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
                     "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
-                    "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
+                    "is_adult" -> isAdult = readAdultFlag(reader)
                     else -> reader.skipValue()
                 }
             }
@@ -1029,7 +1043,7 @@ class XtreamClient(
                             }
                             "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
                             "stream_icon" -> icon = readFlexibleString(reader, "").trim()
-                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
+                            "is_adult" -> isAdult = readAdultFlag(reader)
                             else -> reader.skipValue()
                         }
                     }
@@ -1130,13 +1144,17 @@ class XtreamClient(
                                 val c = readFlexibleString(reader, "").trim()
                                 if (c.isNotEmpty()) itemCatId = c
                             }
-                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
+                            "is_adult" -> isAdult = readAdultFlag(reader)
                             else -> reader.skipValue()
                         }
                     }
                     reader.endObject()
 
                     if (itemId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
+                    // A provider may silently ignore category_id. Do not relabel those titles.
+                    if (categoryId.isNotBlank() && categoryId != "*" && itemCatId != categoryId) {
+                        return@forEachArrayOrObjectItemWhile true
+                    }
                     val id = "$idPrefix:$sourceId:$itemId"
                     if (wantedId != null && wantedId != id && wantedId != itemId) return@forEachArrayOrObjectItemWhile true
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
@@ -1572,6 +1590,12 @@ class XtreamClient(
             return raw.trim().takeIf { value ->
                 value.all { it in '0'..'9' } && value.any { it != '0' }
             }.orEmpty()
+        }
+
+        private fun readAdultFlag(reader: PureJsonReader): Boolean {
+            if (reader.peek() != PureJsonToken.STRING) return readFlexibleInt(reader, 0) > 0
+            val raw = reader.nextStringTruncated(64).trim()
+            return raw.equals("true", ignoreCase = true) || (raw.toDoubleOrNull() ?: 0.0) > 0
         }
 
         private fun readFlexibleInt(reader: PureJsonReader, defaultValue: Int): Int {

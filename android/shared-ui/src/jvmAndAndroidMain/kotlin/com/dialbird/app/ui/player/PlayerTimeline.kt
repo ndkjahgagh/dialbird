@@ -7,16 +7,22 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,6 +34,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import kotlin.math.roundToLong
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +72,7 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayTileSpec
+import com.dialbird.app.MainUiState
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
@@ -123,7 +132,7 @@ internal fun PlayerLiveStatusTag(
         sp.isReplayPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_replay), PlayerAccent)
         sp.isCatchupPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), PlayerLiveGreen)
         liveBehindSecState.value >= 4L -> DialbirdMetadataTag(
-            "-${LocaleFormatters.formatDuration(liveBehindSecState.value * 1_000L, isRtl = isRtl)}",
+            LocaleFormatters.formatBehindLive(liveBehindSecState.value * 1_000L, isRtl),
             PlayerAccent,
         )
         sp.isLiveStream -> DialbirdMetadataTag(stringResource(Res.string.common_live), PlayerLiveGreen)
@@ -210,6 +219,15 @@ internal fun shouldPollForSkipSegments(
     hasSegments: Boolean,
 ): Boolean = skipMode != JellyfinSkipSegmentMode.OFF && supportsSkipSegments && hasSegments
 
+internal fun canSeekInPlayer(isLiveStream: Boolean, isSeekable: Boolean, liveTimeshiftSec: Int): Boolean =
+    isSeekable && (!isLiveStream || liveTimeshiftSec > 0)
+
+internal fun previewBehindLiveMs(behindMs: Long, windowMs: Long, deltaMs: Long): Long =
+    (behindMs - deltaMs).coerceIn(0L, windowMs)
+
+internal fun liveSeekDeltaMs(behindMs: Long, windowMs: Long, fraction: Float): Long =
+    behindMs - ((1.0 - fraction.coerceIn(0f, 1f)) * windowMs).roundToLong()
+
 @Composable
 internal fun PlayerTimelineSection(
     activeChannelId: String,
@@ -235,8 +253,9 @@ internal fun PlayerTimelineSection(
 ) {
     val haptics = LocalHapticFeedback.current
     val durationMs = progressState.durationMs
-    val canScrubVod = !isLiveStream && durationMs > 0L
-    val canScrubLiveTimeshift = isTvDevice && isLiveStream && liveTimeshiftSec > 0 && isSeekable
+    val canSeek = canSeekInPlayer(isLiveStream, isSeekable, liveTimeshiftSec)
+    val canScrubVod = canSeek && !isLiveStream && durationMs > 0L
+    val canScrubLiveTimeshift = canSeek && isLiveStream
     if (canScrubVod) {
         val positionMs = progressState.positionMs
         val liveFraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -272,7 +291,7 @@ internal fun PlayerTimelineSection(
                         Box(
                             modifier = Modifier
                                 .clip(PlayerScrubBadgeShape)
-                                .background(Color(0xE00A1016))
+                                .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.9f))
                                 .border(1.dp, playerControlAccent, PlayerScrubBadgeShape)
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
@@ -288,7 +307,7 @@ internal fun PlayerTimelineSection(
                 }
                 if (!isTvDevice) {
                     // UI-P0-06: Interactive Material 3 Slider for direct touch scrubbing on phones/tablets.
-                    Slider(
+                    PlayerTouchSlider(
                         value = displayFraction,
                         onValueChange = { next ->
                             if (scrubFraction == null) {
@@ -298,26 +317,18 @@ internal fun PlayerTimelineSection(
                             onInteraction()
                         },
                         onValueChangeFinished = {
-                            val finalFrac = scrubFraction ?: return@Slider
+                            val finalFrac = scrubFraction ?: return@PlayerTouchSlider
                             scrubFraction = null
                             val targetMs = (finalFrac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSeekTo(targetMs)
                         },
-                        valueRange = 0f..1f,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .semantics { contentDescription = timelineA11y },
-                        colors = SliderDefaults.colors(
-                            thumbColor = playerControlAccent,
-                            activeTrackColor = playerControlAccent,
-                            inactiveTrackColor = Color(0x44FFFFFF),
-                        ),
+                        timelineA11y = timelineA11y,
                     )
                 } else {
                     TvFocusableScrubBar(
                         fraction = displayFraction,
+                        onInteraction = onInteraction,
                         idleFillColor = playerControlAccent,
                         timelineA11y = timelineA11y,
                         tvTimelineFocusRequester = tvTimelineFocusRequester,
@@ -356,35 +367,58 @@ internal fun PlayerTimelineSection(
         }
     } else if (canScrubLiveTimeshift) {
         val maxWindowMs = (liveTimeshiftSec.coerceAtLeast(1) * 1_000L)
-        val liveBehindMs = progressState.liveBehindMs
-        val liveEdgeFraction = (1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()).coerceIn(0f, 1f)
+        var scrubFraction by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Float?>(null) }
+        val liveBehindMs = scrubFraction?.let { -liveSeekDeltaMs(0L, maxWindowMs, it) }
+            ?: previewBehindLiveMs(progressState.liveBehindMs, maxWindowMs, coalescedSeekTargetMs ?: 0L)
+        val liveEdgeFraction = 1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()
+        val commitFraction: (Float) -> Unit = { target ->
+            val delta = liveSeekDeltaMs(progressState.liveBehindMs, maxWindowMs, target)
+            if (delta != 0L) onSeekRelative(delta, "")
+            onInteraction()
+        }
         val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
-        val windowLabel = "-${LocaleFormatters.formatDuration(maxWindowMs, isRtl = isRtl)}"
+        val windowLabel = LocaleFormatters.formatBehindLive(maxWindowMs, isRtl)
         val edgeLabel = if (liveBehindMs >= 4_000L) {
-            "-${LocaleFormatters.formatDuration(liveBehindMs, isRtl = isRtl)}"
+            LocaleFormatters.formatBehindLive(liveBehindMs, isRtl)
         } else {
             stringResource(Res.string.common_live)
         }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TvFocusableScrubBar(
-                    fraction = liveEdgeFraction,
-                    idleFillColor = playerControlAccent,
-                    timelineA11y = timelineA11y,
-                    tvTimelineFocusRequester = tvTimelineFocusRequester,
-                    playPauseFocusRequester = playPauseFocusRequester,
-                    onSeekLeft = { isRepeat ->
-                        if (onCoalescedSeekStep != null) onCoalescedSeekStep(-15_000L, isRepeat)
-                        else onSeekRelative(-15_000L, seekMinus15Label)
-                    },
-                    onSeekRight = { isRepeat ->
-                        if (onCoalescedSeekStep != null) onCoalescedSeekStep(15_000L, isRepeat)
-                        else onSeekRelative(15_000L, seekPlus15Label)
-                    },
-                    onSeekKeyUp = { onCoalescedSeekFlush?.invoke() },
-                    onFocusLost = { onCoalescedSeekFlush?.invoke() },
-                    onSetFraction = null,
-                )
+                if (isTvDevice) {
+                    TvFocusableScrubBar(
+                        fraction = liveEdgeFraction,
+                        idleFillColor = playerControlAccent,
+                        timelineA11y = timelineA11y,
+                        tvTimelineFocusRequester = tvTimelineFocusRequester,
+                        playPauseFocusRequester = playPauseFocusRequester,
+                        onSeekLeft = { isRepeat ->
+                            if (onCoalescedSeekStep != null) onCoalescedSeekStep(-15_000L, isRepeat)
+                            else onSeekRelative(-15_000L, seekMinus15Label)
+                        },
+                        onSeekRight = { isRepeat ->
+                            if (onCoalescedSeekStep != null) onCoalescedSeekStep(15_000L, isRepeat)
+                            else onSeekRelative(15_000L, seekPlus15Label)
+                        },
+                        onSeekKeyUp = { onCoalescedSeekFlush?.invoke() },
+                        onFocusLost = { onCoalescedSeekFlush?.invoke() },
+                        onSetFraction = commitFraction,
+                        onInteraction = onInteraction,
+                    )
+                } else {
+                    PlayerTouchSlider(
+                        value = scrubFraction ?: liveEdgeFraction,
+                        onValueChange = { next ->
+                            scrubFraction = next.coerceIn(0f, 1f)
+                            onInteraction()
+                        },
+                        onValueChangeFinished = {
+                            scrubFraction?.let(commitFraction)
+                            scrubFraction = null
+                        },
+                        timelineA11y = timelineA11y,
+                    )
+                }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
                         text = windowLabel,
@@ -405,6 +439,39 @@ internal fun PlayerTimelineSection(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlayerTouchSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+    timelineA11y: String,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val colors = SliderDefaults.colors(
+        thumbColor = playerControlAccent,
+        activeTrackColor = playerControlAccent,
+        inactiveTrackColor = Color(0x44FFFFFF),
+    )
+    val slider = rememberSliderState(value)
+    slider.value = value
+    Slider(
+        state = slider,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = timelineA11y },
+        colors = colors,
+        interactionSource = interaction,
+        thumb = {
+            // Material sizes its gesture surface to the thumb. Extra height on the outer
+            // slider alone leaves two non-interactive pixels on either side at unit density.
+            Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                SliderDefaults.Thumb(interactionSource = interaction, colors = colors)
+            }
+        },
+    )
+}
+
 @Composable
 internal fun TvFocusableScrubBar(
     fraction: Float,
@@ -417,22 +484,25 @@ internal fun TvFocusableScrubBar(
     onSeekKeyUp: () -> Unit = {},
     onFocusLost: () -> Unit = {},
     onSetFraction: ((Float) -> Unit)?,
+    onInteraction: () -> Unit = {},
 ) {
     var timelineFocused by remember { mutableStateOf(false) }
     val focusColor = PlayerFocusRing
-    val clamped = fraction.coerceIn(0f, 1f)
+    val clamped by rememberUpdatedState(fraction.coerceIn(0f, 1f))
+    val latestFocusLost by rememberUpdatedState(onFocusLost)
     DisposableEffect(Unit) {
-        onDispose { onFocusLost() }
+        onDispose { if (timelineFocused) latestFocusLost() }
     }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp)
+            .height(48.dp)
             .focusRequester(tvTimelineFocusRequester)
             .focusProperties { down = playPauseFocusRequester }
             .onFocusChanged {
                 val hadFocus = timelineFocused
                 timelineFocused = it.hasFocus
+                if (!hadFocus && it.hasFocus) onInteraction()
                 if (hadFocus && !it.hasFocus) onFocusLost()
             }
             .focusable()
@@ -440,10 +510,12 @@ internal fun TvFocusableScrubBar(
                 when (ev.type) {
                     KeyEventType.KeyDown -> when {
                         ev.isDpadLeftKey() -> {
+                            onInteraction()
                             onSeekLeft(ev.dialbirdRepeatCount > 0)
                             true
                         }
                         ev.isDpadRightKey() -> {
+                            onInteraction()
                             onSeekRight(ev.dialbirdRepeatCount > 0)
                             true
                         }
@@ -483,7 +555,7 @@ internal fun TvFocusableScrubBar(
                 val cy = size.height / 2f
                 val trackTop = cy - trackH / 2f
                 val trackCr = CornerRadius(trackH / 2f, trackH / 2f)
-                val thumbHalo = Color(0xCC0A1016)
+                val thumbHalo = CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.8f)
                 val trackBg = Color(0x48FFFFFF)
                 onDrawBehind {
                     if (timelineFocused) {
@@ -514,6 +586,7 @@ internal fun PlayerUpNextCountdownCard(
     modifier: Modifier = Modifier,
 ) {
     val countdownSec by countdownSecFlow.collectAsStateMultiplatform()
+    val cancelFocus = remember { FocusRequester() }
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(),
@@ -524,8 +597,9 @@ internal fun PlayerUpNextCountdownCard(
             modifier = Modifier
                 .widthIn(min = 240.dp, max = 360.dp)
                 .clip(PlayerHudCardShape)
-                .background(Color(0xF0080D0B))
+                .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.94f))
                 .border(1.5.dp, PlayerLiveGreen, PlayerHudCardShape)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 .focusGroup(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -548,16 +622,28 @@ internal fun PlayerUpNextCountdownCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.vod_play_now),
                     selected = true,
                     accentTint = PlayerLiveGreen,
                     focusRequester = playNowFocus,
+                    modifier = Modifier.focusProperties {
+                        next = cancelFocus
+                        previous = cancelFocus
+                    },
                     onClick = onPlayNow,
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_cancel),
+                    focusRequester = cancelFocus,
+                    modifier = Modifier.focusProperties {
+                        next = playNowFocus
+                        previous = playNowFocus
+                    },
                     onClick = onCancel,
                 )
             }
@@ -566,28 +652,35 @@ internal fun PlayerUpNextCountdownCard(
 }
 
 @Composable
-internal fun PlayerSkipSegmentHost(
+internal fun PlayerPlaybackNotice(
+    state: MainUiState,
     sp: ActivePlaybackState,
-    jellyfinSkipMode: JellyfinSkipSegmentMode,
+    uiState: PlayerScreenUiState,
+    sessionState: PlayerSessionUiState,
     progressState: PlayerProgressState,
     viewModel: DialbirdStore,
-    touchLocked: Boolean,
-    hasModalOpen: Boolean,
-    isInPictureInPictureMode: Boolean,
-    effectiveRecoveryVisible: Boolean,
+    focusRequesters: PlayerFocusRequesters,
     showUpNextCard: Boolean,
-    showOsd: Boolean,
-    isTvDevice: Boolean,
     localOsdInteractive: Boolean,
-    restoreSurfaceFocus: FocusRequester?,
-    onBumpOsdTimer: () -> Unit,
-    onSkipFocusChanged: (Boolean) -> Unit = {},
-    onSeekPerformed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val canShowSkipSegment = jellyfinSkipMode != JellyfinSkipSegmentMode.OFF &&
-        sp.supportsSkipSegments && !touchLocked && !hasModalOpen &&
-        !isInPictureInPictureMode && !effectiveRecoveryVisible && !showUpNextCard
+    // Mount a single owner of the corner. An outgoing animated action must
+    // never remain focusable or clickable under its replacement.
+    if (showUpNextCard) {
+        PlayerUpNextCountdownCard(
+            visible = true,
+            isCatchup = sp.upNextIsCatchup,
+            countdownSecFlow = viewModel.upNextCountdownSecFlow,
+            nextTitle = sp.nextEpisodeTitle.ifBlank { sp.title },
+            playNowFocus = focusRequesters.upNextPlay,
+            onPlayNow = viewModel::confirmUpNextNow,
+            onCancel = viewModel::cancelUpNextCountdown,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val canShowSkipSegment = sp.isSeekable && state.jellyfinSkipMode != JellyfinSkipSegmentMode.OFF && sp.supportsSkipSegments
     val activeSkipSeg by remember(sp, canShowSkipSegment, progressState) {
         derivedStateOf {
             if (canShowSkipSegment) {
@@ -597,15 +690,22 @@ internal fun PlayerSkipSegmentHost(
             }
         }
     }
+    if (activeSkipSeg == null && sessionState.autoSkipBannerSegmentType != null) {
+        PlayerAutoSkipBanner(
+            segmentType = sessionState.autoSkipBannerSegmentType,
+            visible = true,
+            modifier = modifier,
+        )
+    }
     PlayerSkipSegmentOverlay(
         segment = activeSkipSeg,
-        showOsd = showOsd,
-        isTvDevice = isTvDevice,
+        showOsd = uiState.showOsd,
+        isTvDevice = state.isTvDevice,
         localOsdInteractive = localOsdInteractive,
-        restoreSurfaceFocus = restoreSurfaceFocus,
+        restoreSurfaceFocus = focusRequesters.surface,
         onSkipSegment = {
-            onBumpOsdTimer()
-            onSeekPerformed()
+            uiState.bumpOsdTimer()
+            sessionState.markSubtitleSeekDiscontinuity()
             val seg = activeSkipSeg
             if (sp.isPlexPlayback && seg != null) {
                 viewModel.seekToSinglePlayer(seg.endMs.coerceAtLeast(progressState.positionMs))
@@ -614,7 +714,7 @@ internal fun PlayerSkipSegmentHost(
             }
         },
         modifier = modifier,
-        onFocusChanged = onSkipFocusChanged,
+        onFocusChanged = { sessionState.isSkipSegmentFocused = it },
     )
 }
 

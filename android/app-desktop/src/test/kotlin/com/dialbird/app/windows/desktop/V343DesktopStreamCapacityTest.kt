@@ -57,6 +57,23 @@ class V343DesktopStreamCapacityTest {
         if (sourceId == "src-a") quotaA else ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
 
     @Test
+    fun delayedCapacityFailureCannotStopReplacement() = runBlocking {
+        val capacity = StreamCapacity()
+        val leases = DesktopViewerCapacityLeases(capacity, Dispatchers.Unconfined)
+        assertTrue(capacity.record(Any(), quotaA))
+        val generation = leases.beginOpen(0)
+        assertEquals(
+            DesktopViewerCapacityLeases.AcquireResult.LIMIT_REACHED,
+            leases.acquire(0, generation, quotaA, isAudible = { true }, onPreempted = {}),
+        )
+        var failed = 0
+        leases.failIfCurrent(0, generation) { failed++ }
+        leases.forget(0)
+        leases.failIfCurrent(0, generation) { failed++ }
+        assertEquals(1, failed)
+    }
+
+    @Test
     fun scheduledCapturePreemptsContendedViewerAtStartAndRefusesNewViewersWhileActive() {
         val capacity = StreamCapacity()
         val mirror = DesktopRecordingCapacityMirror(capacity = capacity)

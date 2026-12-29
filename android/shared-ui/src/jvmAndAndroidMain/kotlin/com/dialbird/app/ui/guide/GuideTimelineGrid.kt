@@ -8,23 +8,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.KeyEventType
@@ -64,6 +70,41 @@ import java.util.TimeZone
 
 private const val GUIDE_HOVER_DWELL_MS: Long = 250L
 
+/** Keep the full schedule and its sort out of the replay clock's update path. */
+@Composable
+internal fun rememberTimelinePrograms(
+    rawPrograms: List<EpgProgramEntity>,
+    windowStartSec: Long,
+    windowEndSec: Long,
+    channel: ChannelEntity,
+    replaysOnly: Boolean,
+    allowCatchup: Boolean,
+    nowSec: State<Long>,
+): List<EpgProgramEntity> {
+    val inWindow = remember(rawPrograms, windowStartSec, windowEndSec) {
+        var needsSort = false
+        var lastStart = Long.MIN_VALUE
+        val visible = ArrayList<EpgProgramEntity>()
+        for (program in rawPrograms) {
+            if (program.endEpochSec <= windowStartSec || program.startEpochSec >= windowEndSec) continue
+            if (program.startEpochSec < lastStart) needsSort = true
+            lastStart = program.startEpochSec
+            visible.add(program)
+        }
+        if (needsSort) visible.sortBy { it.startEpochSec }
+        visible
+    }
+    if (!replaysOnly) return inWindow
+    if (!allowCatchup || !channel.hasCatchup || inWindow.isEmpty()) return emptyList()
+    // A provider refresh can change the replay window without changing the channel ID.
+    return remember(inWindow, channel, nowSec) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val now = nowSec.value
+            inWindow.filter { StreamUrlResolver.isCatchupAvailable(channel, it, now) }
+        }
+    }.value
+}
+
 @Composable
 private fun GuideHoverDwellEffect(spotlightState: GuideSpotlightFocusState) {
     LaunchedEffect(spotlightState) {
@@ -79,9 +120,22 @@ private fun GuideHoverDwellEffect(spotlightState: GuideSpotlightFocusState) {
     }
 }
 
+internal fun guideVisibleSlots(width: Dp, fontScale: Float): Int {
+    // Leave room for the full time, including a localized AM/PM marker.
+    val labelWidth = 96.dp + 60.dp * (fontScale.coerceIn(1f, 2.5f) - 1f)
+    return (width / labelWidth).toInt().coerceIn(2, 6)
+}
+
+internal class GuideGridDialogs {
+    var group by mutableStateOf<Pair<ChannelEntity, List<EpgProgramEntity>>?>(null)
+    var gap by mutableStateOf<Triple<ChannelEntity, Long, Pair<Long, GuideGapState>>?>(null)
+    val isOpen: Boolean get() = group != null || gap != null
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun VirtualizedTimelineEpgView(
+    dialogs: GuideGridDialogs,
     isProjectionReady: Boolean,
     state: MainUiState,
     viewModel: DialbirdStore,
@@ -99,6 +153,7 @@ internal fun VirtualizedTimelineEpgView(
     currentlyPlayingChannelId: String? = null,
     playingPreviewChannelId: String? = null,
     targetFocusRequester: FocusRequester,
+    gridEntryFocusRequester: FocusRequester,
     fallbackFocusRequester: FocusRequester,
     filterBarFocusRequester: FocusRequester? = null,
     healthBannerFocusRequester: FocusRequester? = null,
@@ -108,6 +163,9 @@ internal fun VirtualizedTimelineEpgView(
     onModalRestoreConsumed: () -> Unit = {},
     showTvOptionsHint: Boolean = state.isTvDevice,
     windowStep: MutableIntState,
+    pan: ScrollState,
+    onTimeJump: (Int) -> Unit,
+    shortWindow: Boolean,
     showDateJump: Boolean,
     onCloseDateJump: () -> Unit,
     onOpenLive: (ChannelEntity) -> Unit,
@@ -117,7 +175,7 @@ internal fun VirtualizedTimelineEpgView(
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     // Keep time labels readable as the navigation rail and window width change.
     var windowStepOffset by windowStep
-    val previewEnabled = state.previewInGuide && !compactGuide
+    val previewEnabled = state.previewInGuide && !compactGuide && !state.singlePlayer.isSinglePlayerOpen
     // D-58: slots align to local :00/:30 in the guide's active zone (not UTC half-hours).
     val guideZoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
     val slotFloorSec by remember(nowSecState, guideZoneId) {
@@ -138,14 +196,20 @@ internal fun VirtualizedTimelineEpgView(
         if (rebased != windowStepOffset) windowStepOffset = rebased
     }
     val windowStartSec = slotFloorSec + (windowStepOffset * 1800L)
+    val labelScale = if (isPhoneCompact) LocalDensity.current.fontScale.coerceIn(1f, 2f) else 1f
     val channelColWidth = if (isPhoneCompact) {
-        (maxWidth * 0.4f).coerceIn(144.dp, 160.dp)
+        val maxChannelWidth = 160.dp + 48.dp * (labelScale - 1f)
+        (maxWidth * 0.4f).coerceIn(144.dp, maxChannelWidth)
     } else {
         (maxWidth * 0.26f).coerceIn(148.dp, 208.dp)
     }
-    val slotCount = if (isPhoneCompact) 6 else ((maxWidth - channelColWidth) / 96.dp).toInt().coerceIn(2, 6)
-    val pan = rememberScrollState()
-    val gridWidth = 104.dp * slotCount
+    val slotCount = if (isPhoneCompact) 6 else guideVisibleSlots(maxWidth - channelColWidth, LocalDensity.current.fontScale)
+    val gridWidth = guideTimelineWidth(maxWidth, channelColWidth, slotCount, labelScale)
+    // Only the Now pill needs to observe the edge. Reading the value here would
+    // invalidate the entire lazy grid on both departure and return.
+    val atTimelineStart = remember(pan, isPhoneCompact) {
+        derivedStateOf { !isPhoneCompact || pan.value == 0 }
+    }
     val windowEndSec = windowStartSec + (slotCount * 1800L)
 
     fun channelById(id: String) = rowIndexById[id]?.let(channels::get)
@@ -159,10 +223,17 @@ internal fun VirtualizedTimelineEpgView(
             initialAnchorEpoch = slotFloorSec,
         ).apply { focusedRowIndex = initialRow }
     }
+    var lastSyncedPreviewId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(channels, targetChannelId, state.guidePreviewChannelId) {
         val currentId = spotlightState.focusedChannelId
-        if (currentId == null || currentId !in rowIndexById) {
-            val row = seedRow()
+        val previewId = state.guidePreviewChannelId
+        val previewInRows = previewId != null && previewId in rowIndexById
+        val previewChanged = previewInRows && previewId != lastSyncedPreviewId
+        if (previewId == null || previewInRows) {
+            lastSyncedPreviewId = previewId
+        }
+        if (previewChanged || currentId == null || currentId !in rowIndexById) {
+            val row = if (previewChanged) rowIndexById.getValue(previewId) else seedRow()
             spotlightState.focusedChannelId = channels.getOrNull(row)?.channelId
             spotlightState.focusedRowIndex = row
         }
@@ -220,15 +291,14 @@ internal fun VirtualizedTimelineEpgView(
     ) {
         GuideWindowSliceCache(maxEntries = 180)
     }
-    var groupedProgramDialog by remember { mutableStateOf<Pair<ChannelEntity, List<EpgProgramEntity>>?>(null) }
-    var inspectedGapDialog by remember { mutableStateOf<Triple<ChannelEntity, Long, Pair<Long, GuideGapState>>?>(null) }
+
     val channelRestoreRequester = remember { FocusRequester() }
     val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
     val canMutate = !state.isMutationRestricted
     val timelineWidthDp = if (isPhoneCompact) gridWidth.value else (maxWidth - channelColWidth).value.coerceAtLeast(1f)
     val compactFontScale = LocalDensity.current.fontScale.coerceIn(1f, 2.5f)
     GuideHoverDwellEffect(spotlightState = spotlightState)
-    val lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?> = remember(sliceCache) {
+    val lazySliceSlot: (String) -> State<LoadedGuideSlice?> = remember(sliceCache) {
         { channelId -> sliceCache.slot(channelId) }
     }
 
@@ -290,43 +360,57 @@ internal fun VirtualizedTimelineEpgView(
                 runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)
             GuideFocusBand.SPOTLIGHT -> spotlightActionFocusRequester != null &&
                 runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
-            GuideFocusBand.GRID -> runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false) ||
+            GuideFocusBand.GRID -> runCatching { gridEntryFocusRequester.requestFocus() }.getOrDefault(false) ||
+                runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false) ||
                 runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid) 3.dp else 8.dp)) {
+    // Keep row hit targets fixed when the hovered show's subtitle or description changes.
+    val preferredSpotlight = when {
+        !showPinnedSpotlight -> 64.dp
+        tightTvGrid -> 120.dp
+        else -> 158.dp
+    } * compactFontScale
+    val gridReserve = if (tightTvGrid) 84.dp + 58.dp * compactFontScale else 216.dp * compactFontScale
+    val spotlightLimit = (maxHeight - gridReserve).coerceIn(0.dp, maxHeight * 0.46f)
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid || shortWindow) 3.dp else 8.dp)) {
         val navigateFromSpotlightUp: () -> Boolean = {
             focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.SPOTLIGHT, -1, focusGridBand)
         }
         val navigateFromSpotlightDown: () -> Boolean = {
             focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.SPOTLIGHT, +1, focusGridBand)
         }
-        GuideTimelineSpotlightSection(
-            state = state,
-            viewModel = viewModel,
-            channels = channels,
-            rowIndexById = rowIndexById,
-            spotlightState = spotlightState,
-            lazySliceSlot = lazySliceSlot,
-            nowSecState = nowSecState,
-            activeTimeZone = activeTimeZone,
-            activeLocale = activeLocale,
-            isRtl = isRtl,
-            isPhoneCompact = isPhoneCompact,
-            compactGuide = compactGuide,
-            previewEnabled = previewEnabled,
-            showPinnedSpotlight = showPinnedSpotlight,
-            allowCatchup = allowCatchup,
-            canMutate = canMutate,
-            spotlightActionFocusRequester = spotlightActionFocusRequester,
-            onNavigateUp = navigateFromSpotlightUp,
-            onNavigateDown = navigateFromSpotlightDown,
-            onRecordProgram = onRecordProgram,
-            onToggleReminder = onToggleReminder,
-            onToggleFavorite = onToggleFavorite,
-            onOpenProgramDetail = { ch, prog -> onOpenProgramDetail(ch, prog, null) },
-        )
+        if (!shortWindow && (showPinnedSpotlight || (compactGuide && !isPhoneCompact))) {
+            // Keep the header and a channel row available even with long descriptions or large fonts.
+            Box(Modifier.height(preferredSpotlight.coerceAtMost(spotlightLimit)).verticalScroll(rememberScrollState())) {
+                GuideTimelineSpotlightSection(
+                    state = state,
+                    viewModel = viewModel,
+                    channels = channels,
+                    rowIndexById = rowIndexById,
+                    spotlightState = spotlightState,
+                    lazySliceSlot = lazySliceSlot,
+                    nowSecState = nowSecState,
+                    activeTimeZone = activeTimeZone,
+                    activeLocale = activeLocale,
+                    isRtl = isRtl,
+                    isPhoneCompact = isPhoneCompact,
+                    compactGuide = compactGuide,
+                    previewEnabled = previewEnabled,
+                    showPinnedSpotlight = showPinnedSpotlight,
+                    allowCatchup = allowCatchup,
+                    canMutate = canMutate,
+                    spotlightActionFocusRequester = spotlightActionFocusRequester,
+                    onNavigateUp = navigateFromSpotlightUp,
+                    onNavigateDown = navigateFromSpotlightDown,
+                    onRecordProgram = onRecordProgram,
+                    onToggleReminder = onToggleReminder,
+                    onToggleFavorite = onToggleFavorite,
+                    onOpenProgramDetail = { ch, prog -> onOpenProgramDetail(ch, prog, null) },
+                )
+            }
+        }
 
         val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
         val noScheduleLabel = stringResource(Res.string.guide_no_schedule_info)
@@ -356,7 +440,9 @@ internal fun VirtualizedTimelineEpgView(
             activeLocale = activeLocale,
             activeDayDateLabel = activeDayDateLabel,
             showDateJump = showDateJump,
-            onSetWindowStepOffset = { windowStepOffset = it },
+            useDialog = state.isTvDevice || shortWindow,
+            atTimelineStart = atTimelineStart,
+            onSetWindowStepOffset = onTimeJump,
             onCloseDateJump = onCloseDateJump,
         )
         GuideTimeHeaderRow(
@@ -429,6 +515,7 @@ internal fun VirtualizedTimelineEpgView(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .then(if (isPhoneCompact) Modifier.dragTimeline(pan, isRtl) else Modifier)
                 .pointerInput(isRtl) {
                     var horizontalWheelAccum = 0f
                     val rtlSign = if (isRtl) -1f else 1f
@@ -474,8 +561,10 @@ internal fun VirtualizedTimelineEpgView(
 
             val gridRowSpacingDp = if (tightTvGrid) 0.dp else if (state.isTvDevice) 2.dp else 6.dp
             // P1-G10: Fit whole visible rows cleanly on 10-foot TV at normal font scales (no 14px bottom sliver or giant stretch).
-            val fittedTvRowHeightDp: Dp? = if (state.isTvDevice && !isPhoneCompact && compactFontScale <= 1.25f && maxHeight >= 200.dp) {
-                val minRowH = (if (compactGuide) 38f else 42f) * compactFontScale
+            val fittedRowHeightDp: Dp? = if (isPhoneCompact && shortWindow) {
+                maxHeight
+            } else if (state.isTvDevice && !isPhoneCompact && compactFontScale <= 1.25f && maxHeight >= 200.dp) {
+                val minRowH = guideTvRowMinimumHeight(compactFontScale, isTallScript, compactGuide)
                 val gapF = gridRowSpacingDp.value
                 val wholeCount = ((maxHeight.value + gapF) / (minRowH + gapF)).toInt().coerceAtLeast(1)
                 val rawH = (maxHeight.value - (wholeCount - 1) * gapF) / wholeCount.toFloat()
@@ -486,9 +575,23 @@ internal fun VirtualizedTimelineEpgView(
                 focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.GRID, -1, focusGridBand)
             }
 
+            // Keep slot transitions out of the lazy item provider. Only the old and new
+            // channels need to update their preview or playback indicators.
+            val previewId = rememberUpdatedState(playingPreviewChannelId)
+            val playingId = rememberUpdatedState(currentlyPlayingChannelId)
+            val rowEpgByChannelId = state.epgByChannelId
+            val rowReplayWindowProgramsByChannelId = state.replayWindowProgramsByChannelId
+            val rowTvGuideReplaysOnly = state.tvGuideReplaysOnly
+            val rowPendingDirectoryFocusRestore = state.pendingDirectoryFocusRestore
+            val rowUse24HourTime = state.use24HourTime
+            val rowIsTvDevice = state.isTvDevice
+            val rowFavoriteChannelIds = state.favoriteChannelIds
+            val rowUnhealthyChannelIds = state.unhealthyChannelIds
+            val rowVerifiedStreamStats = state.verifiedStreamStats
             LazyColumn(
                 state = listState,
                 modifier = Modifier
+                    .focusRequester(gridEntryFocusRequester)
                     .focusRestorer()
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -547,20 +650,22 @@ internal fun VirtualizedTimelineEpgView(
                         }
                     },
                 verticalArrangement = Arrangement.spacedBy(gridRowSpacingDp),
-                contentPadding = PaddingValues(bottom = if (state.isTvDevice && fittedTvRowHeightDp != null) 0.dp else 24.dp),
+                contentPadding = PaddingValues(bottom = if (state.isTvDevice && fittedRowHeightDp != null) 0.dp else 24.dp),
             ) {
                 items(channels.size, key = { channels[it].channelId }, contentType = { "guide_channel_row" }) { rowIdx ->
                     val ch = channels[rowIdx]
-                    val rowLazySlice = lazySliceSlot(ch.channelId).value
-                    val epgPrograms = state.epgByChannelId[ch.channelId]
-                    val replayPrograms = state.replayWindowProgramsByChannelId[ch.channelId]
+                    val previewing by remember(ch.channelId) { derivedStateOf { previewId.value == ch.channelId } }
+                    val playing by remember(ch.channelId) { derivedStateOf { playingId.value == ch.channelId } }
+                    val rowLazySlice = remember(sliceCache, ch.channelId) { sliceCache.slot(ch.channelId) }.value
+                    val epgPrograms = rowEpgByChannelId[ch.channelId]
+                    val replayPrograms = rowReplayWindowProgramsByChannelId[ch.channelId]
                     val rawProgs = remember(
                         rowLazySlice,
                         epgPrograms,
                         replayPrograms,
                         windowStartSec,
                         windowEndSec,
-                        state.tvGuideReplaysOnly,
+                        rowTvGuideReplaysOnly,
                     ) {
                         resolveGuideRowPrograms(
                             lazySlice = rowLazySlice,
@@ -568,36 +673,18 @@ internal fun VirtualizedTimelineEpgView(
                             replayWindowPrograms = replayPrograms,
                             windowStartSec = windowStartSec,
                             windowEndSec = windowEndSec,
-                            replaysOnly = state.tvGuideReplaysOnly,
+                            replaysOnly = rowTvGuideReplaysOnly,
                         )
                     }
-                    val progs by remember(rawProgs, windowStartSec, windowEndSec, state.tvGuideReplaysOnly, ch.channelId, nowSecState, allowCatchup) {
-                        derivedStateOf {
-                            val curNow = if (state.tvGuideReplaysOnly) nowSecState.value else 0L
-                            var needsSort = false
-                            var lastStart = Long.MIN_VALUE
-                            val filtered = ArrayList<EpgProgramEntity>(rawProgs.size)
-                            for (prog in rawProgs) {
-                                if (prog.endEpochSec <= windowStartSec || prog.startEpochSec >= windowEndSec) continue
-                                if (state.tvGuideReplaysOnly && (!allowCatchup || !StreamUrlResolver.isCatchupAvailable(ch, prog, curNow))) continue
-                                if (prog.startEpochSec < lastStart) needsSort = true
-                                lastStart = prog.startEpochSec
-                                filtered.add(prog)
-                            }
-                            if (needsSort) filtered.sortBy { it.startEpochSec }
-                            filtered
-                        }
-                    }
+                    val progs = rememberTimelinePrograms(
+                        rawProgs, windowStartSec, windowEndSec, ch, rowTvGuideReplaysOnly, allowCatchup, nowSecState,
+                    )
                     val isSliceCovered = rowLazySlice != null && rowLazySlice.covers(windowStartSec, windowEndSec)
-                    val rowLoadStatus = sliceCache.loadStatusSlot(ch.channelId).value
+                    val rowLoadStatus = remember(sliceCache, ch.channelId) { sliceCache.loadStatusSlot(ch.channelId) }.value
                     val isRowSliceLoading = !isSliceCovered && rowLoadStatus.isPendingFor(windowStartSec, windowEndSec)
                     val isRowSliceUnavailable = !isSliceCovered && rowLoadStatus.isFailedFor(windowStartSec, windowEndSec)
-                    val edgeRestoreTargetForRow by remember(ch.channelId, edgeRestoreState) {
-                        derivedStateOf { edgeRestoreState.pending?.takeIf { it.channelId == ch.channelId }?.target }
-                    }
-                    val rowJumpTarget by remember(rowIdx, rowJumpState) {
-                        derivedStateOf { rowJumpState.pending?.takeIf { it.rowIdx == rowIdx } }
-                    }
+                    val edgeRestoreTargetForRow = edgeRestoreState.pending?.takeIf { it.channelId == ch.channelId }?.target
+                    val rowJumpTarget = rowJumpState.pending?.takeIf { it.rowIdx == rowIdx }
                     val isRowJumpTarget = rowJumpTarget != null
                     val rowJumpInChannelColumn = rowJumpTarget?.inChannelColumn == true
                     val rowModalRestore = activeModalRestore?.takeIf { it.channelId == ch.channelId }
@@ -605,7 +692,7 @@ internal fun VirtualizedTimelineEpgView(
                     val desiredRestoreStart = when {
                         rowModalRestore != null -> rowModalRestore.programStartSec
                         isTargetRow && activeProgramRestoreStart != null -> activeProgramRestoreStart
-                        isTargetRow && state.pendingDirectoryFocusRestore && ch.channelId == spotlightState.focusedChannelId ->
+                        isTargetRow && rowPendingDirectoryFocusRestore && ch.channelId == spotlightState.focusedChannelId ->
                             spotlightState.focusedProgramStart
                         else -> null
                     }
@@ -621,24 +708,24 @@ internal fun VirtualizedTimelineEpgView(
                         windowEndSec = windowEndSec,
                         nowSecState = nowSecState,
                         activeTimeZone = activeTimeZone,
-                        use24HourTime = state.use24HourTime,
+                        use24HourTime = rowUse24HourTime,
                         activeLocale = activeLocale,
                         allowCatchup = allowCatchup,
                         isSliceLoading = isRowSliceLoading,
                         isSliceUnavailable = isRowSliceUnavailable,
                         timelineWidthDp = timelineWidthDp,
-                        fittedRowHeight = fittedTvRowHeightDp,
+                        fittedRowHeight = fittedRowHeightDp,
                         anchorTimeEpoch = if (isRowJumpTarget) spotlightState.anchorTimeEpoch else windowStartSec,
                         channelColWidth = channelColWidth,
                         pan = if (isPhoneCompact) pan else null,
                         gridWidth = gridWidth,
                         // UI-P1-06: On narrow phones (<160dp channel col), omit inline "⋮" so titles don't crush (use long-press + a11y action).
-                        showOptions = !state.isTvDevice && (!isPhoneCompact || channelColWidth >= 160.dp),
-                        isFavorite = ch.channelId in state.favoriteChannelIds,
-                        isOffline = ch.channelId in state.unhealthyChannelIds,
-                        isPreviewing = playingPreviewChannelId == ch.channelId,
-                        isNowPlaying = ch.channelId == currentlyPlayingChannelId,
-                        verifiedBadge = state.verifiedStreamStats[ch.channelId]
+                        showOptions = !rowIsTvDevice && (!isPhoneCompact || channelColWidth >= 160.dp),
+                        isFavorite = ch.channelId in rowFavoriteChannelIds,
+                        isOffline = ch.channelId in rowUnhealthyChannelIds,
+                        isPreviewing = previewing,
+                        isNowPlaying = playing,
+                        verifiedBadge = rowVerifiedStreamStats[ch.channelId]
                             ?.let(VerifiedStreamStatsFormatter::formatBadge),
                         focusRequester = when {
                             !isTargetRow -> null
@@ -737,11 +824,11 @@ internal fun VirtualizedTimelineEpgView(
                             spotlightState.focusedGapEndSec = gEnd
                             spotlightState.focusedGapState = gState
                             if (isPhoneCompact || compactGuide) {
-                                inspectedGapDialog = Triple(ch, gStart, gEnd to gState)
+                                dialogs.gap = Triple(ch, gStart, gEnd to gState)
                             }
                         },
                         onOpenGroupedPrograms = { list ->
-                            groupedProgramDialog = ch to list
+                            dialogs.group = ch to list
                         },
                         onOpenProgramDetail = { prog, focus -> onOpenProgramDetail(ch, prog, focus) },
                         onLongClickChannel = { originType, progStart, gapStart ->
@@ -758,7 +845,7 @@ internal fun VirtualizedTimelineEpgView(
                 fontSize = 11.sp,
             )
         }
-        groupedProgramDialog?.let { (ch, progs) ->
+        dialogs.group?.let { (ch, progs) ->
             GuideGroupedProgramsDialog(
                 channel = ch,
                 programs = progs,
@@ -769,11 +856,11 @@ internal fun VirtualizedTimelineEpgView(
                 isRtl = isRtl,
                 allowCatchup = allowCatchup,
                 catchupCapableSourceIds = state.catchupCapableSourceIds,
-                onDismiss = { groupedProgramDialog = null },
+                onDismiss = { dialogs.group = null },
                 onOpenProgramDetail = onOpenProgramDetail,
             )
         }
-        inspectedGapDialog?.let { (ch, gStart, endAndState) ->
+        dialogs.gap?.let { (ch, gStart, endAndState) ->
             val (gEnd, gState) = endAndState
             GuideInspectedGapDialog(
                 channel = ch,
@@ -784,7 +871,7 @@ internal fun VirtualizedTimelineEpgView(
                 use24HourTime = state.use24HourTime,
                 activeLocale = activeLocale,
                 isRtl = isRtl,
-                onDismiss = { inspectedGapDialog = null },
+                onDismiss = { dialogs.gap = null },
                 onOpenLive = onOpenLive,
             )
         }

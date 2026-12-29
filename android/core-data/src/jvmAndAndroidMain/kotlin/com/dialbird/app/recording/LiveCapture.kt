@@ -62,6 +62,25 @@ class CaptureError(
 private class TemporaryResponse(val code: Int) : IOException("Provider returned HTTP $code.")
 private class PartialExternalSegmentException(message: String, cause: Throwable? = null) : IOException(message, cause)
 private class CaptureStoppedException : IOException("Recording stopped")
+internal fun matchesSegmentRange(request: String, contentRange: String?): Boolean {
+    val value = contentRange?.trim() ?: return false
+    if (!value.startsWith("bytes ", ignoreCase = true) || !request.startsWith("bytes=")) return false
+    val interval = value.substringBefore('/').substring(6)
+    if (interval != request.substring(6)) return false
+    val start = interval.substringBefore('-').toLongOrNull() ?: return false
+    val end = interval.substringAfter('-', "").toLongOrNull() ?: return false
+    val size = value.substringAfter('/', "")
+    return start >= 0 && end >= start && (size == "*" || (size.toLongOrNull() ?: return false) > end)
+}
+
+internal fun checkTransportPackets(chunk: ByteArray, count: Int, offset: Long) {
+    var sync = ((188L - offset % 188L) % 188L).toInt()
+    while (sync < count) {
+        if (chunk[sync].toInt() != 0x47) throw IOException("Invalid transport stream packet")
+        sync += 188
+    }
+}
+
 private class DirectByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
     fun rawBuffer(): ByteArray = buf
     fun rawCount(): Int = count
@@ -1017,7 +1036,10 @@ class LiveCapture(
         else -> false
     }
 
+    private var masterDefinitions: Map<String, String> = emptyMap()
+
     private fun capturePlaylists(entry: HlsPlaylist): HlsCaptureOutcome {
+        masterDefinitions = (entry as? HlsMultivariantPlaylist)?.definitions.orEmpty()
         val tracks = mutableListOf<Track>()
         if (entry is HlsMediaPlaylist) {
             rotateSessionDirIfNeeded("HLS_SINGLE")
@@ -1145,16 +1167,16 @@ class LiveCapture(
 
     private fun media(url: String): HlsMediaPlaylist = fetch(url.toHttpUrlOrNull()
         ?: throw CaptureError(msg(CaptureMessageKey.INVALID_PLAYLIST_URL, "Invalid playlist URL."), RecordingDetailCodes.STREAM_ERROR)) { response ->
-            parsePlaylist(response) as? HlsMediaPlaylist
+            parsePlaylist(response, masterDefinitions) as? HlsMediaPlaylist
                 ?: throw CaptureError(msg(CaptureMessageKey.EXPECTED_MEDIA_PLAYLIST, "Expected an HLS media playlist."), RecordingDetailCodes.STREAM_ERROR)
         }
 
-    private fun parsePlaylist(response: Response): HlsPlaylist {
+    private fun parsePlaylist(response: Response, inherited: Map<String, String> = emptyMap()): HlsPlaylist {
         val source = response.body.source()
         if (source.request(4L * 1024 * 1024 + 1)) throw CaptureError(msg(CaptureMessageKey.PLAYLIST_TOO_LARGE, "The HLS playlist is too large."), RecordingDetailCodes.STREAM_ERROR)
         val text = source.readByteArray().toString(Charsets.UTF_8)
         return try {
-            HlsManifestParser.parse(response.request.url.toString(), text)
+            HlsManifestParser.parse(response.request.url.toString(), text, inherited)
         } catch (_: HlsManifestParseException) {
             throw CaptureError(msg(CaptureMessageKey.UNSUPPORTED_HLS, "Unsupported HLS playlist."), RecordingDetailCodes.STREAM_ERROR)
         }
@@ -1213,7 +1235,7 @@ class LiveCapture(
                 if (response.code in RETRYABLE_HTTP_CODES ||
                     ((response.code == 404 || response.code == 410) && url != origin)) throw TemporaryResponse(response.code)
                 if (!response.isSuccessful) throw CaptureError(msg(CaptureMessageKey.HTTP_ERROR, "Provider returned HTTP ${response.code}.", response.code), RecordingDetailCodes.STREAM_ERROR)
-                if (range != null && response.code != 206) throw CaptureError(msg(CaptureMessageKey.BYTE_RANGE_ERROR, "Provider did not honor a segment byte range."), RecordingDetailCodes.STREAM_ERROR)
+                if (range != null && (response.code != 206 || !matchesSegmentRange(range, response.headers.values("Content-Range").singleOrNull()))) throw CaptureError(msg(CaptureMessageKey.BYTE_RANGE_ERROR, "Provider did not honor a segment byte range."), RecordingDetailCodes.STREAM_ERROR)
                 read(response)
             }
         } finally { active.compareAndSet(call, null) }
@@ -1293,7 +1315,7 @@ class LiveCapture(
             val expected = if (range != null) length else body.contentLength()
             val input = body.byteStream()
 
-            // Stage >16 MiB segments to a temporary local spill file when disk headroom permits so
+            // Stage oversized segments to a temporary local spill file when disk headroom permits so
             // incomplete downloads never leak partial prefixes into external/NAS TS output.
             val extTmp = File(sessionRoot, "ext-seg.tmp")
             var spillOut: BufferedOutputStream? = null
@@ -1303,7 +1325,10 @@ class LiveCapture(
             var directSinceFlush = 0L
             val tsCarry = ByteArray(188)
             var tsCarryLen = 0
-            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) {
+            val stageLimit = if (expected > RETAINED_SEGMENT_BYTES && canSpillExternalSegmentToDisk(expected)) {
+                RETAINED_SEGMENT_BYTES
+            } else MAX_SAF_HLS_SEGMENT_BYTES
+            val staged = if (expected > stageLimit) {
                 null
             } else {
                 val existing = safSegmentBuffer
@@ -1364,6 +1389,7 @@ class LiveCapture(
                     while (running()) {
                         val n = input.read(buffer)
                         if (n < 0) break
+                        checkTransportPackets(buffer, n, written)
                         written += n
                         when {
                             spilledToDisk -> {
@@ -1418,7 +1444,7 @@ class LiveCapture(
                 spillOut?.close()
                 spillOut = null
 
-                val complete = written > 0L && (expected < 0L || written == expected) && running()
+                val complete = written >= 188L && written % 188L == 0L && (expected < 0L || written == expected) && running()
                 if (!complete) {
                     if (directTsMode && directCommitted > 0L) {
                         runCatching { extOut.flush() }
@@ -1467,6 +1493,7 @@ class LiveCapture(
                 }
             } finally {
                 runCatching { spillOut?.close() }
+                if ((staged?.rawBuffer()?.size ?: 0) > RETAINED_SEGMENT_BYTES) safSegmentBuffer = null
                 if (extTmp.exists()) runCatching { extTmp.delete() }
             }
         }
@@ -1795,6 +1822,7 @@ class LiveCapture(
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val CHASE_FLUSH_BYTES = 128 * 1024
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L
+        private const val RETAINED_SEGMENT_BYTES = 2 * 1024 * 1024
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
         private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
         /**

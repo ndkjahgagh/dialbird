@@ -2,6 +2,7 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
+import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrController
 import com.sun.jna.Native
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
@@ -11,9 +12,11 @@ import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.awt.Window
 import java.io.Closeable
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -24,11 +27,12 @@ import kotlin.math.abs
  *
  * Captures the user's baseline display mode before any switch, matches discrete refresh rates
  * within `0.11%` (`23.976 -> 24`, `59.94 -> 60`, `50 -> 50`, `25 -> 50`, integer pull-up
- * multiples 1..5), guards behind Dialbird's AFR preferences, and restores the baseline mode
+ * multiples through 240 Hz for 24 fps), guards behind Dialbird's AFR preferences, and restores the baseline mode
  * cleanly on playback stop, window close, or JVM shutdown.
  */
 class WindowsDisplayAfrManager(
     private val backend: AfrDisplayBackend = Win32User32AfrBackend(),
+    markerFile: File? = null,
     private val isWindowsHost: () -> Boolean = { Platform.isWindows() },
 ) : Closeable {
 
@@ -57,6 +61,7 @@ class WindowsDisplayAfrManager(
 
     interface AfrDisplayBackend {
         fun resolveDeviceName(window: Window?): String?
+        fun stableMonitorId(deviceName: String): String? = null
         fun getCurrentMode(deviceName: String?): DisplayModeSpec?
         fun enumerateModes(deviceName: String?): List<DisplayModeSpec>
         fun applyMode(deviceName: String?, mode: DisplayModeSpec, cdsFlags: Int): Boolean
@@ -76,13 +81,17 @@ class WindowsDisplayAfrManager(
         Thread(runnable, "dialbird-win32-afr-worker").apply { isDaemon = true }
     }
     private val afrDispatcher = afrExecutor.asCoroutineDispatcher()
+    private val recovery = markerFile?.let(::WindowsAfrRecovery)
+    private var recoveryChecked = false
+    private var ownedMonitor: String? = null
+    private var retryRestore = false
     private var baselineDeviceName: String? = null
     private var baselineMode: DisplayModeSpec? = null
     private var appliedMode: DisplayModeSpec? = null
     private var cachedModeKey: ModeCacheKey? = null
     private var cachedModes: List<DisplayModeSpec> = emptyList()
     private var shutdownHook: Thread? = null
-    private var closed = false
+    @Volatile private var closed = false
 
     fun currentBaselineMode(): DisplayModeSpec? = synchronized(lock) { baselineMode }
     fun currentAppliedMode(): DisplayModeSpec? = synchronized(lock) { appliedMode }
@@ -95,7 +104,15 @@ class WindowsDisplayAfrManager(
         if (!isWindowsHost() || closed || afrExecutor.isShutdown) return false
         return try {
             withContext(afrDispatcher) {
-                if (closed) false else updateForPlayback(request)
+                var changed = updateForPlayback(request)
+                // An inactive request may be the final emission in snapshotFlow.
+                // Retry transient failures on the worker without blocking the EDT.
+                for (waitMs in longArrayOf(150L, 500L, 1_500L)) {
+                    if (!synchronized(lock) { retryRestore && !closed }) break
+                    delay(waitMs)
+                    changed = updateForPlayback(request) || changed
+                }
+                changed
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             false
@@ -106,6 +123,8 @@ class WindowsDisplayAfrManager(
         if (!isWindowsHost()) return false
         synchronized(lock) {
             if (closed) return false
+            retryRestore = false
+            if (!recoverPreviousModeLocked()) return false
             val allowed = !request.isMultiView &&
                 !request.isCasting &&
                 request.videoActive &&
@@ -128,10 +147,9 @@ class WindowsDisplayAfrManager(
                     return false
                 }
             }
-            // The rate is unknown while a channel opens. Keeping the current mode avoids switching twice.
-            if (request.holdTransition || request.videoFpsFloat <= 1f) {
-                return false
-            }
+            // Hold the current rate on unknown FPS, but still observe changes to an owned mode.
+            val hold = request.holdTransition || !request.videoFpsFloat.isFinite() || request.videoFpsFloat <= 1f
+            if (hold && appliedMode == null) return false
             if (deviceName == null && request.window != null) {
                 return false
             }
@@ -146,15 +164,24 @@ class WindowsDisplayAfrManager(
             )
             val geometryChanged = cachedModeKey != null && cachedModeKey != cacheKey
             val deviceChanged = baselineDeviceName != null && baselineDeviceName != deviceName
-            if (appliedMode == null || baselineMode == null || deviceChanged || geometryChanged) {
-                // Display device, resolution, bit depth, or orientation changed externally (hotplug / Display Settings):
-                // refresh baseline geometry so AFR matches the new display mode and never restores stale geometry.
+            if (appliedMode != null && !isOwnedDisplayLocked()) return false
+            if (geometryChanged || deviceChanged) {
+                // A replacement mode belongs to the user. Do not preserve the old monitor's
+                // marker, even if enumeration or the next apply fails.
+                clearOwnershipLocked()
+            }
+            val previous = appliedMode
+            if (previous != null && !modesEquivalent(current, previous)) {
+                // The user or another application changed refresh. Relinquish ownership without
+                // overwriting that choice on the next stop or shutdown.
+                clearOwnershipLocked()
+                return false
+            }
+            if (appliedMode == null || baselineMode == null) {
                 baselineDeviceName = deviceName
                 baselineMode = current
-                if (deviceChanged || geometryChanged) {
-                    appliedMode = null
-                }
             }
+            if (hold) return false
             val base = baselineMode ?: current
 
             if (cachedModeKey != cacheKey || cachedModes.isEmpty()) {
@@ -168,20 +195,35 @@ class WindowsDisplayAfrManager(
                 currentMode = current,
                 supportedModes = cachedModes,
                 seamlessOnly = request.afrMode == AfrMode.SEAMLESS_ONLY,
-            ) ?: return false
+            )
+            // A known but incompatible rate must not strand a display at the previous
+            // stream's rate. Switching to baseline with CDS_FULLSCREEN would still hold it.
+            if (target == null || modesEquivalent(base, target)) {
+                return appliedMode != null && restoreBaselineLocked()
+            }
 
             if (modesEquivalent(current, target)) {
                 return false
             }
-            val prevApplied = appliedMode
-            if (prevApplied != null && modesEquivalent(prevApplied, target)) {
-                return false
-            }
-
+            val journal = recovery
+            val monitor = if (journal != null) {
+                if (deviceName.isNullOrBlank()) return false
+                val identity = runCatching { backend.stableMonitorId(deviceName) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: return false
+                if (ownedMonitor != null && identity != ownedMonitor) return false
+                val entry = WindowsAfrRecovery.Entry(deviceName, identity, base, target)
+                if (runCatching { journal.save(entry) }.isFailure) return false
+                identity
+            } else null
             val ok = backend.applyMode(deviceName, target, CDS_FULLSCREEN)
             if (ok) {
                 appliedMode = target
+                ownedMonitor = monitor
                 registerShutdownHookLocked()
+            } else if (previous == null) {
+                journal?.clear()
+            } else if (journal != null && deviceName != null && monitor != null) {
+                runCatching { journal.save(WindowsAfrRecovery.Entry(deviceName, monitor, base, previous)) }
             }
             return ok
         }
@@ -202,8 +244,9 @@ class WindowsDisplayAfrManager(
             restoreBaselineLocked()
             cachedModeKey = null
             cachedModes = emptyList()
-            hookToRemove = shutdownHook
-            shutdownHook = null
+            // A transient failure during close still needs the shutdown retry.
+            hookToRemove = if (appliedMode == null) shutdownHook else null
+            if (hookToRemove != null) shutdownHook = null
         }
         if (hookToRemove != null) {
             runCatching { Runtime.getRuntime().removeShutdownHook(hookToRemove) }
@@ -212,22 +255,68 @@ class WindowsDisplayAfrManager(
         runCatching { afrDispatcher.close() }
     }
 
+    private fun recoverPreviousModeLocked(): Boolean {
+        val journal = recovery ?: return true
+        if (recoveryChecked) return true
+        val entry = runCatching { journal.read() }.getOrElse { return false }
+        if (entry == null) {
+            recoveryChecked = true
+            return true
+        }
+        val stableId = runCatching { backend.stableMonitorId(entry.device) }.getOrNull()
+        if (stableId != entry.monitor) return false
+        val current = backend.getCurrentMode(entry.device) ?: return false
+        if (!modesEquivalent(current, entry.applied)) {
+            // Ownership expired: the OS or user selected a different mode after exit.
+            journal.clear()
+            recoveryChecked = true
+            return true
+        }
+        // Never pass an untrusted marker's raw mode to ChangeDisplaySettingsEx.
+        val base = backend.enumerateModes(entry.device).firstOrNull {
+            modesEquivalent(it, entry.baseline) && it.width == current.width && it.height == current.height &&
+                it.bitsPerPel == current.bitsPerPel && it.displayOrientation == current.displayOrientation
+        } ?: return false
+        baselineDeviceName = entry.device
+        ownedMonitor = entry.monitor
+        baselineMode = base
+        appliedMode = current
+        registerShutdownHookLocked()
+        recoveryChecked = true
+        return restoreBaselineLocked()
+    }
+
+    private fun isOwnedDisplayLocked(): Boolean {
+        val monitor = ownedMonitor ?: return true
+        val device = baselineDeviceName ?: return false
+        return runCatching { backend.stableMonitorId(device) }.getOrNull() == monitor
+    }
+
+    private fun clearOwnershipLocked() {
+        recovery?.clear()
+        ownedMonitor = null
+        retryRestore = false
+        appliedMode = null
+        baselineMode = null
+        baselineDeviceName = null
+    }
+
     private fun restoreBaselineLocked(): Boolean {
-        val base = baselineMode
-        val dev = baselineDeviceName
-        val hadApplied = appliedMode != null
-        if (!hadApplied) {
+        val applied = appliedMode ?: run {
             baselineMode = null
             baselineDeviceName = null
             return true
         }
-        val restored = runCatching { backend.restoreDefaultMode(dev, base) }.getOrDefault(false)
-        if (restored) {
-            // M12: clear baseline only after confirmed restoration so transient failures retry on next tick/shutdown.
-            appliedMode = null
-            baselineMode = null
-            baselineDeviceName = null
+        retryRestore = true
+        if (!isOwnedDisplayLocked()) return false
+        val dev = baselineDeviceName
+        val current = runCatching { backend.getCurrentMode(dev) }.getOrNull() ?: return false
+        if (!modesEquivalent(current, applied)) {
+            clearOwnershipLocked()
+            return true
         }
+        val restored = runCatching { backend.restoreDefaultMode(dev, baselineMode) }.getOrDefault(false)
+        if (restored) clearOwnershipLocked()
         return restored
     }
 
@@ -235,12 +324,7 @@ class WindowsDisplayAfrManager(
         if (shutdownHook != null) return
         val hook = Thread({
             synchronized(lock) {
-                if (appliedMode != null) {
-                    runCatching { backend.restoreDefaultMode(baselineDeviceName, baselineMode) }
-                    appliedMode = null
-                    baselineMode = null
-                    baselineDeviceName = null
-                }
+                if (appliedMode != null) restoreBaselineLocked()
                 shutdownHook = null
             }
         }, "dialbird-win32-afr-restore").apply { isDaemon = true }
@@ -346,6 +430,9 @@ class WindowsDisplayAfrManager(
     }
 
     internal class Win32User32AfrBackend : AfrDisplayBackend {
+        override fun stableMonitorId(deviceName: String): String? =
+            WindowsDisplayHdrController.Win32DisplayHdrBackend().stableMonitorPath(deviceName)
+
         override fun resolveDeviceName(window: Window?): String? {
             if (!Platform.isWindows() || window == null || !window.isDisplayable) return null
             val u32 = User32Display.INSTANCE ?: return null
@@ -484,10 +571,11 @@ class WindowsDisplayAfrManager(
             }
         }
 
-        /** True when [refreshHz] already shows [videoFpsFloat] without judder (an integer multiple 1..5). */
+        /** Includes high refresh displays up to 240 Hz for 24 fps and NTSC film. */
+        private const val MAX_REFRESH_MULTIPLE = 10
         fun isJudderFreeRefresh(refreshHz: Float, videoFpsFloat: Float): Boolean {
             if (refreshHz <= 1f || videoFpsFloat <= 1f) return false
-            return (1..5).any { mult -> isWithinAfrTolerance(refreshHz, videoFpsFloat * mult) }
+            return (1..MAX_REFRESH_MULTIPLE).any { mult -> isWithinAfrTolerance(refreshHz, videoFpsFloat * mult) }
         }
 
         /**
@@ -509,6 +597,13 @@ class WindowsDisplayAfrManager(
             ) {
                 return currentMode
             }
+            // Release a temporary rate from the previous channel when Seamless Only can
+            // return to a judder-free baseline. Always Match explicitly requests native cadence.
+            if (seamlessOnly &&
+                isJudderFreeRefresh(baselineMode.refreshRateHz, videoFpsFloat)
+            ) {
+                return baselineMode
+            }
             val pool = (supportedModes + currentMode).filter { mode ->
                 mode.width == baselineMode.width &&
                     mode.height == baselineMode.height &&
@@ -523,7 +618,7 @@ class WindowsDisplayAfrManager(
             var bestScore = Float.MAX_VALUE
             for (mode in pool) {
                 val interlacedPenalty = if (mode.displayFlags != baselineMode.displayFlags) 2f else 0f
-                for (mult in 1..5) {
+                for (mult in 1..MAX_REFRESH_MULTIPLE) {
                     val targetHz = videoFpsFloat * mult
                     if (isWithinAfrTolerance(mode.refreshRateHz, targetHz)) {
                         val relDiff = abs(mode.refreshRateHz - targetHz) / targetHz

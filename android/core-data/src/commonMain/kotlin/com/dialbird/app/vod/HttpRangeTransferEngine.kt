@@ -352,9 +352,9 @@ internal class HttpRangeTransferEngine(
                                     partPath = partPath,
                                     ckptPath = ckptPath,
                                     activeReq = outcome.activeRequest,
+                                    wifiOnly = wifiOnly,
                                     expectedExactPartSize = outcome.totalBytes,
                                     reportedDownloadedBytes = outcome.totalBytes,
-                                    reportedTotalBytes = outcome.totalBytes,
                                     maxStorageBytes = maxStorageBytes,
                                     otherUsedBytes = currentOtherUsedBytes(forceRefreshDisk = true),
                                     posterDownloadUrl = posterDownloadUrl,
@@ -535,7 +535,12 @@ internal class HttpRangeTransferEngine(
                                                     pendingFirstRead = -2L
                                                     r
                                                 } else {
-                                                    resp.source.read(scratch, CHUNK_BYTES)
+                                                    try {
+                                                        resp.source.read(scratch, CHUNK_BYTES)
+                                                    } catch (network: IOException) {
+                                                        midBodyIoError = network
+                                                        break
+                                                    }
                                                 }
                                                 if (read < 0L) {
                                                     // P21: Single Wi-Fi check at unknown-length EOF prevents false completion after Wi-Fi drop.
@@ -620,11 +625,9 @@ internal class HttpRangeTransferEngine(
                                             }
                                             ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
                                             sink.flush()
-                                        } catch (io: IOException) {
-                                            runCatching { sink.flush() }
-                                            midBodyIoError = io
                                         } finally {
-                                            runCatching { sink.close() }
+                                            // Flush/close failures are local storage errors. Never retry them as reads.
+                                            sink.close()
                                         }
                                         if (rangeOverrun) {
                                             fileSystem.delete(ckptPath, mustExist = false)
@@ -646,7 +649,9 @@ internal class HttpRangeTransferEngine(
                                                     )
                                                 }
                                             }
-                                            val canAutoResume = entry.itemKind != VodDownloadManager.CATCHUP &&
+                                            val closedSize = fileSystem.metadataOrNull(partPath)?.size
+                                            val canAutoResume = closedSize == currentDownloaded &&
+                                                entry.itemKind != VodDownloadManager.CATCHUP &&
                                                 hasResumeValidator &&
                                                 currentDownloaded > 0L
                                             if (canAutoResume) {
@@ -825,9 +830,9 @@ internal class HttpRangeTransferEngine(
                                             partPath = partPath,
                                             ckptPath = ckptPath,
                                             activeReq = activeReq,
-                                            expectedExactPartSize = if (entry.itemKind == VodDownloadManager.CATCHUP) totalBytes else null,
+                                            wifiOnly = wifiOnly,
+                                            expectedExactPartSize = totalBytes.takeIf { it > 0L } ?: currentDownloaded,
                                             reportedDownloadedBytes = currentDownloaded,
-                                            reportedTotalBytes = totalBytes,
                                             maxStorageBytes = maxStorageBytes,
                                             otherUsedBytes = currentOtherUsedBytes(forceRefreshDisk = true),
                                             posterDownloadUrl = posterDownloadUrl,
@@ -859,6 +864,7 @@ internal class HttpRangeTransferEngine(
                 }
                 throw c
             } catch (t: Throwable) {
+                if (t is DownloadPromotion.Pending) throw t
                 if (ConcurrentDownloadCoordinator.isCancelRequested(transferKey)) {
                     runCatching { fileSystem.delete(partPath, mustExist = false) }
                     runCatching { fileSystem.delete(ckptPath, mustExist = false) }
@@ -938,9 +944,9 @@ internal class HttpRangeTransferEngine(
         partPath: Path,
         ckptPath: Path,
         activeReq: ResolvedPlaybackRequest,
+        wifiOnly: Boolean,
         expectedExactPartSize: Long?,
         reportedDownloadedBytes: Long,
-        reportedTotalBytes: Long,
         maxStorageBytes: Long,
         otherUsedBytes: Long,
         posterDownloadUrl: String?,
@@ -973,6 +979,7 @@ internal class HttpRangeTransferEngine(
                     posterSourceUrl = posterDownloadUrl,
                     trustedOriginUrl = activeReq.url,
                     remainingQuotaBytes = remainingSidecarQuota,
+                    networkAllowed = { !wifiOnly || isWifiConnected() },
                     onFileCreated = { created.add(it) },
                 )
             } else {
@@ -991,43 +998,20 @@ internal class HttpRangeTransferEngine(
                         throw IOException("Partial file size mismatch before promotion ($verifiedPartSize != $expectedExactPartSize)")
                     }
                 }
-                OfflineSidecarFetcher.safeAtomicMove(fileSystem, partPath, targetPath)
-                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-                val finalSize = fileSystem.metadata(targetPath).size ?: reportedDownloadedBytes
-                val finalTotal = if (reportedTotalBytes > 0L) maxOf(reportedTotalBytes, finalSize) else finalSize
-                val now = nowMs()
+                val finalSize = expectedExactPartSize ?: reportedDownloadedBytes
                 val fresh = dao.getById(cleanId) ?: entry
-                if (updatedPosterUrl != fresh.posterUrl || updatedSidecarsJson != fresh.subtitleSidecarsJson) {
-                    val done = fresh.copy(
-                        posterUrl = updatedPosterUrl,
-                        subtitleSidecarsJson = updatedSidecarsJson,
-                        bytesDownloaded = finalSize,
-                        totalBytes = finalTotal,
-                        status = VodDownloadEntity.STATUS_COMPLETED,
-                        errorDetail = "",
-                        updatedAtEpochMs = now,
-                    )
-                    dao.upsert(done)
-                    done
-                } else {
-                    dao.updateProgress(
-                        downloadId = cleanId,
-                        bytesDownloaded = finalSize,
-                        totalBytes = finalTotal,
-                        status = VodDownloadEntity.STATUS_COMPLETED,
-                        errorDetail = "",
-                        updatedAtEpochMs = now,
-                    )
-                    fresh.copy(
-                        bytesDownloaded = finalSize,
-                        totalBytes = finalTotal,
-                        status = VodDownloadEntity.STATUS_COMPLETED,
-                        errorDetail = "",
-                        updatedAtEpochMs = now,
-                    )
-                }
+                DownloadPromotion.commit(dao, fileSystem, targetPath, fresh.copy(
+                    posterUrl = updatedPosterUrl,
+                    subtitleSidecarsJson = updatedSidecarsJson,
+                    bytesDownloaded = finalSize,
+                    totalBytes = finalSize,
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                ))
             }
         } catch (t: Throwable) {
+            if (t is DownloadPromotion.Pending) throw t
             // P09-04: Always delete untracked newly-created sidecars/poster files on any failure before rethrowing;
             // the row only receives these paths in the final atomic commit.
             for (path in created) runCatching { fileSystem.delete(path, mustExist = false) }

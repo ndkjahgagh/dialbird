@@ -89,7 +89,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class MainViewModel(
     app: Application,
-    private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    private val savedStateHandle: SavedStateHandle,
 ) : AndroidViewModel(app) {
 
     private val androidPrefs = app.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
@@ -687,7 +687,6 @@ class MainViewModel(
         assOverlayController.release()
         playerPool.bindAssOverlayController(null)
         playbackEngine.detach()
-        super.onCleared()
     }
 
     internal enum class NetworkTransitionDecision {

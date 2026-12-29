@@ -207,7 +207,9 @@ internal fun IptvPlayerPool.ext_applyLiveSettings(
     slot.audioGainPercent = config.clampedAudioGainPercent
     applyLoudnessEnhancerForSlot(slot, slot.player.audioSessionId)
     if (aspectMode != null) {
-        slot.player.videoScalingMode = if (aspectMode == VideoAspectMode.FILL) {
+        // Single-player Fill uses a uniformly scaled view. A configuration refresh
+        // must not re-enable a second, source-pixel crop while that view is attached.
+        slot.player.videoScalingMode = if (slot.isMultiViewMode && aspectMode == VideoAspectMode.FILL) {
             C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
         } else {
             C.VIDEO_SCALING_MODE_SCALE_TO_FIT
@@ -381,7 +383,9 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
         ext_releaseSlotOnMain(slotIndex, staggerReleaseDelayMs = 0L)
     }
 
-    val loadControl = DynamicAdaptiveLoadControl(bufferPolicy)
+    val loadControl = DynamicAdaptiveLoadControl(bufferPolicy).also {
+        if (underMemoryPressure) it.shedBuffersForMemoryPressure(memoryTrimLevel)
+    }
     val liveSpeedControl = DynamicLivePlaybackSpeedControl(
         initialProfile = config.liveBufferProfile,
         initialAllowTimeStretch = routingPlan.allowTimeStretch,

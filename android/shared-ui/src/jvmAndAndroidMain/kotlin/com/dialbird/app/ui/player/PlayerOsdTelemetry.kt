@@ -28,7 +28,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.graphics.Color
+import com.dialbird.app.ui.PlatformSystemInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,6 +76,7 @@ internal class PlayerDiagnosticsState {
     var showStreamLockPopup by mutableStateOf(false)
     var outputReady by mutableStateOf(false)
     var isRadioStation by mutableStateOf(false)
+    var memorySample by mutableStateOf<ProcessMemorySample?>(null)
 }
 
 private data class TelemetrySlotProjection(
@@ -182,7 +185,21 @@ internal fun PlayerTelemetryCollectorLeaf(
     PlatformRepeatWhileStarted(key1 = telemetryPollKey) {
         if (!needSnapshot || (!outputReady && !showStatsForNerds)) return@PlatformRepeatWhileStarted
         while (true) {
+            val sampled = if (showStatsForNerds) {
+                val cached = diagnosticsState.memorySample
+                val nowMs = PlatformSystemInfo.elapsedRealtimeMs()
+                val samplePss = cached == null || nowMs - cached.pssTimeMs >= 10_000L
+                withContext(Dispatchers.IO) {
+                    sampleProcessMemory(
+                        includePss = samplePss,
+                        fallbackPssMb = cached?.pssMb,
+                        pssTimeMs = if (samplePss) nowMs else cached?.pssTimeMs ?: nowMs,
+                    )
+                }
+            } else null
+            // Publish both observations in a single main-thread turn.
             val snap = viewModel.captureCurrentDiagnostics(0)
+            diagnosticsState.memorySample = sampled
             diagnosticsState.lockDiag = snap
             val nextPills = if (snap == null) {
                 emptyList()
@@ -247,20 +264,18 @@ internal fun PlayerTelemetryCollectorLeaf(
 
 @Composable
 internal fun PlayerStatsOverlayHost(
-    viewModel: DialbirdStore,
     diagnosticsState: PlayerDiagnosticsState,
     sp: ActivePlaybackState,
     pgsHdrBrightnessPercent: Int,
     useLibassForAss: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateMultiplatform()
     StatsForNerdsOverlay(
         diag = diagnosticsState.lockDiag,
         sp = sp,
         pgsHdrBrightnessPercent = pgsHdrBrightnessPercent,
         useLibassForAss = useLibassForAss,
-        playerPoolRevision = playerPoolRevision,
+        memorySample = diagnosticsState.memorySample,
         modifier = modifier,
     )
 }
@@ -361,27 +376,17 @@ internal fun PlayerOsdFormatBadgesHost(
 
 @Composable
 internal fun PlayerRadioStationOverlay(
-    viewModel: DialbirdStore,
-    activeChannel: ChannelEntity?,
-    isCasting: Boolean,
-    isLiveStream: Boolean,
-    errorMessage: String?,
+    activeChannel: ChannelEntity,
     currentProgramTitle: String,
     subtitle: String,
     isTvDevice: Boolean,
+    compact: Boolean,
 ) {
-    val activeChannelId = activeChannel?.channelId ?: return
-    val showRadio by remember(viewModel, isCasting, isLiveStream, errorMessage, activeChannelId) {
-        viewModel.playbackEngine.slots
-            .map { slots ->
-                val s = slots[0]
-                !isCasting && isLiveStream && errorMessage == null && s?.isRadio == true &&
-                    s.channelId == activeChannelId && !s.firstFrameRendered
-            }
-            .distinctUntilChanged()
-    }.collectAsStateMultiplatform(initial = false)
-    if (!showRadio) return
-    Box(Modifier.fillMaxSize().background(Color(0xFF0A1016)), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
+        if (compact) {
+            ChannelBadgeOrLogo(activeChannel, size = 40.dp)
+            return@Box
+        }
         Row(
             Modifier.widthIn(max = 480.dp).padding(24.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp),

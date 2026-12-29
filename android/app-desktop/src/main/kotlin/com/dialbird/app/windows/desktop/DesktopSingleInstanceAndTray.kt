@@ -501,31 +501,34 @@ class DesktopSingleInstanceCoordinator private constructor(
 
         fun raiseAwtWindow(window: Window?) {
             if (window == null) return
-            SwingUtilities.invokeLater {
-                val frame = window as? Frame
-                val wasIconified = frame != null && (frame.extendedState and Frame.ICONIFIED) != 0
-                window.isVisible = true
-                frame?.let { f ->
-                    if (wasIconified) {
-                        f.extendedState = f.extendedState and Frame.ICONIFIED.inv()
-                    }
-                }
-                if (Platform.isWindows() && window.isDisplayable) {
-                    runCatching {
-                        val hwnd = WinDef.HWND(Native.getWindowPointer(window))
-                        val isIconic = runCatching {
-                            Win32RestoreHelper.INSTANCE?.IsIconic(hwnd) ?: false
-                        }.getOrDefault(wasIconified)
-                        User32.INSTANCE.ShowWindow(
-                            hwnd,
-                            if (isIconic) WinUser.SW_RESTORE else WinUser.SW_SHOW,
-                        )
-                        User32.INSTANCE.SetForegroundWindow(hwnd)
-                    }
-                }
-                window.toFront()
-                window.requestFocus()
+            if (!SwingUtilities.isEventDispatchThread()) {
+                SwingUtilities.invokeLater { raiseAwtWindow(window) }
+                return
             }
+            // A pop-out can close as soon as its promotion callback returns. Restore the host in this EDT turn.
+            val frame = window as? Frame
+            val wasIconified = frame != null && (frame.extendedState and Frame.ICONIFIED) != 0
+            window.isVisible = true
+            frame?.let { f ->
+                if (wasIconified) {
+                    f.extendedState = f.extendedState and Frame.ICONIFIED.inv()
+                }
+            }
+            if (Platform.isWindows() && window.isDisplayable) {
+                runCatching {
+                    val hwnd = WinDef.HWND(Native.getWindowPointer(window))
+                    val isIconic = runCatching {
+                        Win32RestoreHelper.INSTANCE?.IsIconic(hwnd) ?: false
+                    }.getOrDefault(wasIconified)
+                    User32.INSTANCE.ShowWindow(
+                        hwnd,
+                        if (isIconic) WinUser.SW_RESTORE else WinUser.SW_SHOW,
+                    )
+                    User32.INSTANCE.SetForegroundWindow(hwnd)
+                }
+            }
+            window.toFront()
+            window.requestFocus()
         }
 
         private interface Win32RestoreHelper : com.sun.jna.win32.StdCallLibrary {
@@ -668,7 +671,7 @@ class DesktopTrayManager(
         }
         currentLanguageTag = initialLanguageTag
         hasDvrSummary = false
-        val strings = DesktopTrayAndDialogStrings.forLanguageTag(initialLanguageTag)
+        val strings = DesktopTrayAndDialogStrings.forTray(initialLanguageTag)
         return runCatching {
             val img = loadTrayAwtImage()
             val popup = PopupMenu()
@@ -775,7 +778,7 @@ class DesktopTrayManager(
         val icon = trayIcon ?: return false
         if (!isInstalled) return false
         pendingNotificationAction = onClick
-        pendingNotificationAtMs = System.currentTimeMillis()
+        pendingNotificationAtMs = monotonicNowMs()
         SwingUtilities.invokeLater {
             runCatching { icon.displayMessage(caption, text, TrayIcon.MessageType.INFO) }
         }
@@ -787,12 +790,12 @@ class DesktopTrayManager(
         pendingNotificationAtMs = 0L
     }
 
-    internal fun setPendingNotificationActionForTest(action: (() -> Unit)?, timestampMs: Long = System.currentTimeMillis()) {
+    internal fun setPendingNotificationActionForTest(action: (() -> Unit)?, timestampMs: Long = monotonicNowMs()) {
         pendingNotificationAction = action
         pendingNotificationAtMs = timestampMs
     }
 
-    internal fun takePendingNotificationAction(nowMs: Long = System.currentTimeMillis()): (() -> Unit)? {
+    internal fun takePendingNotificationAction(nowMs: Long = monotonicNowMs()): (() -> Unit)? {
         val action = pendingNotificationAction ?: return null
         val postedAtMs = pendingNotificationAtMs
         pendingNotificationAction = null
@@ -809,7 +812,7 @@ class DesktopTrayManager(
     }
 
     private fun refreshTrayLabelsOnEdt() {
-        val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+        val strings = DesktopTrayAndDialogStrings.forTray(currentLanguageTag)
         openItemRef?.label = strings.openApp
         playPauseItem?.apply {
             isEnabled = lastPlayerOpen
@@ -844,7 +847,7 @@ class DesktopTrayManager(
         lastHasMvTiles = hasMultiViewTiles
         if (!isInstalled) return
         SwingUtilities.invokeLater {
-            val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+            val strings = DesktopTrayAndDialogStrings.forTray(currentLanguageTag)
             playPauseItem?.apply {
                 isEnabled = isPlayerOpen
                 label = resolvePlayPauseLabel(strings, isPlayerOpen, isPaused)
@@ -916,7 +919,7 @@ class DesktopTrayManager(
         lastScheduledDvr = scheduledCount
         if (!isInstalled) return
         SwingUtilities.invokeLater {
-            val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+            val strings = DesktopTrayAndDialogStrings.forTray(currentLanguageTag)
             val label = resolveDvrStatusLabel(strings, hasSummary = true, activeCount = activeCount, scheduledCount = scheduledCount)
             dvrStatusItem?.label = label
             trayIcon?.toolTip = strings.trayDvrTooltipFmt(label)
@@ -1048,6 +1051,31 @@ internal data class DesktopTrayAndDialogStrings(
     val selectDvrFolderTitle: String,
 ) {
     companion object {
+        /** AWT PopupMenu is a MenuComponent with no ComponentOrientation setter. Isolate RTL labels at the peer. */
+        fun forTray(rawTag: String): DesktopTrayAndDialogStrings {
+            val labels = forLanguageTag(rawTag)
+            if (!DialbirdLocales.isRtlLocale(DialbirdLocales.resolveLocaleForTag(rawTag))) return labels
+            fun rtl(value: String) = "\u200F\u2067$value\u2069\u200F"
+            return labels.copy(
+                trayDefaultTooltip = rtl(labels.trayDefaultTooltip),
+                openApp = rtl(labels.openApp),
+                pauseOrResume = rtl(labels.pauseOrResume),
+                pausePlayback = rtl(labels.pausePlayback),
+                resumePlayback = rtl(labels.resumePlayback),
+                popOutMultiView = rtl(labels.popOutMultiView),
+                dvrInitialStatus = rtl(labels.dvrInitialStatus),
+                dvrRecordingFmt = { active, scheduled -> rtl(labels.dvrRecordingFmt(active, scheduled)) },
+                dvrScheduledFmt = { rtl(labels.dvrScheduledFmt(it)) },
+                trayDvrTooltipFmt = { rtl(labels.trayDvrTooltipFmt(it)) },
+                copyPairingSecret = rtl(labels.copyPairingSecret),
+                resetPairing = rtl(labels.resetPairing),
+                closeToTray = rtl(labels.closeToTray),
+                minimizeToTray = rtl(labels.minimizeToTray),
+                nativeHdrSurface = rtl(labels.nativeHdrSurface),
+                quitKeepDvrActive = rtl(labels.quitKeepDvrActive),
+            )
+        }
+
         fun forLanguageTag(rawTag: String): DesktopTrayAndDialogStrings {
             val norm = DialbirdLocales.normalizeTag(rawTag).lowercase(Locale.ROOT)
             return when {
@@ -1269,24 +1297,27 @@ class IdleCursorController(
                 )
             }.getOrNull()
         }
+    }
+}
 
-        fun applyCursorHidden(window: Window?, blankCursor: Cursor?, hidden: Boolean) {
-            if (window == null || GraphicsEnvironment.isHeadless()) return
-            val targetCursor = if (hidden && blankCursor != null) {
-                blankCursor
-            } else {
-                Cursor.getDefaultCursor()
-            }
-            SwingUtilities.invokeLater {
-                if (window.cursor !== targetCursor) {
-                    window.cursor = targetCursor
-                }
-                (window as? javax.swing.RootPaneContainer)?.contentPane?.let { cp ->
-                    if (cp.cursor !== targetCursor) {
-                        cp.cursor = targetCursor
-                    }
-                }
-            }
+/** Per-window cursor override. Child Skia layers and heavyweight canvases can own their own cursors. */
+internal class DesktopCursorOverride(private val blank: Cursor) {
+    private val saved = java.util.IdentityHashMap<java.awt.Component, Cursor?>()
+
+    fun hide(component: java.awt.Component) {
+        if (!saved.containsKey(component)) {
+            saved[component] = if (component.isCursorSet) component.cursor else null
         }
+        component.cursor = blank
+        if (component is java.awt.Container) {
+            component.components.forEach(::hide)
+        }
+    }
+
+    fun restore() {
+        saved.forEach { (component, previous) ->
+            if (component.isCursorSet && component.cursor === blank) component.cursor = previous
+        }
+        saved.clear()
     }
 }

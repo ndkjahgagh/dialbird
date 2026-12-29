@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +33,7 @@ import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdObsidian
@@ -148,13 +151,12 @@ internal fun DialbirdPinDotsDisplay(
                         .background(
                             when {
                                 filled -> dotColor
-                                outlinedEmpty -> Color.Transparent
-                                else -> DialbirdCardDivider
+                                else -> Color.Transparent
                             },
                         )
                         .let { base ->
-                            if (outlinedEmpty && !filled) {
-                                base.border(1.5.dp, DialbirdBorderSubtle, CircleShape)
+                            if (!filled) {
+                                base.border(1.5.dp, DialbirdTextMuted, CircleShape)
                             } else {
                                 base
                             }
@@ -186,10 +188,17 @@ internal fun DialbirdTvPinKeypad(
     modifier: Modifier = Modifier,
 ) {
     val isFull = valueLength >= maxDigits
-    LaunchedEffect(isFull, enabled) {
-        if (isFull && enabled && fullFocusRequester != null) {
+    val hadDigits = remember(initialFocus) { mutableStateOf(false) }
+    LaunchedEffect(valueLength, enabled, initialFocus, fullFocusRequester) {
+        val emptied = hadDigits.value && valueLength == 0
+        hadDigits.value = valueLength > 0
+        if (enabled && isFull && fullFocusRequester != null) {
             withFrameNanos { }
             fullFocusRequester.requestFocusSafely()
+        } else if (enabled && emptied) {
+            // Both Clear and Backspace have just lost their focus targets.
+            withFrameNanos { }
+            initialFocus.requestFocusSafely()
         }
     }
     Column(

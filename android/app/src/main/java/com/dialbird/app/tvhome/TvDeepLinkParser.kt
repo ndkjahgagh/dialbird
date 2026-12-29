@@ -58,7 +58,8 @@ internal object TvDeepLinkParser {
     ): TvHomeChannelPublisher.DeepLinkTarget? {
         if (!scheme.equals(DEEP_LINK_SCHEME, ignoreCase = true)) return null
         val host = authority?.lowercase(Locale.ROOT) ?: return null
-        val id = pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
+        if (pathSegments.any { it.isBlank() || it.any(Char::isISOControl) }) return null
+        val id = pathSegments.singleOrNull()
         return when (host) {
             HOST_CHANNEL -> id?.let(TvHomeChannelPublisher.DeepLinkTarget::Channel)
             HOST_REPLAY -> id?.let(TvHomeChannelPublisher.DeepLinkTarget::Replay)
@@ -74,15 +75,12 @@ internal object TvDeepLinkParser {
                     } else null
                 } else null
             }
-            HOST_PLEX -> {
-                val segments = pathSegments.filter { it.isNotBlank() }
-                when {
-                    segments.size >= 2 -> TvHomeChannelPublisher.DeepLinkTarget.Plex(segments[0], segments[1])
-                    segments.size == 1 -> TvHomeChannelPublisher.DeepLinkTarget.Plex("", segments[0])
-                    else -> null
-                }
+            HOST_PLEX -> when (pathSegments.size) {
+                2 -> TvHomeChannelPublisher.DeepLinkTarget.Plex(pathSegments[0], pathSegments[1])
+                1 -> TvHomeChannelPublisher.DeepLinkTarget.Plex("", pathSegments[0])
+                else -> null
             }
-            HOST_HOME -> TvHomeChannelPublisher.DeepLinkTarget.Home
+            HOST_HOME -> TvHomeChannelPublisher.DeepLinkTarget.Home.takeIf { pathSegments.isEmpty() }
             else -> null
         }
     }

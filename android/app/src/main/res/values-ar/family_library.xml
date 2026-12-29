@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">فيديوهات العائلة</string>
+    <string name="family_lib_intro">اختر فيديو لمشاهدته بدون إنترنت.</string>
+    <string name="family_lib_empty">يمكن لشخص بالغ إضافة المزيد من الفيديوهات من هذا الجهاز.</string>
+    <string name="family_lib_privacy">الخصوصية</string>
+    <string name="family_lib_parent">للأهل</string>
+    <string name="family_lib_manage">اختيار فيديوهات العائلة</string>
+    <string name="family_lib_instructions">اختر فيديوهات MP4 راجعتها وتناسب الأطفال. يحفظ Dialbird نسخة خاصة على هذا الجهاز. لن يؤدي حذف النسخة إلى حذف الأصل. يمكنك إضافة 12 فيديو بحد أقصى، حتى 512 ميغابايت لكل فيديو و2 غيغابايت إجمالاً.</string>
+    <string name="family_lib_add">إضافة فيديو</string>
+    <string name="family_lib_done">تم</string>
+    <string name="family_lib_busy">جارٍ تحديث الفيديوهات…</string>
+    <string name="family_lib_added">تمت إضافة الفيديو.</string>
+    <string name="family_lib_removed">تم حذف النسخة.</string>
+    <string name="family_lib_failed">تعذر تحديث المكتبة. تحقق من المساحة المتاحة واختر ملف MP4 من ذاكرة الجهاز.</string>
+    <string name="family_lib_no_picker">لا تتوفر أداة متوافقة لاختيار الملفات على هذا الجهاز.</string>
+    <string name="family_lib_number">الفيديو %1$d</string>
+    <string name="family_lib_remove">إزالة</string>
+    <string name="family_lib_remove_number">إزالة الفيديو %1$d</string>
+    <string name="family_lib_sample">غروب الشمس على البحيرة</string>
+    <string name="family_lib_error">يتعذر تشغيل هذا الفيديو على هذا الجهاز.</string>
+    <string name="family_lib_back">رجوع</string>
+    <string name="family_lib_rewind">رجوع 10 ثوانٍ</string>
+    <string name="family_lib_forward">تقديم 10 ثوانٍ</string>
+    <string name="family_lib_play">تشغيل</string>
+    <string name="family_lib_pause">إيقاف مؤقت</string>
+    <string name="family_lib_replay">إعادة</string>
+</resources>

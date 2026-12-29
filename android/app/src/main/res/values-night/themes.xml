@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dialbird_launch_canvas">#000000</color>
+    <color name="dialbird_launch_accent">#52D1E8</color>
+    <bool name="dialbird_launch_light_bars">false</bool>
+</resources>

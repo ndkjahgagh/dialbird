@@ -21,6 +21,92 @@ import org.junit.Test
  * (`P0-12`, `P0-15`, `APP-P1-00`, `APP-P1-3`, `APP-P1-13`, `APP-P3-1`, `APP-P3-4`).
  */
 class TvHomeRemediationTest {
+    @Test
+    fun recycledPreviewIdsAndInvalidProviderInsertIdsAreNeverAccepted() {
+        val expected = TvHomeChannelPublisher.HOME_CHANNEL_PROVIDER_ID
+        assertEquals(11L, TvHomeChannelPublisher.validProviderId(11L))
+        assertTrue(TvPreviewChannelPublisher.matchesHomeChannel(11L, expected))
+        assertTrue(TvPreviewChannelPublisher.matchesHomeChannel(11L, expected, 11L))
+        assertFalse(TvPreviewChannelPublisher.matchesHomeChannel(11L, expected, 12L))
+        assertFalse(TvPreviewChannelPublisher.matchesHomeChannel(11L, "another-channel", 11L))
+        assertFalse(TvPreviewChannelPublisher.matchesHomeChannel(11L, null, 11L))
+        for (invalid in listOf(0L, -1L, Long.MIN_VALUE)) {
+            assertNull(TvHomeChannelPublisher.validProviderId(invalid))
+            assertFalse(TvPreviewChannelPublisher.matchesHomeChannel(invalid, expected))
+        }
+    }
+
+    @Test
+    fun launcherAddsRequireOwnershipAndOnlyClearAliasesOfTheSameChannel() {
+        val owner = "com.dialbird.app"
+        val watch = TvHomeDismissalStore.QueriedProgramRow("channel:123", 1, owner)
+        val preview = TvHomeDismissalStore.QueriedProgramRow("ch:123", 1, owner)
+        assertEquals("channel:123", TvHomeDismissalStore.resolveVerifiedAddedToWatchNextProviderId(2L, watch, 3L, preview, owner))
+        assertNull(TvHomeDismissalStore.resolveVerifiedAddedToWatchNextProviderId(2L, watch, 3L, preview.copy(packageName = null), owner))
+        assertNull(TvHomeDismissalStore.resolveVerifiedAddedToWatchNextProviderId(2L, watch, 3L, preview.copy(providerId = "ch:channel:123"), owner))
+        assertFalse(TvHomeDismissalStore.shouldAcceptBrowsableDisabled(preview.copy(browsable = 0, packageName = null), owner))
+        val aliases = TvHomeDismissalStore.addedProgramKeys("channel:123")
+        assertEquals(setOf("ch:123", "channel:123"), aliases)
+        val dismissed = listOf("ch:123", "channel:123", "game:123", "recording:123", "replay:123").associateWith { 40L }
+        val remaining = TvHomeDismissalStore.pruneAndMergeDismissedMap(dismissed, keysToRemove = aliases, nowMs = 41L)
+        assertEquals(setOf("game:123", "recording:123", "replay:123"), remaining.keys)
+    }
+
+    @Test
+    fun orphanedProgramCardsCannotBypassProfileFiltersOnEitherShelf() {
+        val adult = UserProfileEntity(id = "adult", name = "Adult")
+        val item = PlaybackProgressEntity("catchup:deleted", "catchup", "del", "Old show", "gone", 30_000L, 120_000L, 1_000L)
+        val saved = watchNextRow(7, "game:old", TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_WATCHLIST, "gone")
+        fun check(profile: UserProfileEntity?, rules: ParentRules, allowed: Boolean) {
+            assertEquals(allowed, TvHomeChannelPublisher.mayKeepUnresolvedCard(profile, rules))
+            assertEquals(
+                allowed,
+                TvWatchNextPublisher.isUserAddedRowAllowed(
+                    saved, true, profile, rules, emptyMap(), emptyMap(), emptyMap(),
+                ),
+            )
+            assertEquals(
+                if (allowed) listOf(item) else emptyList(),
+                TvWatchNextPublisher.filterWatchNextForProfile(
+                    listOf(item), profile, rules, emptyMap(), emptyMap(), emptyMap(),
+                ),
+            )
+        }
+        check(adult, ParentRules(), true)
+        check(adult.copy(allowedGroupsJson = """["News"]"""), ParentRules(), false)
+        check(adult.copy(countryFilterJson = """{"allowedCountries":["US"]}"""), ParentRules(), false)
+        check(adult.copy(isKidsProfile = true), ParentRules(), false)
+        check(adult, ParentRules(enabled = true, unlocked = false), false)
+        check(null, ParentRules(), false)
+    }
+
+    @Test
+    fun deepLinksAcceptCanonicalAndLegacyTargetsOnly() {
+        fun parse(host: String, vararg ids: String) = TvDeepLinkParser.parseDeepLinkParts("dialbird", host, ids.toList())
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Home, parse("home"))
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Plex("", "123"), parse("plex", "123"))
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Plex("server", "123"), parse("plex", "server", "123"))
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Catchup("ch:4", 900L), parse("catchup", "ch:4:900"))
+        for (host in listOf("channel", "replay", "recording", "offline_vod", "catchup")) {
+            assertNull(parse(host, "ch:1", "unexpected"))
+            assertNull(parse(host, "line\nbreak:1"))
+            assertNull(parse(host, ""))
+        }
+        assertNull(parse("home", "unrelated"))
+        assertNull(parse("plex", "", "123"))
+        assertNull(parse("plex", "server", "123", "ignored"))
+        assertNull(parse("catchup", "channel:0"))
+        assertNull(parse("catchup", "channel:-1"))
+    }
+
+    @Test
+    fun tvHomeWorkerDoesNotReportTransientOrPermanentFailuresAsSuccess() {
+        assertTrue(TvHomeSyncWorker.shouldRetryFailure(0, java.io.IOException()))
+        assertTrue(TvHomeSyncWorker.shouldRetryFailure(1, IllegalStateException()))
+        assertFalse(TvHomeSyncWorker.shouldRetryFailure(2, java.io.IOException()))
+        assertFalse(TvHomeSyncWorker.shouldRetryFailure(0, SecurityException()))
+        assertFalse(TvHomeSyncWorker.shouldRetryFailure(0, IllegalArgumentException()))
+    }
 
     @Test
     fun initializeReceiverDispatchPolicyAndRateLimitingAndLiveCardPreservation() {

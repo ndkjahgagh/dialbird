@@ -67,12 +67,13 @@ class TvHomeSyncWorker(
                     val isRearm = inputData.getBoolean(KEY_IS_REARM, false)
                     handleLiveExpiry(applicationContext, isRearm)
                 }
+                else -> return Result.failure()
             }
             Result.success()
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Throwable) {
-            Result.success()
+        } catch (failure: Exception) {
+            if (shouldRetryFailure(runAttemptCount, failure)) Result.retry() else Result.failure()
         }
     }
 
@@ -91,6 +92,12 @@ class TvHomeSyncWorker(
 
         internal const val WORK_INIT_PROGRAMS = "dialbird_tvhome_init_programs"
         internal const val WORK_LIVE_EXPIRY = "dialbird_tvhome_live_expiry"
+
+        // A provider or database may still be unavailable at boot. Retry twice, with
+        // WorkManager's backoff, and leave persistent or invalid requests visibly failed.
+        internal fun shouldRetryFailure(attempt: Int, failure: Exception): Boolean =
+            attempt < 2 && failure !is SecurityException && failure !is IllegalArgumentException &&
+                failure !is CancellationException
 
         internal fun shouldUseExpeditedWork(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
             sdkInt >= Build.VERSION_CODES.S
@@ -185,8 +192,13 @@ class TvHomeSyncWorker(
 
         internal suspend fun handleInitializePrograms(appCtx: Context) {
             val prefs = appCtx.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
+            val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: UserProfileEntity.DEFAULT_ID
             if (!PeriodicSyncWorker.readModuleFlags(prefs).iptvLive) {
-                TvHomeChannelPublisher.syncHomeChannel(
+                TvPreviewChannelPublisher.syncHomeChannel(
+                    initializeForProfile = savedProfileId,
                     context = appCtx,
                     favoriteChannels = emptyList(),
                     liveGames = emptyList(),
@@ -196,28 +208,23 @@ class TvHomeSyncWorker(
                 return
             }
             val db = DialbirdDatabase.getInstance(appCtx)
-            val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: UserProfileEntity.DEFAULT_ID
             val activeProfile = db.userProfileDao().getById(savedProfileId)
-                ?: db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
-            val activeProfileId = activeProfile?.id ?: UserProfileEntity.DEFAULT_ID
-            val favIds = db.favoriteDao().getAllIds(activeProfileId)
-            if (favIds.isEmpty()) {
-                TvHomeChannelPublisher.syncHomeChannel(
+            val favIds = if (activeProfile == null) emptyList() else db.favoriteDao().getAllIds(savedProfileId)
+            if (activeProfile == null || favIds.isEmpty()) {
+                TvPreviewChannelPublisher.syncHomeChannel(
+                    initializeForProfile = savedProfileId,
                     context = appCtx,
                     favoriteChannels = emptyList(),
                     liveGames = emptyList(),
                     allEnabledChannels = emptyList(),
                     channelPrefs = emptyMap(),
-                    preserveExistingLiveCards = true,
+                    preserveExistingLiveCards = activeProfile != null,
                 )
                 return
             }
             val sources = db.playlistSourceDao().getEnabled()
             val enabledSourceIds = sources.mapTo(HashSet(sources.size)) { it.id }
-            val grouping = ChannelGrouping.read(AndroidSharedPreferencesStore(prefs), activeProfileId)
+            val grouping = ChannelGrouping.read(AndroidSharedPreferencesStore(prefs), savedProfileId)
             val projection = TvHomeFavoriteProjection(favIds, grouping)
             val dao = db.channelDao()
             val candidateIds = if (grouping.isEmpty) favIds else projection.candidateIds(dao.getDedupRowsForEnabledSources())
@@ -245,29 +252,18 @@ class TvHomeSyncWorker(
                     includeUntagged = includeUntagged,
                     mode = filterMode,
                 )
-                val effectiveCountryFilter = if (activeProfile != null) {
-                    ProfileController.effectiveCountryFilter(globalCountryFilter, activeProfile)
-                } else {
-                    globalCountryFilter
-                }
+                val effectiveCountryFilter = ProfileController.effectiveCountryFilter(globalCountryFilter, activeProfile)
                 val sourceTypeMap = sources.associate { it.id to it.sourceType }
                 val rawRules = ParentalControls(appCtx).rules()
-                val safeProfile = activeProfile ?: UserProfileEntity(
-                    id = UserProfileEntity.DEFAULT_ID,
-                    name = "Restricted",
-                    isKidsProfile = true,
-                )
-                val effRules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, safeProfile))
+                val effRules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, activeProfile))
                 val permitted = candidates.filter { ch ->
                     val customGrp = chPrefs[ch.channelId]?.customGroup
-                    ParentalGate.allowsChannel(ch, effRules, customGrp) && (
-                        activeProfile == null ||
-                            ProfileController.allowsChannel(
-                                channel = ch,
-                                profile = activeProfile,
-                                customGroup = customGrp,
-                                sourceType = sourceTypeMap[ch.sourceId],
-                            )
+                    ParentalGate.allowsChannel(ch, effRules, customGrp) &&
+                        ProfileController.allowsChannel(
+                            channel = ch,
+                            profile = activeProfile,
+                            customGroup = customGrp,
+                            sourceType = sourceTypeMap[ch.sourceId],
                         )
                 }
                 projection.visibleFavorites(
@@ -278,7 +274,8 @@ class TvHomeSyncWorker(
                     countryFilter = effectiveCountryFilter,
                 )
             }
-            TvHomeChannelPublisher.syncHomeChannel(
+            TvPreviewChannelPublisher.syncHomeChannel(
+                initializeForProfile = savedProfileId,
                 context = appCtx,
                 favoriteChannels = favs,
                 liveGames = emptyList(),

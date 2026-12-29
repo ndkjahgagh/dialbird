@@ -1,22 +1,26 @@
 package com.dialbird.app.ui.settings
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -52,6 +56,7 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.SourceSyncController
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CoroutineScope
@@ -97,6 +102,9 @@ internal class SourceEditorFocusRequesters {
     val epgOffsetFocus = FocusRequester()
     val catchupOffsetFocus = FocusRequester()
 }
+
+// Distinct instances let repeated invalid submissions reveal the same field again.
+internal class SourceFieldRejection(val reason: StringResource, val message: String, val onEdited: () -> Unit)
 
 internal class SourceEditorFormState(
     existing: PlaylistSourceEntity?,
@@ -151,8 +159,32 @@ internal class SourceEditorFormState(
     var catchupOffset by mutableStateOf(initialCatchupOffsetMinutes.toString())
     var filterExpression by mutableStateOf(initialFilterExpression)
 
-    var playlistUrl by mutableStateOf(existingSecrets.playlistUrl)
-    var xmltvUrl by mutableStateOf(existingSecrets.epgUrl)
+    private var playlistAddress by mutableStateOf(existingSecrets.playlistUrl)
+    private var guideAddress by mutableStateOf(existingSecrets.epgUrl)
+    var playlistUrl: String
+        get() = playlistAddress
+        set(value) {
+            checkHeaderOrigin(playlistAddress, value)
+            playlistAddress = value
+        }
+    var xmltvUrl: String
+        get() = guideAddress
+        set(value) {
+            checkHeaderOrigin(guideAddress, value)
+            guideAddress = value
+        }
+
+    // Applies to typing, paste and document pickers. Never extend the header's trust
+    // to another origin implicitly, including an independently edited guide.
+    private fun checkHeaderOrigin(previous: String, next: String) {
+        if (authHeaderValue.isBlank() || previous.trim() == next.trim()) return
+        val trusted = SourceSecrets(playlistUrl = playlistAddress.trim(), epgUrl = guideAddress.trim())
+        if (StreamUrlResolver.shouldAttachCustomHeadersForUrl(next.trim(), trusted)) return
+        authHeaderValue = ""
+        authHeaderName = ""
+        showAuthHeaderVal = false
+        showAdvanced = true
+    }
     var authHeaderName by mutableStateOf(existingSecrets.exportHeaderName)
     var authHeaderValue by mutableStateOf(existingSecrets.exportHeaderValue)
 
@@ -209,7 +241,37 @@ internal class SourceEditorFormState(
     var saving by mutableStateOf(false)
     var preparing by mutableStateOf(false)
     var pendingImport by mutableStateOf<SourceImportDraft?>(null)
-    var validationError by mutableStateOf<String?>(null)
+    private var fieldRejection by mutableStateOf<SourceFieldRejection?>(null)
+    private var generalError by mutableStateOf<String?>(null)
+    var errorSequence by mutableIntStateOf(0)
+        private set
+    var validationError: String?
+        get() = generalError
+        set(value) {
+            if (value != null) errorSequence++
+            generalError = value
+            fieldRejection = null
+        }
+
+    fun reject(reason: StringResource, message: String) {
+        validationError = null
+        when (reason) {
+            Res.string.source_err_filter, Res.string.source_err_header_name, Res.string.source_err_header_value,
+            Res.string.source_err_epg_offset, Res.string.source_err_catchup_offset -> showAdvanced = true
+            Res.string.source_err_enter_name, Res.string.source_err_m3u_url, Res.string.source_err_doc_permission -> Unit
+            Res.string.source_err_xmltv_http -> if (sourceType != SourceType.M3U_PLAYLIST && sourceType != SourceType.XTREAM) {
+                validationError = message
+                return
+            }
+            else -> {
+                validationError = message
+                return
+            }
+        }
+        fieldRejection = SourceFieldRejection(reason, message) { fieldRejection = null }
+    }
+
+    fun errorFor(reason: StringResource): SourceFieldRejection? = fieldRejection?.takeIf { it.reason == reason }
     var showDiscardConfirm by mutableStateOf(false)
     var showExpiryDatePicker by mutableStateOf(false)
 
@@ -253,7 +315,8 @@ internal class SourceEditorFormState(
         // Avoid reusing stored XC/API credentials or tokens on a replacement server (DA-6).
         val oldNorm = DispatcharrUrls.normalizeBaseUrl(dispatcharrUrl)?.baseUrl ?: dispatcharrUrl.trim()
         val newNorm = DispatcharrUrls.normalizeBaseUrl(updated)?.baseUrl ?: updated.trim()
-        if (savedDispatcharrBase != null && oldNorm == savedDispatcharrBase && newNorm != savedDispatcharrBase) {
+        if (oldNorm != newNorm) {
+            dispatcharrProfile = ""
             dispatcharrUser = ""
             dispatcharrPass = ""
             dispatcharrApiUser = ""
@@ -273,7 +336,9 @@ internal class SourceEditorFormState(
         SourceType.XTREAM -> xtreamBase.trim().startsWith("http://", ignoreCase = true) ||
             parseXtreamMirrorInputs(xtreamMirrors).any { it.startsWith("http://", ignoreCase = true) } ||
             xmltvUrl.trim().startsWith("http://", ignoreCase = true)
-        SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
+        SourceType.STALKER -> portalUrl.trim().startsWith("http://", ignoreCase = true) ||
+            xmltvUrl.trim().startsWith("http://", ignoreCase = true)
+        SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
         SourceType.DISPATCHARR -> DispatcharrEditorValidation.shouldWarnCleartext(dispatcharrUrl, dispatcharrUser, dispatcharrPass)
         SourceType.JELLYFIN_LIVE -> false
     }
@@ -507,6 +572,7 @@ internal fun SourceEditorAdvancedSection(
             }
             SourceTextField(
                 value = form.filterExpression,
+                rejection = form.errorFor(Res.string.source_err_filter),
                 onValueChange = {
                     form.filterExpression = it.take(SourceFilterDsl.MAX_EXPRESSION_LENGTH)
                     form.validationError = null
@@ -543,6 +609,7 @@ internal fun SourceEditorAdvancedSection(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SourceTextField(
                     value = form.authHeaderName,
+                    rejection = form.errorFor(Res.string.source_err_header_name),
                     onValueChange = { form.authHeaderName = it },
                     enabled = fieldsEnabled,
                     label = { Text(stringResource(Res.string.source_header_name_label)) },
@@ -557,6 +624,7 @@ internal fun SourceEditorAdvancedSection(
                 )
                 SourceTextField(
                     value = form.authHeaderValue,
+                    rejection = form.errorFor(Res.string.source_err_header_value),
                     onValueChange = { form.authHeaderValue = it },
                     enabled = fieldsEnabled,
                     label = { Text(stringResource(Res.string.source_header_value_label)) },
@@ -617,10 +685,11 @@ internal fun SourceEditorAdvancedSection(
             )
             SourceTextField(
                 value = form.epgOffset,
+                rejection = form.errorFor(Res.string.source_err_epg_offset),
                 onValueChange = { form.epgOffset = it },
                 enabled = fieldsEnabled,
                 label = { Text(stringResource(Res.string.source_epg_offset_label)) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
                 singleLine = true,
                 forceLtr = true,
                 colors = editorFieldColors(),
@@ -635,11 +704,12 @@ internal fun SourceEditorAdvancedSection(
             if (hasCatchupOffset) {
                 SourceTextField(
                     value = form.catchupOffset,
+                    rejection = form.errorFor(Res.string.source_err_catchup_offset),
                     onValueChange = { form.catchupOffset = it },
                     enabled = fieldsEnabled,
                     label = { Text(stringResource(Res.string.source_catchup_offset_label)) },
                     placeholder = { Text("0", color = DialbirdTextSubtle, fontSize = 12.sp) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
                     singleLine = true,
                     forceLtr = true,
                     colors = editorFieldColors(),
@@ -652,7 +722,7 @@ internal fun SourceEditorAdvancedSection(
                 Text(
                     text = stringResource(Res.string.source_catchup_offset_hint),
                     color = DialbirdTextSubtle,
-                    fontSize = 11.sp,
+                    fontSize = if (isTvEditor) 13.sp else 11.sp,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -660,39 +730,33 @@ internal fun SourceEditorAdvancedSection(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun ColumnScope.SourceEditorWarningsBlock(
-    hasCleartextHttp: Boolean,
-    validationError: String?,
-    sideActions: Boolean,
-) {
-    if (hasCleartextHttp || validationError != null) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (hasCleartextHttp) {
-                Text(
-                    stringResource(Res.string.source_http_warning),
-                    color = DialbirdAccentText,
-                    fontSize = if (sideActions) 11.sp else 13.sp,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-            validationError?.let { err ->
-                Text(
-                    err,
-                    color = DialbirdRose,
-                    fontSize = if (sideActions) 11.sp else 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-        }
+internal fun SourceEditorError(message: String, attempt: Int) {
+    val reveal = remember { BringIntoViewRequester() }
+    LaunchedEffect(attempt) {
+        withFrameNanos { }
+        reveal.bringIntoView()
     }
+    Text(
+        text = message,
+        color = DialbirdRose,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(reveal)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
+}
+
+@Composable
+internal fun ColumnScope.SourceHttpWarning(sideActions: Boolean) {
+    Text(
+        stringResource(Res.string.source_http_warning),
+        color = DialbirdAccentText,
+        fontSize = if (sideActions && !LocalIsTvDevice.current) 11.sp else 13.sp,
+        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
 }
 
 @Composable

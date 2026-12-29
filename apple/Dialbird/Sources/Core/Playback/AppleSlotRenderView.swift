@@ -9,16 +9,11 @@ import DialbirdCore
 /// `PlayerOverlayView`, compact preview <-> inspector sheet) re-parent this view without ever reallocating
 /// or invalidating the underlying `CAMetalLayer` pointer (`wid`) while the slot is active.
 final class AppleSlotRenderView: UIView {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
-
-    var metalLayer: CAMetalLayer {
-        if let metal = layer as? CAMetalLayer {
-            return metal
-        }
-        assertionFailure("Expected CAMetalLayer from AppleSlotRenderView.layerClass")
-        return CAMetalLayer()
-    }
-
+    // MoltenVK negotiates pixel format, colorspace and EDR together when it creates
+    // the swapchain. A stream metadata callback must never mutate a live layer.
+    // An explicit sublayer also lets us preserve its last size during reparenting.
+    let metalLayer = CAMetalLayer()
+    private let avBackdrop = CALayer()
     let avPlayerLayer = AVPlayerLayer()
     private var avAspect: VideoAspectMode = .fit
 
@@ -36,7 +31,10 @@ final class AppleSlotRenderView: UIView {
 
     func setAvAspect(_ mode: VideoAspectMode) {
         avAspect = mode
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         avPlayerLayer.videoGravity = ApplePlayerSlotHandle.videoGravity(for: mode)
+        CATransaction.commit()
         setNeedsLayout()
     }
 
@@ -45,51 +43,53 @@ final class AppleSlotRenderView: UIView {
         backgroundColor = .black
         isUserInteractionEnabled = false
 
+        layer.addSublayer(metalLayer)
+        avBackdrop.backgroundColor = UIColor.black.cgColor
+        avBackdrop.isHidden = true
+        layer.addSublayer(avBackdrop)
         avPlayerLayer.backgroundColor = UIColor.black.cgColor
         avPlayerLayer.videoGravity = .resizeAspect
         avPlayerLayer.isHidden = true
         layer.addSublayer(avPlayerLayer)
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: AppleSlotRenderView, _: UITraitCollection) in
+            view.setNeedsLayout()
+        }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configureMetalLayerForHdr(enabled: Bool) {
-        if enabled {
-            if metalLayer.pixelFormat != .rgba16Float {
-                metalLayer.pixelFormat = .rgba16Float
-            }
-        } else {
-            if metalLayer.pixelFormat != .bgra8Unorm {
-                metalLayer.pixelFormat = .bgra8Unorm
-            }
-        }
-        #if !os(tvOS)
-        if metalLayer.wantsExtendedDynamicRangeContent != enabled {
-            metalLayer.wantsExtendedDynamicRangeContent = enabled
-        }
-        #endif
+    func presentAvPlayer(_ player: AVPlayer?, visible: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Cover the *entire* last Metal frame, including AV aspect-ratio bars.
+        avBackdrop.isHidden = !visible
+        avPlayerLayer.isHidden = !visible
+        if avPlayerLayer.player !== player { avPlayerLayer.player = player }
+        CATransaction.commit()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // A-BUG-2: Sync CAMetalLayer contentsScale once attached to a Retina / 4K window.
-        if window != nil {
-            setNeedsLayout()
-        }
+        if window != nil { setNeedsLayout() }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? 1.0
-        if metalLayer.contentsScale != scale {
-            metalLayer.contentsScale = scale
-        }
+        guard let window, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window.screen.scale
         let targetDrawable = CGSize(
-            width: max(1, bounds.width * scale),
-            height: max(1, bounds.height * scale)
+            width: (bounds.width * scale).rounded(),
+            height: (bounds.height * scale).rounded()
         )
+        guard targetDrawable.width >= 1, targetDrawable.height >= 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if metalLayer.contentsScale != scale { metalLayer.contentsScale = scale }
+        if metalLayer.frame != bounds { metalLayer.frame = bounds }
+        if avBackdrop.frame != bounds { avBackdrop.frame = bounds }
         if metalLayer.drawableSize != targetDrawable {
             metalLayer.drawableSize = targetDrawable
         }

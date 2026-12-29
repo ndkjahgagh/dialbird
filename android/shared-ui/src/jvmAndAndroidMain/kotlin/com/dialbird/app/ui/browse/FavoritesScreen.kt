@@ -13,7 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -26,6 +26,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -174,8 +176,17 @@ fun FavoritesScreen(
     val previewableFavorites = remember(favoriteChannels, recentChannels) {
         (favoriteChannels + recentChannels).distinctBy { it.channelId }
     }
+    val density = LocalDensity.current
+    var availableHeight by remember(density) { mutableStateOf(0.dp) }
+    var toolbarHeight by remember(density) { mutableStateOf(0.dp) }
+    var recentHeight by remember(density) { mutableStateOf(0.dp) }
+    val afterTools = availableHeight - toolbarHeight
+    val allowShelves = toolbarHeight > 0.dp && afterTools >= browsePreviewBudget(density.fontScale)
+    val showRecent = !reorderMode && allowShelves && recentChannels.isNotEmpty()
+    val allowPreview = !reorderMode && allowShelves && (!showRecent ||
+        (recentHeight > 0.dp && afterTools - recentHeight - 10.dp >= browsePreviewBudget(density.fontScale)))
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
-    val canShowFavPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+    val canShowFavPreview = allowPreview && GuideAutoPreviewPolicy.canShowInlinePreview(
         previewInGuideEnabled = state.previewInGuide,
         surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
         isPhoneCompact = isPhoneCompact,
@@ -223,103 +234,107 @@ fun FavoritesScreen(
     val favContent: @Composable () -> Unit = {
         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val palette = LocalDialbirdColors.current
-        Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (recentChannels.isNotEmpty()) {
-                Text(
-                    stringResource(Res.string.browse_recently_watched),
-                    color = DialbirdWhite,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.semantics { heading() },
-                )
-                LazyRow(
-                    modifier = Modifier.focusRestorer(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(modifier = Modifier.fillMaxSize().onSizeChanged { availableHeight = with(density) { it.height.toDp() } }, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (showRecent) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().onSizeChanged { recentHeight = with(density) { it.height.toDp() } },
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(recentChannels, key = { "rec_${it.channelId}" }, contentType = { "recent_channel" }) { ch ->
-                        val recProgs = state.epgByChannelId[ch.channelId].orEmpty()
-                        val recNowProg by remember(recProgs, nowSecState) {
-                            derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(recProgs, nowSecState.value).first }
-                        }
-                        val recSub = recNowProg?.title?.takeIf { it.isNotBlank() } ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket)
-                        val recPreviewing = state.guidePreviewChannelId == ch.channelId
-                        val isTvNow = LocalIsTvDevice.current
-                        val recFocus = contextFocusRestore.rememberRequester("rec_${ch.channelId}")
-                        DialbirdDoubleRingCard(
-                            modifier = Modifier
-                                .focusRequester(recFocus)
-                                .then(
-                                    if (!isTvNow && state.autoPreviewInGuide && !reorderMode) {
-                                        Modifier.pointerInput(ch.channelId, state.autoPreviewInGuide, reorderMode) {
-                                            awaitPointerEventScope {
-                                                while (true) {
-                                                    val ev = awaitPointerEvent()
-                                                    if (ev.type == PointerEventType.Enter) {
-                                                        favPreviewController.onChannelPointerEnter(
-                                                            channelId = ch.channelId,
-                                                            autoPreviewEnabled = state.autoPreviewInGuide,
-                                                            isTvDevice = isTvNow,
-                                                        )
+                    Text(
+                        stringResource(Res.string.browse_recently_watched),
+                        color = DialbirdWhite,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    LazyRow(
+                        modifier = Modifier.focusRestorer(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(recentChannels, key = { "rec_${it.channelId}" }, contentType = { "recent_channel" }) { ch ->
+                            val recProgs = state.epgByChannelId[ch.channelId].orEmpty()
+                            val recNowProg by remember(recProgs, nowSecState) {
+                                derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(recProgs, nowSecState.value).first }
+                            }
+                            val recSub = recNowProg?.title?.takeIf { it.isNotBlank() } ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket)
+                            val recPreviewing = state.guidePreviewChannelId == ch.channelId
+                            val isTvNow = LocalIsTvDevice.current
+                            val recFocus = contextFocusRestore.rememberRequester("rec_${ch.channelId}")
+                            DialbirdDoubleRingCard(
+                                modifier = Modifier
+                                    .focusRequester(recFocus)
+                                    .then(
+                                        if (!isTvNow && state.autoPreviewInGuide && !reorderMode) {
+                                            Modifier.pointerInput(ch.channelId, state.autoPreviewInGuide, reorderMode) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        val ev = awaitPointerEvent()
+                                                        if (ev.type == PointerEventType.Enter) {
+                                                            favPreviewController.onChannelPointerEnter(
+                                                                channelId = ch.channelId,
+                                                                autoPreviewEnabled = state.autoPreviewInGuide,
+                                                                isTvDevice = isTvNow,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                            onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
-                            onLongClick = {
-                                contextFocusRestore.mark("rec_${ch.channelId}")
-                                contextChannel = ch
-                            },
-                            onClick = {
-                                favPreviewController.activateChannel(
-                                    channel = ch,
-                                    canShowPreview = canShowFavPreview,
-                                    autoPreviewEnabled = state.autoPreviewInGuide,
-                                    currentPreviewChannelId = state.guidePreviewChannelId,
-                                    viewModel = viewModel,
-                                )
-                            },
-                        ) {
-                            val previewRailColor = palette.liveGreen
-                            Row(
-                                modifier = Modifier
-                                    .widthIn(min = 176.dp, max = 248.dp)
-                                    .drawBehind {
-                                        if (recPreviewing) {
-                                            val rw = 3.dp.toPx()
-                                            val rx = if (isRtl) size.width - rw else 0f
-                                            drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
-                                        }
-                                        val prog = recNowProg
-                                        if (prog != null && prog.endEpochSec > prog.startEpochSec) {
-                                            val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
-                                            val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
-                                            val barH = 2.dp.toPx()
-                                            val y = size.height - barH
-                                            drawRect(palette.cardDivider.copy(alpha = 0.65f), Offset(0f, y), Size(size.width, barH))
-                                            val fw = size.width * frac
-                                            val fx = if (isRtl) size.width - fw else 0f
-                                            drawRect(palette.accentText, Offset(fx, y), Size(fw, barH))
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ChannelBadgeOrLogo(channel = ch, size = 32.dp)
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = viewModel.resolveDisplayChannelTitle(ch, state),
-                                        color = if (recPreviewing) DialbirdAccentText else DialbirdWhite,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
+                                onLongClick = {
+                                    contextFocusRestore.mark("rec_${ch.channelId}")
+                                    contextChannel = ch
+                                },
+                                onClick = {
+                                    favPreviewController.activateChannel(
+                                        channel = ch,
+                                        canShowPreview = canShowFavPreview,
+                                        autoPreviewEnabled = state.autoPreviewInGuide,
+                                        currentPreviewChannelId = state.guidePreviewChannelId,
+                                        viewModel = viewModel,
                                     )
-                                    Text(recSub, color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                            ) {
+                                val previewRailColor = palette.liveGreen
+                                Row(
+                                    modifier = Modifier
+                                        .widthIn(min = 176.dp, max = 248.dp)
+                                        .drawBehind {
+                                            if (recPreviewing) {
+                                                val rw = 3.dp.toPx()
+                                                val rx = if (isRtl) size.width - rw else 0f
+                                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                                            }
+                                            val prog = recNowProg
+                                            if (prog != null && prog.endEpochSec > prog.startEpochSec) {
+                                                val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
+                                                val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                                val barH = 2.dp.toPx()
+                                                val y = size.height - barH
+                                                drawRect(palette.cardDivider.copy(alpha = 0.65f), Offset(0f, y), Size(size.width, barH))
+                                                val fw = size.width * frac
+                                                drawRect(palette.accentText, Offset(0f, y), Size(fw, barH))
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ChannelBadgeOrLogo(channel = ch, size = 32.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = viewModel.resolveDisplayChannelTitle(ch, state),
+                                            color = if (recPreviewing) DialbirdAccentText else DialbirdWhite,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(recSub, color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
@@ -328,7 +343,7 @@ fun FavoritesScreen(
             }
 
             FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().onSizeChanged { toolbarHeight = with(density) { it.height.toDp() } },
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -339,10 +354,10 @@ fun FavoritesScreen(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() },
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.align(Alignment.CenterVertically),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (!state.isMutationRestricted && favoriteChannels.size > 1) {
                         DialbirdActionPill(
@@ -364,7 +379,8 @@ fun FavoritesScreen(
                 }
             }
 
-            ChannelListPreviewSection(
+            if (toolbarHeight > 0.dp) ChannelListPreviewSection(
+                layoutAllowsPreview = allowPreview,
                 state = state,
                 viewModel = viewModel,
                 previewableChannels = previewableFavorites,
@@ -435,11 +451,12 @@ fun FavoritesScreen(
                             if (reorderMode) {
                                 Box(
                                     modifier = Modifier
-                                        .width(28.dp)
-                                        .height(28.dp)
+                                        .widthIn(min = 28.dp)
+                                        .heightIn(min = 28.dp)
                                         .clip(BrowseDialogRowShape)
                                         .background(DialbirdCardSurface)
-                                        .border(1.dp, DialbirdBorderSubtle, BrowseDialogRowShape),
+                                        .border(1.dp, DialbirdBorderSubtle, BrowseDialogRowShape)
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
@@ -451,10 +468,17 @@ fun FavoritesScreen(
                                         maxLines = 1,
                                     )
                                 }
-                            }
-                            ChannelGuideRow(
+                                Text(
+                                    text = viewModel.resolveDisplayChannelTitle(ch, state),
+                                    modifier = Modifier.weight(1f),
+                                    color = DialbirdWhite,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else ChannelGuideRow(
                                 channel = ch,
-                                showOptions = !state.isTvDevice && !reorderMode,
+                                showOptions = !state.isTvDevice,
                                 modifier = Modifier.weight(1f),
                                 programs = progs,
                                 nowSecState = nowSecState,
@@ -469,22 +493,22 @@ fun FavoritesScreen(
                                 labels = rowLabels,
                                 cardFocusRequester = rowFocus,
                                 onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
-                                onPointerEnter = if (reorderMode) null else ({
+                                onPointerEnter = {
                                     favPreviewController.onChannelPointerEnter(
                                         channelId = ch.channelId,
                                         autoPreviewEnabled = state.autoPreviewInGuide,
                                         isTvDevice = state.isTvDevice,
                                         isScrollInProgress = listState.isScrollInProgress,
                                     )
-                                }),
-                                onToggleFavorite = if (reorderMode) null else ({
+                                },
+                                onToggleFavorite = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     viewModel.toggleFavorite(ch.channelId, ch.title)
-                                }),
-                                onLongClick = if (reorderMode) null else ({
+                                },
+                                onLongClick = {
                                     contextFocusRestore.record(rowFocus)
                                     contextChannel = ch
-                                }),
+                                },
                                 onClick = {
                                     favPreviewController.activateChannel(
                                         channel = ch,

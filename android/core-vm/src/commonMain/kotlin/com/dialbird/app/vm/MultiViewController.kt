@@ -207,9 +207,11 @@ class MultiViewController(
     var recommendedDecoderCap: Int = initialDecoderCap
         private set
 
+    data class PromotedTile(val id: String, val sourceId: String, val feed: String, val network: String)
+
     data class PromotedMultiViewSnapshot(
         val layout: String,
-        val tileChannels: List<ChannelEntity>,
+        val tiles: List<PromotedTile>,
         val focusedTileIndex: Int,
         val audioPlayingTileIndex: Int,
         val originalIdByStandby: Map<String, String> = emptyMap(),
@@ -479,7 +481,7 @@ class MultiViewController(
         }
         val nextAudio = ui.value.multiView.audioPlayingTileIndex
         if (nextAudio != prevAudio) {
-            playerPool.setFocusedAudioSlot(nextAudio)
+            focusRecoveredAudio(nextAudio)
         }
         // M108: After 8 s of sustained playback on the same tile/prepGen, reset its one-shot transport retry budget.
         tileSustainedPlayJobs.remove(slotIdx)?.cancel()
@@ -684,6 +686,8 @@ class MultiViewController(
         val peers = standbyCandidates.filter { ch ->
             ch.channelId !in refusedPeerIds && ch.visibility == "standby" && ch.canonicalKey == failed.canonicalKey && ch.bucket != "Live Events" &&
                 (pinned.isEmpty() || ch.channelId == pinned) &&
+                (pinned.isNotEmpty() || (SmartChannelMapper.networksCompatibleForSameCallSign(failed, ch) &&
+                    SmartChannelMapper.networksCompatibleForSameCallSign(previous, ch))) &&
                 (country == null || guideCountry(ch)?.let { it == country } != false) &&
                 ch.channelId != failed.channelId && ch.sourceId != failed.sourceId && ch.streamRef.isNotBlank() &&
                 ch.sourceId in enabled && ch.sourceId in accounts && accounts[ch.sourceId] != currentAccount &&
@@ -739,7 +743,7 @@ class MultiViewController(
             cur.copy(multiView = updated.copy(audioPlayingTileIndex = updated.availableAudioTile(prevAudio)))
         }
         val nextAudio = ui.value.multiView.audioPlayingTileIndex
-        if (nextAudio != prevAudio) playerPool.setFocusedAudioSlot(nextAudio)
+        if (nextAudio != prevAudio) focusRecoveredAudio(nextAudio)
     }
 
     /** handleSlotPlayerError, FALLBACK_SINGLE_VIEW on a multi-view tile (decoder exhaustion). */
@@ -1088,6 +1092,7 @@ class MultiViewController(
         sportsOnly: Boolean,
         onHydratedSuccess: (() -> Unit)? = null,
         precomputedSportsIds: Set<String>? = null,
+        presetLayout: String? = null,
     ): Boolean {
         val state = ui.value
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
@@ -1101,7 +1106,8 @@ class MultiViewController(
         }
         cancelPendingChannelSelections()
         val expectedHydrateGen = multiViewHydrateGen.get()
-        val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
+        val layout = presetLayout?.let { normalizeRequestedLayout(it, budget) } ?: state.multiView.layout
+        val maxTiles = maxTilesForEffectiveLayout(budget, layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         val sportsIds = if (sportsOnly) {
@@ -1137,7 +1143,7 @@ class MultiViewController(
                 val curAllows = host.compileChannelPredicate(cur.effectiveParentRules, cur.channelPrefs)
                 val allowedHydrated = hydratedList.filter(curAllows)
                 if (allowedHydrated.isNotEmpty() && allowedHydrated.none { it.streamRef.isEmpty() }) {
-                    if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly, precomputedSportsIds = sportsIds)) {
+                    if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly, precomputedSportsIds = sportsIds, presetLayout = presetLayout)) {
                         onHydratedSuccess?.invoke()
                     }
                 }
@@ -1145,6 +1151,10 @@ class MultiViewController(
             return false
         }
         if (assigned.isEmpty()) {
+            if (presetLayout != null) {
+                toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC))
+                return false
+            }
             originalIdByStandby.clear()
             retriedChannels.clear()
             platform.clearSavedTileIds()
@@ -1229,12 +1239,12 @@ class MultiViewController(
                 }
             }
         }
-        val baseCfg = host.currentEngineConfig(null).copy(multiViewTileCount = assigned.size)
         val audibleId = previous.tileChannels.getOrNull(previous.audioPlayingTileIndex)?.channelId
         val retainedIndex = assigned.indexOfFirst { it.channelId == audibleId }
         val focusedIdx = if (retainedIndex >= 0) retainedIndex else previous.focusedTileIndex.coerceIn(0, assigned.lastIndex)
-        val (nextPrimaryIdx, nextZoomedIdx) = remapTileIndices(previous, assigned, previous.layout, focusedIdx)
+        val (nextPrimaryIdx, nextZoomedIdx) = remapTileIndices(previous, assigned, layout, focusedIdx)
         val updatedMulti = previous.copy(
+            layout = layout,
             tileChannels = assigned,
             focusedTileIndex = focusedIdx,
             audioPlayingTileIndex = focusedIdx,
@@ -1264,7 +1274,7 @@ class MultiViewController(
         val deferredIndices = ArrayList<Int>(orderedIndices.size)
         for ((orderPos, idx) in orderedIndices.withIndex()) {
             if (orderPos == 0 || idx == effectiveAudioIdx) {
-                startMultiViewTileSlot(idx, assigned, baseCfg)
+                startMultiViewTileSlot(idx, assigned)
             } else {
                 deferredIndices.add(idx)
             }
@@ -1305,7 +1315,7 @@ class MultiViewController(
                         if (channel != assigned[idx] ||
                             !host.allowsChannelWithPrefs(channel, current.effectiveParentRules, current.channelPrefs)
                         ) return@startTile
-                        startMultiViewTileSlot(idx, assigned, baseCfg)
+                        startMultiViewTileSlot(idx, assigned)
                         applyMultiViewTileVideoCaps()
                     }
                 }
@@ -1317,11 +1327,10 @@ class MultiViewController(
     private fun startMultiViewTileSlot(
         idx: Int,
         assigned: List<ChannelEntity>,
-        baseCfg: PlayerEngineConfig,
     ) {
         val ch = assigned.getOrNull(idx) ?: return
         if (!ui.value.effectiveParentRules.restricted) {
-            openTileSlot(idx, ch, baseCfg)
+            openTileSlot(idx, ch)
             return
         }
         launchBroadcastCheck(tileStartChecks, idx, ch) { allowed ->
@@ -1331,7 +1340,7 @@ class MultiViewController(
                 !host.allowsChannelWithPrefs(ch, current.effectiveParentRules, current.channelPrefs)
             ) return@launchBroadcastCheck
             if (allowed) {
-                openTileSlot(idx, ch, baseCfg)
+                openTileSlot(idx, ch)
                 applyMultiViewTileVideoCaps()
             } else {
                 blockTile(idx)
@@ -1339,7 +1348,24 @@ class MultiViewController(
         }
     }
 
-    private fun openTileSlot(idx: Int, ch: ChannelEntity, baseCfg: PlayerEngineConfig) {
+    // Android's pool shares one offset. Even delayed starts must use the currently audible tile.
+    private fun tileEngineConfig(): PlayerEngineConfig {
+        val mv = ui.value.multiView
+        val audio = mv.tileChannels.getOrNull(mv.audioPlayingTileIndex)
+        return host.currentEngineConfig(null).copy(
+            multiViewTileCount = mv.tileChannels.size,
+            audioSyncOffsetMs = host.currentEngineConfig(audio?.channelId).audioSyncOffsetMs,
+        )
+    }
+
+    private fun focusRecoveredAudio(index: Int) {
+        playerPool.setFocusedAudioSlot(index)
+        ui.value.multiView.tileChannels.getOrNull(index)?.let {
+            playerPool.updateAudioSyncOffsetMs(host.currentEngineConfig(it.channelId).audioSyncOffsetMs)
+        }
+    }
+
+    private fun openTileSlot(idx: Int, ch: ChannelEntity) {
         val req = host.liveRequestAtDnsIndex(ch, currentTileDnsIndex(idx, ch.channelId))
         if (req == null) {
             playerPool.releaseSlot(idx)
@@ -1352,10 +1378,10 @@ class MultiViewController(
                 cur.copy(multiView = errMv.copy(audioPlayingTileIndex = errMv.availableAudioTile(prevAudio)))
             }
             val nextAudio = ui.value.multiView.audioPlayingTileIndex
-            if (nextAudio != prevAudio) playerPool.setFocusedAudioSlot(nextAudio)
+            if (nextAudio != prevAudio) focusRecoveredAudio(nextAudio)
             return
         }
-        val slot = playerPool.getOrCreateSlot(idx, isMultiView = true, config = baseCfg, isLiveContent = true)
+        val slot = playerPool.getOrCreateSlot(idx, isMultiView = true, config = tileEngineConfig(), isLiveContent = true)
         playerPool.playStream(slot, ch.channelId, req, isLive = true)
     }
 
@@ -1520,7 +1546,7 @@ class MultiViewController(
         }
         val effectiveOverrideUrl = if (resetRecovery) hintedAltUrl else flippedUrlsByTile[tileIndex]
         val req = if (!effectiveOverrideUrl.isNullOrBlank()) baseReq.copy(url = effectiveOverrideUrl) else baseReq
-        val cfg = host.currentEngineConfig(null).copy(multiViewTileCount = ui.value.multiView.tileChannels.size)
+        val cfg = tileEngineConfig()
         val slot = playerPool.getOrCreateSlot(
             slotIndex = tileIndex,
             isMultiView = true,
@@ -1544,12 +1570,13 @@ class MultiViewController(
             isLive = true,
         )
         if (resetRecovery) focusMultiViewTile(ui.value.multiView.focusedTileIndex)
-        else if (ui.value.multiView.audioPlayingTileIndex == tileIndex) playerPool.setFocusedAudioSlot(tileIndex)
+        else if (ui.value.multiView.audioPlayingTileIndex == tileIndex) focusRecoveredAudio(tileIndex)
     }
 
     internal fun isSameMultiViewFeed(a: ChannelEntity, b: ChannelEntity): Boolean =
         a.channelId == b.channelId ||
-            (a.canonicalKey.isNotEmpty() && a.canonicalKey == b.canonicalKey) ||
+            (a.canonicalKey.isNotEmpty() && a.canonicalKey == b.canonicalKey &&
+                SmartChannelMapper.networksCompatibleForSameCallSign(a, b)) ||
             (a.sourceId == b.sourceId && a.streamRef.isNotEmpty() && a.streamRef == b.streamRef)
 
     /**
@@ -1788,7 +1815,7 @@ class MultiViewController(
             failMultiViewTileUnavailable(tileIndex)
             return
         }
-        val cfg = host.currentEngineConfig(null).copy(multiViewTileCount = cur.size)
+        val cfg = tileEngineConfig()
         val slot = playerPool.getOrCreateSlot(tileIndex, isMultiView = true, config = cfg, isLiveContent = true)
         playerPool.playStream(slot, resolvedChannel.channelId, req, isLive = true)
         applyMultiViewTileVideoCaps()
@@ -1951,7 +1978,7 @@ class MultiViewController(
             curSt.copy(multiView = errMv.copy(audioPlayingTileIndex = errMv.availableAudioTile(errPrevAudio)))
         }
         val errNextAudio = ui.value.multiView.audioPlayingTileIndex
-        if (errNextAudio != errPrevAudio) playerPool.setFocusedAudioSlot(errNextAudio)
+        if (errNextAudio != errPrevAudio) focusRecoveredAudio(errNextAudio)
     }
 
     private fun applyMultiViewTileVideoCaps() {
@@ -2024,7 +2051,9 @@ class MultiViewController(
         val preferredDnsIndex = currentTileDnsIndex(tileIndex, chosen.channelId)
         promotedMultiViewSnapshot = PromotedMultiViewSnapshot(
             layout = mv.layout,
-            tileChannels = mv.tileChannels,
+            tiles = mv.tileChannels.map { ch ->
+                PromotedTile(ch.channelId, ch.sourceId, ch.canonicalKey, SmartChannelMapper.detectSubchannelNetwork(ch.title))
+            },
             focusedTileIndex = tileIndex,
             audioPlayingTileIndex = tileIndex,
             originalIdByStandby = originalIdByStandby.toMap(),
@@ -2045,24 +2074,38 @@ class MultiViewController(
         playback.closeSinglePlayer()
         val budget = ui.value.multiViewBudget
         val targetLayout = normalizeRequestedLayout(snap.layout, budget)
-        val maxIdx = snap.tileChannels.lastIndex.coerceAtLeast(0)
+        val state = ui.value
+        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+        val restored = snap.tiles.mapNotNull { saved ->
+            host.enabledChannel(saved.id, state)?.takeIf { channel ->
+                channel.sourceId == saved.sourceId && channel.canonicalKey == saved.feed &&
+                    (!saved.feed.startsWith("cs:") || saved.network.isEmpty() ||
+                        SmartChannelMapper.detectSubchannelNetwork(channel.title) == saved.network) &&
+                    state.channelPrefs[channel.channelId]?.hidden != true && allows(channel)
+            }
+        }
+        fun remap(index: Int): Int? = restored.indexOfFirst { it.channelId == snap.tiles.getOrNull(index)?.id }
+            .takeIf { it >= 0 }
         ui.update { cur ->
             cur.copy(
                 activeSection = NavSection.MULTI_VIEW,
                 canReturnToMultiView = false,
                 multiView = cur.multiView.copy(
                     layout = targetLayout,
-                    focusedTileIndex = snap.focusedTileIndex.coerceIn(0, maxIdx),
-                    audioPlayingTileIndex = snap.audioPlayingTileIndex.coerceIn(0, maxIdx),
-                    primaryTileIndex = snap.primaryTileIndex.coerceIn(0, maxIdx),
-                    zoomedTileIndex = snap.zoomedTileIndex?.takeIf { it in snap.tileChannels.indices },
+                    focusedTileIndex = remap(snap.focusedTileIndex) ?: 0,
+                    audioPlayingTileIndex = remap(snap.audioPlayingTileIndex) ?: 0,
+                    primaryTileIndex = remap(snap.primaryTileIndex) ?: 0,
+                    zoomedTileIndex = snap.zoomedTileIndex?.let(::remap),
                 ),
             )
         }
         originalIdByStandby.clear()
         retriedChannels.clear()
         originalIdByStandby.putAll(snap.originalIdByStandby)
-        assignMultiViewChannels(snap.tileChannels)
+        assignMultiViewChannels(restored)
+        if (restored.isNotEmpty() && restored.size < snap.tiles.size) {
+            toasts.showToast(strings.quantity(VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE, restored.size))
+        }
     }
 
     fun saveCurrentMultiViewPreset(name: String) {
@@ -2128,11 +2171,9 @@ class MultiViewController(
         if (ui.value.activeSection != NavSection.MULTI_VIEW) {
             host.selectSection(NavSection.MULTI_VIEW)
         }
-        ui.update { cur ->
-            cur.copy(multiView = cur.multiView.copy(layout = targetLayout))
-        }
         val assignedNow = assignMultiViewChannelsInternal(
             requested = resolved,
+            presetLayout = targetLayout,
             sportsOnly = false,
             onHydratedSuccess = {
                 toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_PRESET_LOADED, preset.name))

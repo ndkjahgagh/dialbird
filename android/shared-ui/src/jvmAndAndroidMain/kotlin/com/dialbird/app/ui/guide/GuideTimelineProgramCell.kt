@@ -17,7 +17,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -28,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -42,6 +42,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
@@ -78,6 +80,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
@@ -87,7 +90,7 @@ internal fun CompactGuideFocusedSummaryBar(
     spotlightState: GuideSpotlightFocusState,
     channels: List<ChannelEntity>,
     rowIndexById: Map<String, Int>,
-    lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?>,
+    lazySliceSlot: (String) -> State<LoadedGuideSlice?>,
     epgByChannelId: Map<String, List<EpgProgramEntity>>,
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
@@ -104,7 +107,7 @@ internal fun CompactGuideFocusedSummaryBar(
     val ch = remember(activeId, channels, rowIndexById) {
         activeId?.let { id -> rowIndexById[id]?.let(channels::getOrNull) }
     } ?: return
-    val lazyProgs = lazySliceSlot(ch.channelId).value?.programs
+    val lazyProgs = remember(lazySliceSlot, ch.channelId) { lazySliceSlot(ch.channelId) }.value?.programs
     val prog by remember(ch.channelId, progStart, gapStart, lazyProgs, epgByChannelId[ch.channelId]) {
         derivedStateOf {
             if (gapStart != null && gapEnd != null) return@derivedStateOf null
@@ -145,17 +148,27 @@ internal fun CompactGuideFocusedSummaryBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(ch.title, color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(
+            ch.title, color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.7f, fill = false),
+        )
         if (title.isNotEmpty() && title != ch.title) {
             Text(title, color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         } else {
             Spacer(Modifier.weight(1f))
         }
         if (range.isNotEmpty()) {
-            Text(range, color = palette.textMuted, style = TabularTextStyle, fontSize = 11.sp, maxLines = 1)
+            Text(
+                range, color = palette.textMuted, style = TabularTextStyle, fontSize = 11.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+            )
         }
         if (remaining > 0) {
-            Text(stringResource(Res.string.library_minutes_left, remaining), color = palette.accentText, style = TabularTextStyle, fontSize = 11.sp, maxLines = 1)
+            Text(
+                pluralStringResource(Res.plurals.library_minutes_left, remaining, remaining),
+                color = palette.accentText, style = TabularTextStyle, fontSize = 11.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.65f, fill = false),
+            )
         }
     }
 }
@@ -181,6 +194,7 @@ internal fun TimelineProgramCell(
     isGroup: Boolean,
     title: String,
     a11yDescription: String,
+    wrapTitle: Boolean,
     showTimeLeft: Boolean,
     inspectorFocus: FocusRequester?,
     cellRequester: FocusRequester? = null,
@@ -191,6 +205,7 @@ internal fun TimelineProgramCell(
     programEndSec: Long = 0L,
     cellStartSec: Long = 0L,
     cellEndSec: Long = 0L,
+    gapState: GuideGapState = GuideGapState.NONE,
     nowSecState: State<Long>? = null,
     isTallScript: Boolean = false,
     channelOptionsActionLabel: String,
@@ -208,6 +223,7 @@ internal fun TimelineProgramCell(
     onHoverExit: () -> Unit = {},
     onLongClick: () -> Unit,
     onClick: () -> Unit,
+    labelModifier: Modifier = Modifier,
 ) {
     var focused by remember { mutableStateOf(false) }
     var hovered by remember { mutableStateOf(false) }
@@ -219,9 +235,9 @@ internal fun TimelineProgramCell(
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val currentOnHoverEnter by rememberUpdatedState(onHoverEnter)
     val currentOnHoverExit by rememberUpdatedState(onHoverExit)
-    if (isGroup) {
-        // A live boundary can change the active child without a new focus or pointer event.
-        LaunchedEffect(programStartSec) {
+    if (isGroup || gapState != GuideGapState.NONE) {
+        // Live group changes and completed gap loads do not move focus or the pointer.
+        LaunchedEffect(programStartSec, gapState, cellStartSec, cellEndSec) {
             if (focused) onFocused()
             if (hovered) currentOnHoverEnter()
         }
@@ -233,6 +249,7 @@ internal fun TimelineProgramCell(
 
     val bg = when {
         focused -> palette.cardFocused
+        hovered -> palette.accent.copy(alpha = 0.18f).compositeOver(palette.card)
         isLive -> palette.accent.copy(alpha = if (palette.isDark) 0.11f else 0.08f).compositeOver(palette.card)
         isPastUnplayable -> palette.card.copy(alpha = 0.62f).compositeOver(palette.canvas)
         else -> palette.card
@@ -240,6 +257,7 @@ internal fun TimelineProgramCell(
     val catchupWash = if (!focused && isPastCatchup) palette.liveGreen.copy(alpha = 0.09f) else Color.Transparent
     val borderColor = when {
         focused -> palette.focusRing
+        hovered -> palette.focusRing.copy(alpha = 0.65f)
         !isPastCatchup -> Color.Transparent
         else -> palette.liveGreen.copy(alpha = 0.40f)
     }
@@ -263,6 +281,7 @@ internal fun TimelineProgramCell(
                 )
             }
             .padding(horizontal = 2.dp, vertical = 2.5.dp)
+            .clipToBounds()
             .drawWithCache {
                 val sw = if (focused) CinemaTokens.FocusWidthTv.toPx() else CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
@@ -274,6 +293,7 @@ internal fun TimelineProgramCell(
                 val railW = CinemaTokens.LiveRailWidth.toPx()
                 val railCr = CornerRadius(railW / 2f)
                 val railX = if (isRtl) size.width - railW else 0f
+                val railInsetY = minOf(r * 0.55f, size.height * 0.2f)
                 val barH = 2.dp.toPx()
                 val barStart = sw + 4.dp.toPx()
                 val barY = size.height - barH - sw
@@ -284,7 +304,12 @@ internal fun TimelineProgramCell(
                         drawRoundRect(catchupWash, cornerRadius = cr)
                     }
                     if (isLive && !focused) {
-                        drawRoundRect(liveRailColor, Offset(railX, 0f), Size(railW, size.height), railCr)
+                        drawRoundRect(
+                            liveRailColor,
+                            Offset(railX, railInsetY),
+                            Size(railW, (size.height - railInsetY * 2f).coerceAtLeast(0f)),
+                            railCr,
+                        )
                     }
                     if (showCellProgressBar && barW > 8f) {
                         val frac = computeVisibleCellProgressFraction(
@@ -301,7 +326,9 @@ internal fun TimelineProgramCell(
                             drawRect(liveRailColor, Offset(fillX, barY), Size(fw, barH))
                         }
                     }
-                    drawRoundRect(borderColor, Offset(half, half), insetSize, insetCr, style = stroke)
+                    if (borderColor != Color.Transparent) {
+                        drawRoundRect(borderColor, Offset(half, half), insetSize, insetCr, style = stroke)
+                    }
                 }
             }
             .onFocusChanged {
@@ -311,7 +338,7 @@ internal fun TimelineProgramCell(
             }
             .then(
                 if (!isTv) {
-                    Modifier.pointerInput(Unit) {
+                    Modifier.pointerHoverIcon(PointerIcon.Hand).pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
                                 val ev = awaitPointerEvent()
@@ -416,12 +443,13 @@ internal fun TimelineProgramCell(
                 start = if (isLive) 9.dp else 7.dp,
                 end = 7.dp,
                 top = if (isTv) 1.dp else 5.dp,
-                bottom = if (isTv) 2.dp else if (showCellProgressBar) 7.dp else 5.dp,
+                bottom = if (showCellProgressBar) 7.dp else if (isTv) 2.dp else 5.dp,
             ),
         contentAlignment = Alignment.CenterStart,
     ) {
         // UI-P2-07: Crisp Compose replay vector instead of raw Unicode "↺" prefix.
         Row(
+            modifier = labelModifier,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -443,15 +471,16 @@ internal fun TimelineProgramCell(
                     fontSize = 13.sp,
                     lineHeight = if (isTallScript) 17.sp else 15.sp,
                     fontWeight = if (isLive || focused) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = if (isTv || remaining > 0) 1 else 2,
+                    maxLines = if (wrapTitle && remaining == 0L) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (remaining > 0L) {
+                    val minutes = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     Text(
-                        text = stringResource(Res.string.library_minutes_left, remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()),
+                        text = pluralStringResource(Res.plurals.library_minutes_left, minutes, minutes),
                         color = palette.textMuted,
                         fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        lineHeight = if (isTallScript) 17.sp else 14.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

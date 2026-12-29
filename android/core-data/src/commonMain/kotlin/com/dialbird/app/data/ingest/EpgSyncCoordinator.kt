@@ -274,6 +274,7 @@ internal object EpgSyncCoordinator {
                     parsedRawCount = 0,
                     epgConfigured = true,
                     emptyFeedReturned = true,
+                    errorMessage = if (existingCount > 0 || source.lastSyncEpgCount > 0) unavailableMessage() else "",
                 )
             }
         } catch (e: Exception) {
@@ -310,6 +311,7 @@ internal object EpgSyncCoordinator {
         preferredXtreamDnsIndex: Int = 0,
         catchupDaysById: Map<String, Int> = emptyMap(),
         lowMemoryDevice: Boolean = false,
+        sharedScope: String? = null,
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
         providerError: (Throwable, SourceSecrets) -> String,
         emptyXmltvPreservedMessage: () -> String,
@@ -348,13 +350,13 @@ internal object EpgSyncCoordinator {
         return runCatching {
             val singleFeed = epgUrls.size == 1
             val requestScope = computeEpgScope(
-                url = epgUrls.joinToString("\n"),
+                url = epgUrls.joinToString("\n") + sharedScope?.let { "\ncontext=" + it }.orEmpty(),
                 day = nowSec / 86_400L,
                 catchupDays = maxCatchupDays,
-                ids = activeTvgIdsLower,
+                ids = if (sharedScope == null) activeTvgIdsLower else emptySet(),
                 displayNameToTvgLower = displayNameToTvgIdLower,
                 fallbackTargets = fallbackTargets,
-                catchupDaysById = catchupDaysById,
+                catchupDaysById = if (sharedScope == null) catchupDaysById else emptyMap(),
             ) + ":retention=$futureHours"
             val scope = if (singleFeed) requestScope else ""
             // Several feeds: the scope, then a "key, ETag, Last-Modified" line for each feed.

@@ -675,7 +675,11 @@ object XmltvStreamParser {
                         if (held != null) {
                             val targets = aliasIndex.aliasTargets(curChanIdLower)
                             if (targets.isNullOrEmpty()) {
-                                for (template in held) pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template))
+                                for (template in held) {
+                            val key = pendingCatchupKey(curChanIdLower, template)
+                            pendingCatchupIds.remove(key)
+                            pendingRawSpellings.remove(key)
+                        }
                                 skipped += held.size
                                 unmatchedChannel += held.size
                             } else {
@@ -1288,7 +1292,7 @@ class XmltvChannelAliasIndex(
     fun aliasTargets(xmltvIdLower: String): List<String>? {
         val granted = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
         val local = sourceLocalIds[xmltvIdLower] ?: return granted
-        return if (granted == null) listOf(local) else if (local in granted) granted else granted + local
+        return listOf(local)
     }
 
     private fun recordNegativeProgramme(chAttrLower: String): List<String>? {

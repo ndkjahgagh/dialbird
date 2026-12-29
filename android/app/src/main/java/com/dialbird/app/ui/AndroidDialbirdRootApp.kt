@@ -23,7 +23,7 @@ internal fun ProvideAndroidPlatformUi(
     val castUi = remember(viewModel) {
         AndroidCastUiDelegate(viewModel)
     }
-    val playerFactory = remember(viewModel) {
+    val playerFactory = remember(viewModel, context) {
         object : SavedRecordingPlayerFactory {
             override fun create(
                 channelId: String?,
@@ -41,6 +41,7 @@ internal fun ProvideAndroidPlatformUi(
                     httpHeaders = httpHeaders,
                     allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
                 ),
+                appContext = context.applicationContext,
             )
 
             override fun createForSplitGrowing(
@@ -61,6 +62,7 @@ internal fun ProvideAndroidPlatformUi(
                     httpHeaders = httpHeaders,
                     allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
                 ),
+                appContext = context.applicationContext,
             )
         }
     }

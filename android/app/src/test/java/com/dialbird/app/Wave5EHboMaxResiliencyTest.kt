@@ -57,8 +57,14 @@ class Wave5EHboMaxResiliencyTest {
             ),
         )
 
-        // Slot 0, single-view, non-DRM, AUTO can still auto-fallback to libmpv.
-        assertFalse(
+        // Public live manifests cannot auto-route. A public progressive movie can.
+        assertFalse(IptvPlayerPool.isMedia3PinnedForCodecStepDown(
+            0, false, plainAutoRequest.copy(url = "https://cdn.example/movie.mp4"), PlayerEngineConfig(),
+        ))
+        assertTrue(IptvPlayerPool.isMedia3PinnedForCodecStepDown(
+            0, false, plainAutoRequest.copy(url = "https://cdn.example/channel.ts"), PlayerEngineConfig(), isLive = true,
+        ))
+        assertTrue(
             IptvPlayerPool.isMedia3PinnedForCodecStepDown(
                 slotIndex = 0,
                 isMultiView = false,

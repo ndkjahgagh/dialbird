@@ -5,18 +5,31 @@ struct MultiViewView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
+    @FocusState private var focusedVideoIndex: Int?
     @State private var swapTileIndex: Int32?
     @State private var swapSearch = ""
+    @State private var toolbarHeights: [Int: CGFloat] = [:]
     @State private var pickerShowLiveMatches = false
+    private struct PickerKey: Equatable {
+        let profile: String
+        let revision: Int64
+        let query: String
+        let matches: Bool
+        let showUnhealthy: Bool
+        let unhealthy: Set<String>
+        let games: [GameEventItem]
+    }
+    @State private var displayedPickerKey: PickerKey?
+    @State private var cachedMatches: [GameEventItem] = []
     @State private var cachedSwapChannels: [ChannelEntity] = []
-    @State private var cachedSwapMatches: [GameEventItem] = []
     @State private var presetName = ""
     @State private var showSavePreset = false
     @State private var showPresetsSheet = false
     @State private var pendingPresetDeletion: (name: String, perform: () -> Void)?
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.multiViewRevision
+        let st = model.currentState
         let mv = st.multiView
 
         VStack(spacing: 0) {
@@ -46,7 +59,7 @@ struct MultiViewView: View {
 
     @ViewBuilder
     private func multiViewHeader(_ st: MainUiState, mv: MultiViewUiState) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        DialbirdShelf {
             HStack(spacing: 10) {
                 Text(model.loc("nav_multi_view"))
                     .font(DialbirdTheme.font(20, weight: .bold))
@@ -156,7 +169,7 @@ struct MultiViewView: View {
                 Button(model.loc("multiview_autofill_sports")) {
                     model.store.autoFillMultiView()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
                 .tint(theme.accent)
 
                 Button(model.loc("multiview_choose_channels")) {
@@ -177,7 +190,7 @@ struct MultiViewView: View {
             let isPortrait = geo.size.height > geo.size.width
             let preset = mv.layoutPreset
             let primaryIdx = min(max(0, Int(mv.primaryTileIndex)), max(0, count - 1))
-            let zoomedIdx = mv.zoomedTileIndex?.intValue
+            let zoomedIdx = (mv.zoomedTileIndex?.intValue).flatMap { channels.indices.contains($0) ? $0 : nil }
 
             ZStack {
                 Group {
@@ -186,13 +199,13 @@ struct MultiViewView: View {
                         let pipW = max(120, geo.size.width * (isPortrait ? 0.38 : 0.30))
                         let maxPipH = max(72, geo.size.height * 0.40)
                         let pipH = min(maxPipH, max(72, pipW * 9.0 / 16.0))
-                        ZStack(alignment: .bottomTrailing) {
+                        ZStack(alignment: .topTrailing) {
                             tileCard(
                                 index: primaryIdx,
                                 channel: channels[primaryIdx],
                                 state: st,
                                 mv: mv,
-                                suppressVideoSurface: zoomedIdx == primaryIdx
+                                suppressVideoSurface: zoomedIdx != nil
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .zIndex(1)
@@ -203,7 +216,7 @@ struct MultiViewView: View {
                                 state: st,
                                 mv: mv,
                                 isPipSecondary: true,
-                                suppressVideoSurface: zoomedIdx == secondaryIdx
+                                suppressVideoSurface: zoomedIdx != nil
                             )
                             .frame(width: pipW, height: pipH)
                             .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 4)
@@ -219,7 +232,7 @@ struct MultiViewView: View {
                                     channel: channels[primaryIdx],
                                     state: st,
                                     mv: mv,
-                                    suppressVideoSurface: zoomedIdx == primaryIdx
+                                    suppressVideoSurface: zoomedIdx != nil
                                 )
                                 .frame(maxWidth: .infinity)
                                 .frame(height: max(160, geo.size.height * 0.56))
@@ -230,7 +243,7 @@ struct MultiViewView: View {
                                             channel: channels[idx],
                                             state: st,
                                             mv: mv,
-                                            suppressVideoSurface: zoomedIdx == idx
+                                            suppressVideoSurface: zoomedIdx != nil
                                         )
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
@@ -243,7 +256,7 @@ struct MultiViewView: View {
                                     channel: channels[primaryIdx],
                                     state: st,
                                     mv: mv,
-                                    suppressVideoSurface: zoomedIdx == primaryIdx
+                                    suppressVideoSurface: zoomedIdx != nil
                                 )
                                 .frame(width: max(220, geo.size.width * 0.68))
                                 .frame(maxHeight: .infinity)
@@ -254,7 +267,7 @@ struct MultiViewView: View {
                                             channel: channels[idx],
                                             state: st,
                                             mv: mv,
-                                            suppressVideoSurface: zoomedIdx == idx
+                                            suppressVideoSurface: zoomedIdx != nil
                                         )
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
@@ -270,7 +283,7 @@ struct MultiViewView: View {
                                         channel: channels[idx],
                                         state: st,
                                         mv: mv,
-                                        suppressVideoSurface: zoomedIdx == idx
+                                        suppressVideoSurface: zoomedIdx != nil
                                     )
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
@@ -283,7 +296,7 @@ struct MultiViewView: View {
                                         channel: channels[idx],
                                         state: st,
                                         mv: mv,
-                                        suppressVideoSurface: zoomedIdx == idx
+                                        suppressVideoSurface: zoomedIdx != nil
                                     )
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
@@ -299,7 +312,7 @@ struct MultiViewView: View {
                                         channel: channels[idx],
                                         state: st,
                                         mv: mv,
-                                        suppressVideoSurface: zoomedIdx == idx
+                                        suppressVideoSurface: zoomedIdx != nil
                                     )
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
@@ -312,7 +325,7 @@ struct MultiViewView: View {
                                             channel: channels[idx],
                                             state: st,
                                             mv: mv,
-                                            suppressVideoSurface: zoomedIdx == idx
+                                            suppressVideoSurface: zoomedIdx != nil
                                         )
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
@@ -363,6 +376,7 @@ struct MultiViewView: View {
             && !isZoomedOverlay
             && Int32(index) != mv.primaryTileIndex
         let errMsg = mv.tileErrors[KotlinInt(value: Int32(index))]
+        let toolbarHeight = toolbarHeights[index] ?? 0
         let displayTitle = model.store.resolveDisplayChannelTitle(channel: channel, state: st)
         let dark = theme.darkOverlayTheme
 
@@ -384,7 +398,8 @@ struct MultiViewView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.dialbirdFocus(cornerRadius: 12, focusedScale: 1.02))
+            .buttonStyle(.dialbirdFocus(cornerRadius: 12, focusedScale: 1.0))
+            .focused($focusedVideoIndex, equals: index)
             .accessibilityLabel(model.loc("a11y_multiview_tile", Int64(index + 1), displayTitle))
 
             if let errMsg {
@@ -403,11 +418,12 @@ struct MultiViewView: View {
                         Text(model.loc("common_retry"))
                             .foregroundStyle(dark.onAccent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(dark.accent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(dark.overlayCard)
+                .background(dark.overlayCard, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.bottom, toolbarHeight)
                 .environment(\.dialbirdTheme, dark)
                 .environment(\.colorScheme, .dark)
             }
@@ -515,15 +531,21 @@ struct MultiViewView: View {
                 }
             }
             .padding(isPipSecondary ? 6 : 10)
-            .background(dark.overlayCard)
+            .background(dark.overlayCard, in: RoundedRectangle(cornerRadius: 12))
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                toolbarHeights[index] = height
+            }
             .environment(\.dialbirdTheme, dark)
             .environment(\.colorScheme, .dark)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isFocused ? theme.focusRing : theme.cardDivider, lineWidth: isFocused ? 2.5 : 1)
-        )
+                .strokeBorder(
+                    focusedVideoIndex == index ? dark.focusRing : (isFocused ? dark.accent : dark.cardDivider),
+                    lineWidth: focusedVideoIndex == index ? 4 : (isFocused ? 2.5 : 1)
+                )
+                .allowsHitTesting(false)
+        }
     }
 
     nonisolated static func swapPickerChannels(_ channels: [ChannelEntity], query: String) -> [ChannelEntity] {
@@ -541,17 +563,22 @@ struct MultiViewView: View {
         return matches
     }
 
-    private func recomputeSwapPickerLists(_ st: MainUiState) async {
+    private func recomputeSwapPickerLists(_ st: MainUiState, key: PickerKey) async {
         let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
         if pickerShowLiveMatches && sportsAllowed {
-            let liveMatches = model.store.liveMatchOptionsForTilePicker()
-            cachedSwapMatches = q.isEmpty ? liveMatches : liveMatches.filter {
-                $0.title.localizedCaseInsensitiveContains(q) || $0.leagueLabel.localizedCaseInsensitiveContains(q)
+            let store = UncheckedSendable(value: model.store)
+            let worker = Task.detached(priority: .userInitiated) {
+                let games = store.value.liveMatchOptionsForTilePicker()
+                return UncheckedSendable(value: q.isEmpty ? games : games.filter {
+                    $0.title.localizedCaseInsensitiveContains(q) || $0.leagueLabel.localizedCaseInsensitiveContains(q)
+                })
             }
+            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            cachedMatches = result.value
             cachedSwapChannels = []
         } else {
-            cachedSwapMatches = []
             let snapshot = UncheckedSendable(value: st)
             let worker = Task.detached(priority: .userInitiated) {
                 UncheckedSendable(
@@ -563,16 +590,22 @@ struct MultiViewView: View {
                 )
             }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-            if !Task.isCancelled { cachedSwapChannels = result.value }
+            guard !Task.isCancelled else { return }
+            cachedMatches = []
+            cachedSwapChannels = result.value
         }
+        displayedPickerKey = key
     }
 
     @ViewBuilder
     private func swapTileSheet(_ st: MainUiState) -> some View {
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
-        let filtered = cachedSwapChannels
-        let filteredMatches = cachedSwapMatches
-        let taskKey = "\(st.catalogRevision)|\(swapSearch)|\(pickerShowLiveMatches)|\(sportsAllowed)"
+        let matches = pickerShowLiveMatches && sportsAllowed
+        let taskKey = PickerKey(profile: st.activeProfile.id, revision: st.catalogRevision,
+                                query: swapSearch, matches: matches, showUnhealthy: st.showUnhealthyFeeds,
+                                unhealthy: st.unhealthyChannelIds, games: matches ? st.games : [])
+        let filtered = displayedPickerKey == taskKey ? cachedSwapChannels : []
+        let filteredMatches = displayedPickerKey == taskKey ? cachedMatches : []
 
         NavigationStack {
             VStack(spacing: 10) {
@@ -599,10 +632,10 @@ struct MultiViewView: View {
                     } else {
                         List(filteredMatches, id: \.gameId) { game in
                             Button {
-                                if let tileIdx = swapTileIndex {
-                                    _ = model.store.assignLiveMatchToTile(slotIndex: tileIdx, game: game, feedIndex: 0)
-                                }
-                                swapTileIndex = nil
+                                    guard let tileIdx = swapTileIndex,
+                                          let current = model.store.liveMatchOptionsForTilePicker().first(where: { $0.gameId == game.gameId }),
+                                          model.store.assignLiveMatchToTile(slotIndex: tileIdx, game: current, feedIndex: 0) else { return }
+                                    swapTileIndex = nil
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
@@ -610,7 +643,7 @@ struct MultiViewView: View {
                                             .font(.caption.bold())
                                             .foregroundStyle(theme.liveGreen)
                                         Spacer()
-                                        Text(game.statusDetail)
+                                        Text(st.scoreAlertsSpoilerSafe ? model.loc("common_live") : game.statusDetail)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -636,7 +669,7 @@ struct MultiViewView: View {
                             HStack(spacing: 10) {
                                 ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
                                 VStack(alignment: .leading) {
-                                    Text(ch.title)
+                                    Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
                                     Text(ch.bucket).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -655,7 +688,7 @@ struct MultiViewView: View {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                     guard !Task.isCancelled else { return }
                 }
-                await recomputeSwapPickerLists(model.uiState)
+                await recomputeSwapPickerLists(model.currentState, key: taskKey)
             }
         }
     }
@@ -713,7 +746,7 @@ struct MultiViewView: View {
                 get: { pendingPresetDeletion != nil }, set: { if !$0 { pendingPresetDeletion = nil } }
             ), presenting: pendingPresetDeletion) { pending in
                 Button(model.loc("common_delete"), role: .destructive) {
-                    guard !model.uiState.isMutationRestricted else { return }
+                    guard !model.currentState.isMutationRestricted else { return }
                     pending.perform()
                 }
                 Button(model.loc("common_cancel"), role: .cancel) {}

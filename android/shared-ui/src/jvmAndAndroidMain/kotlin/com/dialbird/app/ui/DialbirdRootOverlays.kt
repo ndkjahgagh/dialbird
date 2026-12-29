@@ -3,9 +3,11 @@ package com.dialbird.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,6 +44,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -84,19 +87,22 @@ internal fun CustomSeedBootstrapOverlay(
             retryFocus.requestFocusSafely()
         }
     }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().safeDrawingPadding(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
+                .padding(
+                    horizontal = if (isTvDevice) maxOf(24.dp, maxWidth * .05f) else 16.dp,
+                    vertical = if (isTvDevice) maxOf(16.dp, maxHeight * .05f) else 12.dp,
+                )
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
                 .clip(DialbirdShapeCard)
                 .background(DialbirdCardSurface)
                 .border(1.dp, DialbirdBorderSubtle, DialbirdShapeCard)
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -118,7 +124,10 @@ internal fun CustomSeedBootstrapOverlay(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_retry),
                         selected = true,
@@ -144,6 +153,7 @@ internal fun GlobalReminderBanner(
     countdownFlow: StateFlow<Int?>,
     isTvDevice: Boolean,
     allowAutoFocusOnTv: Boolean,
+    onVideo: Boolean,
     onTuneNow: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -166,13 +176,15 @@ internal fun GlobalReminderBanner(
             dismissFocus.requestFocusSafely()
         }
     }
-    CompositionLocalProvider(LocalVideoOverlaySurface provides false) {
-        val palette = LocalDialbirdColors.current
+    val currentPalette = LocalDialbirdColors.current
+    val palette = if (onVideo && !currentPalette.isDark) CinemaGlassDarkPalette else currentPalette
+    CompositionLocalProvider(LocalVideoOverlaySurface provides onVideo, LocalDialbirdColors provides palette) {
         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         Column(
             modifier = modifier
                 .safeDrawingPadding()
-                .padding(top = if (isTvDevice) 32.dp else 12.dp, end = if (isTvDevice) 48.dp else 12.dp)
+                .padding(horizontal = if (isTvDevice) 48.dp else 12.dp)
+                .padding(top = if (isTvDevice) 32.dp else 12.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite }
                 .widthIn(max = 360.dp)
                 .clip(DialbirdShapeCard)
@@ -195,6 +207,7 @@ internal fun GlobalReminderBanner(
                         drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
                     }
                 }
+                .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -219,7 +232,10 @@ internal fun GlobalReminderBanner(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.nav_reminder_tune_now),
                     selected = true,
@@ -300,7 +316,7 @@ internal fun DialbirdToastOverlay(
     }
     val toastHorizontalPad = if (isTvDevice) 48.dp else 20.dp
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    Row(
+    FlowRow(
         modifier = modifier
             .safeDrawingPadding()
             .imePadding()
@@ -330,18 +346,20 @@ internal fun DialbirdToastOverlay(
                     drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
                 }
             }
+            .verticalScroll(rememberScrollState())
             .padding(start = 18.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = msg,
+            // Report the measured text width to accessibility even when FlowRow has spare space.
+            text = remember(msg) { AnnotatedString(msg) },
             color = if (onVideo) effectivePalette.overlayText else palette.textPrimary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.align(Alignment.CenterVertically),
         )
         action?.let { act ->
             CompositionLocalProvider(LocalVideoOverlaySurface provides onVideo) {

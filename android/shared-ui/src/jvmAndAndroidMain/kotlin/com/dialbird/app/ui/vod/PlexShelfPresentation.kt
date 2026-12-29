@@ -110,6 +110,20 @@ internal fun plexDetailTarget(
         ?: episodes.first()
 }
 
+/** Null requests the next page. A negative position means an exhausted empty index. */
+internal fun plexCollectionRestorePosition(
+    visible: List<PlexMediaItem>,
+    ratingKey: String,
+    hasMore: Boolean,
+    nextOffset: Int,
+    lastRequestedOffset: Int,
+): Int? {
+    val position = visible.indexOfFirst { it.ratingKey == ratingKey }
+    if (position >= 0) return position
+    if (hasMore && nextOffset > lastRequestedOffset) return null
+    return if (visible.isEmpty()) -1 else 0
+}
+
 /** Skip at most two filtered pages automatically. Further pages stay reachable by explicit action. */
 internal fun shouldAdvancePlexGrid(
     visibleCount: Int,

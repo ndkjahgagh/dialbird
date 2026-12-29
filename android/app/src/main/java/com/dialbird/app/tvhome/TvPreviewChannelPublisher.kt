@@ -100,6 +100,9 @@ internal object TvPreviewChannelPublisher {
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
         preserveExistingLiveCards: Boolean = false,
         channelsByIdOverride: Map<String, ChannelEntity>? = null,
+        // Launcher initialization must compare against the actual shelf even if the in-memory
+        // content hash matches. A launcher reset can remove rows without restarting Dialbird.
+        initializeForProfile: String? = null,
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
@@ -127,11 +130,12 @@ internal object TvPreviewChannelPublisher {
             emptyMap()
         }
         TvHomeChannelPublisher.syncMutex.withLock {
-            runSuspendCatching {
+            val result = runSuspendCatching {
                 ensureActive()
                 val currentFlags = PeriodicSyncWorker.readModuleFlags(prefs)
                 val resolver = appContext.contentResolver
                 if (!currentFlags.iptvLive) {
+                    var removedAll = true
                     val retry = mutableMapOf<String, Long>()
                     val existingChannelId = findExistingChannelId(resolver)
                     if (existingChannelId != null) {
@@ -139,18 +143,29 @@ internal object TvPreviewChannelPublisher {
                         for ((providerId, rowIds) in existingPrograms) {
                             for (rowId in rowIds) {
                                 val removed = TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildPreviewProgramUri(rowId))
-                                if (!removed && providerId.startsWith("game:")) retry[providerId] = System.currentTimeMillis()
+                                if (!removed) {
+                                    removedAll = false
+                                    if (providerId.startsWith("game:")) retry[providerId] = System.currentTimeMillis()
+                                }
                             }
                         }
                     }
                     lastHomeHash = ""
                     persistAndScheduleLiveExpiries(appContext, retry)
+                    if (initializeForProfile != null) check(removedAll) { "Preview shelf cleanup incomplete" }
                     return@runSuspendCatching
                 }
                 val activeProfile = TvHomeChannelPublisher.resolveActiveProfile(appContext)
+                if (initializeForProfile != null) {
+                    val currentId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+                        ?.trim()?.takeIf { it.isNotEmpty() } ?: com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID
+                    check(currentId == initializeForProfile && (activeProfile == null || activeProfile.id == currentId)) {
+                        "Active profile changed during launcher initialization"
+                    }
+                }
                 val sourceTypes = DialbirdDatabase.getInstance(appContext).playlistSourceDao().getEnabled().associate { it.id to it.sourceType }
                 val rules = TvHomeChannelPublisher.resolveExternalRules(appContext, activeProfile)
-                val channelId = getOrCreateHomeChannelId(appContext) ?: return@runSuspendCatching
+                val channelId = getOrCreateHomeChannelId(appContext) ?: error("Unable to create preview channel")
                 val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
 
                 val allById = sharedAllById
@@ -254,7 +269,8 @@ internal object TvPreviewChannelPublisher {
                     desired[providerId] = program.toContentValues()
                 }
 
-                val preserveLive = preserveExistingLiveCards && liveGames.isEmpty() && !rules.restricted
+                val preserveLive = preserveExistingLiveCards && liveGames.isEmpty() &&
+                    TvHomeChannelPublisher.mayKeepUnresolvedCard(activeProfile, rules)
                 if (preserveLive) {
                     for ((providerId, expiresAt) in storedExpiries) {
                         if (expiresAt > nowMsSync && providerId !in liveExpiries) {
@@ -264,7 +280,7 @@ internal object TvPreviewChannelPublisher {
                 }
 
                 val contentHash = TvHomeChannelPublisher.hashDesiredContent(desired)
-                if (!preserveLive && contentHash == lastHomeHash) {
+                if (initializeForProfile == null && !preserveLive && contentHash == lastHomeHash) {
                     persistAndScheduleLiveExpiries(appContext, liveExpiries)
                     return@runSuspendCatching
                 }
@@ -314,7 +330,7 @@ internal object TvPreviewChannelPublisher {
                         )
                         if (insertedId == null) {
                             allSucceeded = false
-                        } else if (insertedId > 0L) {
+                        } else {
                             previewIdUpdates[insertedId.toString()] = providerId
                         }
                     }
@@ -328,7 +344,9 @@ internal object TvPreviewChannelPublisher {
                 }
                 lastHomeHash = if (allSucceeded && !preserveLive) contentHash else ""
                 persistAndScheduleLiveExpiries(appContext, liveExpiries)
+                if (initializeForProfile != null) check(allSucceeded) { "Preview shelf refresh incomplete" }
             }
+            if (initializeForProfile != null) result.getOrThrow()
         }
     }
 
@@ -490,6 +508,7 @@ internal object TvPreviewChannelPublisher {
         } ?: findExistingChannelId(resolver)
         if (existingId != null) {
             if (prefs.getLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, -1L) != existingId) {
+                lastHomeHash = ""
                 prefs.edit { putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, existingId) }
             }
             if (lastHomeDisplayName != displayName) {
@@ -515,9 +534,9 @@ internal object TvPreviewChannelPublisher {
             .toContentValues()
 
         val insertedUri = resolver.insert(TvContractCompat.Channels.CONTENT_URI, channelValues) ?: return null
-        val newChannelId = ContentUris.parseId(insertedUri)
-        if (newChannelId <= 0L) return null
+        val newChannelId = TvHomeChannelPublisher.validProviderId(ContentUris.parseId(insertedUri)) ?: return null
 
+        lastHomeHash = ""
         prefs.edit { putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, newChannelId) }
         lastHomeDisplayName = displayName
         runCatching {
@@ -534,6 +553,12 @@ internal object TvPreviewChannelPublisher {
         return newChannelId
     }
 
+    // A launcher reset can recycle a stored numeric ID for a different provider channel.
+    internal fun matchesHomeChannel(rowId: Long, providerId: String?, expectedRowId: Long? = null): Boolean =
+        TvHomeChannelPublisher.validProviderId(rowId) != null &&
+            (expectedRowId == null || rowId == expectedRowId) &&
+            providerId == TvHomeChannelPublisher.HOME_CHANNEL_PROVIDER_ID
+
     internal fun findExistingChannelId(resolver: ContentResolver): Long? {
         val projection = arrayOf(
             TvContractCompat.Channels._ID,
@@ -544,7 +569,7 @@ internal object TvPreviewChannelPublisher {
                 if (cursor.isNull(0)) continue
                 val id = cursor.getLong(0)
                 val providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
-                if (providerId == TvHomeChannelPublisher.HOME_CHANNEL_PROVIDER_ID) return id
+                if (matchesHomeChannel(id, providerId)) return id
             }
         } ?: error("TV provider query returned no cursor")
         return null
@@ -554,11 +579,14 @@ internal object TvPreviewChannelPublisher {
         runCatching {
             resolver.query(
                 TvContractCompat.buildChannelUri(channelId),
-                arrayOf(TvContractCompat.Channels._ID),
+                arrayOf(TvContractCompat.Channels._ID, TvContractCompat.Channels.COLUMN_INTERNAL_PROVIDER_ID),
                 null,
                 null,
                 null,
-            )?.use { it.moveToFirst() } ?: false
+            )?.use { cursor ->
+                cursor.moveToFirst() && !cursor.isNull(0) && !cursor.isNull(1) &&
+                    matchesHomeChannel(cursor.getLong(0), cursor.getString(1), channelId)
+            } ?: false
         }.getOrDefault(false)
 
     internal fun queryPreviewProgramsForChannel(resolver: ContentResolver, channelId: Long): Map<String, List<Long>> {

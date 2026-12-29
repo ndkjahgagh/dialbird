@@ -35,12 +35,16 @@ struct DialbirdWatchlistCard: View {
                         .foregroundStyle(theme.accentText)
                     Spacer()
                     Button {
+                        guard !model.currentState.isMutationRestricted else { return }
                         _ = model.store.toggleVodWatchlist(item: item)
                     } label: {
                         Image(systemName: "bookmark.slash")
-                            .font(.system(size: 12))
+                            .font(.system(size: 16))
                             .foregroundStyle(theme.textSubtle)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .disabled(model.shellSlice.isMutationRestricted)
                     .accessibilityLabel(model.loc("vod_watchlist_remove"))
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 }
@@ -59,6 +63,7 @@ struct DialbirdWatchlistCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                .playbackLaunchFocus()
             }
             .frame(width: cardWidth, alignment: .leading)
         }
@@ -139,38 +144,50 @@ struct DialbirdOfflineDownloadCard: View {
                         .lineLimit(2)
                 }
 
-                HStack(spacing: 8) {
-                    if isCompleted {
-                        Button(model.loc("vod_play_offline_btn")) {
-                            model.playOfflineDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    } else if isActive {
-                        Button(model.loc("vod_download_pause_btn")) {
-                            model.pauseVodDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button(model.loc(isFailed ? "common_retry" : "common_resume")) {
-                            model.resumeVodDownload(downloadId: download.downloadId)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        actions(completed: isCompleted, active: isActive, failed: isFailed)
                     }
-
-                    if !isMutationRestricted {
-                        Button(model.loc("common_delete"), role: .destructive) {
-                            pendingDelete = download
-                        }
-                        .buttonStyle(.bordered)
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 8) {
+                        actions(completed: isCompleted, active: isActive, failed: isFailed)
                     }
                 }
             }
-            .frame(width: fixedWidth, alignment: .leading)
+            .frame(width: fixedWidth.map { theme.isTv ? $0 * 1.6 : $0 }, alignment: .leading)
             .frame(maxWidth: fixedWidth == nil ? .infinity : nil, alignment: .leading)
         }
         .offlineDownloadDeleteAlert(pending: $pendingDelete)
+    }
+
+    @ViewBuilder
+    private func actions(completed isCompleted: Bool, active isActive: Bool, failed isFailed: Bool) -> some View {
+        if isCompleted {
+            Button(model.loc("vod_play_offline_btn")) {
+                model.playOfflineDownload(downloadId: download.downloadId)
+            }
+            .buttonStyle(.dialbirdPrimary)
+            .playbackLaunchFocus()
+            .tint(theme.accent)
+        } else if isActive {
+            Button(model.loc("vod_download_pause_btn")) {
+                model.pauseVodDownload(downloadId: download.downloadId)
+            }
+            .buttonStyle(.bordered)
+        } else {
+            Button(model.loc(isFailed ? "common_retry" : "common_resume")) {
+                model.resumeVodDownload(downloadId: download.downloadId)
+            }
+            .buttonStyle(.dialbirdPrimary)
+            .tint(theme.accent)
+        }
+
+        if !isMutationRestricted {
+            Button(model.loc("common_delete"), role: .destructive) {
+                pendingDelete = download
+            }
+            .buttonStyle(.bordered)
+        }
     }
 
     private var plexModeLabel: String {

@@ -14,6 +14,23 @@ import kotlin.test.assertTrue
 
 class MultiViewBudgetPolicyTest {
 
+    @Test
+    fun conflictingNetworksCanCoexistAndNeverSupplyEachOthersHdOrQualityOptions() {
+        val abc = ch("abc", "one", "ABC KXYZ", "cs:KXYZ", heightPx = 2160)
+        val cw = ch("cw", "two", "CW KXYZ", "cs:KXYZ")
+        val hd = ch("abc-hd", "three", "ABC KXYZ HD", "cs:KXYZ", visibility = "standby")
+        val sources = listOf(src("one"), src("two"), src("three")).associateBy { it.id }
+        val selected = MultiViewBudgetPolicy.pickAutoFillSportsChannels(
+            channels = listOf(abc, cw), sourcesById = sources, maxTiles = 2, peerPool = listOf(hd),
+            precomputedSportsIds = setOf("abc", "cw", "abc-hd"),
+        )
+        assertEquals(setOf("cw", "abc-hd"), selected.map { it.channelId }.toSet())
+        val (options, _) = ChannelQualityPeerPolicy.buildLiveFeedOptions(
+            abc, listOf(cw, hd), emptyList(), null, emptyMap(), emptyMap(), emptyMap(),
+        ) { true }
+        assertEquals(setOf("abc", "abc-hd"), options.map { it.channelId }.toSet())
+    }
+
     private fun src(
         id: String,
         type: String = "XTREAM",

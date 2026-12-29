@@ -77,6 +77,7 @@ class V343DesktopParentalRelockTest {
             parent = ParentRules(enabled = true, unlocked = true),
         )
         assertTrue(DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(unlockedAdult))
+        assertFalse(DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(unlockedAdult, sessionLocked = true))
 
         val lockedParental = unlockedAdult.copy(parent = ParentRules(enabled = true, unlocked = false))
         assertFalse("locked parental controls must hide/block tray pairing secret", DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(lockedParental))

@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="family_exit_library">Biblioteca familiar</string>
+    <string name="family_support_offline">La biblioteca familiar reproduce sin conexión la demo y copias privadas de vídeos que elige un adulto en el dispositivo. Elimínalas en la gestión de la biblioteca familiar. Los originales se conservan. Dialbird comprueba el año de nacimiento o el PIN familiar en el dispositivo. Solo guarda un verificador protegido del PIN y los límites de intentos. Nunca guarda ni envía el año.</string>
+    <string name="family_support_parent_help">Pide a tu madre, padre o tutor que complete la verificación de mayoría de edad y abra Ajustes → Ayuda en un perfil con el modo infantil desactivado.</string>
+    <string name="family_support_data">Cloudflare procesa las solicitudes de asistencia y las guarda de forma privada en D1. Para evitar el spam, usamos un código derivado de tu dirección IP que cambia cada hora. No guardamos tu dirección IP en la base de datos de asistencia. Los avisos de FormSubmit solo incluyen el tipo de solicitud y una referencia de caso aleatoria.</string>
     <!-- Core Plurals -->
     <plurals name="channels">
         <item quantity="one">%1$d canal</item>
@@ -235,6 +239,7 @@
     <string name="onboarding_title_favorite_teams">Equipos favoritos</string>
     <string name="onboarding_title_connect_provider">Conectar un proveedor</string>
     <string name="onboarding_skip_setup">Omitir configuración</string>
+    <string name="onboarding_skip_compact">Omitir</string>
     <string name="onboarding_get_started">Comenzar</string>
     <string name="onboarding_finish_setup">Finalizar configuración</string>
     <string name="onboarding_welcome_heading">Configura tu guía de TV</string>
@@ -317,7 +322,7 @@
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">¿Abrir reproductor externo?</string>
     <string name="guide_ext_warning_body">La aplicación que elijas recibirá la dirección completa de esta transmisión, que en la mayoría de los proveedores IPTV incluye tu usuario y contraseña del proveedor, además de encabezados de solicitud que pueden contener tokens de acceso. Continúa solo con un reproductor de confianza. Este aviso se muestra una sola vez.</string>
-    <string name="guide_ctx_remove_favorite">★ Quitar favorito</string>
+    <string name="guide_ctx_remove_favorite">★︎ Quitar favorito</string>
     <string name="guide_ctx_add_favorite">☆ Agregar a favoritos</string>
     <string name="guide_ctx_open_external">Abrir en reproductor externo</string>
     <string name="guide_ctx_unhide_channel">Mostrar canal</string>
@@ -579,6 +584,11 @@
     <string name="recordings_status_partial">Parcial</string>
     <string name="recordings_status_failed">Fallida</string>
     <string name="recordings_status_skipped">Omitida</string>
+    <string name="recordings_status_deleting">Eliminando</string>
+    <string name="sports_espn_period_fmt">Período %1$s</string>
+    <string name="sports_espn_half_fmt">Tiempo %1$s</string>
+    <string name="sports_espn_inning_fmt">Entrada %1$s</string>
+    <string name="vod_downloads_quota_summary">%1$s: %2$s de %3$s</string>
     <string name="recordings_status_waiting_resume">Esperando reanudar</string>
     <string name="recordings_detail_after_boot">Abre Dialbird para reanudar esta grabación tras el reinicio del dispositivo.</string>
     <string name="recordings_detail_stopped_by_user">Detenida por el usuario.</string>
@@ -1123,6 +1133,8 @@
     <string name="a11y_voice_search_channels">Búsqueda por voz de canales y programas</string>
     <string name="a11y_reorder_channels_in">Reordenar canales en %1$s</string>
     <string name="a11y_show_group">Mostrar %1$s</string>
+    <string name="a11y_expanded">Expandido</string>
+    <string name="a11y_collapsed">Contraído</string>
     <string name="a11y_voice_search_replays">Búsqueda por voz de repeticiones</string>
     <string name="a11y_multiview_tile">Panel %1$d, %2$s</string>
     <string name="a11y_open_fullscreen">Abrir %1$s en pantalla completa</string>
@@ -1572,7 +1584,6 @@
     <string name="sports_espn_halftime">Descanso</string>
     <string name="sports_espn_mid">Mitad</string>
     <string name="sports_espn_ot">TE</string>
-    <string name="sports_espn_quarter_prefix">C</string>
     <string name="sports_espn_top">Alta</string>
     <string name="tv_clone_confirm_sas">Comprobar código</string>
     <string name="tv_clone_hide_manual_fp">Ocultar huella manual</string>
@@ -1606,6 +1617,7 @@
     <string name="err_backup_invalid_smb_subdir">Subcarpeta SMB no válida en la copia de seguridad.</string>
     <string name="err_backup_unsafe_hdhr_host">El host HDHomeRun de la copia debe ser una dirección LAN privada o un nombre de host local.</string>
     <string name="err_backup_id_collision">La copia contiene IDs en conflicto entre listas de reproducción y fuentes EPG adicionales.</string>
+    <string name="err_backup_partial_restore">Solo se restauró parte de la copia de seguridad. No se pudieron guardar algunos ajustes. Comprueba el espacio disponible e inténtalo de nuevo.</string>
     <string name="err_backup_plaintext_creds_blocked">No se permiten copias sin cifrar con credenciales. Usa una copia cifrada con frase de contraseña.</string>
     <string name="err_backup_invalid_json">El archivo de copia no es un JSON válido o usa una versión no compatible.</string>
     <string name="err_backup_restore_generic">No se pudo restaurar la copia de seguridad. Revisa el archivo e inténtalo de nuevo.</string>
@@ -1954,7 +1966,7 @@
     <string name="vod_download_status_completed">Descargado</string>
     <string name="vod_download_status_failed">Error</string>
     <string name="vod_download_status_cancelled">Cancelado</string>
-    <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
+    <string name="vod_tmdb_rating_badge">TMDB ★︎ %1$s</string>
     <string name="vod_cast_label">Reparto</string>
     <string name="vod_director_label">Dirección</string>
     <string name="vod_person_filter_active">Títulos indexados con %1$s</string>
@@ -2139,7 +2151,7 @@
     <string name="multiview_layout_pip">Imagen sobre imagen</string>
     <string name="multiview_pick_live_match">Elegir partido en vivo</string>
     <string name="multiview_zoom_tile">Ampliar recuadro</string>
-    <string name="guide_now_playing_badge">▶ Reproduciendo</string>
+    <string name="guide_now_playing_badge">▶︎ Reproduciendo</string>
     <string name="guide_keypad_hint">Marca 1–6 dígitos</string>
     <string name="guide_synthetic_catchup">Ver diferido</string>
     <string name="guide_follow_programme">Seguir programa</string>
@@ -2302,6 +2314,9 @@
     <string name="tv_clone_err_invalid_port">El puerto debe estar entre 1 y 65535.</string>
     <string name="tv_clone_err_probe_failed">No se pudo conectar con la TV que comparte.</string>
     <string name="tv_clone_err_import_failed">No se pudieron importar los ajustes desde la TV que comparte.</string>
+    <string name="settings_picker_year_label">Año</string>
+    <string name="settings_picker_month_label">Mes</string>
+    <string name="settings_picker_day_label">Día</string>
     <string name="settings_picker_hour_label">Hora</string>
     <string name="settings_picker_minute_label">Minuto</string>
     <string name="settings_picker_decrease_a11y">Disminuir %1$s</string>
@@ -2418,4 +2433,9 @@
     <string name="guide_all_sources_disabled_body">Activa un proveedor en Ajustes para mostrar canales y la guía.</string>
     <string name="settings_hidden_channels_label">Canales ocultos</string>
     <string name="player_live_rewind_unavailable">El rebobinado en directo no está disponible en este canal.</string>
+    <string name="settings_backup_trim_legacy">Se conservan los espacios. Recortar para copias antiguas</string>
+    <string name="profiles_group_search">Buscar grupos</string>
+    <string name="settings_network_diagnostics_title">Diagnóstico de red</string>
+    <string name="settings_network_diagnostics_subtitle">Comprueba el proveedor, la configuración de DNS, la velocidad de conexión y la estabilidad de los canales.</string>
+    <string name="settings_title_optimizer_reset_confirm">¿Quieres sustituir tu lista de palabras y etiquetas por la predeterminada? Se perderán tus cambios.</string>
 </resources>

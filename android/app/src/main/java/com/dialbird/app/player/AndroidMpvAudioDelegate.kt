@@ -38,6 +38,7 @@ internal class AndroidMpvAudioDelegate(
     private val publishSlotState: (AndroidMpvSlotHolder) -> Unit,
     private val startTelemetryJob: (AndroidMpvSlotHolder) -> Unit,
     private val pauseSlot: (Int) -> Unit,
+    val resumeAudioRoute: (AndroidMpvSlotHolder) -> Unit,
 ) {
     private val audioFocusTracker = MpvAudioFocusTracker()
 
@@ -58,6 +59,15 @@ internal class AndroidMpvAudioDelegate(
 
     private var partialWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            val wl = partialWakeLock ?: return
+            if (wl.isHeld) {
+                runCatching { wl.acquire(PLAYBACK_WAKE_LOCK_TIMEOUT_MS) }
+                mainHandler.postDelayed(this, PLAYBACK_WAKE_LOCK_RENEW_MS)
+            }
+        }
+    }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -87,7 +97,9 @@ internal class AndroidMpvAudioDelegate(
                     ?.apply { setReferenceCounted(false) }
                     ?.also { partialWakeLock = it }
                 if (wl != null && !wl.isHeld) {
-                    wl.acquire()
+                    wl.acquire(PLAYBACK_WAKE_LOCK_TIMEOUT_MS)
+                    mainHandler.removeCallbacks(wakeLockRenewRunnable)
+                    mainHandler.postDelayed(wakeLockRenewRunnable, PLAYBACK_WAKE_LOCK_RENEW_MS)
                 }
             }
             runCatching {
@@ -103,6 +115,7 @@ internal class AndroidMpvAudioDelegate(
             }
         },
         onReleaseWakeAndWifiLocks = {
+            mainHandler.removeCallbacks(wakeLockRenewRunnable)
             runCatching {
                 partialWakeLock?.let { wl ->
                     if (wl.isHeld) wl.release()
@@ -115,6 +128,11 @@ internal class AndroidMpvAudioDelegate(
             }
         },
     )
+
+    companion object {
+        private const val PLAYBACK_WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val PLAYBACK_WAKE_LOCK_RENEW_MS = 15L * 60L * 1000L
+    }
 
     fun clearTransientPause(slotId: Int) {
         audioFocusTracker.clearTransientPause(slotId)
@@ -380,6 +398,7 @@ internal class AndroidMpvAudioDelegate(
                     if (holder.slotId in pausedSlots) {
                         holder.desiredPlayWhenReady = true
                         holder.playWhenReady = true
+                        resumeAudioRoute(holder)
                         if (holder.hasMediaItem && !holder.isBuffering) {
                             holder.isPlaying = true
                             startTelemetryJob(holder)

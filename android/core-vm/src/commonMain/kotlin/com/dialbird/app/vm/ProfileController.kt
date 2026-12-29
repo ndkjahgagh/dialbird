@@ -368,17 +368,19 @@ class ProfileController(
                 }
                 return@withLock prevActive to locked
             }
-            if (prevActive.id != resolved.id) {
+            val changedPolicy = prevActive.id != resolved.id || hasPolicyOrIdentityChange(prevActive, resolved)
+            if (changedPolicy) {
                 kidsLockGen.incrementAndGet()
                 host.onBeforeProfileSwitchCommitted(prevActive, resolved)
             }
             persistActiveProfileCacheMetaIfChanged(resolved)
             withContext(mainImmediate) {
                 ui.update { cur ->
-                    cur.forProfile(resolved).copy(
+                    val base = if (changedPolicy) cur.forProfile(resolved) else cur.copy(activeProfile = resolved)
+                    base.copy(
                         profiles = loaded,
                         showProfilePicker = if (loaded.size <= 1) false else cur.showProfilePicker,
-                        kidsSettingsUnlocked = if (resolved.isKidsProfile) cur.kidsSettingsUnlocked else false,
+                        kidsSettingsUnlocked = resolved.isKidsProfile && !changedPolicy && cur.kidsSettingsUnlocked,
                     )
                 }
             }

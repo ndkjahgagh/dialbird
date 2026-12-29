@@ -407,7 +407,7 @@ class SportsController(
 
     private fun isScoreAlertPollingEligible(): Boolean {
         val st = ui.value
-        return st.enabledModules.effectiveSports &&
+        return sportsForeground && st.enabledModules.effectiveSports &&
             host.isHostForeground() &&
             st.scoreAlertsEnabled &&
             st.singlePlayer.isSinglePlayerOpen &&
@@ -811,8 +811,9 @@ class SportsController(
                     enrich(g)
                 }
                 val live = relevant.firstOrNull { it.isLive && !it.isCompleted }
-                val upcoming = relevant.filter { !it.isLive }
-                val next = upcoming.firstOrNull { !it.isCompleted } ?: upcoming.firstOrNull()
+                val upcoming = relevant.filter { !it.isLive && !it.isCompleted && it.startTs > nowSec }
+                    .sortedBy { it.startTs }
+                val next = upcoming.firstOrNull()
                 MyTeamCard(
                     key = mt.key,
                     displayName = mt.displayName,
@@ -823,6 +824,7 @@ class SportsController(
                     liveGame = live,
                     nextGame = next,
                     upcoming14d = upcoming.take(14),
+                    recentResults = relevant.filter { it.isCompleted },
                 )
             }
 

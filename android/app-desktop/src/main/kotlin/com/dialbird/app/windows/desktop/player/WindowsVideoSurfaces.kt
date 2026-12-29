@@ -24,17 +24,22 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.VideoBoundsPx
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.bucket_live_tv
+import com.dialbird.shared.ui.generated.resources.recordings_status_recording
 import com.sun.jna.Platform
+import org.jetbrains.compose.resources.stringResource
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
 import java.awt.Canvas as AwtCanvas
 import java.awt.Color as AwtColor
-import java.awt.event.HierarchyEvent
-import java.awt.event.HierarchyListener
-import java.util.concurrent.atomic.AtomicLong
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import kotlin.math.roundToInt
 
 /**
@@ -58,23 +63,14 @@ fun WindowsLiveVideoSurface(
     modifier: Modifier = Modifier,
     preferNativeWid: Boolean = false,
     suppressNativeOverlay: Boolean = false,
+    description: String? = null,
 ) {
     // A sibling's track, buffering or format changes do not change this surface's backend.
     val slots = engine.slots.collectAsState()
     val isMultiView by remember(slots, slotId) {
         derivedStateOf(structuralEqualityPolicy()) { slots.value[slotId]?.isMultiView == true }
     }
-    // Multiple pop-outs may observe one player. Only the foreground surface can arm recovery.
-    var hasVisibleArea by remember(engine, slotId) { mutableStateOf(false) }
-    val focused = LocalWindowInfo.current.isWindowFocused && hasVisibleArea
-    val surfaceModifier = modifier.onGloballyPositioned {
-        val bounds = it.boundsInWindow()
-        hasVisibleArea = bounds.width > 0f && bounds.height > 0f
-    }
-    DisposableEffect(engine, slotId, focused) {
-        if (focused) engine.setVideoSurfaceFocused(slotId, true)
-        onDispose { if (focused) engine.setVideoSurfaceFocused(slotId, false) }
-    }
+    val label = description?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.bucket_live_tv)
     val enginePreferWid by engine.nativeWidPreferredFlow(slotId).collectAsState()
     val useNativeWid = shouldUseNativeWidSurface(
         isWindows = Platform.isWindows(),
@@ -84,31 +80,38 @@ fun WindowsLiveVideoSurface(
         suppressNativeOverlay = suppressNativeOverlay,
     )
 
-    LaunchedEffect(engine, slotId, suppressNativeOverlay) {
-        if (suppressNativeOverlay) {
-            engine.detachNativeWindow(slotId)
-        }
-    }
-
+    // WindowsNativeWidCanvas releases its own HWND by identity. An unqualified
+    // detach here can invalidate a different canvas already mounted for this slot.
     if (useNativeWid) {
         WindowsNativeWidCanvas(
             engine = engine,
             slotId = slotId,
             aspectMode = aspectMode,
             onBoundsChanged = onBoundsChanged,
-            modifier = surfaceModifier,
+            modifier = modifier,
+            description = label,
         )
         return
     }
 
+    // Multiple pop-outs may observe one player. Only the foreground surface can arm recovery.
+    var hasVisibleArea by remember(engine, slotId) { mutableStateOf(false) }
+    val focused = LocalWindowInfo.current.isWindowFocused && hasVisibleArea
+    DisposableEffect(engine, slotId, focused) {
+        if (focused) engine.setVideoSurfaceFocused(slotId, true)
+        onDispose { if (focused) engine.setVideoSurfaceFocused(slotId, false) }
+    }
     val frameState = engine.frameFlow(slotId).collectAsState()
     WindowsFrameCanvas(
         frameState = frameState,
         aspectMode = aspectMode,
-        onViewportSize = { w, h -> engine.setSurfaceViewportSize(slotId, w, h) },
         onDrawn = { if (focused) engine.onVideoFrameDrawn(slotId, it) },
-        onBoundsChanged = onBoundsChanged,
-        modifier = surfaceModifier,
+        modifier = modifier.videoLayout(
+            description = label,
+            onViewportSize = { w, h -> engine.setSurfaceViewportSize(slotId, w, h) },
+            onBoundsChanged = onBoundsChanged,
+            onVisibilityChanged = { hasVisibleArea = it },
+        ),
     )
 }
 
@@ -127,9 +130,10 @@ fun WindowsSavedVideoSurface(
     WindowsFrameCanvas(
         frameState = frameState,
         aspectMode = aspectMode,
-        onViewportSize = { w, h -> winPlayer.updateViewportSize(w, h) },
-        onBoundsChanged = null,
-        modifier = modifier,
+        modifier = modifier.videoLayout(
+            description = stringResource(Res.string.recordings_status_recording),
+            onViewportSize = { w, h -> winPlayer.updateViewportSize(w, h) },
+        ),
     )
 }
 
@@ -140,43 +144,31 @@ fun WindowsNativeWidCanvas(
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
     modifier: Modifier = Modifier,
     aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+    focused: Boolean = LocalWindowInfo.current.isWindowFocused,
+    onUnavailable: () -> Unit = {},
+    description: String? = null,
 ) {
-    val attachedWidRef = remember(engine, slotId) { AtomicLong(0L) }
+    val latestUnavailable by androidx.compose.runtime.rememberUpdatedState(onUnavailable)
 
     LaunchedEffect(engine, slotId, aspectMode) {
         engine.setAspectMode(slotId, aspectMode)
     }
 
-    DisposableEffect(engine, slotId) {
-        onDispose {
-            val wid = attachedWidRef.getAndSet(0L)
-            if (wid != 0L) {
-                engine.detachNativeWindow(slotId, wid)
-            }
-        }
+    val label = description?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.bucket_live_tv)
+    var visible by remember(engine, slotId) { mutableStateOf(false) }
+    val observing = focused && visible
+    DisposableEffect(engine, slotId, observing) {
+        if (observing) engine.setVideoSurfaceFocused(slotId, true)
+        onDispose { if (observing) engine.setVideoSurfaceFocused(slotId, false) }
     }
 
     Box(
-        modifier = modifier
-            .background(Color.Black)
-            .onGloballyPositioned { coords ->
-                val w = coords.size.width
-                val h = coords.size.height
-                if (w > 0 && h > 0) {
-                    engine.setSurfaceViewportSize(slotId, w, h)
-                }
-                if (onBoundsChanged != null) {
-                    val b = coords.boundsInWindow()
-                    onBoundsChanged(
-                        VideoBoundsPx(
-                            left = b.left.roundToInt(),
-                            top = b.top.roundToInt(),
-                            right = b.right.roundToInt(),
-                            bottom = b.bottom.roundToInt(),
-                        ),
-                    )
-                }
-            },
+        modifier = modifier.background(Color.Black).videoLayout(
+            description = label,
+            onViewportSize = { w, h -> engine.setSurfaceViewportSize(slotId, w, h) },
+            onBoundsChanged = onBoundsChanged,
+            onVisibilityChanged = { visible = it },
+        ),
     ) {
         key(engine, slotId) {
             SwingPanel(
@@ -184,59 +176,88 @@ fun WindowsNativeWidCanvas(
                 modifier = Modifier.fillMaxSize(),
                 factory = {
                     object : AwtCanvas() {
+                        private var peer: RetainedVideoPeer? = null
+
                         init {
                             background = AwtColor.BLACK
                             isFocusable = false
-                            addHierarchyListener(
-                                HierarchyListener { ev ->
-                                    if ((ev.changeFlags and HierarchyEvent.DISPLAYABILITY_CHANGED.toLong()) != 0L) {
-                                        val resolved = Win32GlContext.resolveComponentHwnd(this)
-                                        if (resolved != 0L) {
-                                            val prev = attachedWidRef.getAndSet(resolved)
-                                            if (prev != resolved) {
-                                                engine.attachNativeWindow(slotId, resolved)
-                                            }
-                                        } else if (!isDisplayable) {
-                                            val prev = attachedWidRef.getAndSet(0L)
-                                            if (prev != 0L) {
-                                                engine.detachNativeWindow(slotId, prev)
-                                            }
-                                        }
-                                    }
-                                },
-                            )
+                            ignoreRepaint = true
+                            addComponentListener(object : ComponentAdapter() {
+                                override fun componentResized(e: ComponentEvent) {
+                                    peer?.resize()
+                                }
+                            })
                         }
+
+                        // The child swapchain owns every pixel. AWT clearing the canvas
+                        // between native presents causes a visible black flash.
+                        override fun update(g: java.awt.Graphics) = Unit
+                        override fun paint(g: java.awt.Graphics) = Unit
 
                         override fun addNotify() {
                             super.addNotify()
-                            val resolved = Win32GlContext.resolveComponentHwnd(this)
-                            if (resolved != 0L) {
-                                val prev = attachedWidRef.getAndSet(resolved)
-                                if (prev != resolved) {
-                                    engine.attachNativeWindow(slotId, resolved)
-                                }
+                            val attached = RetainedVideoPeer.attach(this)
+                            if (attached == null) {
+                                java.awt.EventQueue.invokeLater { latestUnavailable() }
+                                return
                             }
+                            peer = attached
+                            engine.attachNativeWindow(slotId, attached.hwnd, attached.lifetime)
                         }
 
                         override fun removeNotify() {
-                            val wid = attachedWidRef.getAndSet(0L)
-                            if (wid != 0L) {
-                                engine.detachNativeWindow(slotId, wid)
+                            val previous = peer
+                            peer = null
+                            if (previous != null) {
+                                // Move the independently owned child before destroying this anchor.
+                                previous.park()
+                                engine.detachNativeWindow(slotId, previous.hwnd)
                             }
                             super.removeNotify()
                         }
                     }
                 },
-                update = { canvas ->
-                    val resolved = Win32GlContext.resolveComponentHwnd(canvas)
-                    if (resolved != 0L) {
-                        val prev = attachedWidRef.getAndSet(resolved)
-                        if (prev != resolved) {
-                            engine.attachNativeWindow(slotId, resolved)
-                        }
-                    }
-                },
+                update = { canvas -> canvas.accessibleContext?.accessibleName = label },
             )
+        }
+    }
+}
+
+internal class VideoBoundsChangeTracker {
+    private var previous: VideoBoundsPx? = null
+
+    fun update(left: Int, top: Int, right: Int, bottom: Int): VideoBoundsPx? {
+        val last = previous
+        if (last != null && last.left == left && last.top == top && last.right == right && last.bottom == bottom) {
+            return null
+        }
+        return VideoBoundsPx(left, top, right, bottom).also { previous = it }
+    }
+}
+
+@Composable
+internal fun Modifier.videoLayout(
+    description: String?,
+    onViewportSize: ((Int, Int) -> Unit)? = null,
+    onBoundsChanged: ((VideoBoundsPx?) -> Unit)? = null,
+    onVisibilityChanged: ((Boolean) -> Unit)? = null,
+): Modifier {
+    val tracker = remember(onBoundsChanged) { VideoBoundsChangeTracker() }
+    return semantics {
+        if (!description.isNullOrBlank()) contentDescription = description
+    }.onGloballyPositioned { coords ->
+        val w = coords.size.width
+        val h = coords.size.height
+        if (w > 0 && h > 0) onViewportSize?.invoke(w, h)
+        if (onBoundsChanged != null || onVisibilityChanged != null) {
+            val bounds = coords.boundsInWindow()
+            onVisibilityChanged?.invoke(bounds.width > 0f && bounds.height > 0f)
+            if (onBoundsChanged != null) {
+                tracker.update(
+                    bounds.left.roundToInt(), bounds.top.roundToInt(),
+                    bounds.right.roundToInt(), bounds.bottom.roundToInt(),
+                )?.let(onBoundsChanged)
+            }
         }
     }
 }
@@ -245,34 +266,12 @@ fun WindowsNativeWidCanvas(
 private fun WindowsFrameCanvas(
     frameState: State<SlotRenderFrame?>,
     aspectMode: VideoAspectMode,
-    onViewportSize: (Int, Int) -> Unit,
-    onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
+
     onDrawn: ((SlotRenderFrame) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val drawCache = remember { FrameDrawGeometryCache() }
-    Box(
-        modifier = modifier
-            .background(Color.Black)
-            .onGloballyPositioned { coords ->
-                val w = coords.size.width
-                val h = coords.size.height
-                if (w > 0 && h > 0) {
-                    onViewportSize(w, h)
-                }
-                if (onBoundsChanged != null) {
-                    val b = coords.boundsInWindow()
-                    onBoundsChanged(
-                        VideoBoundsPx(
-                            left = b.left.roundToInt(),
-                            top = b.top.roundToInt(),
-                            right = b.right.roundToInt(),
-                            bottom = b.bottom.roundToInt(),
-                        ),
-                    )
-                }
-            },
-    ) {
+    Box(modifier = modifier.background(Color.Black)) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val activeFrame = frameState.value ?: return@Canvas
             val imgW = activeFrame.width.toFloat()

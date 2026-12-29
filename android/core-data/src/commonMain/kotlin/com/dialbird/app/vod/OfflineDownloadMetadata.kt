@@ -34,6 +34,7 @@ data class OfflineDownloadMetadataEnvelope(
     val userIdentity: String = "",
     /** The IPTV provider's own adult flag, which can be set on titles in ordinary categories. */
     val isAdult: Boolean = false,
+    val plexVersionKey: String = "",
 ) {
     companion object {
         const val CURRENT_VERSION: Int = 1
@@ -55,6 +56,7 @@ object OfflineDownloadMetadataCodec {
         serverIdentity: String = "",
         userIdentity: String = "",
         isAdult: Boolean = false,
+        plexVersionKey: String = "",
     ): String = encodeWithSerializer(
         markersJsonOrEmpty = markersJsonOrEmpty,
         markers = markers,
@@ -63,6 +65,7 @@ object OfflineDownloadMetadataCodec {
         serverIdentity = serverIdentity,
         userIdentity = userIdentity,
         isAdult = isAdult,
+        plexVersionKey = plexVersionKey,
         serializer = { json.encodeToString(it) },
     )
 
@@ -74,6 +77,7 @@ object OfflineDownloadMetadataCodec {
         serverIdentity: String = "",
         userIdentity: String = "",
         isAdult: Boolean = false,
+        plexVersionKey: String = "",
         serializer: (OfflineDownloadMetadataEnvelope) -> String = { json.encodeToString(it) },
     ): String {
         val resolvedMarkers = if (markers.isNotEmpty()) {
@@ -89,6 +93,7 @@ object OfflineDownloadMetadataCodec {
             serverIdentity = serverIdentity.trim(),
             userIdentity = userIdentity.trim(),
             isAdult = isAdult,
+            plexVersionKey = plexVersionKey,
         )
         // Fail closed on serialization failure rather than silently wiping ratings/identity to "[]".
         return serializer(envelope)
@@ -131,6 +136,7 @@ object OfflineDownloadMetadataCodec {
             serverIdentity = it.serverIdentity,
             userIdentity = it.userIdentity,
             isAdult = true,
+            plexVersionKey = it.plexVersionKey,
         )
     }
 

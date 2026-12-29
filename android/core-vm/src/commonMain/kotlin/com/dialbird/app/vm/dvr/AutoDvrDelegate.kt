@@ -235,32 +235,28 @@ internal class AutoDvrDelegate(
      * own: a booking left at the old time would count as a duplicate wherever the two times overlap.
      *
      * Disabling a rule keeps its bookings, and a disabled rule books nothing again. So while it is disabled,
-     * only a new time or channel removes them; after a rename they take the new name, which finds them later.
+     * only a new time or channel removes them; a rename only changes the displayed title.
      */
     private suspend fun releaseBookingsOf(old: AutoDvrRuleEntity, edited: AutoDvrRuleEntity?) {
         if (AutoDvrRuleTypes.normalize(old.ruleType) != AutoDvrRuleTypes.RECURRING) return
         // An evaluation that already read the old rule would book it again.
         autoDvrEvalJob?.cancelAndJoin()
-        val starts = AutoDvrRuleEvaluator
-            .expandRecurringOccurrencesUtc(old, ctx.nowMs() / 1000L, horizonDays = 8, maxOccurrences = 16)
-            .mapTo(HashSet()) { it.first * 1000L }
-        val oldTitle = old.label.ifBlank { old.matchQuery }
         val keep = edited != null && !edited.enabled && edited.ruleType == old.ruleType &&
             edited.channelId == old.channelId && edited.recurrenceRule == old.recurrenceRule &&
             edited.recurrenceStartMinutes == old.recurrenceStartMinutes &&
             edited.recurrenceDurationMinutes == old.recurrenceDurationMinutes
         for (booking in ctx.db.recordingDao().getAll()) {
             if (booking.status != Recording.SCHEDULED || booking.channelId != old.channelId) continue
-            if (booking.title != oldTitle.ifBlank { booking.channelTitle }) continue
-            if (booking.startMs + booking.prePaddingMinutes * 60_000L !in starts) continue
+            if (old.id.isBlank() || booking.autoRuleId != old.id) continue
             if (keep) {
                 val title = edited.label.ifBlank { edited.matchQuery }.ifBlank { booking.channelTitle }
                 if (title != booking.title) ctx.db.recordingDao().updateScheduledTitle(booking.id, title)
                 continue
             }
-            ctx.platform.removeRecording(booking, forceRemoveRowOnly = false)
-            // The dismissed marker is for recordings the user removes; here it would block the new booking.
-            ctx.db.recordingDao().deleteDismissedAtSlot(booking.channelId, booking.startMs)
+            val result = ctx.platform.removeRecording(booking, forceRemoveRowOnly = false)
+            if (result is com.dialbird.app.recording.RecordingRemoveResult.Removed) {
+                ctx.db.recordingDao().deleteRuleDismissal(booking.id, old.id)
+            }
         }
     }
 
@@ -309,7 +305,8 @@ internal class AutoDvrDelegate(
                             enabled = true,
                             createdAtEpochMs = nowMs,
                         )
-                    }.take(remainingCapacity)
+                    }
+                    if (toInsert.size > remainingCapacity) return@runInWriteTransaction true
                     if (toInsert.isNotEmpty()) {
                         ctx.db.autoDvrRuleDao().upsertAll(toInsert)
                     }
@@ -441,6 +438,7 @@ internal class AutoDvrDelegate(
             }.distinctBy { it.gameId }
 
             AutoDvrRuleEvaluator.evaluateAndSchedule(
+                guideDb = ctx.db,
                 rules = rules,
                 upcomingPrograms = shiftedPrograms,
                 channels = channels,

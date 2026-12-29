@@ -1,5 +1,6 @@
 package com.dialbird.app.player
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.SystemClock
 import android.view.SurfaceView
@@ -70,6 +71,10 @@ internal class AndroidMpvLifecycleDelegate(
     smbLoopbackRevokerOverride: ((String?) -> Unit)? = null,
 ) {
     private val dohRouter = MpvDohRouter()
+    private val allowGpuNext by lazy {
+        val activityManager = appContext.getSystemService(ActivityManager::class.java)
+        MpvOptionsBuilder.allowGpuNext(activityManager?.deviceConfigurationInfo?.reqGlEsVersion)
+    }
     private val caBundleExporter = AndroidCaBundleExporter(
         outputFile = File(File(appContext.noBackupFilesDir ?: appContext.filesDir, "mpv"), "cacerts.pem"),
     )
@@ -138,6 +143,11 @@ internal class AndroidMpvLifecycleDelegate(
 
     fun releaseDohSession(holder: AndroidMpvSlotHolder): MpvDohRouter.Session? {
         val session = synchronized(stateLock) {
+            if (holder.subtitleSessions.isNotEmpty()) {
+                val subtitles = holder.subtitleSessions.toList()
+                holder.subtitleSessions.clear()
+                cleanupScope.launch { subtitles.forEach { it.close() } }
+            }
             holder.dohSession?.let { holder.closingDohSession = it }
             holder.dohSession = null
             holder.closingDohSession
@@ -191,16 +201,11 @@ internal class AndroidMpvLifecycleDelegate(
             revokeSmbLoopbackRoute(proxyUrl)
         }
         releaseHolderMediaSession(holder)
-        holder.attachedSurfaceView?.let { sv ->
-            if (holder.lastAppliedSurfaceFrameRate > 0f) {
-                surfaceCoordinator.resetSurfaceFrameRate(sv.holder?.surface)
-                holder.lastAppliedSurfaceFrameRate = 0f
-            }
-        }
         val eventObs = holder.eventObserver
         holder.eventObserver = null
         val logObs = holder.logObserver
         holder.logObserver = null
+        holder.nativeSurface.retire()
         holder.surfaceAttachedToMpv = false
         holder.attachedSurfaceView = null
         val mpvToDestroy = holder.mpv
@@ -210,15 +215,12 @@ internal class AndroidMpvLifecycleDelegate(
             detachObservers = {
                 eventObs?.let { obs -> runCatching { mpvToDestroy.removeObserver(obs) } }
                 logObs?.let { obs -> runCatching { mpvToDestroy.removeLogObserver(obs) } }
+                // Disposing skips queued commands. Release any pending surface before potentially
+                // slow routed-session close or stop, then wake all waiting surface callbacks.
+                surfaceCoordinator.detachNative(holder)
+                holder.nativeSurface.finishDisposal()
             },
-            stop = {
-                runCatching { mpvToDestroy.command(arrayOf("stop")) }
-                if (holder.nativeSurfaceAttached) {
-                    runCatching { mpvToDestroy.setPropertyString("vo", "null") }
-                    runCatching { mpvToDestroy.detachSurface() }
-                    holder.nativeSurfaceAttached = false
-                }
-            },
+            stop = { runCatching { mpvToDestroy.command(arrayOf("stop")) } },
             destroy = { runCatching { mpvToDestroy.destroy() } },
         )
         audioDelegate.clearTransientPause(holder.slotId)
@@ -380,10 +382,6 @@ internal class AndroidMpvLifecycleDelegate(
             holder.isPlaying = false
             holder.isBuffering = false
             holder.status = SlotPlaybackStatus.IDLE
-            if (holder.lastAppliedSurfaceFrameRate > 0f) {
-                surfaceCoordinator.resetSurfaceFrameRate(holder.attachedSurfaceView?.holder?.surface)
-                holder.lastAppliedSurfaceFrameRate = 0f
-            }
             if (clearItems) {
                 holder.hasMediaItem = false
                 releaseHolderMediaSession(holder)
@@ -439,6 +437,7 @@ internal class AndroidMpvLifecycleDelegate(
                 audioProbe = MpvOptionsBuilder.probeDirectAudioCapabilities(appContext, config.engineConfig),
                 memoryTier = DeviceProfile.tier(appContext),
                 hwdecCodecs = MpvOptionsBuilder.probeDeviceHwdecCodecs(appContext),
+                allowGpuNext = allowGpuNext,
             )
         }
 
@@ -452,7 +451,8 @@ internal class AndroidMpvLifecycleDelegate(
                 supportsIec192k8ch = envSnapshot.audioProbe.supportsIec192k8ch,
                 supportsRawDirectBitstream = envSnapshot.audioProbe.supportsRawDirectBitstream,
             )
-            val initialVo = if (normalizedEngineCfg.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
+            val initialVo = if (envSnapshot.allowGpuNext &&
+                normalizedEngineCfg.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
                 envSnapshot.memoryTier != DeviceMemoryTier.LOW
             ) {
                 "gpu-next"
@@ -517,10 +517,9 @@ internal class AndroidMpvLifecycleDelegate(
             val inheritedSurfaceAttached: Boolean
             val nativeSurface: MpvNativeSurfaceState
             val cacheLimits: MpvCacheLimits
-            val inheritedSurfaceFrameRate: Float
             val inheritedVoPassesSubPropUnsupported: Boolean
             val inheritedVoPassesUnsupported: Boolean
-            val inheritedVideoPtsUnsupported: Boolean
+            val inheritedVideoPtsSupport: Boolean?
             val inheritedDhdr10PlusUnsupported: Boolean
 
             if (canReuse) {
@@ -532,10 +531,9 @@ internal class AndroidMpvLifecycleDelegate(
                 inheritedSurfaceAttached = existingHolder.surfaceAttachedToMpv
                 nativeSurface = existingHolder.nativeSurface
                 cacheLimits = MpvCacheLimits.fromOptions(preInitOptions)
-                inheritedSurfaceFrameRate = existingHolder.lastAppliedSurfaceFrameRate
                 inheritedVoPassesSubPropUnsupported = existingHolder.voPassesSubPropUnsupported
                 inheritedVoPassesUnsupported = existingHolder.voPassesUnsupported
-                inheritedVideoPtsUnsupported = existingHolder.videoPtsUnsupported
+                inheritedVideoPtsSupport = existingHolder.supportsVideoPts
                 inheritedDhdr10PlusUnsupported = existingHolder.dhdr10PlusUnsupported
                 retireHolderForReuse(existingHolder)
                 gen = nextPrepGen.getAndIncrement()
@@ -576,10 +574,9 @@ internal class AndroidMpvLifecycleDelegate(
                 inheritedSurfaceAttached = false
                 nativeSurface = MpvNativeSurfaceState()
                 cacheLimits = MpvCacheLimits.fromOptions(preInitOptions)
-                inheritedSurfaceFrameRate = 0f
                 inheritedVoPassesSubPropUnsupported = false
                 inheritedVoPassesUnsupported = false
-                inheritedVideoPtsUnsupported = false
+                inheritedVideoPtsSupport = null
                 inheritedDhdr10PlusUnsupported = false
             }
 
@@ -611,6 +608,7 @@ internal class AndroidMpvLifecycleDelegate(
                 aspectMode = config.aspectMode,
                 decoderMode = requestedDecoder,
                 activeVo = initialVo,
+                allowGpuNext = envSnapshot.allowGpuNext,
                 engineConfig = normalizedEngineCfg,
                 audioStage = initialStage,
                 bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
@@ -618,13 +616,12 @@ internal class AndroidMpvLifecycleDelegate(
                 enableMediaSession = config.enableMediaSession,
                 voPassesSubPropUnsupported = inheritedVoPassesSubPropUnsupported,
                 voPassesUnsupported = inheritedVoPassesUnsupported,
-                videoPtsUnsupported = inheritedVideoPtsUnsupported,
+                supportsVideoPts = inheritedVideoPtsSupport,
                 dhdr10PlusUnsupported = inheritedDhdr10PlusUnsupported,
                 attachedSurfaceView = inheritedSurfaceView,
                 surfaceAttachedToMpv = inheritedSurfaceAttached,
                 nativeSurface = nativeSurface,
                 cacheLimits = cacheLimits,
-                lastAppliedSurfaceFrameRate = inheritedSurfaceFrameRate,
                 structuralReuseKey = candidateReuseKey,
                 reusedHandle = reusedHandle,
                 awaitingStartFile = reusedHandle,
@@ -665,15 +662,8 @@ internal class AndroidMpvLifecycleDelegate(
             subtitleDelegate.applyVideoFiltersNativeAsync(holder)
             audioDelegate.updateAudioFocusForActiveHolders()
 
-            boundSurface?.let { sv ->
-                val alreadyAttached = reusedHandle &&
-                    holder.surfaceAttachedToMpv &&
-                    holder.attachedSurfaceView === sv &&
-                    holder.nativeSurfaceAttached
-                if (!alreadyAttached) {
-                    surfaceCoordinator.attachSurfaceToHolder(holder, sv)
-                }
-            }
+            // Refresh callback ownership even when reusing an already attached native handle.
+            boundSurface?.let { sv -> surfaceCoordinator.attachSurfaceToHolder(holder, sv) }
             publishSlotState(holder)
             listeners.forEach { it.onPoolChanged() }
 
@@ -749,8 +739,9 @@ internal class AndroidMpvLifecycleDelegate(
                     }
                 },
             ) {
+                val options = if (audioOnly) preInitOptions else MpvSubtitleFonts.configure(preInitOptions, appContext.cacheDir)
                 val instance = MPVLib.create(appContext) ?: return@executeSuspend null
-                for ((k, v) in preInitOptions) {
+                for ((k, v) in options) {
                     instance.setOptionString(k, v)
                 }
                 if (audioOnly) {
@@ -901,20 +892,13 @@ internal class AndroidMpvLifecycleDelegate(
         }
 
         val subtitleMainRequest: ResolvedPlaybackRequest
-        val (finalRequest, validatedSubs) = if (skipExternalRedirectValidation) {
+        val finalRequest = if (skipExternalRedirectValidation) {
             val subMainRequest = MpvOptionsBuilder.resolveSubtitleValidationRequest(
                 resolved = resolved,
                 playbackRequestForLoad = playbackRequestForLoad,
             )
             subtitleMainRequest = subMainRequest
-            val subs = withContext(Dispatchers.IO) {
-                subtitleDelegate.validateExternalSubtitlesOffMain(
-                    subtitles = config.activeSubtitles,
-                    mainRequest = subMainRequest,
-                    mainIsVerifiedLocal = false,
-                )
-            }
-            playbackRequestForLoad to subs
+            playbackRequestForLoad
         } else {
             val redirectResult = withContext(Dispatchers.IO) {
                 MpvStreamSecurity.resolveAuthenticatedRedirects(
@@ -945,15 +929,8 @@ internal class AndroidMpvLifecycleDelegate(
             }
             val subMainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal)
             subtitleMainRequest = subMainRequest
-            val subs = withContext(Dispatchers.IO) {
-                subtitleDelegate.validateExternalSubtitlesOffMain(
-                    subtitles = config.activeSubtitles,
-                    mainRequest = subMainRequest,
-                    mainIsVerifiedLocal = resolvedIsVerifiedLocal,
-                )
-            }
             logicalStreamUrl = resolvedFinal.url
-            resolvedFinal to subs
+            resolvedFinal
         }
 
         if (!isOpenHolderStillActive(slotId, holder, openToken)) {
@@ -976,7 +953,7 @@ internal class AndroidMpvLifecycleDelegate(
             runSuspendCatching {
                 val session = dohRouter.register(
                     request = finalRequest,
-                    subtitles = validatedSubs,
+                    subtitles = emptyList(),
                     subtitleMainRequest = subtitleMainRequest,
                 )
                 if (session != null) {
@@ -1011,7 +988,7 @@ internal class AndroidMpvLifecycleDelegate(
             return
         }
         val loadRequest = session?.request ?: finalRequest
-        holder.validatedExternalSubtitles = session?.subtitles ?: validatedSubs
+        holder.validatedExternalSubtitles = emptyList()
         holder.streamUrl = logicalStreamUrl
         val (rewrittenUrl, _) = if (skipExternalRedirectValidation) {
             loadRequest.url to null
@@ -1053,6 +1030,40 @@ internal class AndroidMpvLifecycleDelegate(
         holder.loadfileElapsedMs = SystemClock.elapsedRealtime() - openStartMs
         publishSlotState(holder)
         scheduleSwDecoderFallbackWatchdog(slotId, holder)
+
+        // Video is already submitted. Prioritize the selected language and give
+        // all optional tracks one deadline, tied to this holder's openJob.
+        if (config.activeSubtitles.isNotEmpty()) kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+            for (sub in config.activeSubtitles.sortedByDescending { it.isDefault }) {
+                if (!isOpenHolderStillActive(slotId, holder, openToken) || holder.stoppingIntentionally) break
+                val tracks = runSuspendCatching {
+                    withContext(Dispatchers.IO) {
+                        val validated = subtitleDelegate.validateSidecar(
+                            sub, subtitleMainRequest, !skipExternalRedirectValidation && resolvedIsVerifiedLocal,
+                        )
+                        if (validated.isEmpty()) return@withContext validated
+                        val sidecar = dohRouter.register(
+                            finalRequest, validated, subtitleMainRequest = subtitleMainRequest, subtitlesOnly = true,
+                        ) ?: return@withContext validated
+                        val adopted = synchronized(stateLock) {
+                            if (!isActive || holder.stoppingIntentionally || holder.isDisposedOrDestroying() ||
+                                slotHolders[slotId] !== holder || !lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                            ) false else holder.subtitleSessions.add(sidecar)
+                        }
+                        if (!adopted) sidecar.close()
+                        if (adopted) sidecar.subtitles else emptyList()
+                    }
+                }.getOrNull().orEmpty()
+                if (tracks.isEmpty() || !isOpenHolderStillActive(slotId, holder, openToken) || holder.stoppingIntentionally) continue
+                holder.validatedExternalSubtitles += tracks
+                // FILE_LOADED consumes earlier tracks. Later results join the same native queue.
+                if (holder.externalSubtitlesApplied) holder.nativeExecutor.submit {
+                    if (!holder.isDisposedOrDestroying() && !holder.stoppingIntentionally) {
+                        subtitleDelegate.applyExternalSubtitlesOnNativeThread(holder, tracks)
+                    }
+                }
+            }
+        }
     }
 
     private fun scheduleSwDecoderFallbackWatchdog(slotId: Int, holder: AndroidMpvSlotHolder) {

@@ -84,6 +84,8 @@ data class DispatcharrServerRecording(
     val fileUrl: String = "",
     val sourceId: String = "",
     val sourceName: String = "",
+    /** Local account identity at publication, never supplied by the server. */
+    val accountScope: String = "",
 ) {
     override fun toString(): String =
         "DispatcharrServerRecording(id=$id, channelId=$channelId, status=$status, sourceId=$sourceId, hasFileUrl=${fileUrl.isNotBlank()})"

@@ -147,16 +147,19 @@ object MultiViewBudgetPolicy {
         }
         val assigned = ArrayList<ChannelEntity>(maxTiles)
         val usedChannelIds = HashSet<String>()
-        val usedCanonicalKeys = HashSet<String>()
+        val usedFeeds = ArrayList<ChannelEntity>(maxTiles)
+        fun usedFeed(channel: ChannelEntity) = channel.canonicalKey.isNotEmpty() && usedFeeds.any {
+            it.canonicalKey == channel.canonicalKey && SmartChannelMapper.networksCompatibleForSameCallSign(channel, it)
+        }
 
         for (req in requestedChannels) {
             if (assigned.size >= maxTiles) break
             // Never fall through to peer fallback for duplicate requested channelIds or already-assigned broadcasts (P1-40).
             if (req.channelId in usedChannelIds) continue
-            if (req.canonicalKey.isNotEmpty() && req.canonicalKey in usedCanonicalKeys) continue
+            if (usedFeed(req)) continue
 
             if (hasRoom(req.sourceId) && usedChannelIds.add(req.channelId)) {
-                if (req.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(req.canonicalKey)
+                usedFeeds.add(req)
                 assigned.add(req)
                 reserve(req.sourceId)
                 continue
@@ -175,12 +178,12 @@ object MultiViewBudgetPolicy {
                 (exactMatch || netMatch) &&
                     SmartChannelMapper.networksCompatibleForSameCallSign(req, cand) &&
                     cand.channelId !in usedChannelIds &&
-                    (cand.canonicalKey.isEmpty() || cand.canonicalKey !in usedCanonicalKeys) &&
+                    !usedFeed(cand) &&
                     hasRoom(cand.sourceId) && peerAllowed(cand)
             }
             if (peer != null && usedChannelIds.add(peer.channelId)) {
-                if (peer.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(peer.canonicalKey)
-                if (req.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(req.canonicalKey)
+                usedFeeds.add(peer)
+                usedFeeds.add(req)
                 assigned.add(peer)
                 reserve(peer.sourceId)
             }
@@ -247,10 +250,10 @@ object MultiViewBudgetPolicy {
             { it.title },
         )
         val allPeersOrdered = eligiblePeers.sortedWith(hdPeerComparator)
-        val bestHdByCanonical = HashMap<String, ChannelEntity>()
+        val hdByCanonical = HashMap<String, MutableList<ChannelEntity>>()
         for (peer in allPeersOrdered) {
             if (peer.canonicalKey.isNotEmpty() && peer.heightPx in 1..1080) {
-                bestHdByCanonical.getOrPut(peer.canonicalKey) { peer }
+                hdByCanonical.getOrPut(peer.canonicalKey) { mutableListOf() }.add(peer)
             }
         }
 
@@ -265,12 +268,18 @@ object MultiViewBudgetPolicy {
                     { it.title },
                 ),
             )
-        val seenCanonicalKeys = HashSet<String>()
+        val seenFeeds = HashMap<String, MutableList<ChannelEntity>>()
         val pool = ArrayList<ChannelEntity>(rankedBase.size)
         for (ch in rankedBase) {
-            if (ch.canonicalKey.isNotEmpty() && !seenCanonicalKeys.add(ch.canonicalKey)) continue
+            if (ch.canonicalKey.isNotEmpty()) {
+                val sameKey = seenFeeds.getOrPut(ch.canonicalKey) { mutableListOf() }
+                if (sameKey.any { SmartChannelMapper.networksCompatibleForSameCallSign(ch, it) }) continue
+                sameKey.add(ch)
+            }
             val preferred = if (ch.heightPx > 1080 && ch.canonicalKey.isNotEmpty()) {
-                bestHdByCanonical[ch.canonicalKey] ?: ch
+                hdByCanonical[ch.canonicalKey]?.firstOrNull {
+                    SmartChannelMapper.networksCompatibleForSameCallSign(ch, it)
+                } ?: ch
             } else {
                 ch
             }

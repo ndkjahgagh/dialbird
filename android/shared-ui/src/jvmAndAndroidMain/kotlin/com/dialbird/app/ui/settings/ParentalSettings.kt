@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,7 +38,6 @@ import com.dialbird.app.ui.DialbirdPinDotsDisplay
 import com.dialbird.app.ui.DialbirdPinStepIndicator
 import com.dialbird.app.ui.DialbirdTvPinKeypad
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.handleDialbirdPinKeyEvent
 import com.dialbird.app.ui.normalizedPinOrNull
@@ -201,6 +201,7 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(if (createMode) Res.string.parental_create_pin_title else Res.string.parental_enter_pin_title),
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 440.dp,
@@ -290,7 +291,6 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -363,7 +363,9 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.NumberPassword,
                             autoCorrectEnabled = false,
+                            imeAction = if (isFirst && createMode) ImeAction.Next else ImeAction.Done,
                         ),
+                        onDone = if (isFirst && createMode) null else ({ if (canSubmit) submitNow() }),
                         visualTransformation = PasswordVisualTransformation(),
                         forceLtr = true,
                     )
@@ -506,12 +508,12 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.parental_restricted_content),
         onDismissRequest = onClose,
         maxWidth = 580.dp,
         initialFocusRequester = firstFocus,
     ) {
-        PlatformDialogWindowEffect(secure = true)
         val ratingChoice = ParentalGate.normalizeMaxRatingChoice(rules.maxRating)
         // Single vertical LazyColumn scroll container so compact/landscape/IME viewports never crush the list to 0dp.
         LazyColumn(
@@ -538,7 +540,12 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
                         checked = rules.blockAdult,
                         onCheckedChange = { next -> store.changeParentRules(rules.copy(blockAdult = next)) },
                     )
-                    Text(stringResource(Res.string.parental_max_rating_title), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        text = stringResource(Res.string.parental_max_rating_title),
+                        color = DialbirdWhite,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                    )
                     Text(stringResource(Res.string.parental_max_rating_sub), color = DialbirdTextMuted, fontSize = 13.sp)
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().selectableGroup(),

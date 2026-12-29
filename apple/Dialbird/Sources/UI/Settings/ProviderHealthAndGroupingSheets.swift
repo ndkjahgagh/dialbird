@@ -40,7 +40,8 @@ struct ProviderHealthSheet: View {
     }
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.sourceSettingsState
+        let st = model.recordingsState
         let enabledSources = st.sources.filter { $0.enabled }
         let selectedSource = enabledSources.first(where: { $0.id == selectedSourceId }) ?? enabledSources.first
 
@@ -194,7 +195,7 @@ struct ProviderHealthSheet: View {
                                 Button(model.loc("provider_health_run")) {
                                     model.checkProvider(sourceId: src.id)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.dialbirdPrimary)
                                 .disabled(health?.check?.status == .checking || st.isMutationRestricted)
                             }
 
@@ -305,7 +306,7 @@ struct ChannelGroupingSheet: View {
                                     }
                                     .buttonStyle(.bordered)
                                     Button(model.loc("common_confirm"), role: .destructive) {
-                                        guard !model.uiState.isMutationRestricted else { return }
+                                        guard !model.currentState.isMutationRestricted else { return }
                                         pendingResetChannelId = nil
                                         model.resetChannelGrouping(channelId: primary.channelId)
                                     }
@@ -346,6 +347,7 @@ struct ChannelGroupingSheet: View {
                                             pendingResetChannelId = nil
                                             pendingChoice = choice
                                         }
+                                        .buttonStyle(.bordered)
                                         .disabled(restricted)
 
                                         if pendingChoice == choice {
@@ -355,11 +357,11 @@ struct ChannelGroupingSheet: View {
                                                 }
                                                 .buttonStyle(.bordered)
                                                 Button(model.loc("common_confirm")) {
-                                                    guard !model.uiState.isMutationRestricted else { return }
+                                                    guard !model.currentState.isMutationRestricted else { return }
                                                     pendingChoice = nil
                                                     model.applyChannelGroupingChoice(choice)
                                                 }
-                                                .buttonStyle(.borderedProminent)
+                                                .buttonStyle(.dialbirdPrimary)
                                                 .disabled(restricted)
                                             }
                                         }

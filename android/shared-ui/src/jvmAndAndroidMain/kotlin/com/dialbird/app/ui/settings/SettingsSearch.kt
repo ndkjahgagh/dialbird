@@ -102,6 +102,7 @@ internal enum class SettingTarget(
     Rewind(SettingsCardId.PLAYBACK, Res.string.settings_rewind_on_resume_title),
     Watched(SettingsCardId.PLAYBACK, Res.string.settings_watched_threshold_title),
     ScoreAlerts(SettingsCardId.PLAYBACK, Res.string.settings_score_alerts_title, "sports score notifications"),
+    BackgroundAudio(SettingsCardId.PLAYBACK, Res.string.settings_bg_audio_title, "background live audio playback notification"),
     Controls(SettingsCardId.PLAYBACK, Res.string.settings_controls_subtitles_title, "remote keys captions"),
     Output(SettingsCardId.AUDIO, Res.string.settings_audio_output_mode, "passthrough audio"),
     Stereo(SettingsCardId.AUDIO, Res.string.settings_stereo_downmix_title),
@@ -145,8 +146,10 @@ internal enum class SettingTarget(
         isAndroidPlatform: Boolean = true,
         hasHiddenChannels: Boolean = false,
         supportsAfr: Boolean = isAndroidPlatform || com.dialbird.app.ui.supportsDisplayAfr(),
+        isTvDevice: Boolean = false,
     ): Boolean = when {
         this == HiddenChannels -> hasHiddenChannels
+        this == BackgroundAudio -> !isTvDevice
         this == Loudness -> !passthrough
         this == DvrModule -> modules.iptvLive
         this == EngineDefault || this == DolbyVision || this == TrueHd -> isAndroidPlatform
@@ -156,14 +159,16 @@ internal enum class SettingTarget(
             this == Timeshift || this == Buffer -> modules.iptvLive
         this == Mode || this == Cap || this == Qsv || this == PlexSignIn || this == PlexSmb || this == Captions -> modules.plex
         this == JellyfinConnect -> modules.jellyfin
-        this == Vod -> modules.iptvVod
+        // Vod enables IPTV movies and must be searchable even while the module is off.
         // Global time/clock preferences remain visible even when IPTV Live is disabled (P1-11).
         else -> true
     }
 
-    fun matches(title: String, query: String): Boolean {
+    fun matches(title: String, query: String): Boolean = matches(title, query.trim().split(' '))
+
+    fun matches(title: String, terms: List<String>): Boolean {
         val searchable = "$title $aliases"
-        return query.trim().split(' ').all { searchable.contains(it, ignoreCase = true) }
+        return terms.all { searchable.contains(it, ignoreCase = true) }
     }
 }
 
@@ -186,6 +191,7 @@ internal fun SettingsSearchDialog(
     onDismiss: () -> Unit,
     isAndroidPlatform: Boolean = true,
     hasHiddenChannels: Boolean = false,
+    isTvDevice: Boolean = false,
 ) {
     val field = remember { FocusRequester() }
     val title = stringResource(Res.string.settings_search_controls)
@@ -195,18 +201,26 @@ internal fun SettingsSearchDialog(
         onDismissRequest = onDismiss,
         maxWidth = 560.dp,
     ) {
+        val available = remember(modules, passthrough, isAndroidPlatform, hasHiddenChannels, isTvDevice) {
+            SettingTarget.entries.filter {
+                it.available(modules, passthrough, isAndroidPlatform, hasHiddenChannels, isTvDevice = isTvDevice)
+            }
+        }
+        val labels = available.map { stringResource(it.label) }
+        val results = remember(available, labels, query) {
+            val terms = query.trim().split(' ')
+            available.mapIndexedNotNull { index, target ->
+                val label = labels[index]
+                if (target.matches(label, terms)) target to label else null
+            }
+        }
         ClubhouseTextField(
             value = query,
             onValueChange = onQuery,
             label = { Text(title) },
+            onSearch = { results.firstOrNull()?.let { onSelect(it.first) } },
             modifier = Modifier.fillMaxWidth().focusRequester(field),
         )
-        val results = mutableListOf<Pair<SettingTarget, String>>()
-        for (target in SettingTarget.entries) {
-            if (!target.available(modules, passthrough, isAndroidPlatform, hasHiddenChannels)) continue
-            val label = stringResource(target.label)
-            if (target.matches(label, query)) results.add(target to label)
-        }
         if (unavailable) {
             Text(
                 text = stringResource(Res.string.settings_target_unavailable),

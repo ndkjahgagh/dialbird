@@ -251,6 +251,8 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
                 errorCode = PlaybackErrorCode.NONE,
                 errorMessage = null,
                 prepGen = nextGen,
+                // A recording part switch reuses its channel ID but never its cues.
+                cues = emptyList(),
                 currentStreamUrl = streamUrl,
                 preferExtensionAudio = config.preferExtensionAudio,
                 hasMediaItem = streamUrl.isNotBlank(),
@@ -339,9 +341,17 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     }
 
     fun updateSlotFirstFrame(slotId: Int, streamUrl: String) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(firstFrameRendered = true, isConnecting = false, isBuffering = false))
+        val generation = _slots.value[slotId]?.prepGen ?: return
+        reportFirstOutput(slotId, generation, streamUrl)
+    }
+
+    fun reportFirstOutput(slotId: Int, generation: Long, streamUrl: String) {
+        while (true) {
+            val cur = _slots.value
+            val prev = cur[slotId] ?: return
+            if (prev.prepGen != generation || prev.firstFrameRendered) return
+            val next = prev.copy(firstFrameRendered = true, isConnecting = false)
+            if (_slots.compareAndSet(cur, cur + (slotId to next))) break
         }
         snapshotListeners().forEach { it.onFirstVideoFrame(slotId, streamUrl) }
     }
@@ -549,6 +559,9 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
  * Ergonomic builders for multi-field KMP entities whose default parameters are not bridged to Swift.
  */
 object AppleModelBuilders {
+    /** Keep the entire queue on the Kotlin side until the picker applies parental rules. */
+    fun hasEpisodeChoices(state: MainUiState): Boolean = state.singlePlayer.adjacentEpisodes.size > 1
+
     // Validate with the URL parsers used when opening the source.
     fun validStalkerSource(url: String, mac: String): Boolean =
         StalkerPortal.validMac(mac) && runCatching { StalkerPortal.endpointsParsed(url) }.isSuccess
@@ -834,54 +847,34 @@ object AppleModelBuilders {
         return state.visibleChannels.firstOrNull()?.channelId.orEmpty()
     }
 
-    /** Single bounded Kotlin pass resolving Home favorites + recent channels without 40k bridging. */
-    fun homeRecentAndFavoriteChannels(
-        state: MainUiState,
-        recentLimit: Int = 10,
-    ): AppleHomeChannels {
+    private fun MainUiState.listed(id: String) = showUnhealthyFeeds || id !in unhealthyChannelIds
+
+    fun homeRecentAndFavoriteChannels(state: MainUiState, recentLimit: Int = 10): AppleHomeChannels =
+        homeChannels(state, recentLimit, state.visibleChannels.withIndex().associate { it.value.channelId to it.index })
+
+    internal fun homeChannels(state: MainUiState, recentLimit: Int, positions: Map<String, Int>): AppleHomeChannels {
         if (!state.enabledModules.iptvLive) return AppleHomeChannels(emptyList(), emptyList())
-        val recentIds = state.recentChannelIds.take(recentLimit.coerceAtLeast(0))
-        val favIds = state.favoriteOrderIds
-        if (favIds.isEmpty() && recentIds.isEmpty()) return AppleHomeChannels(emptyList(), emptyList())
-        val wanted = HashSet<String>(favIds.size + recentIds.size)
-        wanted.addAll(favIds)
-        wanted.addAll(recentIds)
-        val found = HashMap<String, ChannelEntity>(wanted.size)
-        for (ch in state.visibleChannels) {
-            if (ch.channelId in wanted && ch.channelId !in found) {
-                found[ch.channelId] = ch
-                if (found.size == wanted.size) break
-            }
-        }
+        fun visible(id: String) = positions[id]?.let { state.visibleChannels.getOrNull(it) }
+            ?.takeIf { it.channelId == id && state.listed(id) }
         return AppleHomeChannels(
-            favorites = favIds.mapNotNull { found[it] },
-            recents = recentIds.mapNotNull { found[it] },
+            favorites = state.favoriteOrderIds.mapNotNull(::visible),
+            recents = state.recentChannelIds.asSequence().mapNotNull(::visible).take(recentLimit.coerceAtLeast(0)).toList(),
         )
     }
 
-    /** Single bounded Kotlin pass resolving tvOS Top Shelf favorite (or fallback) channels. */
-    fun topShelfChannels(
-        state: MainUiState,
-        limit: Int = 8,
-    ): AppleTopShelfChannels {
+    fun topShelfChannels(state: MainUiState, limit: Int = 8): AppleTopShelfChannels =
+        shelfChannels(state, limit, state.visibleChannels.withIndex().associate { it.value.channelId to it.index })
+
+    internal fun shelfChannels(state: MainUiState, limit: Int, positions: Map<String, Int>): AppleTopShelfChannels {
         val cap = limit.coerceAtLeast(1)
         if (!state.enabledModules.iptvLive) return AppleTopShelfChannels(emptyList(), false)
-        val favIds = state.favoriteOrderIds.take(cap)
-        if (favIds.isNotEmpty()) {
-            val wanted = favIds.toHashSet()
-            val found = HashMap<String, ChannelEntity>(wanted.size)
-            for (ch in state.visibleChannels) {
-                if (ch.channelId in wanted && ch.channelId !in found) {
-                    found[ch.channelId] = ch
-                    if (found.size == wanted.size) break
-                }
-            }
-            val orderedFavs = favIds.mapNotNull { found[it] }
-            if (orderedFavs.isNotEmpty()) {
-                return AppleTopShelfChannels(channels = orderedFavs, hasFavorites = true)
-            }
-        }
-        return AppleTopShelfChannels(channels = state.visibleChannels.take(cap), hasFavorites = false)
+        val favorites = state.favoriteOrderIds.asSequence().filter { state.listed(it) }.mapNotNull { id ->
+            positions[id]?.let { state.visibleChannels.getOrNull(it) }?.takeIf { it.channelId == id }
+        }.take(cap).toList()
+        if (favorites.isNotEmpty()) return AppleTopShelfChannels(favorites, true)
+        return AppleTopShelfChannels(
+            state.visibleChannels.asSequence().filter { state.listed(it.channelId) }.take(cap).toList(), false,
+        )
     }
 
     /** Resolves a small set of channel IDs from visibleChannels inside Kotlin without bridging the full list. */
@@ -889,7 +882,7 @@ object AppleModelBuilders {
         if (ids.isEmpty()) return emptyMap()
         val found = HashMap<String, ChannelEntity>(ids.size)
         for (ch in state.visibleChannels) {
-            if (ch.channelId in ids && ch.channelId !in found) {
+            if (ch.channelId in ids && state.listed(ch.channelId) && ch.channelId !in found) {
                 found[ch.channelId] = ch
                 if (found.size == ids.size) break
             }
@@ -909,13 +902,16 @@ object AppleModelBuilders {
         val selectedBucket = state.selectedBucket
         val trimmedQuery = query.trim()
         val hasQuery = trimmedQuery.isNotEmpty()
-        if (!favoritesOnly && !replaysOnly && selectedBucket == null && !hasQuery) {
+        if (!favoritesOnly && !replaysOnly && selectedBucket == null && !hasQuery &&
+            (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty())
+        ) {
             return visible
         }
         val favs = if (favoritesOnly) state.favoriteChannelIds else emptySet()
         val prefs = if (selectedBucket != null || hasQuery) state.channelPrefs else emptyMap()
         val result = ArrayList<ChannelEntity>(minOf(visible.size, 512))
         for (ch in visible) {
+            if (!state.listed(ch.channelId)) continue
             if (favoritesOnly && ch.channelId !in favs) continue
             if (replaysOnly && !ch.hasCatchup) continue
             val pref = if (selectedBucket != null || hasQuery) prefs[ch.channelId] else null
@@ -933,6 +929,10 @@ object AppleModelBuilders {
             }
             result.add(ch)
         }
+        if (favoritesOnly) {
+            val rank = state.favoriteOrderIds.withIndex().associate { it.value to it.index }
+            result.sortBy { rank[it.channelId] ?: Int.MAX_VALUE }
+        }
         return result
     }
 
@@ -946,6 +946,7 @@ object AppleModelBuilders {
         val q = query.trim()
         val out = ArrayList<ChannelEntity>(minOf(cap, state.visibleChannels.size))
         for (ch in state.visibleChannels) {
+            if (!state.listed(ch.channelId)) continue
             if (q.isEmpty() ||
                 ch.title.contains(q, ignoreCase = true) ||
                 ch.bucket.contains(q, ignoreCase = true)
@@ -1009,7 +1010,8 @@ object AppleModelBuilders {
         query: String = "",
         limit: Int = 250,
     ): List<ChannelEntity> {
-        val visible = state.visibleChannels
+        val visible = if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
+            else state.visibleChannels.filter { state.listed(it.channelId) }
         val cap = limit.coerceAtLeast(1)
         val q = query.trim()
         if (q.isNotEmpty()) {

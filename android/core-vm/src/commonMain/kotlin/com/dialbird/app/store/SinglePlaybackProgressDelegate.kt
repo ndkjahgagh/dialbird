@@ -33,6 +33,7 @@ internal class SinglePlaybackProgressDelegate(
 ) {
     private val activeWatchProgressLock = SynchronizedObject()
     private val activeWatchProgressJobs = mutableListOf<Job>()
+    private val latestWrite = mutableMapOf<Pair<String, String>, Job>()
 
     // ==================== WATCH PROGRESS & RESUME ====================
 
@@ -138,14 +139,28 @@ internal class SinglePlaybackProgressDelegate(
         }
     }
 
-    private fun launchTrackedWatchProgressJob(block: suspend CoroutineScope.() -> Unit) {
-        val job = store.jobs.launchTracked(store.parentScope, store.ioDispatcher, block)
-        synchronized(activeWatchProgressLock) {
-            activeWatchProgressJobs.add(job)
+    private fun launchTrackedWatchProgressJob(
+        profileId: String,
+        itemKey: String,
+        block: suspend CoroutineScope.() -> Unit,
+    ) {
+        val key = profileId to itemKey
+        // Enqueue before releasing the lock. IO dispatcher order alone cannot make a completion
+        // delete win over an earlier timer save. Other profiles and titles remain independent.
+        val job = synchronized(activeWatchProgressLock) {
+            val previous = latestWrite[key]
+            store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+                previous?.join()
+                block()
+            }.also {
+                latestWrite[key] = it
+                activeWatchProgressJobs.add(it)
+            }
         }
         job.invokeOnCompletion {
             synchronized(activeWatchProgressLock) {
                 activeWatchProgressJobs.remove(job)
+                if (latestWrite[key] === job) latestWrite.remove(key)
             }
         }
     }
@@ -159,7 +174,7 @@ internal class SinglePlaybackProgressDelegate(
 
     fun clearWatchProgress(itemKey: String, profileId: String = store.uiStateHolder.value.activeProfile.id) {
         if (itemKey.isBlank()) return
-        launchTrackedWatchProgressJob {
+        launchTrackedWatchProgressJob(profileId, itemKey) {
             deleteWatchProgressRow(itemKey, profileId)
         }
     }
@@ -338,7 +353,7 @@ internal class SinglePlaybackProgressDelegate(
         val safePartPos = partPositionMs.coerceAtLeast(0L)
         val watchedThreshold = store.uiStateHolder.value.watchedThresholdPercent
         val rating = ratingInPlayback(key)
-        launchTrackedWatchProgressJob {
+        launchTrackedWatchProgressJob(profileId, key) {
             if (isLastPart && hasReachedWatchedThreshold(safePos, safeDur, watchedThreshold)) {
                 deleteWatchProgressRow(key, profileId)
             } else if (safePartIdx > 0 || (safeDur > 0L && safePos >= 5_000L) || (safeDur == 0L && safePos >= 10_000L)) {

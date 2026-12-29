@@ -32,6 +32,7 @@ class StalkerVodPagesTest {
             val body = when (req.url.queryParameter("action")) {
                 "handshake" -> """{"js":{"token":"fixture"}}"""
                 "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                "get_categories" -> """{"js":[{"id":"ok","title":"Shows","censored":"0"},{"id":"cycle","title":"Shows","censored":"1"}]}"""
                 "get_ordered_list" -> if (req.url.queryParameter("movie_id") != null) {
                     val season = page + 1
                     val first = if (page == 1) 1 else 4
@@ -70,7 +71,8 @@ class StalkerVodPagesTest {
             assertEquals(5, last.items.size)
             assertFalse(last.hasMore)
             assertFalse(last.truncated)
-            fetch(1, "cycle")
+            assertTrue(fetch(1, "cycle").items.all { it.isAdult })
+            assertTrue(first.items.none { it.isAdult })
             fetch(2, "cycle")
             val cycle = fetch(3, "cycle")
             assertTrue(cycle.truncated)

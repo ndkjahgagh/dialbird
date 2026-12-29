@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">Vidéos en famille</string>
+    <string name="family_lib_intro">Choisissez une vidéo à regarder hors connexion.</string>
+    <string name="family_lib_empty">Un adulte peut ajouter des vidéos de cet appareil.</string>
+    <string name="family_lib_privacy">Confidentialité</string>
+    <string name="family_lib_parent">Espace parents</string>
+    <string name="family_lib_manage">Choisir les vidéos de la famille</string>
+    <string name="family_lib_instructions">Choisissez des vidéos MP4 adaptées aux enfants après les avoir vérifiées. Dialbird conserve une copie privée sur cet appareil. La suppression de la copie préserve la vidéo originale. Jusqu’à 12 vidéos de 512 Mo chacune, 2 Go au total.</string>
+    <string name="family_lib_add">Ajouter une vidéo</string>
+    <string name="family_lib_done">Terminé</string>
+    <string name="family_lib_busy">Mise à jour des vidéos…</string>
+    <string name="family_lib_added">Vidéo ajoutée.</string>
+    <string name="family_lib_removed">Copie supprimée.</string>
+    <string name="family_lib_failed">Mise à jour impossible. Vérifiez l’espace libre et choisissez un MP4 stocké sur cet appareil.</string>
+    <string name="family_lib_no_picker">Aucun sélecteur de fichiers compatible sur cet appareil.</string>
+    <string name="family_lib_number">Vidéo %1$d</string>
+    <string name="family_lib_remove">Retirer</string>
+    <string name="family_lib_remove_number">Retirer la vidéo %1$d</string>
+    <string name="family_lib_sample">Crépuscule sur le lac</string>
+    <string name="family_lib_error">Impossible de lire cette vidéo sur cet appareil.</string>
+    <string name="family_lib_back">Retour</string>
+    <string name="family_lib_rewind">Reculer de 10 secondes</string>
+    <string name="family_lib_forward">Avancer de 10 secondes</string>
+    <string name="family_lib_play">Lecture</string>
+    <string name="family_lib_pause">Pause</string>
+    <string name="family_lib_replay">Revoir</string>
+</resources>

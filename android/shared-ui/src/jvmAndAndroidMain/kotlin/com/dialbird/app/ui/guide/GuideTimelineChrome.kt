@@ -3,9 +3,10 @@ package com.dialbird.app.ui.guide
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,14 +20,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,9 +37,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
@@ -59,7 +60,6 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdReplayGlyph
 import com.dialbird.app.ui.collectAsStateMultiplatform
-import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
@@ -95,7 +95,7 @@ internal fun GuideTimelineSpotlightSection(
     channels: List<ChannelEntity>,
     rowIndexById: Map<String, Int>,
     spotlightState: GuideSpotlightFocusState,
-    lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?>,
+    lazySliceSlot: (String) -> State<LoadedGuideSlice?>,
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     activeLocale: Locale,
@@ -120,11 +120,10 @@ internal fun GuideTimelineSpotlightSection(
 
     fun channelById(id: String) = rowIndexById[id]?.let(channels::get)
 
-    // Spotlight Banner + Preview-in-Guide (slot 0 state isolated inside GuideSpotlightBanner leaf)
+    // Spotlight Banner + Preview-in-Guide (slot 0 state isolated inside GuideSpotlightBanner leaf).
+    // Stale-preview cleanup lives in TvGuideScreen gated on isProjectionReady so transient empty
+    // or stale projections during catalog refreshes never kill an active preview (NEW-013).
     val activePreview = state.guidePreviewChannelId?.let(::channelById)
-    LaunchedEffect(state.guidePreviewChannelId, activePreview?.channelId) {
-        if (state.guidePreviewChannelId != null && activePreview == null) viewModel.stopGuidePreview()
-    }
     val previewAllowed = !isPhoneCompact && previewEnabled && !state.cast.isConnectingOrConnected
     val slot0ErrorChannelId by remember(viewModel.playbackEngine, state.guidePreviewChannelId, previewAllowed) {
         if (previewAllowed && state.guidePreviewChannelId != null) {
@@ -279,6 +278,8 @@ internal fun GuideDateJumpControls(
     activeLocale: Locale,
     activeDayDateLabel: String,
     showDateJump: Boolean,
+    useDialog: Boolean,
+    atTimelineStart: State<Boolean>,
     onSetWindowStepOffset: (Int) -> Unit,
     onCloseDateJump: () -> Unit,
 ) {
@@ -309,16 +310,21 @@ internal fun GuideDateJumpControls(
     }
     val earlier2hDesc = stringResource(Res.string.a11y_earlier_2h)
     val later2hDesc = stringResource(Res.string.a11y_later_2h)
+    val nowFocus = remember { FocusRequester() }
     val dateControls: @Composable () -> Unit = {
+        // Compose Now even if earlier days fill the first viewport at large text.
+        val days = remember { LazyListState(if (useDialog) dayJumps.indexOfFirst { it.dayDelta == 0 } else 0) }
         LazyRow(
+            state = days,
             modifier = Modifier.fillMaxWidth().focusGroup().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(dayJumps, key = { "day_${it.dayDelta}" }) { jump ->
+            items(dayJumps, key = { "day_${it.dayDelta}" }, contentType = { "day" }) { jump ->
                 DialbirdActionPill(
                     label = jump.label,
-                    selected = GuideTimeGrid.isDayJumpSelected(
+                    focusRequester = if (jump.dayDelta == 0) nowFocus else null,
+                    selected = (jump.dayDelta != 0 || atTimelineStart.value) && GuideTimeGrid.isDayJumpSelected(
                         dayDelta = jump.dayDelta,
                         windowStepOffset = windowStepOffset,
                         slotFloorSec = slotFloorSec,
@@ -328,28 +334,28 @@ internal fun GuideDateJumpControls(
                     selectable = true,
                     accentTint = DialbirdGold,
                     maxLines = 1,
-                    onClick = { onSetWindowStepOffset(jump.step); if (state.isTvDevice) onCloseDateJump() },
+                    onClick = { onSetWindowStepOffset(jump.step); if (useDialog) onCloseDateJump() },
                 )
             }
-            item(key = "div_time_step") {
+            item(key = "div_time_step", contentType = "div_time_step") {
                 Spacer(Modifier.width(1.dp).height(22.dp).background(DialbirdCardDivider))
             }
-            item(key = "time_minus_2h") {
+            item(key = "time_minus_2h", contentType = "step") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.guide_time_jump_minus_2h),
                     contentDescription = earlier2hDesc,
                     maxLines = 1,
-                ) { onSetWindowStepOffset((windowStepOffset - 4).coerceAtLeast(MIN_GUIDE_STEP_OFFSET)); if (state.isTvDevice) onCloseDateJump() }
+                ) { onSetWindowStepOffset((windowStepOffset - 4).coerceAtLeast(MIN_GUIDE_STEP_OFFSET)); if (useDialog) onCloseDateJump() }
             }
-            item(key = "time_plus_2h") {
+            item(key = "time_plus_2h", contentType = "step") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.guide_time_jump_plus_2h),
                     contentDescription = later2hDesc,
                     maxLines = 1,
-                ) { onSetWindowStepOffset((windowStepOffset + 4).coerceAtMost(MAX_GUIDE_STEP_OFFSET)); if (state.isTvDevice) onCloseDateJump() }
+                ) { onSetWindowStepOffset((windowStepOffset + 4).coerceAtMost(MAX_GUIDE_STEP_OFFSET)); if (useDialog) onCloseDateJump() }
             }
             if (activeDayDateLabel.isNotEmpty()) {
-                item(key = "active_day_label") {
+                item(key = "active_day_label", contentType = "active_day_label") {
                     Text(
                         text = activeDayDateLabel,
                         color = DialbirdAccentText,
@@ -363,16 +369,45 @@ internal fun GuideDateJumpControls(
             }
         }
     }
-    if (!state.isTvDevice) {
+    if (!useDialog) {
         dateControls()
     } else if (showDateJump) {
         AdaptiveDialogScaffold(
             title = stringResource(Res.string.guide_date_time),
             onDismissRequest = onCloseDateJump,
             maxWidth = 620.dp,
-            autoFocusCloseOnTv = true,
+            initialFocusRequester = nowFocus,
         ) {
             dateControls()
+        }
+    }
+}
+
+// A horizontally scrolling child is still measured at least as wide as its viewport.
+// Use that same width for programme bounds, header ticks and the canvas playhead.
+internal fun guideTimelineWidth(available: Dp, channelColumn: Dp, slots: Int, labelScale: Float = 1f): Dp =
+    maxOf((104.dp + 48.dp * (labelScale - 1f)) * slots, available - channelColumn)
+
+// Round each elapsed-time boundary once. A Row distributes spare pixels in a different
+// order, which puts the time scale and its programme cells on different boundaries.
+internal fun timelinePixel(fraction: Double, width: Int): Int =
+    (fraction.coerceIn(0.0, 1.0) * width).roundToInt()
+
+internal fun timelineCellStart(fraction: Double, width: Int): Int =
+    timelinePixel(fraction, width).coerceAtMost((width - 1).coerceAtLeast(0))
+
+@Composable
+internal fun TimelineHeaderSlots(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Layout(modifier = modifier, content = content) { children, constraints ->
+        val width = constraints.maxWidth
+        fun edge(i: Int) = timelinePixel(i.toDouble() / children.size, width)
+        val slots = children.mapIndexed { index, child ->
+            val slotWidth = edge(index + 1) - edge(index)
+            child.measure(constraints.copy(minWidth = slotWidth, maxWidth = slotWidth))
+        }
+        val height = slots.maxOfOrNull { it.height } ?: constraints.minHeight
+        layout(width, height) {
+            slots.forEachIndexed { index, slot -> slot.placeRelative(edge(index), 0) }
         }
     }
 }
@@ -398,22 +433,20 @@ internal fun GuideTimeHeaderRow(
     // Virtualized Time Header Row with dedicated playhead cap track below time labels (P1-G08)
     val palette = LocalDialbirdColors.current
     val currentSlotDesc = stringResource(Res.string.a11y_current_time_slot)
-    val headerDividerColor = Color.Transparent
     val headerNowAccent = palette.accent
     val headerPlayheadColor = palette.focusRing
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(GuideTimeHeaderShape)
-            .background(palette.canvas)
-            .border(CinemaTokens.BorderWidthHairline, headerDividerColor, GuideTimeHeaderShape),
+            .background(palette.canvas),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier.width(channelColWidth).padding(horizontal = 12.dp, vertical = if (isTvDevice) 2.dp else 6.dp),
+                modifier = Modifier.width(channelColWidth).padding(horizontal = 12.dp, vertical = if (isTvDevice || isPhoneCompact) 2.dp else 6.dp),
             ) {
                 // On TV the date controls close after a jump, so the header has to say which day is shown.
                 val shownDay = activeDayDateLabel.takeIf { isTvDevice && it.isNotEmpty() }
@@ -423,9 +456,10 @@ internal fun GuideTimeHeaderRow(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
+            TimelineHeaderSlots(
                 modifier = Modifier
                     .weight(1f)
                     .then(if (isPhoneCompact) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier),
@@ -435,8 +469,7 @@ internal fun GuideTimeHeaderRow(
                     val isNowSlot = slotSec == slotFloorSec
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 8.dp, vertical = if (isTvDevice) 2.dp else 6.dp),
+                            .padding(horizontal = 8.dp, vertical = if (isTvDevice || isPhoneCompact) 2.dp else 6.dp),
                     ) {
                         Text(
                             text = formatEpochClock(slotSec, activeTimeZone, use24HourTime, activeLocale),
@@ -462,19 +495,21 @@ internal fun GuideTimeHeaderRow(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .then(if (isPhoneCompact) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)
+                    .then(if (isPhoneCompact) Modifier.followTimeline(pan, gridWidth) else Modifier)
                     .drawBehind {
                         if (slotFloorSec in windowStartSec until windowEndSec) {
-                            val slotW = size.width / slotCount.coerceAtLeast(1).toFloat()
-                            val nowSlotIdx = ((slotFloorSec - windowStartSec) / 1800L).toInt().coerceIn(0, slotCount - 1)
-                            val barLeft = if (isRtl) size.width - (nowSlotIdx + 1) * slotW else nowSlotIdx * slotW
+                            val count = slotCount.coerceAtLeast(1)
+                            val nowSlotIdx = ((slotFloorSec - windowStartSec) / 1800L).toInt().coerceIn(0, count - 1)
+                            val left = timelinePixel(nowSlotIdx.toDouble() / count, size.width.toInt())
+                            val right = timelinePixel((nowSlotIdx + 1).toDouble() / count, size.width.toInt())
+                            val barLeft = if (isRtl) size.width - right else left.toFloat()
                             val barH = 2.5.dp.toPx()
-                            drawRect(headerNowAccent, Offset(barLeft, size.height - barH), Size(slotW, barH))
+                            drawRect(headerNowAccent, Offset(barLeft, size.height - barH), Size((right - left).toFloat(), barH))
 
-                            val curNow = nowSecState.value
-                            val frac = ((curNow - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()).coerceIn(0f, 1f)
-                            val tickX = if (isRtl) size.width * (1f - frac) else size.width * frac
-                            val capRadius = 3.5.dp.toPx()
+                            val frac = (nowSecState.value - windowStartSec).toDouble() / (windowEndSec - windowStartSec)
+                            val tick = timelinePixel(frac, size.width.toInt())
+                            val tickX = if (isRtl) size.width - tick else tick.toFloat()
+                            val capRadius = minOf(3.5.dp.toPx(), size.width / 2f)
                             val capCenterY = (size.height - barH) / 2f
                             drawLine(
                                 color = headerPlayheadColor,
@@ -485,7 +520,7 @@ internal fun GuideTimeHeaderRow(
                             drawCircle(
                                 color = headerPlayheadColor,
                                 radius = capRadius,
-                                center = Offset(tickX, capCenterY.coerceAtLeast(capRadius)),
+                                center = Offset(tickX.coerceIn(capRadius, size.width - capRadius), capCenterY.coerceAtLeast(capRadius)),
                             )
                         }
                     },
@@ -513,16 +548,12 @@ internal fun GuideNowPlayheadOverlay(
     val palette = LocalDialbirdColors.current
     val nowLineColor = palette.focusRing.copy(alpha = 0.72f)
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val currentNowSec = nowSecState.value
-        val frac = (currentNowSec - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()
-        val colPx = channelColWidth.toPx()
-        val timelinePx = if (isPhoneCompact) gridWidth.toPx() else (size.width - colPx).coerceAtLeast(1f)
-        val panPx = if (isPhoneCompact) pan.value else 0
-        val x = if (isRtl) {
-            (size.width - colPx) - timelinePx * frac + panPx
-        } else {
-            colPx + timelinePx * frac - panPx
-        }
+        val frac = (nowSecState.value - windowStartSec).toDouble() / (windowEndSec - windowStartSec)
+        val colPx = channelColWidth.roundToPx().toFloat()
+        val viewport = (size.width - colPx).toInt().coerceAtLeast(1)
+        val timelinePx = if (isPhoneCompact) maxOf(gridWidth.roundToPx(), viewport) else viewport
+        val offset = timelinePixel(frac, timelinePx) - if (isPhoneCompact) pan.value else 0
+        val x = if (isRtl) size.width - colPx - offset else colPx + offset
         val visibleInTimeline = if (isRtl) {
             x >= 0f && x <= (size.width - colPx)
         } else {
@@ -560,28 +591,40 @@ internal fun GuideGroupedProgramsDialog(
     onOpenProgramDetail: (ChannelEntity, EpgProgramEntity, FocusRequester?) -> Unit,
 ) {
     val palette = LocalDialbirdColors.current
+    val first = remember { FocusRequester() }
     AdaptiveDialogScaffold(
         title = channel.title,
         onDismissRequest = onDismiss,
         maxWidth = 500.dp,
-        autoFocusCloseOnTv = true,
+        initialFocusRequester = first.takeIf { programs.isNotEmpty() },
+        autoFocusCloseOnTv = programs.isEmpty(),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            programs.forEach { prog ->
+            items(
+                count = programs.size,
+                key = { index ->
+                    val p = programs[index]
+                    "${channel.channelId}:${p.startEpochSec}:${p.endEpochSec}:$index"
+                },
+                contentType = { "grouped_program" },
+            ) { index ->
+                val prog = programs[index]
                 val curNow = nowSecState.value
                 val isLive = curNow in prog.startEpochSec until prog.endEpochSec
                 val syntheticEligible = isProgramSyntheticCatchupEligible(channel, prog, curNow, catchupCapableSourceIds)
                 val eligibility = resolveGuideProgramReplayEligibility(channel, prog, curNow, allowCatchup, syntheticEligible)
                 val canReplay = eligibility == GuideProgramReplayEligibility.DIRECT || eligibility == GuideProgramReplayEligibility.SYNTHETIC
-                val range = LocaleFormatters.bidiWrap(
-                    "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale)}",
-                    isRtl,
-                )
+                val range = remember(prog.startEpochSec, prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
+                    LocaleFormatters.bidiWrap(
+                        "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale)}",
+                        isRtl,
+                    )
+                }
                 DialbirdDoubleRingCard(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().then(if (index == 0) Modifier.focusRequester(first) else Modifier),
                     onClick = {
                         onDismiss()
                         onOpenProgramDetail(channel, prog, null)
@@ -646,20 +689,22 @@ internal fun GuideInspectedGapDialog(
         "${formatEpochClock(gapStartSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(gapEndSec, activeTimeZone, use24HourTime, activeLocale)}",
         isRtl,
     )
+    val tune = remember { FocusRequester() }
     AdaptiveDialogScaffold(
         title = stateLabel,
         onDismissRequest = onDismiss,
         maxWidth = 440.dp,
-        autoFocusCloseOnTv = true,
+        initialFocusRequester = tune,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(channel.title, color = DialbirdAccentText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Text(range, color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
             DialbirdActionPill(
                 label = stringResource(Res.string.guide_tune_live),
+                focusRequester = tune,
                 selected = true,
                 accentTint = palette.accent,
                 onClick = {

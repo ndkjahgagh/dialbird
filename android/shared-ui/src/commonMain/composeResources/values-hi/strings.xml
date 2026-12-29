@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="family_exit_library">फ़ैमिली लाइब्रेरी</string>
+    <string name="family_support_offline">परिवार की लाइब्रेरी में डेमो और किसी वयस्क द्वारा इस डिवाइस पर चुने गए वीडियो की निजी कॉपियाँ ऑफ़लाइन चलती हैं। लाइब्रेरी के प्रबंधन से कॉपियाँ हटा सकते हैं। मूल वीडियो नहीं हटते। Dialbird जन्म वर्ष या पारिवारिक पिन की जाँच डिवाइस पर करता है। केवल सुरक्षित पिन सत्यापक और कोशिशों की सीमा सहेजी जाती है। जन्म वर्ष कभी सहेजा या भेजा नहीं जाता।</string>
+    <string name="family_support_parent_help">अपने माता-पिता या अभिभावक से कहें कि वे वयस्क होने की पुष्टि करें और ऐसी प्रोफ़ाइल में सेटिंग → सहायता खोलें जिसमें किड्स मोड बंद हो।</string>
+    <string name="family_support_data">Cloudflare सहायता अनुरोधों को संसाधित करता है और उन्हें D1 में निजी रूप से रखता है। स्पैम रोकने के लिए हम आपके IP पते से बने एक कोड का इस्तेमाल करते हैं जो हर घंटे बदलता है। सहायता डेटाबेस में आपका IP पता सेव नहीं होता। FormSubmit की सूचनाओं में सिर्फ़ अनुरोध का प्रकार और केस के लिए रैंडम तरीके से बनाया गया संदर्भ नंबर होता है।</string>
     <!-- Core Plurals -->
     <plurals name="channels">
         <item quantity="one">%1$d चैनल</item>
@@ -212,6 +216,7 @@
     <string name="onboarding_title_favorite_teams">पसंदीदा टीमें</string>
     <string name="onboarding_title_connect_provider">प्रदाता कनेक्ट करें</string>
     <string name="onboarding_skip_setup">सेटअप छोड़ें</string>
+    <string name="onboarding_skip_compact">छोड़ें</string>
     <string name="onboarding_get_started">शुरू करें</string>
     <string name="onboarding_finish_setup">सेटअप पूरा करें</string>
     <string name="onboarding_welcome_heading">अपना टीवी गाइड सेट अप करें</string>
@@ -294,7 +299,7 @@
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">बाहरी प्लेयर खोलें?</string>
     <string name="guide_ext_warning_body">आपके द्वारा चुने गए ऐप को इस स्ट्रीम का पूरा पता मिलेगा, जिसमें अधिकांश IPTV प्रदाताओं के लिए आपका प्रदाता उपयोगकर्ता नाम और पासवर्ड शामिल होता है, साथ ही अनुरोध हेडर भी जिनमें एक्सेस टोकन हो सकते हैं। केवल किसी भरोसेमंद प्लेयर के साथ ही जारी रखें। यह सूचना केवल एक बार दिखाई जाती है।</string>
-    <string name="guide_ctx_remove_favorite">★ पसंदीदा से हटाएँ</string>
+    <string name="guide_ctx_remove_favorite">★︎ पसंदीदा से हटाएँ</string>
     <string name="guide_ctx_add_favorite">☆ पसंदीदा में जोड़ें</string>
     <string name="guide_ctx_open_external">बाहरी प्लेयर में खोलें</string>
     <string name="guide_ctx_unhide_channel">चैनल फिर से दिखाएँ</string>
@@ -556,6 +561,11 @@
     <string name="recordings_status_partial">आंशिक</string>
     <string name="recordings_status_failed">विफल</string>
     <string name="recordings_status_skipped">छोड़ा गया</string>
+    <string name="recordings_status_deleting">हटाया जा रहा है</string>
+    <string name="sports_espn_period_fmt">अवधि %1$s</string>
+    <string name="sports_espn_half_fmt">हाफ़ %1$s</string>
+    <string name="sports_espn_inning_fmt">पारी %1$s</string>
+    <string name="vod_downloads_quota_summary">%1$s: %3$s में से %2$s</string>
     <string name="recordings_status_waiting_resume">फिर से शुरू होने की प्रतीक्षा में</string>
     <string name="recordings_detail_after_boot">डिवाइस रीस्टार्ट होने के बाद यह रिकॉर्डिंग फिर से शुरू करने के लिए Dialbird खोलें।</string>
     <string name="recordings_detail_stopped_by_user">उपयोगकर्ता द्वारा बंद किया गया।</string>
@@ -1100,6 +1110,8 @@
     <string name="a11y_voice_search_channels">चैनल और शो के लिए वॉइस खोज</string>
     <string name="a11y_reorder_channels_in">%1$s में चैनलों का क्रम बदलें</string>
     <string name="a11y_show_group">%1$s दिखाएँ</string>
+    <string name="a11y_expanded">विस्तृत</string>
+    <string name="a11y_collapsed">संकुचित</string>
     <string name="a11y_voice_search_replays">रीप्ले के लिए वॉइस खोज</string>
     <string name="a11y_multiview_tile">टाइल %1$d, %2$s</string>
     <string name="a11y_open_fullscreen">%1$s को फ़ुलस्क्रीन में खोलें</string>
@@ -1545,7 +1557,6 @@
     <string name="sports_espn_halftime">हाफ़टाइम</string>
     <string name="sports_espn_mid">मध्य</string>
     <string name="sports_espn_ot">OT</string>
-    <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">शीर्ष</string>
     <string name="tv_clone_confirm_sas">कोड जांचें</string>
     <string name="tv_clone_hide_manual_fp">मैनुअल फ़िंगरप्रिंट छिपाएँ</string>
@@ -1579,6 +1590,7 @@
     <string name="err_backup_invalid_smb_subdir">बैकअप में अमान्य SMB सबफ़ोल्डर।</string>
     <string name="err_backup_unsafe_hdhr_host">बैकअप HDHomeRun होस्ट एक निजी LAN पता या स्थानीय होस्टनाम होना चाहिए।</string>
     <string name="err_backup_id_collision">बैकअप में प्लेलिस्ट और अतिरिक्त EPG स्रोत ID आपस में टकरा रही हैं।</string>
+    <string name="err_backup_partial_restore">बैकअप का केवल कुछ हिस्सा बहाल हुआ। कुछ सेटिंग सेव नहीं हो सकीं। उपलब्ध स्टोरेज जाँचें और फिर कोशिश करें।</string>
     <string name="err_backup_plaintext_creds_blocked">क्रेडेंशियल वाले अनएन्क्रिप्टेड बैकअप की अनुमति नहीं है। पासफ़्रेज़ के साथ एन्क्रिप्टेड बैकअप का उपयोग करें।</string>
     <string name="err_backup_invalid_json">बैकअप फ़ाइल मान्य JSON नहीं है या असमर्थित संस्करण का उपयोग करती है।</string>
     <string name="err_backup_restore_generic">बैकअप पुनर्स्थापित नहीं किया जा सका। फ़ाइल की जाँच करें और पुनः प्रयास करें।</string>
@@ -1926,7 +1938,7 @@
     <string name="vod_download_status_completed">डाउनलोड पूर्ण</string>
     <string name="vod_download_status_failed">विफल</string>
     <string name="vod_download_status_cancelled">रद्द</string>
-    <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
+    <string name="vod_tmdb_rating_badge">TMDB ★︎ %1$s</string>
     <string name="vod_cast_label">कलाकार</string>
     <string name="vod_director_label">निर्देशक</string>
     <string name="vod_person_filter_active">%1$s के साथ सूचीबद्ध शीर्षक</string>
@@ -2111,7 +2123,7 @@
     <string name="multiview_layout_pip">पिक्चर-इन-पिक्चर</string>
     <string name="multiview_pick_live_match">लाइव मैच चुनें</string>
     <string name="multiview_zoom_tile">टाइल ज़ूम करें</string>
-    <string name="guide_now_playing_badge">▶ चल रहा है</string>
+    <string name="guide_now_playing_badge">▶︎ चल रहा है</string>
     <string name="guide_keypad_hint">1–6 अंक डायल करें</string>
     <string name="guide_synthetic_catchup">कैच-अप देखें</string>
     <string name="guide_follow_programme">प्रोग्राम फ़ॉलो करें</string>
@@ -2266,6 +2278,9 @@
     <string name="tv_clone_err_invalid_port">पोर्ट 1 और 65535 के बीच होना चाहिए।</string>
     <string name="tv_clone_err_probe_failed">साझा करने वाले TV से कनेक्ट नहीं हो सका।</string>
     <string name="tv_clone_err_import_failed">साझा करने वाले TV से सेटिंग्स आयात नहीं हो सकीं।</string>
+    <string name="settings_picker_year_label">वर्ष</string>
+    <string name="settings_picker_month_label">माह</string>
+    <string name="settings_picker_day_label">दिन</string>
     <string name="settings_picker_hour_label">घंटा</string>
     <string name="settings_picker_minute_label">मिनट</string>
     <string name="settings_picker_decrease_a11y">%1$s घटाएँ</string>
@@ -2382,4 +2397,9 @@
     <string name="guide_all_sources_disabled_body">चैनल और गाइड सूची दिखाने के लिए सेटिंग्स में कोई प्रदाता चालू करें।</string>
     <string name="settings_hidden_channels_label">छिपाए गए चैनल</string>
     <string name="player_live_rewind_unavailable">इस चैनल पर लाइव रिवाइंड उपलब्ध नहीं है।</string>
+    <string name="settings_backup_trim_legacy">स्पेस रखे गए हैं। पुराने बैकअप के लिए हटाएँ</string>
+    <string name="profiles_group_search">समूह खोजें</string>
+    <string name="settings_network_diagnostics_title">नेटवर्क जाँच</string>
+    <string name="settings_network_diagnostics_subtitle">सेवा प्रदाता, DNS सेटिंग, कनेक्शन की गति और चैनलों की स्थिरता जाँचें।</string>
+    <string name="settings_title_optimizer_reset_confirm">क्या आप शब्दों और टैग की अपनी सूची की जगह डिफ़ॉल्ट सूची इस्तेमाल करना चाहते हैं? आपके बदलाव मिट जाएँगे।</string>
 </resources>

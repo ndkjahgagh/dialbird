@@ -1,7 +1,15 @@
 package com.dialbird.app.ui.guide
 
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import com.dialbird.app.ui.theme.DialbirdShapeGuideCell
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -77,7 +85,6 @@ import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
-import kotlin.math.roundToInt
 
 private const val GUIDE_MIN_TOUCH_CELL_WIDTH_DP: Float = 48f
 
@@ -206,6 +213,19 @@ fun buildTimelineCells(
     }
 }
 
+/** Include even sub-minute airings omitted from the timeline's proportional cells. */
+internal fun timelineListForSmallTargets(
+    programs: List<EpgProgramEntity>, startSec: Long, endSec: Long, widthDp: Float,
+): List<EpgProgramEntity> {
+    val visible = programs.filter { it.startEpochSec < endSec && it.endEpochSec > startSec && it.endEpochSec > it.startEpochSec }
+    val span = (endSec - startSec).coerceAtLeast(1)
+    return visible.takeIf { items ->
+        items.any {
+            val duration = minOf(it.endEpochSec, endSec) - maxOf(it.startEpochSec, startSec)
+            duration < 60L || duration * widthDp / span < GUIDE_MIN_TOUCH_CELL_WIDTH_DP
+        }
+    }.orEmpty()
+}
 /**
  * P1-G05 / P2-F01: Groups adjacent undersized program entries (< [minCellWidthDp]) into a single
  * accurately timed block preserving proportional duration geometry and keeping every item selectable.
@@ -352,9 +372,11 @@ internal fun TimelineChannelRowVirtualized(
     val density = LocalDensity.current
     val fontScale = density.fontScale.coerceIn(1f, 2.5f)
     val rowHeight = if (pan != null) {
-        with(density) {
-            (titleLineHeight.toDp() * 2 + 14.sp.toDp() + 24.dp).coerceAtLeast(((if (isTallScript) 72 else 66) * fontScale).dp)
+        val preferred = with(density) {
+            (titleLineHeight.toDp() * 2 + (if (isTallScript) 17.sp else 14.sp).toDp() + 24.dp).coerceAtLeast(((if (isTallScript) 72 else 66) * fontScale).dp)
         }
+        // Keep the whole first touch target inside the measured viewport.
+        fittedRowHeight?.let { preferred.coerceAtMost(it.coerceAtLeast(48.dp)) } ?: preferred
     } else if (fittedRowHeight != null) {
         fittedRowHeight
     } else {
@@ -368,6 +390,9 @@ internal fun TimelineChannelRowVirtualized(
             maxOf(measuredLineDp, (minBase * fontScale).dp)
         }
     }
+    // A standard TV row often fits two full lines, even with the inset and live progress bar.
+    val fitsTwoLines = rowHeight >= with(density) { titleLineHeight.toDp() * 2 + 12.dp }
+    val wrapProgramTitles = (!isTv || !compactGuide) && fitsTwoLines
     val resolvedNoScheduleLabel = noScheduleLabel.ifEmpty { stringResource(Res.string.guide_no_schedule_info) }
     val liveBroadcastFallback = resolvedNoScheduleLabel
     val resolvedSchedulePendingLabel = schedulePendingLabel.ifEmpty { stringResource(Res.string.guide_schedule_pending) }
@@ -453,7 +478,21 @@ internal fun TimelineChannelRowVirtualized(
         ) {
             val currentOnHoverEnter by rememberUpdatedState(onHoverEnter)
             val currentOnHoverExit by rememberUpdatedState(onHoverExit)
-            val qualityBadgeLabel = if (channel.heightPx > 0) ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier) else null
+            val programList = remember(programs, windowStartSec, windowEndSec, timelineWidthDp) {
+                timelineListForSmallTargets(programs, windowStartSec, windowEndSec, timelineWidthDp)
+            }
+            // Short listings need a full touch target. Options also remain available via
+            // the card's labeled accessibility action, long press and secondary click.
+            val actionWidth = GUIDE_MIN_TOUCH_CELL_WIDTH_DP.dp
+            val widthAfterList = channelColWidth - if (programList.isNotEmpty()) actionWidth else 0.dp
+            val minCardWidth = 16.dp + with(density) { 80.sp.toDp().coerceAtLeast(80.dp) }
+            val inlineOptions = showOptions && widthAfterList >= minCardWidth + actionWidth
+            val cardWidth = widthAfterList - if (inlineOptions) actionWidth else 0.dp
+            val logoSize = if (isTv) 30.dp else 34.dp
+            val showLogo = pan == null && cardWidth >= minCardWidth + logoSize + 8.dp
+            val qualityBadgeLabel = if (channel.heightPx > 0) remember(channel.heightPx, channel.title, channel.tvgName) {
+                ChannelDirectoryPolicy.formatChannelHint(channel.heightPx, channel.title, channel.tvgName)
+            } else null
             val prioritizedBadge = resolvePrioritizedChannelBadge(
                 isOffline = isOffline,
                 isNowPlaying = isNowPlaying,
@@ -465,6 +504,7 @@ internal fun TimelineChannelRowVirtualized(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
+                    .guideChannelState(isFavorite, isPreviewing)
                     .semantics(mergeDescendants = true) {}
                     .then(if (focusRequester != null && restoreStart == null && restoreGapStart == null) Modifier.focusRequester(focusRequester) else Modifier)
                     .then(if (channelCardRestoreRequester != null) Modifier.focusRequester(channelCardRestoreRequester) else Modifier)
@@ -526,7 +566,7 @@ internal fun TimelineChannelRowVirtualized(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (pan == null) ChannelBadgeOrLogo(channel = channel, size = if (isTv) 30.dp else 34.dp)
+                    if (showLogo) ChannelBadgeOrLogo(channel = channel, size = logoSize)
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             channel.channelNumber?.let { num ->
@@ -549,7 +589,7 @@ internal fun TimelineChannelRowVirtualized(
                                 fontSize = if (designedGrid) 13.sp else 12.sp,
                                 lineHeight = titleLineHeight,
                                 fontWeight = FontWeight.Bold,
-                                maxLines = if (pan != null) 2 else 1,
+                                maxLines = if (pan != null && fitsTwoLines) 2 else 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
@@ -597,13 +637,51 @@ internal fun TimelineChannelRowVirtualized(
                     }
                 }
             }
-            if (showOptions) {
+            if (programList.isNotEmpty()) {
+                val listDescription = stringResource(Res.string.nav_guide_short) + " · " + channel.title
+                // The outline is inset, but the entire allocated 48 dp belongs to the action.
+                val palette = LocalDialbirdColors.current
+                var listFocused by remember { mutableStateOf(false) }
+                val ink = if (listFocused) palette.textPrimary else palette.accentText
+                Canvas(
+                    modifier = Modifier.width(actionWidth).fillMaxHeight()
+                        .semantics { contentDescription = listDescription }
+                        .onFocusChanged {
+                            listFocused = it.isFocused
+                            if (it.isFocused) onFocusItem(null, null, null, null, GuideGapState.NONE)
+                        }
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when {
+                                event.isDpadUpKey() -> if (rowIndex > 0) onVerticalStepRow(-1, true) else onNavigateAboveTopRow()
+                                event.isDpadDownKey() && rowIndex < totalRows - 1 -> onVerticalStepRow(1, true)
+                                else -> false
+                            }
+                        }
+                        .clip(DialbirdShapeGuideCell)
+                        .clickable(role = Role.Button) { onOpenGroupedPrograms(programList) }
+                        .padding(CinemaTokens.CardRingPadding)
+                        .background(if (listFocused) palette.cardFocused else palette.card, DialbirdShapeGuideCell)
+                        .border(
+                            if (listFocused) CinemaTokens.FocusWidthTv else CinemaTokens.BorderWidthHairline,
+                            if (listFocused) palette.focusRing else palette.cardDivider,
+                            DialbirdShapeGuideCell,
+                        ),
+                ) {
+                    val unit = minOf(size.minDimension / 6f, 4.dp.toPx())
+                    for (line in -1..1) {
+                        val y = center.y + line * unit * 1.5f
+                        drawLine(ink, Offset(center.x - unit * 2.5f, y), Offset(center.x + unit * 2.5f, y), unit / 2f)
+                    }
+                }
+            }
+            if (inlineOptions) {
                 val optionsDesc = stringResource(Res.string.a11y_channel_options_for, channel.title)
                 DialbirdActionPill(
                     label = "⋮",
                     maxLines = 1,
                     contentDescription = optionsDesc,
-                    modifier = Modifier.width(48.dp),
+                    modifier = Modifier.width(actionWidth),
                     onClick = { onLongClickChannel(GuideFocusOriginType.CHANNEL, null, null) },
                 )
             }
@@ -644,7 +722,7 @@ internal fun TimelineChannelRowVirtualized(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)
+                .then(if (pan != null) Modifier.followTimeline(pan, gridWidth) else Modifier)
                 .onFocusChanged { focusState ->
                     if (!focusState.hasFocus) {
                         restoredChildStart = null
@@ -701,10 +779,16 @@ internal fun TimelineChannelRowVirtualized(
                             }
                         }
                         TimelineProgramCell(
+                            labelModifier = if (pan != null) {
+                                val fraction = ((cell.startSec - windowStartSec) / spanSec).coerceIn(0.0, 1.0)
+                                Modifier.visibleTimelineLabel(pan, gridWidth, fraction)
+                            } else Modifier,
+                            wrapTitle = wrapProgramTitles,
                             showTimeLeft = designedGrid && !compactGuide && rowHeight >= 52.dp,
                             inspectorFocus = inspectorFocus,
                             title = if (isContinuedFromEarlier) {
-                                (if (isRtl) "▸ " else "◂ ") + cell.title
+                                if (isRtl) "\u200F▸\uFE0E " + LocaleFormatters.bidiWrap(cell.title, true)
+                                else "\u200E◂\uFE0E \u2068${cell.title}\u2069"
                             } else {
                                 cell.title
                             },
@@ -718,6 +802,7 @@ internal fun TimelineChannelRowVirtualized(
                             programEndSec = cell.program?.endEpochSec ?: 0L,
                             cellStartSec = cell.startSec,
                             cellEndSec = cell.endSec,
+                            gapState = cell.gapState,
                             nowSecState = nowSecState,
                             isTallScript = isTallScript,
                             channelOptionsActionLabel = resolvedOptionsLabel,
@@ -769,20 +854,24 @@ internal fun TimelineChannelRowVirtualized(
         ) { measurables, constraints ->
             val totalW = constraints.maxWidth.coerceAtLeast(1)
             val totalH = constraints.maxHeight.coerceAtLeast(1)
-            val placements = ArrayList<Pair<Placeable, Int>>(measurables.size)
-            for (i in measurables.indices) {
+            val count = measurables.size
+            val placeables = arrayOfNulls<Placeable>(count)
+            val xStarts = IntArray(count)
+            var placed = 0
+            for (i in 0 until count) {
                 val cell = cells.getOrNull(i) ?: continue
                 val startFrac = ((cell.startSec - windowStartSec).toDouble() / spanSec).coerceIn(0.0, 1.0)
                 val endFrac = ((cell.endSec - windowStartSec).toDouble() / spanSec).coerceIn(startFrac, 1.0)
-                val xStart = (startFrac * totalW).roundToInt().coerceIn(0, totalW)
-                val xEnd = (endFrac * totalW).roundToInt().coerceIn(xStart, totalW)
+                val xStart = timelineCellStart(startFrac, totalW)
+                val xEnd = timelinePixel(endFrac, totalW)
                 val cellW = (xEnd - xStart).coerceAtLeast(1)
-                val placeable = measurables[i].measure(Constraints.fixed(cellW, totalH))
-                placements.add(placeable to xStart)
+                placeables[placed] = measurables[i].measure(Constraints.fixed(cellW, totalH))
+                xStarts[placed] = xStart
+                placed++
             }
             layout(totalW, totalH) {
-                for ((placeable, xStart) in placements) {
-                    placeable.placeRelative(xStart, 0)
+                for (i in 0 until placed) {
+                    placeables[i]?.placeRelative(xStarts[i], 0)
                 }
             }
         }

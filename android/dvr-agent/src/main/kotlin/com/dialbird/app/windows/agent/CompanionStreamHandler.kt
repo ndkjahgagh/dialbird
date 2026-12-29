@@ -223,7 +223,7 @@ internal class CompanionStreamHandler(
             return
         }
         if (!canAccessRecording(db, rec, false, output)) return
-        val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs)
+        val localFiles = WindowsRecordingStorage.streamPartsForRequest(rec, paths, prefs)
         // Part indexes count a leading NAS part (D-24); NAS parts are single files without HLS siblings.
         val localIndex = if (leadingNasPart(rec, localFiles) != null) partIndex - 1 else partIndex
         val targetFile: File? = localFiles.getOrNull(localIndex)

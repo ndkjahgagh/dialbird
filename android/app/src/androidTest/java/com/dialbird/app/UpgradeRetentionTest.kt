@@ -10,6 +10,7 @@ import com.dialbird.app.recording.directory
 import com.dialbird.app.recording.mediaParts
 import com.dialbird.app.vm.ProfileController
 import java.io.File
+import java.security.MessageDigest
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -25,10 +26,52 @@ class UpgradeRetentionTest {
         val phase = InstrumentationRegistry.getArguments().getString("retention")
         assumeTrue(phase == "seed" || phase == "verify")
         check(Build.HARDWARE in setOf("ranchu", "goldfish") && BuildConfig.DEBUG)
+        if (phase == "seed") assertEquals(363, BuildConfig.VERSION_CODE)
+        else assertEquals(380, BuildConfig.VERSION_CODE)
+        verifyFixture(phase == "seed", origin = 363)
+    }
+
+    /** Replay a real 394 install over a distinct APK, including local rebuilds before code allocation. */
+    @Test fun retainBuild394State() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("retention391")
+        assumeTrue(phase == "seed" || phase == "verify")
+        check(Build.HARDWARE in setOf("ranchu", "goldfish") && BuildConfig.DEBUG)
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val installed = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        assertEquals("3.9.1", installed.versionName)
+        val seed = phase == "seed"
+        val target = requireNotNull(args.getString("targetCode")).toInt()
+        check(target == 394 || target == 395)
+        assertEquals(if (seed) 394L else target.toLong(), installed.longVersionCode)
+        val digest = MessageDigest.getInstance("SHA-256")
+        File(ctx.applicationInfo.sourceDir).inputStream().buffered().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val size = input.read(buffer)
+                if (size < 0) break
+                digest.update(buffer, 0, size)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        assertEquals(requireNotNull(args.getString("apkSha256")).lowercase(), hash)
+        val prefs = ctx.getSharedPreferences("dialbird_prefs", 0)
+        if (seed) {
+            check(!prefs.contains("upgrade_394_digest"))
+            verifyFixture(true, origin = 394)
+            check(prefs.edit().putString("upgrade_394_digest", hash).commit())
+        } else {
+            val previous = requireNotNull(prefs.getString("upgrade_394_digest", null))
+            assertEquals(requireNotNull(args.getString("originalSha256")).lowercase(), previous)
+            assertNotEquals(previous, hash)
+            verifyFixture(false, origin = 394)
+        }
+    }
+
+    private suspend fun verifyFixture(seed: Boolean, origin: Int) {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val db = DialbirdDatabase.getInstance(ctx)
         val prefs = ctx.getSharedPreferences("dialbird_prefs", 0)
-        val seed = phase == "seed"
         // Cold start prunes progress older than 30 days. Persist one recent timestamp
         // so verification can compare the entire row without making it newer.
         val watchedAt = if (seed) System.currentTimeMillis() else prefs.getLong("upgrade_fixture_watched", -1)
@@ -47,7 +90,6 @@ class UpgradeRetentionTest {
         val parts = listOf("stream.ts", "stream-1.ts")
         fun marker(i: Int) = ByteArray(RecordingStorage.MIN_VALID_TS_BYTES.toInt() + 188) { (i + 1).toByte() }
         if (seed) {
-            assertEquals(363, BuildConfig.VERSION_CODE)
             check(db.playlistSourceDao().getAll().isEmpty() && db.recordingDao().find(recording.id) == null)
             check(profiles.none { db.userProfileDao().getById(it) != null })
             db.userProfileDao().upsertAll(listOf(
@@ -73,10 +115,8 @@ class UpgradeRetentionTest {
             db.playbackProgressDao().upsert(progress)
             check(prefs.edit().putInt("upgrade_fixture_origin", BuildConfig.VERSION_CODE)
                 .putLong("upgrade_fixture_watched", watchedAt).commit())
-        } else {
-            assertEquals(380, BuildConfig.VERSION_CODE)
         }
-        assertEquals(363, prefs.getInt("upgrade_fixture_origin", -1))
+        assertEquals(origin, prefs.getInt("upgrade_fixture_origin", -1))
         assertEquals("Ordinary", db.userProfileDao().getById("ordinary")?.name)
         assertTrue(ProfileController.verifyPinHash("5317", db.userProfileDao().getById("locked")!!.pinHash))
         val kids = db.userProfileDao().getById("kids")!!

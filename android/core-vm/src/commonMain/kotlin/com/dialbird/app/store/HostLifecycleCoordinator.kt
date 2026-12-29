@@ -275,6 +275,7 @@ internal class HostLifecycleCoordinator(
     ) {
         store.parentalSession.parentSession++
         isHostForeground = false
+        store.deepLinks.cancelCatchupLookup()
         backgroundedSinceLaunch = true
         store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true) }
         deferredForegroundStartPending = false
@@ -290,7 +291,8 @@ internal class HostLifecycleCoordinator(
         if (store.activeTarget is ActivePlaybackTarget.PlexItemTarget && bgPosMs != null && bgPosMs > 0L) {
             store.plexController.plexBackgroundResumePosMs = store.playerTitlePosition(bgPosMs)
         }
-        store.jellyfin.cancelPendingJellyfinPlaybackPlan()
+        // A surviving PiP slot still owns its chapters, skip markers and seek thumbnails.
+        store.jellyfin.cancelPlanOnly()
         store.plexController.cancelPendingPlaybackPlan()
         // Relock parental/Kids sessions before checking whether PiP or background audio may stay active.
         if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
@@ -301,6 +303,7 @@ internal class HostLifecycleCoordinator(
             !preState.isTvDevice &&
             store.canEnterPictureInPicture()
         if (!canKeepPip) {
+            store.jellyfin.clearMediaSegments()
             store.singlePlayback.stopActiveJellyfinSessionIfNeeded(
                 target = if (!preState.cast.isConnected) store.activeTarget else null,
                 posMs = bgPosMs,
@@ -328,6 +331,7 @@ internal class HostLifecycleCoordinator(
             val canKeepBgAudio = keepLiveAudioAlive &&
                 !state.isTvDevice &&
                 state.bgAudioEnabled &&
+                SinglePlaybackCoordinator.permitsUnattendedAudio(state) &&
                 state.singlePlayer.isLiveStream &&
                 !state.singlePlayer.isPaused &&
                 store.canEnterPictureInPicture()
@@ -477,6 +481,7 @@ internal class HostLifecycleCoordinator(
         if (!state.singlePlayer.isSinglePlayerOpen) return
         val canKeepBgAudio = !state.isTvDevice &&
             state.bgAudioEnabled &&
+            SinglePlaybackCoordinator.permitsUnattendedAudio(state) &&
             state.singlePlayer.isLiveStream &&
             !state.singlePlayer.isPaused &&
             store.canEnterPictureInPicture()

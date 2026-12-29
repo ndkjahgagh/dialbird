@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -40,6 +39,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -88,7 +88,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
-import kotlin.math.abs
 
 internal const val GUIDE_PREVIEW_PENDING_DELAY_MS: Long = 350L
 
@@ -183,6 +182,7 @@ internal data class GuideProgramActionPlan(
     val timeBand: GuideProgramTimeBand,
     val replayEligibility: GuideProgramReplayEligibility,
     val recordingStatus: GuideProgramRecordingStatus,
+    val recordingMatch: GuideRecordingMatch?,
     val existingReminder: ReminderEntity?,
     val actions: List<GuideProgramActionItem>,
 ) {
@@ -250,48 +250,49 @@ internal data class GuideRecordingMatch(
     val server: DispatcharrServerRecording? = null,
 )
 
+/** Built once for each DVR snapshot, independent of the focused channel or airing. */
+internal class GuideRecordingIndex(recordings: List<Recording>, server: List<DispatcharrServerRecording>) {
+    val local = recordings.filter { it.status == Recording.ACTIVE || it.status == Recording.SCHEDULED }
+        .groupBy { it.channelId }
+    val byId = server.groupBy { it.sourceId to it.channelId }
+    val byName = server.groupBy { it.sourceId to it.channelName.trim().lowercase() }
+        .mapValues { (_, rows) -> rows.map { it.channelId }.distinct().singleOrNull() }
+    val compact = byId.keys.associate { (source, id) ->
+        (source to com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId(source, "dsp:xc:$id")) to id
+    }
+}
+
 internal fun findGuideRecording(
     channel: ChannelEntity,
     program: EpgProgramEntity,
     recordings: List<Recording>,
     dispatcharrRecordings: List<DispatcharrServerRecording>,
+    index: GuideRecordingIndex = GuideRecordingIndex(recordings, dispatcharrRecordings),
 ): GuideRecordingMatch? {
     var scheduled: GuideRecordingMatch? = null
     val progStart = program.startEpochSec
     val progEnd = program.endEpochSec
     val midpoint = progStart + (progEnd - progStart) / 2
-    for (rec in recordings) {
-        if (rec.channelId != channel.channelId) continue
-        val recStart = rec.startMs / 1000L
-        val recEnd = rec.endMs / 1000L
-        val sameSlot = abs(recStart - progStart) <= 120L ||
-            (program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true) && midpoint in recStart until recEnd)
-        if (!sameSlot) continue
+    for (rec in index.local[channel.channelId].orEmpty()) {
+        val recStart = rec.startMs / 1000L + rec.prePaddingMinutes * 60L
+        val recEnd = rec.endMs / 1000L - rec.postPaddingMinutes * 60L
+        if (recStart >= progEnd || recEnd <= progStart || recEnd <= recStart) continue
+        val exact = recStart == progStart && recEnd == progEnd
+        val sameTitle = program.title.isNotBlank() && rec.title.trim().equals(program.title.trim(), ignoreCase = true)
+        if (!exact && !(sameTitle && midpoint in recStart until recEnd)) continue
         when (rec.status) {
             Recording.ACTIVE -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, local = rec)
             Recording.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, local = rec)
         }
     }
-    if (dispatcharrRecordings.isEmpty()) {
-        return scheduled
-    }
-    val sourceRows = dispatcharrRecordings.filter { it.sourceId == channel.sourceId }
+    if (index.byId.isEmpty()) return scheduled
     val streamKey = com.dialbird.app.data.ingest.DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
     val mappedId = streamKey?.takeIf { it.startsWith("xc:") }?.removePrefix("xc:")?.toIntOrNull()
-        ?: if (streamKey == null && channel.channelId.startsWith("ch_")) {
-            // Compact guide rows may omit streamRef. Reproduce the ingest identity for
-            // recorded numeric streams before considering ambiguous display names.
-            sourceRows.asSequence().map { it.channelId }.distinct().firstOrNull { id ->
-                com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId(
-                    channel.sourceId, "dsp:xc:$id",
-                ) == channel.channelId
-            }
-        } else null
-    val sameNameId = if (mappedId == null) sourceRows.asSequence()
-        .filter { it.channelName.isNotBlank() && it.channelName.trim().equals(channel.title.trim(), ignoreCase = true) }
-        .map { it.channelId }.distinct().singleOrNull() else null
-    for (rec in sourceRows) {
-        if (rec.channelId != (mappedId ?: sameNameId)) continue
+        ?: if (streamKey == null) index.compact[channel.sourceId to channel.channelId] else null
+    val serverId = mappedId ?: channel.title.trim().takeIf { it.isNotEmpty() }?.let {
+        index.byName[channel.sourceId to it.lowercase()]
+    } ?: return scheduled
+    for (rec in index.byId[channel.sourceId to serverId].orEmpty()) {
         if (midpoint !in rec.startEpochSec until rec.endEpochSec) continue
         when (rec.status) {
             DispatcharrRecordingStatus.RECORDING -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, server = rec)
@@ -318,6 +319,7 @@ internal fun resolveGuideProgramActionPlan(
     canFollowProgramme: Boolean = true,
     isFollowedProgramme: Boolean = false,
     includeSecondaryDialogActions: Boolean = true,
+    recordingIndex: GuideRecordingIndex = GuideRecordingIndex(recordings, dispatcharrRecordings),
 ): GuideProgramActionPlan {
     val timeBand = when {
         nowSec in program.startEpochSec until program.endEpochSec -> GuideProgramTimeBand.LIVE
@@ -331,11 +333,10 @@ internal fun resolveGuideProgramActionPlan(
         allowCatchup = allowCatchup,
         isSyntheticCatchupEligible = isSyntheticCatchupEligible,
     )
-    val recordingStatus = if (timeBand == GuideProgramTimeBand.PAST) {
-        GuideProgramRecordingStatus.NONE
-    } else {
-        findMatchingGuideRecordingStatus(channel, program, recordings, dispatcharrRecordings)
+    val recordingMatch = if (timeBand == GuideProgramTimeBand.PAST) null else {
+        findGuideRecording(channel, program, recordings, dispatcharrRecordings, recordingIndex)
     }
+    val recordingStatus = recordingMatch?.status ?: GuideProgramRecordingStatus.NONE
     val existingReminder = reminders.firstOrNull {
         it.channelId == channel.channelId && it.triggerEpochSec == program.startEpochSec
     }
@@ -418,6 +419,7 @@ internal fun resolveGuideProgramActionPlan(
         timeBand = timeBand,
         replayEligibility = replayEligibility,
         recordingStatus = recordingStatus,
+        recordingMatch = recordingMatch,
         existingReminder = existingReminder,
         actions = actions,
     )
@@ -515,6 +517,7 @@ private fun GuidePreviewSlotHost(
     guidePreviewChannelId: String?,
     failedPreviewChannelId: String?,
     bannerChannel: ChannelEntity?,
+    activePreviewChannel: ChannelEntity? = null,
     isPhoneCompact: Boolean,
 ) {
     if (isPhoneCompact) return
@@ -529,8 +532,10 @@ private fun GuidePreviewSlotHost(
         GuidePreviewSlotVisualState()
     }
     val bannerId = bannerChannel?.channelId
+    // Keep slot 0 attached to its live surface even if focus/hover moves while auto-preview is off.
+    val previewDiffersFromBanner = previewAllowed && guidePreviewChannelId != null && guidePreviewChannelId != bannerId
     val activeTargetId = when {
-        previewAllowed && guidePreviewChannelId != null && guidePreviewChannelId == bannerId -> guidePreviewChannelId
+        previewAllowed && guidePreviewChannelId != null -> guidePreviewChannelId
         previewAllowed && failedPreviewChannelId != null && failedPreviewChannelId == bannerId -> failedPreviewChannelId
         else -> null
     }
@@ -564,7 +569,7 @@ private fun GuidePreviewSlotHost(
     if (previewHasSlot || reservePreviewFrame || previewAllowed) {
         val previewW = 192.dp
         val previewH = 108.dp
-        val matchingPreview = previewHasSlot && guidePreviewChannelId == bannerId && visualState != GuidePreviewVisualState.UNAVAILABLE
+        val matchingPreview = previewHasSlot && visualState != GuidePreviewVisualState.UNAVAILABLE
         Box(
             modifier = Modifier
                 .width(previewW)
@@ -585,25 +590,50 @@ private fun GuidePreviewSlotHost(
                 PlatformVideoSurface(
                     slotId = 0,
                     aspectMode = VideoAspectMode.FILL,
-                    useTextureView = false,
+                    // The preview must follow its rounded Compose clip and placeholder.
+                    useTextureView = true,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+            if (previewDiffersFromBanner && activePreviewChannel != null && visualState == GuidePreviewVisualState.PLAYING) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(4.dp)
+                        .clip(GuideTimeHeaderShape)
+                        .background(overlayColors.overlayPanel)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = activePreviewChannel.title,
+                        color = overlayColors.overlayText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (visualState != GuidePreviewVisualState.PLAYING) {
+                val placeholderChannel = if (previewDiffersFromBanner && activePreviewChannel != null) {
+                    activePreviewChannel
+                } else {
+                    bannerChannel
+                }
                 Box(
                     modifier = Modifier
                         .matchParentSize()
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    palette.accent.copy(alpha = if (palette.isDark) 0.16f else 0.12f),
-                                    palette.card,
-                                ),
+                    .background(remember(palette) {
+                        Brush.radialGradient(
+                            colors = listOf(
+                                palette.accent.copy(alpha = if (palette.isDark) 0.16f else 0.12f),
+                                palette.card,
                             ),
-                        ),
+                        )
+                    }),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (bannerChannel != null) ChannelBadgeOrLogo(channel = bannerChannel, size = 56.dp)
+                    if (placeholderChannel != null) ChannelBadgeOrLogo(channel = placeholderChannel, size = 56.dp)
                     when (visualState) {
                         GuidePreviewVisualState.PENDING -> {
                             Box(
@@ -667,7 +697,7 @@ internal fun GuideSpotlightBanner(
     failedPreviewChannelId: String? = null,
     autoPreviewEnabled: Boolean,
     reservePreviewFrame: Boolean,
-    lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?>,
+    lazySliceSlot: (String) -> State<LoadedGuideSlice?>,
     epgByChannelId: Map<String, List<EpgProgramEntity>>,
     favoriteChannelIds: Set<String>,
     nowSecState: State<Long>,
@@ -691,6 +721,7 @@ internal fun GuideSpotlightBanner(
     onNavigateDown: (() -> Boolean)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
+    val actionsFirst = isTv && LocalDensity.current.fontScale > 1.4f
     val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -728,7 +759,7 @@ internal fun GuideSpotlightBanner(
     val fCh = explicitFocused ?: activePreview ?: channels.firstOrNull()
     val bannerId = fCh?.channelId
     val isInspectingGap = bannerId != null && bannerId == displayChannelId && displayGapStart != null && displayGapEnd != null
-    val bannerLazyPrograms = bannerId?.let { lazySliceSlot(it).value?.programs }
+    val bannerLazyPrograms = bannerId?.let { remember(lazySliceSlot, it) { lazySliceSlot(it) }.value?.programs }
     val fProg by remember(bannerId, displayChannelId, displayProgramStart, isInspectingGap, bannerLazyPrograms, epgByChannelId[bannerId], nowSecState) {
         derivedStateOf {
             if (isInspectingGap) return@derivedStateOf null
@@ -743,6 +774,9 @@ internal fun GuideSpotlightBanner(
                 ?: EpgSelectionPolicy.selectCurrentAndNext(currentPrograms, nowSecState.value).first
                 ?: bannerLazyPrograms?.let { EpgSelectionPolicy.selectCurrentAndNext(it, nowSecState.value).first }
         }
+    }
+    val recordingIndex = remember(recordings, dispatcharrRecordings) {
+        GuideRecordingIndex(recordings, dispatcharrRecordings)
     }
     val actionPlan by remember(
         fCh, fProg, nowSecState, reminders, recordings, dispatcharrRecordings,
@@ -760,6 +794,7 @@ internal fun GuideSpotlightBanner(
                 reminders = reminders,
                 recordings = recordings,
                 dispatcharrRecordings = dispatcharrRecordings,
+                recordingIndex = recordingIndex,
                 allowCatchup = allowCatchup,
                 isSyntheticCatchupEligible = syntheticEligible,
                 canRecord = onRecordProgram != null && prog.endEpochSec > curNow,
@@ -801,8 +836,9 @@ internal fun GuideSpotlightBanner(
         } else {
             Modifier
         }
+        val actionScroll = rememberScrollState()
         Row(
-            modifier = rowKeyMod.horizontalScroll(rememberScrollState()),
+            modifier = rowKeyMod.guideRowOverflow(actionScroll, palette.canvas).horizontalScroll(actionScroll),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -960,9 +996,12 @@ internal fun GuideSpotlightBanner(
             guidePreviewChannelId = guidePreviewChannelId,
             failedPreviewChannelId = failedPreviewChannelId,
             bannerChannel = fCh,
+            activePreviewChannel = activePreview,
             isPhoneCompact = isPhoneCompact,
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (isTv) 1.dp else 3.dp)) {
+            // Keep the primary D-pad target above the fold when metadata wraps at large type.
+            if (actionsFirst) Actions()
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (fCh != null) {
                     fCh.channelNumber?.let { num ->
@@ -1088,7 +1127,7 @@ internal fun GuideSpotlightBanner(
                     }
                 }
             }
-            Actions()
+            if (!actionsFirst) Actions()
         }
     }
 }

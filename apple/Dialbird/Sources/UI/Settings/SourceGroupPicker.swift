@@ -23,7 +23,7 @@ enum SourceGroupPhase {
     }
 }
 
-struct GroupChoice: Identifiable {
+struct GroupChoice: Identifiable, Sendable {
     let id: String
     let name: String
     let count: Int32
@@ -105,6 +105,8 @@ struct SourceGroupPicker: View {
     @State private var choices: [GroupChoice] = []
     @State private var selection = GroupSelection()
     @State private var query = ""
+    @State private var filteredQuery = ""
+    @State private var filtered: [GroupChoice] = []
     @State private var saving = false
 
     var body: some View {
@@ -130,6 +132,23 @@ struct SourceGroupPicker: View {
                     groupList
                 }
             }
+            .task(id: "\(attempt)|\(choices.count)|\(query)") {
+                let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    filteredQuery = ""
+                    filtered = []
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+                let snapshot = choices
+                let worker = Task.detached(priority: .userInitiated) {
+                    snapshot.filter { !Task.isCancelled && $0.name.localizedCaseInsensitiveContains(text) }
+                }
+                let rows = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+                guard !Task.isCancelled else { return }
+                filtered = rows
+                filteredQuery = text
+            }
             .navigationTitle(model.loc("source_groups_dialog_title", request.source.name))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -152,7 +171,7 @@ struct SourceGroupPicker: View {
     }
 
     private var canSave: Bool {
-        !saving && !model.uiState.isMutationRestricted && selection.canSave(
+        !saving && !model.shellSlice.isMutationRestricted && selection.canSave(
             in: phase, isDraft: request.draftSecrets != nil, includedGroupsJson: request.source.includedGroupsJson
         )
     }
@@ -167,13 +186,14 @@ struct SourceGroupPicker: View {
                 if selection.importsAll { Image(systemName: "checkmark") }
             }
         }
-        .disabled(saving || model.uiState.isMutationRestricted)
+        .disabled(saving || model.shellSlice.isMutationRestricted)
     }
 
     @ViewBuilder
     private var groupList: some View {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = search.isEmpty ? choices : choices.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        let filtering = !search.isEmpty && search != filteredQuery
+        let visible = search.isEmpty ? choices : (filtering ? [] : filtered)
         let eligible = selection.selectable(in: visible)
         let fits = selection.canSelect(eligible)
         Section {
@@ -200,7 +220,7 @@ struct SourceGroupPicker: View {
             }
         }
         Section {
-            if visible.isEmpty { Text(model.loc("common_none")) }
+            if filtering { ProgressView() } else if visible.isEmpty { Text(model.loc("common_none")) }
             ForEach(visible) { choice in
                 let chosen = selection.selected.contains(choice.id)
                 Button {
@@ -224,7 +244,7 @@ struct SourceGroupPicker: View {
 
     @MainActor
     private func load(_ token: UUID) async {
-        guard !model.uiState.isMutationRestricted else {
+        guard !model.shellSlice.isMutationRestricted else {
             dismiss()
             return
         }
@@ -252,6 +272,7 @@ struct SourceGroupPicker: View {
                 filter.parseDisplayGroups(includedGroupsJson: json).map { GroupChoice($0) }
             let initial = GroupSelection(saved: saved, available: seen)
             // A provider may temporarily stop listing a saved group. Keep it selected and removable.
+            filteredQuery = ""
             choices = saved.filter { initial.unavailable.contains($0.id) } + rows
             selection = initial
             phase = .ready

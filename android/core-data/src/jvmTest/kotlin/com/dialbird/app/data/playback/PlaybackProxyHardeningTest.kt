@@ -85,6 +85,46 @@ class PlaybackProxyHardeningTest {
         }
     }
 
+    @Test fun headErrorEndsAtHeadersAndChunkFramingIsInPlace() {
+        val out = java.io.ByteArrayOutputStream()
+        ProxyHttpServer.writePlainError(out, 400, "Bad Request", keepAlive = true, headOnly = true)
+        assertTrue(out.toString("UTF-8").endsWith("\r\n\r\n"))
+        out.reset()
+        val offset = ProxyHttpServer.CHUNK_HEADROOM
+        val bytes = ByteArray(offset + 12)
+        "0123456789".toByteArray().copyInto(bytes, offset)
+        ProxyHttpServer.writeChunk(out, bytes, offset, 10)
+        assertEquals("a\r\n0123456789\r\n", out.toString("UTF-8"))
+    }
+
+    @Test fun knownManifestDropsPlayerRangeBeforeRewriting() {
+        Upstream { _, socket ->
+            respond(socket, 200, "Content-Type: application/vnd.apple.mpegurl\r\n", "#EXTM3U\nsegment.ts\n")
+        }.use { server ->
+            OriginBoundPlaybackProxy().use { proxy ->
+                val url = proxy.registerSession("http://127.0.0.1:${server.port}/index.m3u8", "UA", emptyMap(), true)
+                client.newCall(Request.Builder().url(url).header("Range", "bytes=0-").build()).execute().use {
+                    assertEquals(200, it.code)
+                    assertTrue(it.body.string().contains("http://127.0.0.1:"))
+                }
+                assertFalse(server.requests.single().second.any { it.startsWith("Range:", ignoreCase = true) })
+            }
+        }
+    }
+
+    @Test fun excessiveSingleLineFailsClosedAndUtf16RequiresSubtitleStructure() {
+        OriginBoundPlaybackProxy().use { proxy ->
+            val origin = "https://cdn.example.invalid/"
+            val error = runCatching {
+                proxy.rewriteHlsPlaylistForProxy("#EXTM3U\n" + "a".repeat(70_000), origin.toParsedHttpUrlOrNull()!!, publicSession(origin))
+            }.exceptionOrNull()
+            assertTrue(error is IOException)
+        }
+        val srt = "1\n00:00:00,000 --> 00:00:01,000\nHello"
+        assertEquals(srt, OriginBoundPlaybackProxy.transcodeSubtitle(srt.toByteArray(Charsets.UTF_16))?.decodeToString())
+        assertNull(OriginBoundPlaybackProxy.transcodeSubtitle("#EXTM3U\nfoo.ts".toByteArray(Charsets.UTF_16)))
+    }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)

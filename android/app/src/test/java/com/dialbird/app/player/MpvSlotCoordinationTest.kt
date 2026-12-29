@@ -26,6 +26,25 @@ class MpvSlotCoordinationTest {
     @get:Rule
     val globalStateRule = DialbirdGlobalStateRule()
 
+    @Test
+    fun es2UsesClassicVideoOutputWithoutDisablingHardwareDecodeOrChangingHdrOptions() {
+        fun options(version: Int?) = MpvOptionsBuilder.buildRuntimeMpvOptions(
+            request = ResolvedPlaybackRequest(url = "https://live.example.invalid/stream.m3u8", userAgent = "Test"),
+            config = SlotPlaybackConfig(isLive = true),
+            useGpuNext = MpvOptionsBuilder.allowGpuNext(version),
+        )
+
+        val es2 = options(0x0002_0000)
+        val es3 = options(0x0003_0000)
+        assertEquals("gpu", es2["vo"])
+        assertEquals("mediacodec-copy", es2["hwdec"])
+        assertEquals("gpu-next", es3["vo"])
+        assertEquals(es3 - "vo", es2 - "vo")
+        assertEquals(es3, options(0x0003_0002))
+        assertEquals(es3, options(0))
+        assertEquals(es3, options(null))
+    }
+
     private val executor = MpvSerialExecutor(slotId = 0, prepGen = 1L)
     private val gate = CountDownLatch(1)
 
@@ -214,14 +233,10 @@ class MpvSlotCoordinationTest {
                 nativeCalls++
                 error("native library is unavailable on the JVM")
             }
-        override val isMultiView = false
         override val activeVo = "gpu"
         override val aspectMode = VideoAspectMode.FIT
-        override val videoFpsFloat = 0f
-        override val afrMode = AfrMode.entries.first()
         override var attachedSurfaceView: SurfaceView? = null
         override var surfaceAttachedToMpv = false
-        override var lastAppliedSurfaceFrameRate = 0f
         override fun isDisposedOrDestroying() = nativeExecutor.isDisposedOrDestroying
         override fun interruptOutputObservation() = Unit
     }

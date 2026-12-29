@@ -415,6 +415,9 @@ interface ChannelDao {
     @Query("SELECT c.rowid AS pageKey, c.* FROM channels c WHERE c.sourceId = :sourceId AND c.rowid > :after ORDER BY c.rowid ASC LIMIT :limit")
     suspend fun getSourceChannelsPage(sourceId: String, after: Long, limit: Int): List<ChannelRowPage>
 
+    @Query("SELECT c.rowid AS pageKey, c.* FROM channels c WHERE c.sourceId = :sourceId AND c.bucket IN (:buckets) AND c.rowid > :after ORDER BY c.rowid LIMIT 512")
+    suspend fun getMarketPage(sourceId: String, buckets: List<String>, after: Long): List<ChannelRowPage>
+
     @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE sourceId = :sourceId AND rawGroup COLLATE NOCASE IN ('', 'Uncategorized', '(No group)', '__dialbird_ungrouped__'))")
     suspend fun hasUngroupedChannels(sourceId: String): Boolean
 
@@ -955,10 +958,42 @@ interface EpgProgramDao {
             ") " +
             "GROUP BY e.tvgIdLower ORDER BY e.tvgIdLower ASC LIMIT :limit"
     )
-    suspend fun searchDistinctEpgChannels(
+    suspend fun searchEpgSubstring(
         query: String,
         limit: Int = 80,
     ): List<EpgChannelOption>
+
+    @Query(
+        "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower != '' AND e.tvgIdLower = :query " +
+            "GROUP BY e.tvgIdLower"
+    )
+    suspend fun exactEpgChannel(query: String): List<EpgChannelOption>
+
+    @Query(
+        "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower != '' AND e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH :expression) " +
+            "GROUP BY e.tvgIdLower ORDER BY e.tvgIdLower LIMIT :limit"
+    )
+    suspend fun searchEpgTitleTokens(expression: String, limit: Int): List<EpgChannelOption>
+
+    suspend fun searchDistinctEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> {
+        val normalized = query.trim().lowercase()
+        if (normalized.isNotEmpty()) {
+            val exact = exactEpgChannel(normalized)
+            if (exact.isNotEmpty()) return exact.take(limit.coerceAtLeast(0))
+            val tokens = normalized.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+            if (tokens.isNotEmpty()) {
+                val hits = searchEpgTitleTokens(tokens.joinToString(" ") { "title:" + it + "*" }, limit)
+                if (hits.isNotEmpty()) return hits
+            }
+        }
+        return searchEpgSubstring(normalized, limit)
+    }
 
     @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun countForSource(sourceId: String): Int
@@ -1897,7 +1932,9 @@ interface PlexOfflineProgressOutboxDao {
                 }
             }
         }
-        val keepWatched = entity.markedWatched || (existing != null && existing.syncedAtEpochMs == null && existing.lastError != "abandoned" && existing.markedWatched)
+        // A later position can start a rewatch. Only combine events from the same revision.
+        val keepWatched = entity.markedWatched || (existing != null && existing.updatedAtEpochMs == entity.updatedAtEpochMs &&
+            existing.syncedAtEpochMs == null && existing.lastError != "abandoned" && existing.markedWatched)
         val isStrictlyNewer = existing != null && entity.updatedAtEpochMs > existing.updatedAtEpochMs
         val keepRetries = if (existing != null && existing.syncedAtEpochMs == null && !isStrictlyNewer) existing.retryCount else 0
         upsert(

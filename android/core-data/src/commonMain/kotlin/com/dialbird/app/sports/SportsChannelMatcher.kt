@@ -648,7 +648,8 @@ class SportsChannelMatcher(
                 } else {
                     val c = if (baseFeed.carriageConfidence == "confirmed_xmltv") "inferred_home_dma" else baseFeed.carriageConfidence
                     val baseBadge = if (baseFeed.badge == "Verified EPG") "Alternate Feed" else baseFeed.badge
-                    Triple(c, "$baseBadge • Alt", maxOf(baseFeed.rankTier, 2))
+                    val altBadge = if (baseBadge.endsWith("• Alt")) baseBadge else "$baseBadge • Alt"
+                    Triple(c, altBadge, maxOf(baseFeed.rankTier, 2))
                 }
                 combinedScored.add(
                     ScoredFeed(
@@ -771,7 +772,7 @@ class SportsChannelMatcher(
         val leagueDateRegexes = leagueDate?.let(::buildDateRegexes).orEmpty()
         val localDateRegexes = if (localDate != null && localDate != leagueDate) buildDateRegexes(localDate) else emptyList()
 
-        val candidates = ArrayList<Pair<Long, SportsReplayEntity>>()
+        val candidates = ArrayList<Triple<Int, Long, SportsReplayEntity>>()
         for (rep in replays) {
             if (game.startTs > 0L && rep.addedEpochSec > 0L) {
                 val delta = kotlin.math.abs(rep.addedEpochSec - game.startTs)
@@ -812,15 +813,14 @@ class SportsChannelMatcher(
             } else {
                 Long.MAX_VALUE / 4L
             }
-            val datePenalty = when {
-                leagueDateHit -> 0L
-                localDateHit -> 500_000_000L
-                else -> 1_000_000_000L
+            val dateRank = when {
+                leagueDateHit || leagueDate?.toString() in titleDates -> 0
+                localDateHit || localDate?.toString() in titleDates -> 1
+                else -> 2
             }
-            val rankScore = datePenalty + timeScore
-            candidates.add(rankScore to rep)
+            candidates.add(Triple(dateRank, timeScore, rep))
         }
-        return candidates.minByOrNull { it.first }?.second
+        return candidates.minWithOrNull(compareBy({ it.first }, { it.second }))?.third
     }
 
     private fun teamDmaCallSigns(
@@ -863,21 +863,23 @@ class SportsChannelMatcher(
     ): String {
         val isCollegeLeague = league.trim().lowercase() in COLLEGE_LEAGUES
         if (gameStartTs <= 0L || progs.isEmpty()) return "blank"
-        val winStart = gameStartTs - 1800L
-        val winEnd = gameStartTs + 12_600L
-        val overlapping = progs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
-        if (overlapping.isEmpty()) return "blank"
-
-        if (overlapping.any { !hasConflictingSportOrGender(" ${it.normBlob} ", league) && matchesEvent(" ${it.normBlob} ", eventTitle, matchupPairs, isCollegeLeague) }) return "confirmed"
-        val startWinStart = gameStartTs - 600L
-        val startWinEnd = gameStartTs + 2400L
-        for (p in overlapping) {
-            if (p.endEpochSec > startWinStart && p.startEpochSec < startWinEnd && p.isSpecificMatchup) {
-                val tUp = p.title.uppercase()
-                if (GENERIC_EPG_EXCLUSIONS.none { it in tUp }) {
-                    return "contradicted"
-                }
+        val nearStart = progs.filter { it.endEpochSec > gameStartTs && it.startEpochSec <= gameStartTs + 600L }
+        fun matches(p: EpgProgramEntity): Boolean {
+            val text = " " + p.normBlob + " "
+            return !hasConflictingSportOrGender(text, league) &&
+                matchesEvent(text, eventTitle, matchupPairs, isCollegeLeague)
+        }
+        val atKickoff = nearStart.filter { it.startEpochSec <= gameStartTs }
+        if (atKickoff.any(::matches)) return "confirmed"
+        if (atKickoff.any { program ->
+                val title = program.title.trim().uppercase()
+                hasConflictingSportOrGender(" " + program.normBlob + " ", league) ||
+                    (program.isSpecificMatchup && title !in GENERIC_EPG_EXCLUSIONS)
             }
+        ) return "contradicted"
+        if (nearStart.any(::matches)) return "confirmed"
+        if (nearStart.any { it.isSpecificMatchup && it.title.trim().uppercase() !in GENERIC_EPG_EXCLUSIONS }) {
+            return "contradicted"
         }
         return "blank"
     }
@@ -972,6 +974,8 @@ class SportsChannelMatcher(
             val isHockey = l == "nhl"
             val isFootball = l in setOf("nfl", "cfb", "ncaaf")
             val isBasketball = l in setOf("nba", "wnba", "ncaab", "ncaaw")
+            if (isFootball && " BASKETBALL " in paddedBlob) return true
+            if (isBasketball && " FOOTBALL " in paddedBlob) return true
             if (!isSoccer && " SOCCER " in paddedBlob) return true
             if (" VOLLEYBALL " in paddedBlob) return true
             if (!isSoftball && " SOFTBALL " in paddedBlob) return true

@@ -74,7 +74,7 @@ extension SettingsView {
                     .foregroundStyle(theme.textMuted)
 
                     scheduleTimeControlRow(
-                        label: model.loc("settings_light_mode_start", Self.formatMinuteOfDay(Int(st.themeLightStartMin), use24Hour: st.use24HourTime)),
+                        label: model.loc("settings_light_mode_start", Self.formatMinuteOfDay(Int(st.themeLightStartMin), use24Hour: st.use24HourTime, locale: model.activeLocale)),
                         onStep: { delta in
                             let next = DialbirdTheme.adjustedScheduleMinute(
                                 candidate: Int(st.themeLightStartMin) + delta,
@@ -86,7 +86,7 @@ extension SettingsView {
                     )
 
                     scheduleTimeControlRow(
-                        label: model.loc("settings_oled_dark_start", Self.formatMinuteOfDay(Int(st.themeDarkStartMin), use24Hour: st.use24HourTime)),
+                        label: model.loc("settings_oled_dark_start", Self.formatMinuteOfDay(Int(st.themeDarkStartMin), use24Hour: st.use24HourTime, locale: model.activeLocale)),
                         onStep: { delta in
                             let next = DialbirdTheme.adjustedScheduleMinute(
                                 candidate: Int(st.themeDarkStartMin) + delta,
@@ -351,30 +351,32 @@ extension SettingsView {
             }
         }
 
-        VStack(alignment: .leading, spacing: 6) {
-            Text(model.loc("settings_afr_delay_title"))
-                .font(DialbirdTheme.font(13, weight: .semibold))
-                .foregroundStyle(theme.textPrimary)
-            Text(model.loc("settings_afr_delay_subtitle"))
-                .font(DialbirdTheme.font(11))
-                .foregroundStyle(theme.textMuted)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach([0, 1000, 2000, 3000], id: \.self) { ms in
-                        Button {
-                            model.setAfrSwitchDelayMs(ms)
-                        } label: {
-                            DialbirdPill(
-                                title: ms == 0 ? model.loc("common_auto") : model.loc("common_seconds_short", Int64(ms / 1000)),
-                                isSelected: Int(st.afrSwitchDelayMs) == ms
-                            )
+        if st.afrMode != .off {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("settings_afr_delay_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("settings_afr_delay_subtitle"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([0, 1000, 2000, 3000], id: \.self) { ms in
+                            Button {
+                                model.setAfrSwitchDelayMs(ms)
+                            } label: {
+                                DialbirdPill(
+                                    title: ms == 0 ? model.loc("common_auto") : model.loc("common_seconds_short", Int64(ms / 1000)),
+                                    isSelected: Int(st.afrSwitchDelayMs) == ms
+                                )
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
                         }
-                        .buttonStyle(.dialbirdPillFocus)
                     }
                 }
             }
         }
-    }
+        }
     #endif
 
     @ViewBuilder
@@ -420,13 +422,16 @@ extension SettingsView {
             .font(DialbirdTheme.font(11))
             .foregroundStyle(theme.textMuted)
 
-        ScrollView(.horizontal, showsIndicators: false) {
+        Text(model.loc("settings_default_ua_label"))
+            .font(DialbirdTheme.font(13, weight: .semibold))
+            .foregroundStyle(theme.textPrimary)
+        DialbirdShelf {
             HStack(spacing: 8) {
                 ForEach(UserAgentPresets.shared.PRESETS, id: \.id) { preset in
                     Button {
                         model.store.setDefaultUserAgent(ua: preset.userAgent)
                     } label: {
-                        DialbirdPill(title: "UA: \(preset.label)", isSelected: st.defaultUserAgent == preset.userAgent)
+                        DialbirdPill(title: preset.label, isSelected: st.defaultUserAgent == preset.userAgent)
                     }
                     .buttonStyle(.dialbirdPillFocus)
                 }
@@ -674,6 +679,15 @@ extension SettingsView {
     func captionsStyleCard(_ st: MainUiState) -> some View {
         let cap = st.captionStyle
         settingsCard(model.loc("caption_style_title")) {
+            DialbirdCaptionText(
+                text: model.loc("player_captions_subtitles"),
+                style: cap,
+                isTv: st.isTvDevice
+            )
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: 12).fill(theme.darkOverlayTheme.cardFocused))
+
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.loc("caption_text_size", Int64(cap.textScalePercent)))
                     .font(DialbirdTheme.font(13, weight: .semibold))

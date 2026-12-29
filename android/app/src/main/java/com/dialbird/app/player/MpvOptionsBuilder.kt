@@ -32,6 +32,11 @@ import java.util.Locale
 @OptIn(UnstableApi::class)
 internal object MpvOptionsBuilder {
 
+    // On ES 2.0 the Android gpu-next path can report playing without presenting a
+    // single frame. Keep the previous policy when the device omits its GLES version.
+    internal fun allowGpuNext(reportedGlEsVersion: Int?): Boolean =
+        reportedGlEsVersion == null || reportedGlEsVersion <= 0 || reportedGlEsVersion >= 0x0003_0000
+
     internal const val DEFAULT_SUB_MARGIN_Y = 58
     // Match Desktop (LibMpvPlaybackEngine) & Apple (AppleMpvOptionBuilder) to avoid FFmpeg's 5 MB / 5.0 s defaults.
     internal const val DEFAULT_DEMUXER_PROBESIZE = SharedMpvOptions.DEFAULT_DEMUXER_PROBESIZE
@@ -421,7 +426,7 @@ internal object MpvOptionsBuilder {
         }
         val filters = ArrayList<String>(3)
         if (gainBoost) {
-            val gainLinear = String.format(Locale.US, "%.2f", clampedGain / 100.0)
+            val gainLinear = String.format(Locale.US, "%.4f", BroadcastLoudnessDsp.gainPercentToLinear(clampedGain))
             filters.add("volume=$gainLinear")
         }
         when (loudnessMode) {
@@ -688,7 +693,11 @@ internal object MpvOptionsBuilder {
         // Native libass / PGS subtitle rendering (zero Android 14 SELinux Fontconfig stall)
         opts["sub-ass"] = "yes"
         opts["sub-ass-override"] = "no"
+        // Safe fallback when the private Fontconfig directory cannot be prepared.
+        // The native executor installs per-instance glyph fallback before init.
         opts["sub-font-provider"] = "none"
+        opts["sub-fonts-dir"] = "/system/fonts"
+        opts["sub-font"] = "Roboto"
         opts["sub-visibility"] = "yes"
         opts["sub-margin-y"] = DEFAULT_SUB_MARGIN_Y.toString()
         opts["osd-level"] = "0"

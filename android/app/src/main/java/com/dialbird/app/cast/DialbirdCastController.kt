@@ -35,6 +35,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+
+// Keep rapid hardware-key steps cumulative during a short round trip. This target is
+// never published as receiver state, and a missing acknowledgement expires automatically.
+internal data class PendingCastVolume(val target: Double, val sentAtMs: Long) {
+    fun baseForStep(reported: Double, nowMs: Long): Double =
+        if (nowMs - sentAtMs in 0L until 500L) target else reported
+}
 
 /**
  * Manages the Google Cast SDK lifecycle strictly on handheld phones/tablets with working GMS.
@@ -66,6 +74,7 @@ class DialbirdCastController(
     private var routeSelector: MediaRouteSelector? = null
     private var activeSession: CastSession? = null
     private var observedClient: RemoteMediaClient? = null
+    private var pendingVolume: PendingCastVolume? = null
     private var lastLoadedHadCustomHeaders: Boolean = false
     private var lastReportedPlayerState: Int = MediaStatus.PLAYER_STATE_UNKNOWN
     private var expectingLoadStart: Boolean = false
@@ -82,21 +91,28 @@ class DialbirdCastController(
         }
     }
 
-    private val progressListener = RemoteMediaClient.ProgressListener { progressMs, durationMs ->
-        if (matchesCurrentLoad(observedClient?.mediaInfo)) {
-            _progress.value = CastPlaybackProgress(
-                positionMs = progressMs.coerceAtLeast(0L),
-                durationMs = durationMs.coerceAtLeast(0L),
-            )
-        }
-    }
+    // The SDK can deliver work already queued before unregisterCallback. Each registration
+    // gets its own identity so neither progress nor errors leak into the next receiver.
+    private var mediaObserver = MediaObserver()
 
-    private val remoteMediaCallback = object : RemoteMediaClient.Callback() {
+    private inner class MediaObserver : RemoteMediaClient.Callback() {
+        private val current: Boolean get() = !released && mediaObserver === this
+
+        val progress = RemoteMediaClient.ProgressListener { progressMs, durationMs ->
+            if (current && matchesCurrentLoad(observedClient?.mediaInfo)) {
+                _progress.value = CastPlaybackProgress(
+                    positionMs = progressMs.coerceAtLeast(0L),
+                    durationMs = durationMs.coerceAtLeast(0L),
+                )
+            }
+        }
+
         override fun onStatusUpdated() {
-            syncRemoteMediaStatus(observedClient ?: return)
+            if (current) syncRemoteMediaStatus(observedClient ?: return)
         }
 
         override fun onMetadataUpdated() {
+            if (!current) return
             val info = observedClient?.mediaInfo ?: return
             if (!matchesCurrentLoad(info)) return
             val meta = info.metadata ?: return
@@ -109,7 +125,8 @@ class DialbirdCastController(
         }
 
         override fun onMediaError(error: MediaError) {
-            if (stoppedUntilNextLoad || errorReportedForCurrentLoad || (expectingLoadStart && !matchesCurrentLoad(observedClient?.mediaInfo))) return
+            if (!current || stoppedUntilNextLoad || errorReportedForCurrentLoad) return
+            if (expectingLoadStart && !matchesCurrentLoad(observedClient?.mediaInfo)) return
             errorReportedForCurrentLoad = true
             expectingLoadStart = false
             val reason = classifyMediaError(error.detailedErrorCode)
@@ -120,12 +137,14 @@ class DialbirdCastController(
 
     internal fun matchesCurrentLoadForTest(info: MediaInfo?): Boolean = matchesCurrentLoad(info)
 
+    internal fun progressListenerForTest(): RemoteMediaClient.ProgressListener = mediaObserver.progress
+
     internal fun dispatchProgressUpdatedForTest(progressMs: Long, durationMs: Long) {
-        progressListener.onProgressUpdated(progressMs, durationMs)
+        mediaObserver.progress.onProgressUpdated(progressMs, durationMs)
     }
 
     internal fun dispatchMediaErrorForTest(detailedErrorCode: Int) {
-        remoteMediaCallback.onMediaError(MediaError.Builder().setDetailedErrorCode(detailedErrorCode).build())
+        mediaObserver.onMediaError(MediaError.Builder().setDetailedErrorCode(detailedErrorCode).build())
     }
 
     internal fun pendingOnInitializedCountForTest(): Int = pendingOnInitialized.size
@@ -186,7 +205,14 @@ class DialbirdCastController(
         val meta = info?.metadata
         val streamIsLive = info?.streamType == MediaInfo.STREAM_TYPE_LIVE
         val durationMs = info?.streamDuration?.takeIf { it > 0L } ?: 0L
-        val canSeekNow = !streamIsLive && durationMs > 0L
+        val canSeekNow = canSeekMedia(
+            isLive = streamIsLive,
+            durationMs = durationMs,
+            active = playerState == MediaStatus.PLAYER_STATE_PLAYING ||
+                playerState == MediaStatus.PLAYER_STATE_PAUSED ||
+                playerState == MediaStatus.PLAYER_STATE_BUFFERING,
+            supportsSeek = status?.isMediaCommandSupported(MediaStatus.COMMAND_SEEK) == true,
+        )
 
         val reportedProgress = if (!streamIsLive && durationMs > 0L) {
             val posMs = runCatching { client.approximateStreamPosition }.getOrDefault(0L)
@@ -323,6 +349,7 @@ class DialbirdCastController(
 
     private val sessionManagerListener = object : SessionManagerListener<CastSession> {
         override fun onSessionStarting(session: CastSession) {
+            if (released) return
             _state.update {
                 it.copy(
                     connectionState = CastConnectionState.CONNECTING,
@@ -338,6 +365,7 @@ class DialbirdCastController(
         }
 
         override fun onSessionStartFailed(session: CastSession, error: Int) {
+            if (released || (activeSession != null && activeSession !== session)) return
             detachSession(notifyDisconnected = false)
             _state.update {
                 it.copy(
@@ -354,10 +382,12 @@ class DialbirdCastController(
         override fun onSessionEnding(session: CastSession) = Unit
 
         override fun onSessionEnded(session: CastSession, error: Int) {
+            if (released || (activeSession != null && activeSession !== session)) return
             detachSession(notifyDisconnected = true)
         }
 
         override fun onSessionResuming(session: CastSession, sessionId: String) {
+            if (released) return
             _state.update {
                 it.copy(
                     connectionState = CastConnectionState.CONNECTING,
@@ -372,11 +402,13 @@ class DialbirdCastController(
         }
 
         override fun onSessionResumeFailed(session: CastSession, error: Int) {
+            if (released || (activeSession != null && activeSession !== session)) return
             detachSession(notifyDisconnected = true)
         }
 
         override fun onSessionSuspended(session: CastSession, reason: Int) {
-            _state.update { it.copy(connectionState = CastConnectionState.CONNECTING) }
+            if (released || activeSession !== session) return
+            _state.update { it.copy(connectionState = CastConnectionState.CONNECTING, canSeek = false) }
         }
     }
 
@@ -486,7 +518,14 @@ class DialbirdCastController(
     }
 
     private fun attachSession(session: CastSession, isResume: Boolean) {
+        if (released) return
+        val sameReceiver = isResume && activeSession === session
         detachObservedClient()
+        if (!sameReceiver) {
+            expectedLoadRef = null
+            lastLoadedHadCustomHeaders = false
+            _progress.value = CastPlaybackProgress()
+        }
         activeSession?.let { prev -> runCatching { prev.removeCastListener(castDeviceListener) } }
         activeSession = session
         runCatching { session.addCastListener(castDeviceListener) }
@@ -501,8 +540,8 @@ class DialbirdCastController(
         cancelReportedForCurrentLoad = false
         val hasStatus = client?.mediaStatus != null
         awaitingResumeHydration = isResume && client != null && !client.hasMediaSession() && !hasStatus
-        client?.registerCallback(remoteMediaCallback)
-        client?.addProgressListener(progressListener, 1_000L)
+        client?.registerCallback(mediaObserver)
+        client?.addProgressListener(mediaObserver.progress, 1_000L)
         if (awaitingResumeHydration) {
             runCatching { client?.requestStatus() }
         }
@@ -510,7 +549,9 @@ class DialbirdCastController(
         val deviceName = session.castDevice?.friendlyName.orEmpty()
         val deviceId = session.castDevice?.deviceId?.trim().orEmpty()
         _state.update { cur ->
-            cur.copy(
+            val base = if (sameReceiver) cur else CastSessionUiState(isSupported = cur.isSupported)
+            base.copy(
+                canSeek = false,
                 connectionState = CastConnectionState.CONNECTED,
                 deviceName = deviceName,
                 deviceId = deviceId,
@@ -525,9 +566,12 @@ class DialbirdCastController(
     }
 
     private fun detachObservedClient() {
+        pendingVolume = null
+        val previous = mediaObserver
+        mediaObserver = MediaObserver()
         observedClient?.let { client ->
-            runCatching { client.unregisterCallback(remoteMediaCallback) }
-            runCatching { client.removeProgressListener(progressListener) }
+            runCatching { client.unregisterCallback(previous) }
+            runCatching { client.removeProgressListener(previous.progress) }
         }
         observedClient = null
     }
@@ -568,10 +612,11 @@ class DialbirdCastController(
     }
 
     private fun syncVolumeFromSession(session: CastSession?) {
-        if (session == null || !session.isConnected) return
+        if (released || session == null || session !== activeSession || !session.isConnected) return
         val rawVol = runCatching { session.volume }.getOrDefault(Double.NaN)
         val vol = sanitizeVolume(rawVol, fallback = _state.value.volume)
         val muted = runCatching { session.isMute }.getOrDefault(_state.value.isMuted)
+        if (pendingVolume?.let { abs(it.target - rawVol) <= 0.005 } == true) pendingVolume = null
         _state.update { it.copy(volume = vol, isMuted = muted) }
     }
 
@@ -581,8 +626,8 @@ class DialbirdCastController(
         if (observedClient !== client) {
             detachObservedClient()
             observedClient = client
-            client.registerCallback(remoteMediaCallback)
-            client.addProgressListener(progressListener, 1_000L)
+            client.registerCallback(mediaObserver)
+            client.addProgressListener(mediaObserver.progress, 1_000L)
         }
         val gen = ++loadGeneration
         stoppedUntilNextLoad = false
@@ -629,7 +674,8 @@ class DialbirdCastController(
                 isLive = payload.isLive,
                 isPaused = false,
                 isBuffering = true,
-                canSeek = !payload.isLive,
+                // Do not expose seek until the receiver reports its capabilities.
+                canSeek = false,
                 errorReason = CastErrorReason.NONE,
             )
         }
@@ -696,7 +742,7 @@ class DialbirdCastController(
         if (observedClient == null) return
         val cur = _progress.value
         val dur = cur.durationMs
-        if (dur <= 0L || _state.value.isLive) return
+        if (dur <= 0L || !_state.value.allowsCastSeeking) return
         val safeDelta = deltaMs.coerceIn(-dur, dur)
         val target = (cur.positionMs.coerceIn(0L, dur) + safeDelta).coerceIn(0L, dur)
         seekTo(target)
@@ -705,44 +751,38 @@ class DialbirdCastController(
     fun seekTo(positionMs: Long) {
         val client = observedClient ?: return
         val dur = _progress.value.durationMs
-        val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        if (dur <= 0L || !_state.value.allowsCastSeeking) return
+        val clamped = positionMs.coerceIn(0L, dur)
         val opts = MediaSeekOptions.Builder()
             .setPosition(clamped)
             .build()
-        runCatching { client.seek(opts) }.onSuccess {
-            _progress.update { it.copy(positionMs = clamped) }
-        }
+        // Progress callbacks, including failed or clamped seeks, remain authoritative.
+        runCatching { client.seek(opts) }
     }
 
     fun setVolume(volume: Double) {
         val session = activeSession?.takeIf { it.isConnected } ?: return
         val clamped = sanitizeVolume(volume, fallback = _state.value.volume)
+        // Setting a Cast property submits a command. Only an SDK read or volume callback
+        // should acknowledge it, otherwise a rejected command defeats the slider timeout.
+        pendingVolume = PendingCastVolume(clamped, monotonicElapsedMs())
         runCatching {
             session.volume = clamped
-            val unmuted = clamped > 0.0 && (_state.value.isMuted || session.isMute)
-            if (unmuted) session.isMute = false
-            unmuted
-        }.onSuccess { unmuted ->
-            _state.update { cur ->
-                cur.copy(
-                    volume = clamped,
-                    isMuted = if (unmuted) false else cur.isMuted,
-                )
-            }
-        }
+            if (clamped > 0.0 && (_state.value.isMuted || session.isMute)) session.isMute = false
+        }.onFailure { pendingVolume = null }
+        syncVolumeFromSession(session)
     }
 
     fun adjustVolume(delta: Double) {
         val cur = sanitizeVolume(_state.value.volume, fallback = 1.0)
-        setVolume(cur + delta)
+        val base = pendingVolume?.baseForStep(cur, monotonicElapsedMs()) ?: cur
+        setVolume(base + delta)
     }
 
     fun toggleMute() {
         val session = activeSession?.takeIf { it.isConnected } ?: return
-        val nextMuted = !_state.value.isMuted
-        runCatching { session.isMute = nextMuted }.onSuccess {
-            _state.update { it.copy(isMuted = nextMuted) }
-        }
+        runCatching { session.isMute = !session.isMute }
+        syncVolumeFromSession(session)
     }
 
     fun stopRemoteMedia() {
@@ -841,9 +881,7 @@ class DialbirdCastController(
     fun release() {
         released = true
         pendingOnInitialized.clear()
-        detachObservedClient()
-        activeSession?.let { runCatching { it.removeCastListener(castDeviceListener) } }
-        activeSession = null
+        detachSession(notifyDisconnected = false)
         castContext?.let { ctx ->
             runCatching {
                 ctx.sessionManager.removeSessionManagerListener(sessionManagerListener, CastSession::class.java)
@@ -857,6 +895,13 @@ class DialbirdCastController(
         private const val TAG_CHOOSER_DIALOG = "dialbird_cast_chooser"
         private const val TAG_CONTROLLER_DIALOG = "dialbird_cast_controller"
         internal const val INIT_RETRY_COOLDOWN_MS = 15_000L
+
+        internal fun canSeekMedia(
+            isLive: Boolean,
+            durationMs: Long,
+            active: Boolean,
+            supportsSeek: Boolean,
+        ): Boolean = !isLive && durationMs > 0L && active && supportsSeek
 
         internal fun selectStatusProgress(
             previous: CastPlaybackProgress,

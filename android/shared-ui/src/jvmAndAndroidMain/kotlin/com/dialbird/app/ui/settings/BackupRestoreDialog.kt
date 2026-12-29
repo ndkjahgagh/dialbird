@@ -47,7 +47,6 @@ import com.dialbird.app.ui.DocumentOpenOutcome
 import com.dialbird.app.ui.DocumentOpenResult
 import com.dialbird.app.ui.DocumentSaveOutcome
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.rememberPlatformOpenTextDocumentResultLauncher
 import com.dialbird.app.ui.rememberPlatformSaveTextDocumentLauncher
@@ -90,6 +89,21 @@ internal fun BackupRestoreDialog(
     )
 }
 
+internal class BackupClassification private constructor(
+    private val input: String,
+    val plaintext: Boolean,
+    val sensitive: Boolean,
+) {
+    // The async producer can still hold the previous result after the text changes.
+    fun forInput(current: String): BackupClassification? = takeIf { current === input && current.isNotBlank() }
+
+    companion object {
+        fun inspect(raw: String): BackupClassification {
+            val plain = raw.isNotBlank() && ConfigBackupCodec.containsSensitiveSecrets(raw)
+            return BackupClassification(raw, plain, plain || ConfigBackupCodec.isEncryptedEnvelope(raw))
+        }
+    }
+}
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BackupRestoreDialog(
@@ -131,22 +145,11 @@ internal fun BackupRestoreDialog(
         }
     }
 
-    val secretFlags by produceState<Pair<Boolean, Boolean>?>(initialValue = null, jsonText) {
-        value = if (jsonText.isBlank()) {
-            false to false
-        } else {
-            withContext(Dispatchers.Default) {
-                val plain = ConfigBackupCodec.containsSensitiveSecrets(jsonText)
-                plain to (plain || ConfigBackupCodec.isEncryptedEnvelope(jsonText))
-            }
-        }
+    val classificationInput = jsonText
+    val classification by produceState<BackupClassification?>(null, classificationInput) {
+        value = withContext(Dispatchers.Default) { BackupClassification.inspect(classificationInput) }
     }
-
-    fun jsonHasPlaintextSecrets(raw: String): Boolean =
-        secretFlags?.first ?: ConfigBackupCodec.containsSensitiveSecrets(raw)
-
-    fun jsonHasSensitiveSecrets(raw: String): Boolean =
-        secretFlags?.second ?: (ConfigBackupCodec.containsSensitiveSecrets(raw) || ConfigBackupCodec.isEncryptedEnvelope(raw))
+    val canSend = !busy && classification?.forInput(jsonText) != null
 
     val saveFileLauncher = rememberSaveLauncher { outcome ->
         when (outcome) {
@@ -181,6 +184,7 @@ internal fun BackupRestoreDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_backup_title),
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 620.dp,
@@ -196,15 +200,16 @@ internal fun BackupRestoreDialog(
                     label = stringResource(if (confirmSaveWithCreds) Res.string.settings_backup_confirm_save_creds else Res.string.settings_backup_save_file),
                     accentTint = if (confirmSaveWithCreds) DialbirdRose else null,
                     selected = confirmSaveWithCreds,
-                    enabled = !busy && jsonText.isNotBlank(),
+                    enabled = canSend,
                 ) {
-                    if (jsonText.isNotBlank()) {
-                        if (jsonHasPlaintextSecrets(jsonText)) {
+                    if (!busy) {
+                        val flags = classification?.forInput(jsonText) ?: return@DialbirdActionPill
+                        if (flags.plaintext) {
                             confirmSaveWithCreds = false
                             updateStatus(Res.string.settings_backup_refuse_plaintext_share)
                             return@DialbirdActionPill
                         }
-                        val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                        val isSensitive = flags.sensitive
                         if (isSensitive && !confirmSaveWithCreds) {
                             confirmSaveWithCreds = true
                             updateStatus(Res.string.settings_backup_warn_save_creds)
@@ -219,15 +224,16 @@ internal fun BackupRestoreDialog(
                     label = stringResource(if (confirmCopyWithCreds) Res.string.settings_backup_confirm_copy_creds else Res.string.settings_backup_copy),
                     accentTint = if (confirmCopyWithCreds) DialbirdRose else null,
                     selected = confirmCopyWithCreds,
-                    enabled = !busy && jsonText.isNotBlank(),
+                    enabled = canSend,
                 ) {
-                    if (jsonText.isNotBlank()) {
-                        if (jsonHasPlaintextSecrets(jsonText)) {
+                    if (!busy) {
+                        val flags = classification?.forInput(jsonText) ?: return@DialbirdActionPill
+                        if (flags.plaintext) {
                             confirmCopyWithCreds = false
                             updateStatus(Res.string.settings_backup_refuse_plaintext_share)
                             return@DialbirdActionPill
                         }
-                        val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                        val isSensitive = flags.sensitive
                         if (isSensitive && !confirmCopyWithCreds) {
                             confirmCopyWithCreds = true
                             updateStatus(Res.string.settings_backup_warn_copy_creds)
@@ -249,15 +255,16 @@ internal fun BackupRestoreDialog(
                         label = stringResource(if (confirmShareWithCreds) Res.string.settings_backup_confirm_share_creds else Res.string.settings_backup_share),
                         accentTint = if (confirmShareWithCreds) DialbirdRose else null,
                         selected = confirmShareWithCreds,
-                        enabled = !busy && jsonText.isNotBlank(),
+                        enabled = canSend,
                     ) {
-                        if (jsonText.isNotBlank()) {
-                            if (jsonHasPlaintextSecrets(jsonText)) {
+                        if (!busy) {
+                            val flags = classification?.forInput(jsonText) ?: return@DialbirdActionPill
+                            if (flags.plaintext) {
                                 confirmShareWithCreds = false
                                 updateStatus(Res.string.settings_backup_refuse_plaintext_share)
                                 return@DialbirdActionPill
                             }
-                            val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                            val isSensitive = flags.sensitive
                             if (isSensitive && !confirmShareWithCreds) {
                                 confirmShareWithCreds = true
                                 updateStatus(Res.string.settings_backup_warn_share_creds)
@@ -281,7 +288,7 @@ internal fun BackupRestoreDialog(
                     if (payload.isEmpty()) {
                         updateStatus(Res.string.settings_backup_paste_first)
                     } else {
-                        val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
+                        val pass = backupPassphrase.takeIf { it.isNotEmpty() }
                         previewing = true
                         scope.launch {
                             try {
@@ -337,7 +344,6 @@ internal fun BackupRestoreDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -408,7 +414,7 @@ internal fun BackupRestoreDialog(
                     enabled = !busy,
                 ) {
                     if (busy) return@DialbirdActionPill
-                    val pass = backupPassphrase.trim()
+                    val pass = backupPassphrase
                     if (pass.length < ConfigBackupCodec.MIN_PASSPHRASE_LENGTH) {
                         updateStatus(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
                         return@DialbirdActionPill
@@ -459,6 +465,12 @@ internal fun BackupRestoreDialog(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (backupPassphrase != backupPassphrase.trim()) {
+                DialbirdActionPill(
+                    stringResource(Res.string.settings_backup_trim_legacy),
+                    enabled = !busy,
+                ) { backupPassphrase = backupPassphrase.trim() }
+            }
             ClubhouseTextField(
                 value = jsonText,
                 onValueChange = { next ->
@@ -498,7 +510,7 @@ internal fun BackupRestoreDialog(
                 preview = null
                 previewDecoded = null
                 restoring = true
-                val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
+                val pass = backupPassphrase.takeIf { it.isNotEmpty() }
                 scope.launch {
                     try {
                         statusText = if (onImportDecodedBackup != null &&

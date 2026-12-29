@@ -7,6 +7,7 @@ struct ApplePinnedRouteCacheKey: Hashable {
     let port: UInt16
     let approvedIPv4: Set<Data>
     let approvedIPv6: Set<Data>
+    let connectTimeoutMs: Int64
 }
 
 /// The URL loading system retains the origin URL and performs system TLS validation.
@@ -117,11 +118,14 @@ final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @un
         return pool.count
     }
 
-    func createRoute(host: String, port: Int32, approvedAddressLiterals: [String]) -> ApplePinnedHttpRoute? {
+    func createRoute(
+        host: String, port: Int32, approvedAddressLiterals: [String], connectTimeoutMs: Int64 = 22_000
+    ) -> ApplePinnedHttpRoute? {
         guard let policy = ApplePinnedHttpPolicy(
             host: host,
             port: Int(port),
-            approvedAddressLiterals: approvedAddressLiterals
+            approvedAddressLiterals: approvedAddressLiterals,
+            connectTimeoutMs: connectTimeoutMs
         ) else { return nil }
         let key = policy.cacheKey
         let current = now()
@@ -356,11 +360,14 @@ private final class ApplePinnedHttpRouteLease: NSObject, ApplePinnedHttpRoute, @
 struct ApplePinnedHttpPolicy {
     let host: String
     let port: NWEndpoint.Port
+    let connectTimeoutMs: Int64
     let endpoints: [NWEndpoint.Host]
     private let approvedIPv4: Set<Data>
     private let approvedIPv6: Set<Data>
 
-    init?(host: String, port: Int, approvedAddressLiterals: [String]) {
+    init?(host: String, port: Int, approvedAddressLiterals: [String], connectTimeoutMs: Int64 = 22_000) {
+        guard connectTimeoutMs > 0 else { return nil }
+        self.connectTimeoutMs = min(240_000, connectTimeoutMs)
         guard !host.isEmpty, let portNumber = UInt16(exactly: port), portNumber != 0,
               let endpointPort = NWEndpoint.Port(rawValue: portNumber)
         else { return nil }
@@ -395,7 +402,8 @@ struct ApplePinnedHttpPolicy {
             host: host,
             port: port.rawValue,
             approvedIPv4: approvedIPv4,
-            approvedIPv6: approvedIPv6
+            approvedIPv6: approvedIPv6,
+            connectTimeoutMs: connectTimeoutMs
         )
     }
 
@@ -464,6 +472,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     private let startup = ApplePinnedListenerState()
     private let onInvalidated: (() -> Void)?
     private var flows: [UUID: ApplePinnedHttpSocketFlow] = [:]
+    private var firstFlow = true
     private var closed = false
 
     var isUsable: Bool {
@@ -471,6 +480,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     }
 
     init?(policy: ApplePinnedHttpPolicy, onInvalidated: (() -> Void)? = nil) {
+        let firstDeadline = DispatchTime.now() + .milliseconds(Int(policy.connectTimeoutMs))
         let queue = DispatchQueue(label: "com.dialbird.http.pinned-route", qos: .userInitiated)
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -507,6 +517,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
             let flow = ApplePinnedHttpSocketFlow(
                 local: connection,
                 policy: policy,
+                deadline: self.firstFlow ? firstDeadline : .now() + .milliseconds(Int(policy.connectTimeoutMs)),
                 username: Data(self.username.utf8),
                 password: Data(self.password.utf8),
                 queue: queue,
@@ -514,6 +525,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
                     _ = self?.flows.removeValue(forKey: id)
                 }
             )
+            self.firstFlow = false
             self.flows[id] = flow
             flow.start()
         }
@@ -521,7 +533,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
         // Cold network services can take several seconds on a busy simulator. Keep
         // the previous main-thread bound for synchronous callers, and fail closed.
         let budget: DispatchTimeInterval = .seconds(Thread.isMainThread ? 2 : 8)
-        guard startup.waitForPort(until: .now() + budget) else {
+        guard startup.waitForPort(until: min(firstDeadline, .now() + budget)) else {
             listener.cancel()
             return nil
         }
@@ -579,6 +591,7 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
     private let queue: DispatchQueue
     private let local: NWConnection
     private let policy: ApplePinnedHttpPolicy
+    private let deadline: DispatchTime
     private let username: Data
     private let password: Data
     private let didClose: () -> Void
@@ -590,6 +603,7 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
     init(
         local: NWConnection,
         policy: ApplePinnedHttpPolicy,
+        deadline: DispatchTime,
         username: Data,
         password: Data,
         queue: DispatchQueue,
@@ -597,6 +611,7 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
     ) {
         self.local = local
         self.policy = policy
+        self.deadline = deadline
         self.username = username
         self.password = password
         self.queue = queue
@@ -605,9 +620,8 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
 
     func start() {
         local.start(queue: queue)
-        // Deadline covers SOCKS negotiation plus full multi-IP failover (5s per endpoint + 4s margin).
-        let handshakeBudgetSec = TimeInterval(max(22, policy.endpoints.count * 5 + 4))
-        queue.asyncAfter(deadline: .now() + handshakeBudgetSec) { [weak self] in
+        // Share one deadline across SOCKS negotiation and all vetted endpoint retries.
+        queue.asyncAfter(deadline: deadline) { [weak self] in
             guard let self, self.remote?.state != .ready else { return }
             self.stop()
         }
@@ -683,7 +697,7 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
 
     private func openEndpoint(at index: Int) {
         guard !closed else { return }
-        guard index < policy.endpoints.count else { reject(4); return }
+        guard index < policy.endpoints.count, DispatchTime.now() < deadline else { reject(4); return }
         let connection = NWConnection(host: policy.endpoints[index], port: policy.port, using: .tcp)
         remote = connection
         let timeout = DispatchWorkItem { [weak self, weak connection] in
@@ -691,7 +705,7 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
             self.retryEndpoint(connection, at: index + 1)
         }
         connectTimer = timeout
-        queue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        queue.asyncAfter(deadline: min(deadline, .now() + 5), execute: timeout)
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection, self.remote === connection, !self.closed else { return }
             switch state {

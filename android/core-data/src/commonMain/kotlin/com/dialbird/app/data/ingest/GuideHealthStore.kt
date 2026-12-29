@@ -442,8 +442,9 @@ class GuideHealthStore(
                 programsKept = programsKept,
                 emptyFeedReturned = emptyFeedReturned,
                 updatedAtMs = nowMs,
-                lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
-                consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
+                lastAttemptEpochSec = if (prev.lastPlaylistError.isNotBlank()) prev.lastAttemptEpochSec else maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
+                consecutiveFailures = if (prev.lastPlaylistError.isNotBlank()) prev.consecutiveFailures
+                    else if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
                 maxProgramEndEpochSec = nextMaxEnd,
                 lastHorizonAdvanceEpochSec = nextAdvanceSec,
                 matchedChannels = if (matchedChannels >= 0) matchedChannels else prev.matchedChannels,

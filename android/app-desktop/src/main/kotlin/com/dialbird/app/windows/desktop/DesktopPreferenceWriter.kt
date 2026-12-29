@@ -15,7 +15,11 @@ internal class DesktopPreferenceWriter : AutoCloseable {
 
     private val executor = ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "dialbird-desktop-preferences").apply { isDaemon = true }
-    }.apply { removeOnCancelPolicy = true }
+    }.apply {
+        removeOnCancelPolicy = true
+        setKeepAliveTime(30, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
     private val pending = LinkedHashMap<String, PendingWrite>()
     private var closed = false
 

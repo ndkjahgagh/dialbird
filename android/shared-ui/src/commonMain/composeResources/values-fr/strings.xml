@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="family_exit_library">Bibliothèque familiale</string>
+    <string name="family_support_offline">La bibliothèque familiale lit hors ligne la démo et les copies privées des vidéos choisies sur cet appareil par un adulte. Supprimez les copies dans la gestion de la bibliothèque. Les originaux sont conservés. Dialbird vérifie sur cet appareil l’année de naissance ou le code familial. Seuls un vérificateur de code protégé et les limites de tentatives sont conservés. L’année n’est jamais enregistrée ni envoyée.</string>
+    <string name="family_support_parent_help">Demande à un parent ou à ton responsable légal de confirmer sa majorité et d’ouvrir Paramètres → Aide dans un profil où le mode enfants est désactivé.</string>
+    <string name="family_support_data">Cloudflare traite les demandes d’assistance et les conserve de façon privée dans D1. Pour limiter le spam, nous utilisons un code dérivé de votre adresse IP qui change toutes les heures. La base de données d’assistance ne conserve pas votre adresse IP. Les alertes FormSubmit contiennent uniquement le type de demande et une référence de dossier aléatoire.</string>
     <!-- Core Plurals -->
     <plurals name="channels">
         <item quantity="one">%1$d chaîne</item>
@@ -235,6 +239,7 @@
     <string name="onboarding_title_favorite_teams">Équipes favorites</string>
     <string name="onboarding_title_connect_provider">Connecter un fournisseur</string>
     <string name="onboarding_skip_setup">Ignorer la configuration</string>
+    <string name="onboarding_skip_compact">Ignorer</string>
     <string name="onboarding_get_started">Commencer</string>
     <string name="onboarding_finish_setup">Terminer</string>
     <string name="onboarding_welcome_heading">Configurez votre guide TV</string>
@@ -317,7 +322,7 @@
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">Lancer le lecteur externe ?</string>
     <string name="guide_ext_warning_body">L'application choisie recevra l'adresse complète de ce flux, qui pour la plupart des fournisseurs IPTV contient votre nom d'utilisateur et votre mot de passe, ainsi que des en-têtes de requête pouvant contenir des jetons d'accès. Ne continuez qu'avec un lecteur de confiance. Cet avertissement ne s'affiche qu'une seule fois.</string>
-    <string name="guide_ctx_remove_favorite">★ Retirer des favoris</string>
+    <string name="guide_ctx_remove_favorite">★︎ Retirer des favoris</string>
     <string name="guide_ctx_add_favorite">☆ Ajouter aux favoris</string>
     <string name="guide_ctx_open_external">Ouvrir dans un lecteur externe</string>
     <string name="guide_ctx_unhide_channel">Réafficher la chaîne</string>
@@ -579,6 +584,11 @@
     <string name="recordings_status_partial">Partiel</string>
     <string name="recordings_status_failed">Échec</string>
     <string name="recordings_status_skipped">Ignoré</string>
+    <string name="recordings_status_deleting">Suppression</string>
+    <string name="sports_espn_period_fmt">Période %1$s</string>
+    <string name="sports_espn_half_fmt">Mi-temps %1$s</string>
+    <string name="sports_espn_inning_fmt">Manche %1$s</string>
+    <string name="vod_downloads_quota_summary">%1$s : %2$s sur %3$s</string>
     <string name="recordings_status_waiting_resume">En attente de reprise</string>
     <string name="recordings_detail_after_boot">Ouvrez Dialbird pour reprendre cet enregistrement après le redémarrage de l'appareil.</string>
     <string name="recordings_detail_stopped_by_user">Arrêté par l'utilisateur.</string>
@@ -1123,6 +1133,8 @@
     <string name="a11y_voice_search_channels">Recherche vocale chaînes et émissions</string>
     <string name="a11y_reorder_channels_in">Réorganiser les chaînes dans %1$s</string>
     <string name="a11y_show_group">Afficher %1$s</string>
+    <string name="a11y_expanded">Développé</string>
+    <string name="a11y_collapsed">Réduit</string>
     <string name="a11y_voice_search_replays">Recherche vocale rediffusions</string>
     <string name="a11y_multiview_tile">Vignette %1$d, %2$s</string>
     <string name="a11y_open_fullscreen">Ouvrir %1$s en plein écran</string>
@@ -1572,7 +1584,6 @@
     <string name="sports_espn_halftime">Mi-temps</string>
     <string name="sports_espn_mid">Milieu</string>
     <string name="sports_espn_ot">PR</string>
-    <string name="sports_espn_quarter_prefix">QT</string>
     <string name="sports_espn_top">Haut</string>
     <string name="tv_clone_confirm_sas">Vérifier le code</string>
     <string name="tv_clone_hide_manual_fp">Masquer l'empreinte manuelle</string>
@@ -1606,6 +1617,7 @@
     <string name="err_backup_invalid_smb_subdir">Sous-dossier SMB invalide dans la sauvegarde.</string>
     <string name="err_backup_unsafe_hdhr_host">L'hôte HDHomeRun de la sauvegarde doit être une adresse LAN privée ou un nom d'hôte local.</string>
     <string name="err_backup_id_collision">La sauvegarde contient des identifiants en conflit entre les playlists et les sources EPG supplémentaires.</string>
+    <string name="err_backup_partial_restore">La sauvegarde a été partiellement restaurée. Certains réglages n’ont pas pu être enregistrés. Vérifiez l’espace disponible et réessayez.</string>
     <string name="err_backup_plaintext_creds_blocked">Les sauvegardes non chiffrées avec identifiants ne sont pas autorisées. Utilisez une sauvegarde chiffrée avec phrase secrète.</string>
     <string name="err_backup_invalid_json">Le fichier de sauvegarde n'est pas un JSON valide ou utilise une version non prise en charge.</string>
     <string name="err_backup_restore_generic">Impossible de restaurer la sauvegarde. Vérifiez le fichier et réessayez.</string>
@@ -1954,7 +1966,7 @@
     <string name="vod_download_status_completed">Téléchargé</string>
     <string name="vod_download_status_failed">Échec</string>
     <string name="vod_download_status_cancelled">Annulé</string>
-    <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
+    <string name="vod_tmdb_rating_badge">TMDB ★︎ %1$s</string>
     <string name="vod_cast_label">Distribution</string>
     <string name="vod_director_label">Réalisation</string>
     <string name="vod_person_filter_active">Titres indexés avec %1$s</string>
@@ -2139,7 +2151,7 @@
     <string name="multiview_layout_pip">Incrustation (PiP)</string>
     <string name="multiview_pick_live_match">Choisir un match en direct</string>
     <string name="multiview_zoom_tile">Agrandir la vignette</string>
-    <string name="guide_now_playing_badge">▶ En lecture</string>
+    <string name="guide_now_playing_badge">▶︎ En lecture</string>
     <string name="guide_keypad_hint">Composez 1 à 6 chiffres</string>
     <string name="guide_synthetic_catchup">Voir en replay</string>
     <string name="guide_follow_programme">Suivre le programme</string>
@@ -2271,7 +2283,7 @@
         <item quantity="many">%1$d de pubs</item>
         <item quantity="other">%1$d pubs</item>
     </plurals>
-    <string name="sports_espn_quarter_fmt">Q%1$s</string>
+    <string name="sports_espn_quarter_fmt">QT%1$s</string>
     <string name="sports_espn_ot_fmt">%1$sPR</string>
     <string name="settings_mv_cap_subtitle_v2">Budget actuel : min(Connexions=%1$d, Limite=%2$d) = %3$s (%4$s)</string>
     <string name="settings_startup_cache_stats_sub_v2">En cache : %1$s · %2$s (%3$s). Instantané sans identifiants pour un démarrage instantané.</string>
@@ -2302,6 +2314,9 @@
     <string name="tv_clone_err_invalid_port">Le port doit être compris entre 1 et 65535.</string>
     <string name="tv_clone_err_probe_failed">Impossible de se connecter à la TV source.</string>
     <string name="tv_clone_err_import_failed">Impossible d'importer les paramètres depuis la TV source.</string>
+    <string name="settings_picker_year_label">Année</string>
+    <string name="settings_picker_month_label">Mois</string>
+    <string name="settings_picker_day_label">Jour</string>
     <string name="settings_picker_hour_label">Heure</string>
     <string name="settings_picker_minute_label">Minute</string>
     <string name="settings_picker_decrease_a11y">Diminuer %1$s</string>
@@ -2418,4 +2433,9 @@
     <string name="guide_all_sources_disabled_body">Activez un fournisseur dans Paramètres pour afficher les chaînes et le guide.</string>
     <string name="settings_hidden_channels_label">Chaînes masquées</string>
     <string name="player_live_rewind_unavailable">Le retour en direct n'est pas disponible sur cette chaîne.</string>
+    <string name="settings_backup_trim_legacy">Les espaces sont conservés. Les retirer pour une ancienne sauvegarde</string>
+    <string name="profiles_group_search">Rechercher des groupes</string>
+    <string name="settings_network_diagnostics_title">Diagnostic réseau</string>
+    <string name="settings_network_diagnostics_subtitle">Vérifiez votre fournisseur, les paramètres DNS, le débit de connexion et la stabilité des chaînes.</string>
+    <string name="settings_title_optimizer_reset_confirm">Remplacer votre liste de mots et de balises par la liste par défaut ? Vos modifications seront perdues.</string>
 </resources>

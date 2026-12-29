@@ -1,11 +1,14 @@
 package com.dialbird.app.ui.guide
 
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -15,6 +18,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
@@ -41,6 +46,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -138,13 +144,14 @@ private class SearchBackKeyGuard {
 private fun <T> rememberGuideHits(
     query: String,
     scope: Any,
+    resetScope: Any = scope,
     retrySeq: Int = 0,
     search: suspend (String) -> List<T>,
 ): GuideSearchOutcome<T> {
-    // M243: Key hit state on (query, scope) only so live EPG/games refreshes update in place
-    // without collapsing the Live Now band or dropping TV focus.
-    var outcome by remember(query, scope) { mutableStateOf<GuideSearchOutcome<T>>(GuideSearchOutcome.Loading) }
-    var lastRetrySeq by remember(query, scope) { mutableIntStateOf(retrySeq) }
+    // M243: Key retained hit state on (query, resetScope) so in-place catalog refreshes keep the
+    // visible list and scroll/focus position while access-scope changes still clear immediately.
+    var outcome by remember(query, resetScope) { mutableStateOf<GuideSearchOutcome<T>>(GuideSearchOutcome.Loading) }
+    var lastRetrySeq by remember(query, resetScope) { mutableIntStateOf(retrySeq) }
     val currentSearch by rememberUpdatedState(search)
     LaunchedEffect(query, scope, retrySeq) {
         if (query.isBlank()) return@LaunchedEffect
@@ -160,11 +167,52 @@ private fun <T> rememberGuideHits(
     return outcome
 }
 
+@Composable
+private fun GuideSearchViewport(
+    modifier: Modifier,
+    content: @Composable ColumnScope.(State<Dp>) -> Unit,
+) {
+    // The controls and results share a scrolling pane. With the keyboard open, a taller
+    // inner list can report the last hit visible while its parent still clips that row.
+    // Phase-defer the clamped height to LazyColumn's layout block so IME animation frames
+    // do not recompose the full search body, controls, or visible result rows.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val listHeightState = rememberUpdatedState(maxHeight.coerceIn(1.dp, 360.dp))
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            content(listHeightState)
+        }
+    }
+}
+
 private fun channelQualityBadgeLabel(channel: ChannelEntity): String? = when {
     channel.heightPx >= 2160 -> "4K"
     channel.heightPx >= 720 -> "HD"
     channel.heightPx in 1..719 -> "SD"
     else -> null
+}
+
+// A separate focus target keeps the Guide shortcut out of the playback card's semantics tree.
+@Composable
+private fun GuideChannelSearchRow(
+    modifier: Modifier,
+    onFocused: () -> Unit,
+    onClick: () -> Unit,
+    onJump: (() -> Unit)?,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        DialbirdDoubleRingCard(modifier = modifier.weight(1f), onFocused = onFocused, onClick = onClick) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content,
+            )
+        }
+        if (onJump != null) {
+            DialbirdActionPill(label = stringResource(Res.string.nav_guide_short), maxLines = 1, onClick = onJump)
+        }
+    }
 }
 
 @Composable
@@ -200,12 +248,16 @@ internal fun GuideProgramSearchDialog(
         catalog.recordings.takeIf { saved?.excludeRecorded == true },
         catalog.dispatcharrRecordings.takeIf { saved?.excludeRecorded == true },
     ) { Any() }
+    // Refresh the result snapshots on catalog changes while keeping scroll and focus within
+    // this query and access scope. No stale search results survive an access or source change.
+    val enabledSourceIds = remember(catalog.sources) { catalog.sources.filter { it.enabled }.map { it.id }.toSet() }
+    val navigationScope = remember(catalog.activeProfile, catalog.effectiveParentRules, saved, activeTimeZone.id, enabledSourceIds) { Any() }
     var retrySeq by remember { mutableIntStateOf(0) }
-    val channelOutcome = rememberGuideHits(term, scope, retrySeq = retrySeq) {
+    val channelOutcome = rememberGuideHits(term, scope, resetScope = navigationScope, retrySeq = retrySeq) {
         onSearchChannels(it).distinctBy { ch -> ch.channelId }
     }
     val channelHits = channelOutcome.itemsOrNull
-    val combinedSearchOutcome = rememberGuideHits(term, scope, retrySeq = retrySeq) { q ->
+    val combinedSearchOutcome = rememberGuideHits(term, scope, resetScope = navigationScope, retrySeq = retrySeq) { q ->
         val preset = saved
         if (preset != null) {
             listOf(
@@ -239,14 +291,22 @@ internal fun GuideProgramSearchDialog(
             refreshed.itemsOrNull?.let { liveHits = it }
         }
     }
-    val filteredPrograms = remember(saved != null, combinedSearchHits, liveHits) {
+    val allowCatchup = !(catalog.effectiveParentRules.restricted && catalog.effectiveParentRules.lockReplays)
+    val filteredPrograms = remember(
+        saved != null, combinedSearchHits, liveHits, nowSec, allowCatchup, catalog.catchupCapableSourceIds,
+    ) {
         if (combinedSearchHits == null) {
             null
         } else {
             buildFilteredGuideProgramSearch(
                 isSavedPreset = saved != null,
-                programHits = combinedSearchHits.programHits,
-                liveNowHits = liveHits,
+                programHits = combinedSearchHits.programHits.filter { (channel, program) ->
+                    program.endEpochSec > nowSec || resolveGuideProgramReplayEligibility(
+                        channel, program, nowSec, allowCatchup,
+                        isProgramSyntheticCatchupEligible(channel, program, nowSec, catalog.catchupCapableSourceIds),
+                    ) in listOf(GuideProgramReplayEligibility.DIRECT, GuideProgramReplayEligibility.SYNTHETIC)
+                },
+                liveNowHits = liveHits.filter { hit -> hit.program?.let { nowSec in it.startEpochSec until it.endEpochSec } != false },
             )
         }
     }
@@ -261,7 +321,7 @@ internal fun GuideProgramSearchDialog(
     }
     val libraryHits = libraryOutcome.itemsOrNull
     var selectedTab by remember(libraryEnabled) { mutableStateOf(GuideSearchTab.CHANNELS) }
-    var userSelectedTabManually by remember(term, scope) { mutableStateOf(false) }
+    var userSelectedTabManually by remember(term, navigationScope) { mutableStateOf(false) }
     LaunchedEffect(tv, term, userSelectedTabManually, selectedTab, channelHits, filteredPrograms) {
         if (tv &&
             term.isNotEmpty() &&
@@ -309,10 +369,9 @@ internal fun GuideProgramSearchDialog(
             GuideSearchTab.LIBRARY -> libraryOutcome is GuideSearchOutcome.Loading
         }
     }
-    val allowCatchup = !(catalog.effectiveParentRules.restricted && catalog.effectiveParentRules.lockReplays)
     val searchFocus = remember { FocusRequester() }
-    val positions = remember(term, scope) { GuideSearchPositions() }
-    val lists = remember(term, scope) { GuideSearchTab.entries.associateWith { LazyListState() } }
+    val positions = remember(term, navigationScope) { GuideSearchPositions() }
+    val lists = remember(term, navigationScope) { GuideSearchTab.entries.associateWith { LazyListState() } }
     val listState = lists.getValue(selectedTab)
     val keys = remember(liveNowResults, channelResults, results, library) {
         liveNowResults.map { "gs_live_${it.channel.channelId}" } +
@@ -320,8 +379,12 @@ internal fun GuideProgramSearchDialog(
             results.map { "gs_${it.channel.channelId}_${it.program.startEpochSec}" } +
             library.map { it.key }
     }
-    var pending by remember(term, scope) { mutableStateOf<Pair<GuideSearchTab, Int>?>(null) }
-    val rowTargets = remember(term, scope) { mutableMapOf<String, FocusRequester>() }
+    var pending by remember(term, navigationScope) { mutableStateOf<Pair<GuideSearchTab, Int>?>(null) }
+    val rowTargets = remember(term, navigationScope) { mutableMapOf<String, FocusRequester>() }
+    var resultsFocused by remember(term, navigationScope) { mutableStateOf(false) }
+    LaunchedEffect(scope, libraryScope) {
+        if (tv && resultsFocused && pending == null) pending = selectedTab to 0
+    }
     val tabTargets = remember { GuideSearchTab.entries.associateWith { FocusRequester() } }
     val backGuard = remember { SearchBackKeyGuard() }
     val requested = pending
@@ -333,10 +396,21 @@ internal fun GuideProgramSearchDialog(
     LaunchedEffect(requested, selectedTab, keys, searching) {
         if (requested == null || requested.first != selectedTab || searching) return@LaunchedEffect
         if (requestedIndex != null && targetKey != null) {
-            if (listState.layoutInfo.visibleItemsInfo.none { it.key == targetKey }) listState.scrollToItem(requestedIndex)
-            withFrameNanos { }
-            val focused = runCatching { rowTargets[targetKey]?.requestFocus() }.getOrNull()
-            if (focused != true) runCatching { tabTargets.getValue(selectedTab).requestFocus() }
+            if (listState.layoutInfo.visibleItemsInfo.none { it.key == targetKey }) {
+                listState.scrollToItem(guideSearchRenderedIndex(requestedIndex, liveNowResults.size))
+            }
+            // Lazy items can attach after the first layout pass on slower TVs.
+            var focused = false
+            for (attempt in 1..5) {
+                withFrameNanos { }
+                if (listState.layoutInfo.visibleItemsInfo.any { it.key == targetKey } &&
+                    runCatching { rowTargets[targetKey]?.requestFocus() }.getOrNull() == true
+                ) {
+                    focused = true
+                    break
+                }
+            }
+            if (!focused) runCatching { tabTargets.getValue(selectedTab).requestFocus() }
         }
         pending = null
     }
@@ -365,9 +439,10 @@ internal fun GuideProgramSearchDialog(
         maxWidth = 620.dp,
         initialFocusRequester = searchFocus,
     ) {
-        Column(
+        GuideSearchViewport(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .onPreviewKeyEvent { event ->
                     if (!tv) return@onPreviewKeyEvent false
                     if (event.isBackOrEscapeKey()) {
@@ -391,8 +466,7 @@ internal fun GuideProgramSearchDialog(
                     }
                     false
                 },
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        ) { listHeightState ->
             val voiceSearchGuideDesc = stringResource(Res.string.a11y_voice_search_guide)
             val voiceSearchGuidePrompt = stringResource(Res.string.guide_search_voice_prompt)
             Row(
@@ -529,12 +603,11 @@ internal fun GuideProgramSearchDialog(
                     Text(stringResource(if (tv) Res.string.guide_tab_empty else Res.string.guide_search_no_results), color = DialbirdTextMuted, fontSize = 13.sp)
                 }
                 else -> {
-                    var resultsFocused by remember { mutableStateOf(false) }
                     val liveBadgeLabel = stringResource(Res.string.common_live)
                     val verifiedGameBadgeLabel = stringResource(Res.string.search_verified_game_badge)
-                    val guideShortLabel = stringResource(Res.string.nav_guide_short)
                     val catchupBadgeLabel = stringResource(Res.string.common_catchup)
                     val upcomingBadgeLabel = stringResource(Res.string.common_upcoming)
+                    val guideShortLabel = stringResource(Res.string.nav_guide_short)
                     val liveNowSectionLabel = stringResource(Res.string.search_live_now_section)
                     val channelsShortLabel = stringResource(Res.string.nav_channels_short)
                     val upcomingSectionLabel = stringResource(Res.string.search_upcoming_section)
@@ -544,7 +617,14 @@ internal fun GuideProgramSearchDialog(
                     }
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                        modifier = Modifier.fillMaxWidth().layout { measurable, constraints ->
+                            val maxPx = listHeightState.value.roundToPx().coerceAtLeast(1)
+                            val minPx = minOf(120.dp.roundToPx(), maxPx)
+                            val placeable = measurable.measure(constraints.copy(minHeight = minPx, maxHeight = maxPx))
+                            layout(placeable.width, placeable.height) {
+                                placeable.placeRelative(0, 0)
+                            }
+                        }
                             .onFocusChanged { resultsFocused = it.hasFocus }.focusGroup()
                             .onPreviewKeyEvent { event ->
                             if (!tv || (event.key == Key.Back && PlatformSystemInfo.sdkInt > 0)) return@onPreviewKeyEvent false
@@ -601,59 +681,49 @@ internal fun GuideProgramSearchDialog(
                                 val qualityTag = channelQualityBadgeLabel(ch)
                                 val prog = hit.program
                                 val headline = hit.verifiedGameLabel.ifBlank { prog?.title.orEmpty() }.ifBlank { dispTitle }
-                                val timeSuffix = prog?.let { p ->
-                                    val range = LocaleFormatters.bidiWrap(
-                                        "${formatEpochClock(p.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(p.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
-                                        isRtl,
-                                    )
-                                    " · $range"
-                                }.orEmpty()
+                                val timeSuffix = remember(prog, activeTimeZone, use24Hour, activeLocale, isRtl) {
+                                    prog?.let { p ->
+                                        val range = LocaleFormatters.bidiWrap(
+                                            "${formatEpochClock(p.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(p.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+                                            isRtl,
+                                        )
+                                        " · $range"
+                                    }.orEmpty()
+                                }
                                 val id = "gs_live_${ch.channelId}"
-                                DialbirdDoubleRingCard(
+                                GuideChannelSearchRow(
                                     modifier = rowModifier(id),
                                     onFocused = { positions.focused(selectedTab, keys, id) },
                                     onClick = { onSelectChannel(ch) },
+                                    onJump = onJumpToGuideChannel?.let { jump -> { jump(ch) } },
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ChannelBadgeOrLogo(ch, size = 34.dp)
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    text = "$numPrefix$dispTitle",
-                                                    color = DialbirdWhite,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f, fill = false),
-                                                )
-                                                if (qualityTag != null) {
-                                                    DialbirdMetadataTag(qualityTag, DialbirdAccentText)
-                                                }
-                                                DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
-                                                if (hit.isVerifiedLiveGame) {
-                                                    DialbirdMetadataTag(verifiedGameBadgeLabel, DialbirdGold)
-                                                }
-                                            }
+                                    ChannelBadgeOrLogo(ch, size = 34.dp)
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Text(
-                                                text = "$headline$timeSuffix",
-                                                color = DialbirdTextMuted,
-                                                fontSize = 11.sp,
+                                                text = "$numPrefix$dispTitle",
+                                                color = DialbirdWhite,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
+                                            if (qualityTag != null) {
+                                                DialbirdMetadataTag(qualityTag, DialbirdAccentText)
+                                            }
+                                            DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
+                                            if (hit.isVerifiedLiveGame) {
+                                                DialbirdMetadataTag(verifiedGameBadgeLabel, DialbirdGold)
+                                            }
                                         }
-                                        if (onJumpToGuideChannel != null) {
-                                            DialbirdActionPill(
-                                                label = guideShortLabel,
-                                                maxLines = 1,
-                                                onClick = { onJumpToGuideChannel(ch) },
-                                            )
-                                        }
+                                        Text(
+                                            text = "$headline$timeSuffix",
+                                            color = DialbirdTextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                 }
                             }
@@ -672,7 +742,18 @@ internal fun GuideProgramSearchDialog(
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
                                     ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
                                 val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
-                                val nowProg = EpgSelectionPolicy.selectCurrentAndNext(epgByChannelId[ch.channelId].orEmpty(), nowSec).first
+                                val schedule = epgByChannelId[ch.channelId].orEmpty()
+                                // Selection can change only at an airing boundary. Support clock
+                                // corrections and arbitrary schedule order without rounding to minutes.
+                                val edges = remember(schedule) {
+                                    LongArray(schedule.size * 2) { i ->
+                                        val p = schedule[i / 2]
+                                        if (i % 2 == 0) p.startEpochSec else p.endEpochSec
+                                    }.apply { sort() }
+                                }
+                                val nowProg = remember(schedule, edges.binarySearch(nowSec)) {
+                                    EpgSelectionPolicy.selectCurrentAndNext(schedule, nowSec).first
+                                }
                                 val rawGroupLabel = pref?.customGroup?.takeIf { it.isNotBlank() } ?: ch.bucket.ifBlank { ch.rawGroup }
                                 val groupLabel = DialbirdStringMappers.localizedBucketLabel(rawGroupLabel)
                                 val subText = if (nowProg != null && nowProg.title.isNotBlank()) {
@@ -681,45 +762,33 @@ internal fun GuideProgramSearchDialog(
                                     groupLabel
                                 }
                                 val id = "gs_ch_${ch.channelId}"
-                                DialbirdDoubleRingCard(
+                                GuideChannelSearchRow(
                                     modifier = rowModifier(id),
                                     onFocused = { positions.focused(selectedTab, keys, id) },
                                     onClick = { onSelectChannel(ch) },
+                                    onJump = onJumpToGuideChannel?.let { jump -> { jump(ch) } },
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ChannelBadgeOrLogo(ch, size = 34.dp)
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    text = "$numPrefix$dispTitle",
-                                                    color = DialbirdWhite,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f, fill = false),
-                                                )
-                                                DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
-                                            }
-                                            if (subText.isNotBlank()) {
-                                                Text(
-                                                    text = subText,
-                                                    color = DialbirdTextMuted,
-                                                    fontSize = 11.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                        if (onJumpToGuideChannel != null) {
-                                            DialbirdActionPill(
-                                                label = guideShortLabel,
+                                    ChannelBadgeOrLogo(ch, size = 34.dp)
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "$numPrefix$dispTitle",
+                                                color = DialbirdWhite,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
-                                                onClick = { onJumpToGuideChannel(ch) },
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            DialbirdMetadataTag(liveBadgeLabel, DialbirdLiveGreen)
+                                        }
+                                        if (subText.isNotBlank()) {
+                                            Text(
+                                                text = subText,
+                                                color = DialbirdTextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                     }
@@ -767,15 +836,19 @@ internal fun GuideProgramSearchDialog(
                             )
                             val isPastCatchup = replayEligibility == GuideProgramReplayEligibility.DIRECT ||
                                 replayEligibility == GuideProgramReplayEligibility.SYNTHETIC
-                            val dayStr = LocaleFormatters.formatDayDate(
-                                epochMillis = prog.startEpochSec * 1000L,
-                                zoneId = activeTimeZone.toZoneId(),
-                                locale = activeLocale,
-                            )
-                            val timeRange = LocaleFormatters.bidiWrap(
-                                "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
-                                isRtl,
-                            )
+                            val dayStr = remember(prog.startEpochSec, activeTimeZone, activeLocale) {
+                                LocaleFormatters.formatDayDate(
+                                    epochMillis = prog.startEpochSec * 1000L,
+                                    zoneId = activeTimeZone.toZoneId(),
+                                    locale = activeLocale,
+                                )
+                            }
+                            val timeRange = remember(prog, activeTimeZone, use24Hour, activeLocale, isRtl) {
+                                LocaleFormatters.bidiWrap(
+                                    "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+                                    isRtl,
+                                )
+                            }
                             val id = "gs_${hit.channel.channelId}_${hit.program.startEpochSec}"
                             val channelTitle = guideStore.resolveDisplayChannelTitle(hit.channel, catalog)
                             DialbirdDoubleRingCard(

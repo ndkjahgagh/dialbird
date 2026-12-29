@@ -36,6 +36,9 @@ import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.WString
 import com.sun.jna.platform.win32.Guid
+import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef.HWND
+import com.sun.jna.platform.win32.WinUser
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
@@ -162,9 +165,17 @@ internal object Win32WindowStyle {
         val hwnd = runCatching { Native.getWindowPointer(window) }.getOrNull() ?: return
         val dwm = Dwmapi.INSTANCE ?: return
         val flag = IntByReference(if (isDark) 1 else 0)
-        val hr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, flag, 4)
+        var hr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, flag, 4)
         if (hr != 0) {
-            dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, flag, 4)
+            hr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, flag, 4)
+        }
+        if (hr == 0) {
+            // Repaint the non-client frame without stealing focus, changing its z-order or resizing video.
+            User32.INSTANCE.SetWindowPos(
+                HWND(hwnd), null, 0, 0, 0, 0,
+                WinUser.SWP_FRAMECHANGED or WinUser.SWP_NOSIZE or WinUser.SWP_NOMOVE or
+                    WinUser.SWP_NOACTIVATE or WinUser.SWP_NOZORDER or WinUser.SWP_NOOWNERZORDER,
+            )
         }
     }
 
@@ -305,14 +316,19 @@ internal object Win32WindowStyle {
         val effectiveTitle = dialogTitle.ifBlank {
             DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle
         }
-        val activeOwner = owner?.takeIf { it.isDisplayable }
-            ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isDisplayable }
-            ?: Window.getWindows().firstOrNull { it.isShowing && it.isActive }
-            ?: Window.getWindows().firstOrNull { it.isShowing }
+        val resolveOwner = java.util.concurrent.FutureTask<Pair<Window?, Long?>> {
+            val active = owner?.takeIf { it.isShowing }
+                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isShowing }
+                ?: Window.getWindows().firstOrNull { it.isShowing && it.isActive }
+                ?: Window.getWindows().firstOrNull { it.isShowing }
+            val hwnd = if (Platform.isWindows() && active != null) {
+                runCatching { Pointer.nativeValue(Native.getWindowPointer(active)) }.getOrNull()?.takeIf { it != 0L }
+            } else null
+            active to hwnd
+        }
+        if (SwingUtilities.isEventDispatchThread()) resolveOwner.run() else SwingUtilities.invokeAndWait(resolveOwner)
+        val (activeOwner, ownerHwnd) = resolveOwner.get()
         if (Platform.isWindows()) {
-            val ownerHwnd = activeOwner?.let {
-                runCatching { Pointer.nativeValue(Native.getWindowPointer(it)) }.getOrNull()
-            }?.takeIf { it != 0L }
             val outcome = pickDirectoryWindowsCom(
                 initialDir = initialDir,
                 title = effectiveTitle,
@@ -352,13 +368,22 @@ class WindowsPlatformUiBridge(
         File.createTempFile("dialbird-demo-", ".mp4", root)
     }
 
-    private val preferenceWriter = DesktopPreferenceWriter()
+    private val preferenceWriter = localeHost.preferenceWriter
     private val diagnosticsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Main-thread window handoff. Fire only after an external process actually starts. */
+    internal var onExternalPlayerStarted: (() -> Unit)? = null
     private val activeSavedPlayers = CopyOnWriteArraySet<WindowsSavedRecordingPlayer>()
+    @Volatile private var savedVideoHidden = false
+
+    fun setSavedVideoHidden(hidden: Boolean) {
+        savedVideoHidden = hidden
+        activeSavedPlayers.forEach { it.engine.setBackgroundAudioOnly(hidden) }
+    }
 
     /** M246: Tracks active saved-recording players so desktop volume and mute changes apply live. */
     fun registerSavedRecordingPlayer(player: WindowsSavedRecordingPlayer) {
         activeSavedPlayers.add(player)
+        if (savedVideoHidden) player.engine.setBackgroundAudioOnly(true)
         player.setVolume(volumeFraction)
         player.setMuted(volumeFraction <= 0.001f)
     }
@@ -368,9 +393,10 @@ class WindowsPlatformUiBridge(
     }
 
     override fun close() {
+        onExternalPlayerStarted = null
         activeSavedPlayers.clear()
         diagnosticsScope.cancel()
-        preferenceWriter.close()
+        localeHost.close()
     }
 
     override val recordingRequiresAwakeHost: Boolean = Platform.isLinux() || Platform.isMac()
@@ -382,25 +408,31 @@ class WindowsPlatformUiBridge(
 
     override fun getMediaVolumeFraction(): Float = volumeFraction
 
+    private var lastAudibleVolume = volumeFraction.takeIf { it > 0.001f } ?: 0.5f
+
     override fun setMediaVolumeFraction(fraction: Float) {
+        setVolume(fraction, includeSavedPlayers = true)
+    }
+
+    private fun setVolume(fraction: Float, includeSavedPlayers: Boolean) {
         val clamped = clampVolumeFraction(fraction)
         volumeFraction = clamped
+        if (clamped > 0.001f) lastAudibleVolume = clamped
         playbackEngine.setDefaultSlotVolume(clamped)
         val percent = (clamped * 100f).roundToInt().coerceIn(0, 100)
         if (prefs != null) preferenceWriter.queue(PREF_DESKTOP_VOLUME_PERCENT, 150) {
             prefs.edit { putInt(PREF_DESKTOP_VOLUME_PERCENT, percent) }
         }
         val muted = clamped <= 0.001f
-        activeSavedPlayers.forEach { sp ->
+        if (includeSavedPlayers) activeSavedPlayers.forEach { sp ->
             sp.setVolume(clamped)
             sp.setMuted(muted)
         }
         val activeSlots = playbackEngine.slots.value
         val focusedAudioSlot = playbackEngine.focusedAudioSlotId()
         activeSlots.forEach { (slotId, slotState) ->
-            if (muted) {
-                playbackEngine.setSlotMute(slotId, true)
-            } else if (!slotState.isMultiView || slotId == focusedAudioSlot) {
+            // A zero global volume already silences the mixer. Do not latch it into per-tile mute.
+            if (!muted && (!slotState.isMultiView || slotId == focusedAudioSlot)) {
                 // VP1-DSK-06: scrolling volume above 0% in Multi-View must unmute the focused audio tile.
                 playbackEngine.setSlotMute(slotId, false)
             }
@@ -415,31 +447,28 @@ class WindowsPlatformUiBridge(
         return next
     }
 
-    /** Toggles mute on slot 0 while preserving the stored non-zero [volumeFraction]. */
+    /** Mute changes the mixer's mute bit only. Each tile keeps its own gain and other players keep their state. */
     fun toggleMuteSlot(slotId: Int = 0): Boolean {
-        val slot = playbackEngine.acquireSlot(slotId)
+        playbackEngine.acquireSlot(slotId)
+        if (volumeFraction <= 0.001f) {
+            setVolume(lastAudibleVolume, includeSavedPlayers = false)
+            playbackEngine.setSlotMute(slotId, false)
+            return false
+        }
         val nextMute = !playbackEngine.getSlotMute(slotId)
         playbackEngine.setSlotMute(slotId, nextMute)
-        activeSavedPlayers.forEach { sp -> sp.setMuted(nextMute) }
-        if (nextMute) {
-            slot.setVolume(0f)
-        } else {
-            val restored = if (volumeFraction <= 0.001f) {
-                val fallback = 0.5f
-                volumeFraction = fallback
-                playbackEngine.setDefaultSlotVolume(fallback)
-                if (prefs != null) {
-                    preferenceWriter.queue(PREF_DESKTOP_VOLUME_PERCENT, 150) {
-                        prefs.edit { putInt(PREF_DESKTOP_VOLUME_PERCENT, 50) }
-                    }
-                }
-                fallback
-            } else {
-                volumeFraction
-            }
-            slot.setVolume(restored)
-        }
         return nextMute
+    }
+
+    fun toggleSavedPlayerMute(): Boolean? {
+        val player = activeSavedPlayers.lastOrNull() ?: return null
+        if (volumeFraction <= 0.001f) {
+            setVolume(lastAudibleVolume, includeSavedPlayers = false)
+            player.setVolume(lastAudibleVolume)
+            player.setMuted(false)
+            return false
+        }
+        return player.toggleMuted()
     }
 
     /**
@@ -450,9 +479,7 @@ class WindowsPlatformUiBridge(
         val cur = volumeFraction
         playbackEngine.setDefaultSlotVolume(cur)
         if (!playbackEngine.hasSlot(slotId)) return
-        val muted = playbackEngine.getSlotMute(slotId) || cur <= 0.001f
-        playbackEngine.setSlotMute(slotId, muted)
-        playbackEngine.acquireSlot(slotId).setVolume(if (muted) 0f else cur)
+        playbackEngine.acquireSlot(slotId).setVolume(cur)
     }
 
     override fun activeLocale(): Locale =
@@ -719,7 +746,12 @@ class WindowsPlatformUiBridge(
             false
         }
         if (launched) {
-            withContext(Dispatchers.Main) { if (targetStillCurrent()) onLaunched() }
+            withContext(Dispatchers.Main) {
+                if (targetStillCurrent()) {
+                    onExternalPlayerStarted?.invoke()
+                    onLaunched()
+                }
+            }
             return
         }
         restoreLocalSession()

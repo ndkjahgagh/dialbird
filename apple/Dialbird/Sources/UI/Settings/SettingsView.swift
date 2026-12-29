@@ -84,16 +84,9 @@ struct SettingsView: View {
         var id: String { rawValue }
     }
 
-    static func formatMinuteOfDay(_ rawMinute: Int, use24Hour: Bool) -> String {
+    static func formatMinuteOfDay(_ rawMinute: Int, use24Hour: Bool, locale: Locale = .current) -> String {
         let normalized = ((rawMinute % 1440) + 1440) % 1440
-        let hour24 = normalized / 60
-        let minute = normalized % 60
-        if use24Hour {
-            return String(format: "%02lld:%02lld", Int64(hour24), Int64(minute))
-        }
-        let hour12 = (hour24 % 12 == 0) ? 12 : (hour24 % 12)
-        let suffix = hour24 >= 12 ? "PM" : "AM"
-        return String(format: "%lld:%02lld %@", Int64(hour12), Int64(minute), suffix)
+        return RecurringRuleFormat.clock(normalized, use24Hour: use24Hour, locale: locale)
     }
 
     var body: some View {
@@ -104,7 +97,7 @@ struct SettingsView: View {
         let sourcesTitle = model.pluralLoc("sources", count: st.sources.count)
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 Text(model.loc("nav_settings"))
                     .font(DialbirdTheme.font(26, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
@@ -258,12 +251,14 @@ struct SettingsView: View {
                     DialbirdPill(title: model.loc("settings_step_minus_30m"), isSelected: false)
                 }
                 .buttonStyle(.dialbirdPillFocus)
+                .accessibilityLabel(Text("\(label), \(model.loc("settings_step_minus_30m"))"))
                 Button {
                     onStep(30)
                 } label: {
                     DialbirdPill(title: model.loc("settings_step_plus_30m"), isSelected: false)
                 }
                 .buttonStyle(.dialbirdPillFocus)
+                .accessibilityLabel(Text("\(label), \(model.loc("settings_step_plus_30m"))"))
             }
         }
     }
@@ -314,10 +309,11 @@ struct ApplePrivacyPolicySheet: View {
                     Text(policyUrlString)
                         .font(.footnote.monospaced())
                         .foregroundStyle(.primary)
+                        .focusable()
                     #else
                     if let url = URL(string: policyUrlString) {
                         Link(model.loc("settings_privacy_open_public"), destination: url)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
                     } else {
                         Text(policyUrlString)
                             .font(.footnote.monospaced())
@@ -344,5 +340,9 @@ struct ApplePrivacyPolicySheet: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
+        #if os(tvOS)
+        .accessibilityElement(children: .combine)
+        .focusable()
+        #endif
     }
 }

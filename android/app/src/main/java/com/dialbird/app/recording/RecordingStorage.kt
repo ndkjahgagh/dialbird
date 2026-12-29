@@ -64,13 +64,8 @@ object RecordingStorage {
     }
 
     fun clearSafTreeUri(context: Context) {
-        val existing = readSafTreeUri(context)
-        if (existing != null) {
-            runCatching {
-                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                context.contentResolver.releasePersistableUriPermission(existing, flags)
-            }
-        }
+        // This changes only the destination for future captures. Saved and in-flight
+        // recordings may still reference documents whose only grant is this tree.
         saveSafTreeUri(context, null)
     }
 
@@ -130,7 +125,7 @@ object RecordingStorage {
 
     /**
      * Pure short-circuiting size resolution helper: avoids opening a redundant file descriptor
-     * Binder IPC when `ContentResolver.query(OpenableColumns.SIZE)` already returns a valid `> 0` size.
+     * Binder IPC when `ContentResolver.query(OpenableColumns.SIZE)` already returns a valid whole-packet size.
      */
     /**
      * Typed result for SAF document size probing (`H01`) so transient provider I/O failures or
@@ -147,7 +142,7 @@ object RecordingStorage {
         openStatSize: () -> Long?,
     ): Long? {
         val queriedSize = querySize()
-        if (queriedSize != null && queriedSize > 0L) return queriedSize
+        if (queriedSize != null && queriedSize >= MIN_VALID_TS_BYTES) return queriedSize
         val statSize = openStatSize() ?: return null
         return when {
             statSize >= 0L -> maxOf(statSize, queriedSize ?: 0L)
@@ -157,11 +152,15 @@ object RecordingStorage {
         }
     }
 
-    fun probeSafDocumentSize(context: Context, uri: Uri): SafSizeProbe {
-        val size = safDocumentByteSize(context, uri)
+    fun probeSafDocumentSize(context: Context, uri: Uri, writtenBytes: Long = 0L): SafSizeProbe =
+        classifySafSize(safDocumentByteSize(context, uri), writtenBytes)
+
+    internal fun classifySafSize(size: Long?, writtenBytes: Long): SafSizeProbe {
         return when {
             size == null || size < 0L -> SafSizeProbe.Indeterminate
             size >= MIN_VALID_TS_BYTES -> SafSizeProbe.Present(size)
+            // Some providers update both the cursor and the descriptor after close.
+            writtenBytes >= MIN_VALID_TS_BYTES -> SafSizeProbe.Indeterminate
             else -> SafSizeProbe.Empty
         }
     }

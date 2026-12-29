@@ -41,29 +41,52 @@ object DialbirdStringMappers {
     private val ESPN_OT_RE = Regex("""\b(\d*)OT\b""")
     private val ESPN_QUARTER_RE = Regex("""\bQ([1-4])\b""")
     private val ESPN_TOP_RE = Regex("""\bTop\b""")
-    private val ESPN_BOT_RE = Regex("""\bBot\b""")
+    private val ESPN_BOT_RE = Regex("""\bBot(?:tom)?\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_SEGMENT_RE = Regex("""\b(\d+)(?:st|nd|rd|th)?\s+(period|half|inning)\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_INNING_RE = Regex("""\b(Top|Bot(?:tom)?|Mid)\s+(\d+)(?:st|nd|rd|th)\b""", RegexOption.IGNORE_CASE)
+    private val ALT_SUFFIX_RE = Regex("""(?:\s*•\s*Alt)+$""", RegexOption.IGNORE_CASE)
     private val ESPN_MID_RE = Regex("""\bMid\b""")
 
     /**
      * Maps canonical bucket names to string resources directly so Frame 1 UI rendering
      * never triggers [com.dialbird.app.data.mapping.SmartChannelMapper]'s heavy `<clinit>`.
      */
-    fun bucketLabelRes(canonicalBucket: String): StringResource? = when (canonicalBucket.trim().lowercase(Locale.US)) {
-        "us sports", "sports" -> Res.string.bucket_sports
-        "local tv", "us local tv", "local news" -> Res.string.bucket_local_news
-        "regional tv" -> Res.string.bucket_regional_tv
-        "live events" -> Res.string.bucket_live_events
-        "us news", "news" -> Res.string.bucket_news
-        "us movies", "movies" -> Res.string.bucket_movies
-        "us entertainment", "entertainment" -> Res.string.bucket_entertainment
-        "us kids", "kids" -> Res.string.bucket_kids
-        "music" -> Res.string.bucket_music
-        "us documentaries", "documentary", "documentaries" -> Res.string.bucket_documentary
-        "lifestyle" -> Res.string.bucket_lifestyle
-        "international" -> Res.string.bucket_international
-        "other", "uncategorized" -> Res.string.bucket_other
-        "live tv" -> Res.string.bucket_live_tv
+    enum class BucketLabel { SPORTS, LOCAL_NEWS, REGIONAL_TV, LIVE_EVENTS, NEWS, MOVIES, ENTERTAINMENT, KIDS, MUSIC, DOCUMENTARY, LIFESTYLE, INTERNATIONAL, OTHER, LIVE_TV }
+
+    fun bucketLabel(canonicalBucket: String): BucketLabel? = when (canonicalBucket.trim().lowercase(Locale.ROOT)) {
+        "us sports", "sports" -> BucketLabel.SPORTS
+        "local tv", "us local tv", "local news" -> BucketLabel.LOCAL_NEWS
+        "regional tv" -> BucketLabel.REGIONAL_TV
+        "live events" -> BucketLabel.LIVE_EVENTS
+        "us news", "news" -> BucketLabel.NEWS
+        "us movies", "movies" -> BucketLabel.MOVIES
+        "us entertainment", "entertainment" -> BucketLabel.ENTERTAINMENT
+        "us kids", "kids" -> BucketLabel.KIDS
+        "music" -> BucketLabel.MUSIC
+        "us documentaries", "documentary", "documentaries" -> BucketLabel.DOCUMENTARY
+        "lifestyle" -> BucketLabel.LIFESTYLE
+        "international" -> BucketLabel.INTERNATIONAL
+        "other", "uncategorized" -> BucketLabel.OTHER
+        "live tv" -> BucketLabel.LIVE_TV
         else -> null
+    }
+
+    fun bucketLabelRes(canonicalBucket: String): StringResource? = when (bucketLabel(canonicalBucket)) {
+        BucketLabel.SPORTS -> Res.string.bucket_sports
+        BucketLabel.LOCAL_NEWS -> Res.string.bucket_local_news
+        BucketLabel.REGIONAL_TV -> Res.string.bucket_regional_tv
+        BucketLabel.LIVE_EVENTS -> Res.string.bucket_live_events
+        BucketLabel.NEWS -> Res.string.bucket_news
+        BucketLabel.MOVIES -> Res.string.bucket_movies
+        BucketLabel.ENTERTAINMENT -> Res.string.bucket_entertainment
+        BucketLabel.KIDS -> Res.string.bucket_kids
+        BucketLabel.MUSIC -> Res.string.bucket_music
+        BucketLabel.DOCUMENTARY -> Res.string.bucket_documentary
+        BucketLabel.LIFESTYLE -> Res.string.bucket_lifestyle
+        BucketLabel.INTERNATIONAL -> Res.string.bucket_international
+        BucketLabel.OTHER -> Res.string.bucket_other
+        BucketLabel.LIVE_TV -> Res.string.bucket_live_tv
+        null -> null
     }
 
     @Composable
@@ -88,22 +111,42 @@ object DialbirdStringMappers {
         return stringResource(resId)
     }
 
-    fun leagueLabelRes(leagueKey: String): StringResource? = when (leagueKey.trim().lowercase(Locale.US)) {
-        "nfl" -> Res.string.sports_league_nfl
-        "cfb", "ncaaf" -> Res.string.sports_league_cfb
-        "nba" -> Res.string.sports_league_nba
-        "nhl" -> Res.string.sports_league_nhl
-        "mlb" -> Res.string.sports_league_mlb
-        "ncaab", "cbb", "ncaam" -> Res.string.sports_league_ncaab
-        "college-baseball" -> Res.string.sports_league_college_baseball
-        "ufc", "mma" -> Res.string.sports_league_ufc
-        "golf", "pga" -> Res.string.sports_league_golf
-        "f1" -> Res.string.sports_league_f1
-        "epl" -> Res.string.sports_league_epl
-        "mls" -> Res.string.sports_league_mls
-        "ucl" -> Res.string.sports_league_ucl
-        "provider" -> Res.string.sports_league_provider
+    enum class LeagueLabel { NFL, CFB, NBA, NHL, MLB, NCAAB, COLLEGE_BASEBALL, UFC, GOLF, F1, EPL, MLS, UCL, PROVIDER }
+
+    fun leagueLabel(leagueKey: String): LeagueLabel? = when (leagueKey.trim().lowercase(Locale.ROOT)) {
+        "nfl" -> LeagueLabel.NFL
+        "cfb", "ncaaf" -> LeagueLabel.CFB
+        "nba" -> LeagueLabel.NBA
+        "nhl" -> LeagueLabel.NHL
+        "mlb" -> LeagueLabel.MLB
+        "ncaab", "cbb", "ncaam" -> LeagueLabel.NCAAB
+        "college-baseball" -> LeagueLabel.COLLEGE_BASEBALL
+        "ufc", "mma" -> LeagueLabel.UFC
+        "golf", "pga" -> LeagueLabel.GOLF
+        "f1" -> LeagueLabel.F1
+        "epl" -> LeagueLabel.EPL
+        "mls" -> LeagueLabel.MLS
+        "ucl" -> LeagueLabel.UCL
+        "provider" -> LeagueLabel.PROVIDER
         else -> null
+    }
+
+    fun leagueLabelRes(leagueKey: String): StringResource? = when (leagueLabel(leagueKey)) {
+        LeagueLabel.NFL -> Res.string.sports_league_nfl
+        LeagueLabel.CFB -> Res.string.sports_league_cfb
+        LeagueLabel.NBA -> Res.string.sports_league_nba
+        LeagueLabel.NHL -> Res.string.sports_league_nhl
+        LeagueLabel.MLB -> Res.string.sports_league_mlb
+        LeagueLabel.NCAAB -> Res.string.sports_league_ncaab
+        LeagueLabel.COLLEGE_BASEBALL -> Res.string.sports_league_college_baseball
+        LeagueLabel.UFC -> Res.string.sports_league_ufc
+        LeagueLabel.GOLF -> Res.string.sports_league_golf
+        LeagueLabel.F1 -> Res.string.sports_league_f1
+        LeagueLabel.EPL -> Res.string.sports_league_epl
+        LeagueLabel.MLS -> Res.string.sports_league_mls
+        LeagueLabel.UCL -> Res.string.sports_league_ucl
+        LeagueLabel.PROVIDER -> Res.string.sports_league_provider
+        null -> null
     }
 
     @Composable
@@ -126,14 +169,30 @@ object DialbirdStringMappers {
         topLabel: String,
         botLabel: String,
         midLabel: String,
-        quarterPrefix: String,
+        quarterPrefix: String = "Q",
         quarterFormat: String = "$quarterPrefix%1\$s",
         otFormat: String = "%1\$s$otLabel",
+        periodFormat: String? = null,
+        halfFormat: String? = null,
+        inningFormat: String? = null,
     ): String {
         if (raw.isBlank()) return ""
         fun formatQuarter(num: String): String = quarterFormat.replace("%1\$s", num)
         fun formatOt(num: String): String = if (num.isEmpty()) otLabel else otFormat.replace("%1\$s", num)
         var s = raw.replace("•", "·").trim()
+        s = ESPN_SEGMENT_RE.replace(s) { match ->
+            val format = when (match.groupValues[2].lowercase(Locale.ROOT)) {
+                "period" -> periodFormat
+                "half" -> halfFormat
+                else -> inningFormat
+            }
+            format?.replace("%1\$s", match.groupValues[1]) ?: match.value
+        }
+        if (inningFormat != null) {
+            s = ESPN_INNING_RE.replace(s) { match ->
+                match.groupValues[1] + " " + inningFormat.replace("%1\$s", match.groupValues[2])
+            }
+        }
         s = ESPN_HALFTIME_RE.replace(s, Regex.escapeReplacement(halftimeLabel))
         s = ESPN_END_OF_RE.replace(s, Regex.escapeReplacement(endOfLabel))
         s = ESPN_DELAYED_RE.replace(s, Regex.escapeReplacement(delayedLabel))
@@ -161,7 +220,9 @@ object DialbirdStringMappers {
         topLabel = stringResource(Res.string.sports_espn_top),
         botLabel = stringResource(Res.string.sports_espn_bot),
         midLabel = stringResource(Res.string.sports_espn_mid),
-        quarterPrefix = stringResource(Res.string.sports_espn_quarter_prefix),
+        periodFormat = stringResource(Res.string.sports_espn_period_fmt),
+        halfFormat = stringResource(Res.string.sports_espn_half_fmt),
+        inningFormat = stringResource(Res.string.sports_espn_inning_fmt),
         quarterFormat = stringResource(Res.string.sports_espn_quarter_fmt),
         otFormat = stringResource(Res.string.sports_espn_ot_fmt),
     )
@@ -195,12 +256,14 @@ object DialbirdStringMappers {
         return if (idx >= 0) "${raw.substring(0, idx)}$sep$translatedSport" else translatedSport
     }
 
+    internal fun feedBadgeBase(raw: String): String = raw.replace(ALT_SUFFIX_RE, "").trim()
+
     @Composable
     fun localizedFeedBadgeLabel(feed: GameFeedOption): String {
         val raw = feed.badge.trim()
         if (raw.isEmpty()) return stringResource(Res.string.sports_broadcast_fallback)
-        val isAlt = raw.endsWith("• Alt")
-        val base = if (isAlt) raw.removeSuffix("• Alt").trim() else raw
+        val base = feedBadgeBase(raw)
+        val isAlt = base != raw
         val baseRes = when (base.lowercase(Locale.US)) {
             "verified epg" -> Res.string.sports_badge_verified_epg
             "home market (inferred)" -> Res.string.sports_badge_home_market
@@ -213,6 +276,16 @@ object DialbirdStringMappers {
         }
         val baseLabel = if (baseRes != null) stringResource(baseRes) else base
         return if (isAlt) stringResource(Res.string.sports_badge_alt_suffix, baseLabel) else baseLabel
+    }
+
+    internal fun scheduledGameLabel(
+        startSec: Long, includeDate: Boolean, timeZone: TimeZone, use24Hour: Boolean, locale: Locale,
+    ): String {
+        val epochMs = startSec * 1_000L
+        val zone = timeZone.toZoneId()
+        val time = LocaleFormatters.formatTimeWithZone(epochMs, zone, use24Hour, locale)
+        val label = if (includeDate) LocaleFormatters.formatDayDate(epochMs, zone, locale) + " · " + time else time
+        return LocaleFormatters.bidiWrap(label, DialbirdLocales.isRtlLocale(locale))
     }
 
     @Composable
@@ -247,7 +320,7 @@ object DialbirdStringMappers {
         }
         GameStatusCategory.SCHEDULED -> {
             if (game.startTs > 0L) {
-                GameScorecardPolicy.formatScheduledStartTime(game.startTs, includeDateForScheduled, timeZone.id, use24Hour, locale.toLanguageTag())
+                scheduledGameLabel(game.startTs, includeDateForScheduled, timeZone, use24Hour, locale)
             } else {
                 val det = game.statusDetail.replace("•", "·").trim()
                 when {
@@ -296,6 +369,7 @@ object DialbirdStringMappers {
             Recording.PARTIAL -> Res.string.recordings_status_partial
             Recording.FAILED -> Res.string.recordings_status_failed
             Recording.SKIPPED -> Res.string.recordings_status_skipped
+            Recording.DELETING -> Res.string.recordings_status_deleting
             else -> Res.string.recordings_status_failed
         }
     }

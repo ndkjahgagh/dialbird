@@ -338,15 +338,20 @@ data class TextCue(
     val line: Float? = null,
     val position: Float? = null,
     val size: Float? = null,
+    /** Opaque playback-scoped key. Keep native bitmaps out of the shared delay queue. */
+    val bitmapId: Long? = null,
 )
 
 data class VideoLimits(val maxWidth: Int, val maxHeight: Int, val maxBitDepth: Int) {
-    /** What at least one of two decoders can handle. */
-    fun orBetter(other: VideoLimits) = VideoLimits(
-        maxOf(maxWidth, other.maxWidth),
-        maxOf(maxHeight, other.maxHeight),
-        maxOf(maxBitDepth, other.maxBitDepth),
-    )
+    fun supports(width: Int, height: Int, depth: Int): Boolean =
+        width <= maxWidth && height <= maxHeight && depth <= maxBitDepth
+
+    /** Jellyfin's per-codec conditions form one rectangle. Advertise a real decoder. */
+    fun orBetter(other: VideoLimits): VideoLimits {
+        val area = maxWidth.toLong() * maxHeight
+        val otherArea = other.maxWidth.toLong() * other.maxHeight
+        return if (otherArea > area || (otherArea == area && other.maxBitDepth > maxBitDepth)) other else this
+    }
 }
 
 data class DeviceCapabilitySnapshot(
@@ -361,7 +366,14 @@ data class DeviceCapabilitySnapshot(
     val bluetoothAudioActive: Boolean = false,
     /** Limits by codec name. A codec that is missing has no known limit. */
     val videoLimits: Map<String, VideoLimits> = emptyMap(),
+    val decoderVideoLimits: Map<String, List<VideoLimits>> = emptyMap(),
 ) {
+    fun supportsVideoFormat(codec: String, width: Int, height: Int, depth: Int): Boolean {
+        val decoders = decoderVideoLimits[codec]
+        return if (decoders.isNullOrEmpty()) videoLimits[codec]?.supports(width, height, depth) != false
+        else decoders.any { it.supports(width, height, depth) }
+    }
+
     fun directPlayVideoCodecs(): List<String> {
         val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video", "vvc", "vc1")
         val normalizedVideo = videoCodecs.mapTo(HashSet(videoCodecs.size)) { it.trim().lowercase() }

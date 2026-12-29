@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">Vídeos em família</string>
+    <string name="family_lib_intro">Escolha um vídeo para assistir sem internet.</string>
+    <string name="family_lib_empty">Um adulto pode adicionar mais vídeos deste dispositivo.</string>
+    <string name="family_lib_privacy">Privacidade</string>
+    <string name="family_lib_parent">Para os pais</string>
+    <string name="family_lib_manage">Escolher vídeos para a família</string>
+    <string name="family_lib_instructions">Escolha vídeos MP4 que você verificou e considera adequados para crianças. O Dialbird salva uma cópia privada neste dispositivo. Remover a cópia mantém o original. Até 12 vídeos de 512 MB cada, com limite total de 2 GB.</string>
+    <string name="family_lib_add">Adicionar vídeo</string>
+    <string name="family_lib_done">Concluir</string>
+    <string name="family_lib_busy">Atualizando vídeos…</string>
+    <string name="family_lib_added">Vídeo adicionado.</string>
+    <string name="family_lib_removed">Cópia removida.</string>
+    <string name="family_lib_failed">Não foi possível atualizar a biblioteca. Verifique o espaço livre e escolha um MP4 armazenado no dispositivo.</string>
+    <string name="family_lib_no_picker">Este dispositivo não tem um seletor de arquivos compatível.</string>
+    <string name="family_lib_number">Vídeo %1$d</string>
+    <string name="family_lib_remove">Remover</string>
+    <string name="family_lib_remove_number">Remover vídeo %1$d</string>
+    <string name="family_lib_sample">Pôr do sol no lago</string>
+    <string name="family_lib_error">Não é possível reproduzir este vídeo neste dispositivo.</string>
+    <string name="family_lib_back">Voltar</string>
+    <string name="family_lib_rewind">Voltar 10 segundos</string>
+    <string name="family_lib_forward">Avançar 10 segundos</string>
+    <string name="family_lib_play">Reproduzir</string>
+    <string name="family_lib_pause">Pausar</string>
+    <string name="family_lib_replay">Repetir</string>
+</resources>

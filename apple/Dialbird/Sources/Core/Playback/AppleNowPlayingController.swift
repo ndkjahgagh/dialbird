@@ -170,6 +170,50 @@ extension ApplePlaybackEngine {
 }
 
 extension ApplePlayerSlotHandle {
+    static func remoteSeekPositionMs(seconds: Double, durationMs: Int64?, isLive: Bool) -> Int64? {
+        guard !isLive, seconds.isFinite, let durationMs, durationMs > 0 else { return nil }
+        let requested = max(0, seconds * 1_000).rounded()
+        return requested >= Double(durationMs) ? durationMs : Int64(requested)
+    }
+
+    func clearMediaSessionIfIneligible(_ config: SlotPlaybackConfig) {
+        #if canImport(MediaPlayer)
+        guard slotId == 0, !config.enableMediaSession || config.isMultiView else { return }
+        uninstallRemoteCommands(syncMain: false)
+        let generation = currentOpenGeneration()
+        Self.runOnMainAsync { [weak self] in
+            guard self?.isCurrentGeneration(generation) == true else { return }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
+        #endif
+    }
+
+    #if canImport(MediaPlayer)
+    private var acceptsRemoteCommands: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return remoteCommandsWanted && slotId == 0 && backend != .none &&
+            currentConfig?.isMultiView == false && currentConfig?.enableMediaSession == true
+    }
+
+    private func remoteSeek(seconds: Double, relative: Bool) -> MPRemoteCommandHandlerStatus {
+        guard seconds.isFinite, acceptsRemoteCommands else { return .commandFailed }
+        let generation = currentOpenGeneration()
+        stateLock.lock()
+        let live = currentConfig?.isLive ?? true
+        stateLock.unlock()
+        var target = seconds
+        if relative {
+            guard let elapsed = currentPositionMs()?.int64Value else { return .commandFailed }
+            target += Double(elapsed) / 1_000
+        }
+        guard let position = Self.remoteSeekPositionMs(seconds: target, durationMs: durationMs()?.int64Value, isLive: live),
+              isCurrentGeneration(generation) else { return .commandFailed }
+        seekTo(positionMs: position)
+        return .success
+    }
+    #endif
+
     func installRemoteCommandsIfNeeded() {
         #if canImport(MediaPlayer)
         stateLock.lock()
@@ -189,33 +233,55 @@ extension ApplePlayerSlotHandle {
             let cc = MPRemoteCommandCenter.shared()
             cc.playCommand.isEnabled = true
             let playTarget = cc.playCommand.addTarget { [weak self] _ in
-                guard let self else { return .commandFailed }
+                guard let self, self.acceptsRemoteCommands else { return .commandFailed }
                 self.engine?.notifyExternalPlaybackCommand(slotId: self.slotId, wantPlay: true)
                 self.play()
                 return .success
             }
             cc.pauseCommand.isEnabled = true
             let pauseTarget = cc.pauseCommand.addTarget { [weak self] _ in
-                guard let self else { return .commandFailed }
+                guard let self, self.acceptsRemoteCommands else { return .commandFailed }
                 self.engine?.notifyExternalPlaybackCommand(slotId: self.slotId, wantPlay: false)
                 self.pause()
                 return .success
             }
             cc.togglePlayPauseCommand.isEnabled = true
             let toggleTarget = cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-                guard let self else { return .commandFailed }
+                guard let self, self.acceptsRemoteCommands else { return .commandFailed }
                 let currentlyPlaying = self.engine?.slotState(slotId: self.slotId)?.playWhenReady ?? false
                 self.engine?.notifyExternalPlaybackCommand(slotId: self.slotId, wantPlay: !currentlyPlaying)
                 if currentlyPlaying { self.pause() } else { self.play() }
                 return .success
             }
 
+            cc.skipBackwardCommand.preferredIntervals = [15]
+            cc.skipForwardCommand.preferredIntervals = [30]
+            let previous = cc.skipBackwardCommand.addTarget { [weak self] event in
+                guard let event = event as? MPSkipIntervalCommandEvent else { return .commandFailed }
+                return self?.remoteSeek(seconds: -event.interval, relative: true) ?? .commandFailed
+            }
+            let next = cc.skipForwardCommand.addTarget { [weak self] event in
+                guard let event = event as? MPSkipIntervalCommandEvent else { return .commandFailed }
+                return self?.remoteSeek(seconds: event.interval, relative: true) ?? .commandFailed
+            }
+            let seek = cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+                guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+                return self?.remoteSeek(seconds: event.positionTime, relative: false) ?? .commandFailed
+            }
+            let removeSeekTargets = {
+                cc.skipBackwardCommand.removeTarget(previous)
+                cc.skipForwardCommand.removeTarget(next)
+                cc.changePlaybackPositionCommand.removeTarget(seek)
+            }
+
             self.stateLock.lock()
             if self.remoteCommandsWanted {
+                self.removeRemoteSeekTargets = removeSeekTargets
                 self.playCommandTarget = playTarget
                 self.pauseCommandTarget = pauseTarget
                 self.togglePlayPauseCommandTarget = toggleTarget
             } else {
+                removeSeekTargets()
                 cc.playCommand.removeTarget(playTarget)
                 cc.pauseCommand.removeTarget(pauseTarget)
                 cc.togglePlayPauseCommand.removeTarget(toggleTarget)
@@ -233,6 +299,8 @@ extension ApplePlayerSlotHandle {
         let playTarget = playCommandTarget
         let pauseTarget = pauseCommandTarget
         let toggleTarget = togglePlayPauseCommandTarget
+        let removeSeekTargets = removeRemoteSeekTargets
+        removeRemoteSeekTargets = nil
         playCommandTarget = nil
         pauseCommandTarget = nil
         togglePlayPauseCommandTarget = nil
@@ -241,6 +309,7 @@ extension ApplePlayerSlotHandle {
         guard playTarget != nil || pauseTarget != nil || toggleTarget != nil else { return }
         Self.runOnMainAsync {
             let cc = MPRemoteCommandCenter.shared()
+            removeSeekTargets?()
             if let playTarget { cc.playCommand.removeTarget(playTarget) }
             if let pauseTarget { cc.pauseCommand.removeTarget(pauseTarget) }
             if let toggleTarget { cc.togglePlayPauseCommand.removeTarget(toggleTarget) }
@@ -253,8 +322,16 @@ extension ApplePlayerSlotHandle {
         stateLock.lock()
         let cfg = currentConfig
         let speed = currentSpeed
+        let generation = openGeneration
         stateLock.unlock()
-        guard cfg?.enableMediaSession == true && cfg?.isMultiView != true else { return }
+        guard acceptsRemoteCommands else { return }
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentGeneration(generation) else { return }
+                self.updateNowPlayingInfo(isPlaying: isPlaying)
+            }
+            return
+        }
         let provided = engine?.nowPlayingTitleProvider?(slotId)
         let titleCandidate = provided?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let subtitleCandidate = provided?.subtitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -272,12 +349,17 @@ extension ApplePlayerSlotHandle {
         if let posMs = currentPositionMs()?.int64Value {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(posMs) / 1000.0
         }
-        if let durMs = durationMs()?.int64Value, durMs > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = Double(durMs) / 1000.0
+        let duration = durationMs()?.int64Value
+        if let duration, duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = Double(duration) / 1000.0
         }
-        Self.runOnMainAsync {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        }
+        guard isCurrentGeneration(generation), acceptsRemoteCommands else { return }
+        let seekable = cfg?.isLive == false && (duration ?? 0) > 0
+        let center = MPRemoteCommandCenter.shared()
+        center.skipBackwardCommand.isEnabled = seekable
+        center.skipForwardCommand.isEnabled = seekable
+        center.changePlaybackPositionCommand.isEnabled = seekable
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         #endif
     }
 

@@ -65,6 +65,20 @@ object DialbirdLocales {
         return byTag(rawTag) ?: SUPPORTED.first()
     }
 
+    /** Keep regional date conventions except when the resource bundle needs an exact region. */
+    fun resourceLocale(locale: Locale): Locale = when (val tag = byTag(locale.toLanguageTag())?.tag) {
+        "pt-BR", "zh-CN" -> Locale.forLanguageTag(tag)
+        null -> Locale.ENGLISH
+        else -> locale
+    }
+
+    fun requestedLocale(languageTag: String): Locale {
+        val tag = languageTag.trim().replace('_', '-')
+        return if (tag.isEmpty() || tag.equals("system", true) || tag.equals("default", true)) {
+            Locale.getDefault()
+        } else Locale.forLanguageTag(tag)
+    }
+
     fun resolveLocaleForTag(rawTag: String): Locale =
         Locale.forLanguageTag(resolveSupportedLocale(rawTag).tag)
 
@@ -83,6 +97,10 @@ object LocaleFormatters {
     private const val MAX_CACHE_ENTRIES = 128
     private const val LRI = "\u2066"
     private const val PDI = "\u2069"
+    private val zoneOffset = Regex("""(?:(?:GMT|UTC))?[+−-][0-9]{1,2}(?::?[0-9]{2})?""")
+
+    private fun isolateZoneOffsets(label: String, locale: Locale): String =
+        if (DialbirdLocales.isRtlLocale(locale)) zoneOffset.replace(label) { "$LRI${it.value}$PDI" } else label
 
     private data class FormatterKey(
         val skeleton: String,
@@ -151,7 +169,7 @@ object LocaleFormatters {
     ): String {
         val skeleton = if (use24Hour) "EEEMMMdHmz" else "EEEMMMdhmz"
         val fallback = if (use24Hour) "EEE, MMM d, HH:mm z" else "EEE, MMM d, h:mm a z"
-        return formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
+        return isolateZoneOffsets(formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis)), locale)
     }
 
     fun formatTimeWithZone(
@@ -162,12 +180,12 @@ object LocaleFormatters {
     ): String {
         val skeleton = if (use24Hour) "Hmz" else "hmz"
         val fallback = if (use24Hour) "HH:mm z" else "h:mm a z"
-        return formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
+        return isolateZoneOffsets(formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis)), locale)
     }
 
     fun formatDuration(
         durationMs: Long,
-        isRtl: Boolean = DialbirdLocales.isRtlLocale(Locale.getDefault()),
+        isRtl: Boolean,
     ): String {
         val totalSec = durationMs.coerceAtLeast(0L) / 1000L
         val hours = totalSec / 3600L
@@ -180,6 +198,12 @@ object LocaleFormatters {
         }
         return if (isRtl) "$LRI$formatted$PDI" else formatted
     }
+
+    fun formatBehindLive(durationMs: Long, isRtl: Boolean): String =
+        isolateLtr("-" + formatDuration(durationMs, isRtl = false), isRtl)
+
+    fun isolateLtr(text: String, isRtl: Boolean): String =
+        if (isRtl && text.isNotEmpty() && !(text.startsWith(LRI) && text.endsWith(PDI))) "$LRI$text$PDI" else text
 
     fun bidiWrap(text: String, isRtl: Boolean): String = PlatformI18n.bidiWrap(text, isRtl)
 

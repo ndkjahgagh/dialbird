@@ -141,9 +141,10 @@ class DvrControllerTest {
             return removeResult
         }
         override fun clearSafTreeUri() { safCleared++ }
-        override fun isSafTreeWritable(treeUri: String): Boolean { fail("unexpected"); return false }
+        val savedTrees = mutableListOf<String>()
+        override fun isSafTreeWritable(treeUri: String): Boolean = true
         override fun persistSafTreeUri(treeUri: String): Boolean { fail("unexpected"); return false }
-        override fun saveSafTreeUri(treeUri: String) { fail("unexpected") }
+        override fun saveSafTreeUri(treeUri: String) { savedTrees += treeUri }
         override fun describeConfiguredTree(): String? = null
         override fun resolvePlaybackUris(item: Recording): List<String> { uriResolves++; return emptyList() }
         override fun isChasePlayReady(item: Recording) = true
@@ -295,6 +296,39 @@ class DvrControllerTest {
         val expected = CommercialSkipPolicy.clampJumpSec(-5)
         assertEquals(expected, e.platform.jumpSec)
         assertEquals(expected, e.ui.value.commercialJumpSec)
+    }
+
+    @Test
+    fun latestTreeChoiceWinsEvenWhenAnEarlierCheckIsQueued() = runTest(dispatcher) {
+        val e = env()
+        e.c.setDvrSafTreeUri("content://folder/a")
+        e.c.setDvrSafTreeUri(null)
+        runCurrent()
+        assertTrue(e.platform.savedTrees.isEmpty())
+        assertNull(e.ui.value.dvrSafTreeUri)
+        e.c.setDvrSafTreeUri("content://folder/a")
+        e.c.setDvrSafTreeUri("content://folder/b")
+        runCurrent()
+        assertEquals(listOf("content://folder/b"), e.platform.savedTrees)
+        assertEquals("content://folder/b", e.ui.value.dvrSafTreeUri)
+    }
+
+    @Test
+    fun disablingModuleClearsBusyTestAndRejectsIncompleteEnabledLanSetup() = runTest(dispatcher) {
+        val existing = SmbDvrConfig(enabled = true, host = "192.168.1.10", share = "Media", password = "saved")
+        val e = env(MainUiState(smbDvr = SmbDvrUiState(host = existing.host, share = existing.share)), secrets = FakeSecrets(existing))
+        e.c.testSmbDvrConnection()
+        assertTrue(e.ui.value.smbDvr.testing)
+        e.c.shutdownForModuleDisabled()
+        assertFalse(e.ui.value.smbDvr.testing)
+        for (submission in listOf(WebSmbSubmission(host = "", share = "Media"), WebSmbSubmission(host = existing.host, share = ""))) {
+            try {
+                e.c.configureSmbFromLan(submission)
+                fail("An enabled NAS needs both fields")
+            } catch (_: IllegalArgumentException) {
+                assertEquals(existing, e.secrets.cfg)
+            }
+        }
     }
 
     @Test
@@ -1067,6 +1101,11 @@ class DvrControllerTest {
             c.refreshDispatcharrDvr(silent = true)
             listedTimes(1)
             val rec = ui.value.dispatcharrRecordings.single()
+            assertTrue(rec.accountScope.isNotBlank())
+            c.stopDispatcharrRecording(rec.copy(accountScope = "previous-account"))
+            until { toasts.state.value?.message == VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED.name || stops.isNotEmpty() }
+            assertTrue("a stale row with the same source and recording IDs must be rejected", stops.isEmpty())
+            toasts.dismissToast()
             c.stopDispatcharrRecording(rec)
             listedTimes(2)
             assertEquals(1, stops.size)
@@ -1152,8 +1191,16 @@ class DvrControllerTest {
     }
 
     @Test
-    fun scheduleDispatcharrRecordingUsesPaddedStartMsForPaddedEndSec() = runTest(dispatcher) {
+    fun scheduleDispatcharrRecordingUsesPaddedStartMsForPaddedEndSec() = exercisePaddedRecording(retry = false)
+
+    @Test
+    fun retryOfAiringGuideProgramReconcilesTheFirstPostEvenAfterClockAdvances() = exercisePaddedRecording(retry = true)
+
+    private fun exercisePaddedRecording(retry: Boolean) = runTest(dispatcher) {
         var postedBody = ""
+        var now = NOW_MS
+        val posts = java.util.concurrent.atomic.AtomicInteger()
+        val retrying = java.util.concurrent.atomic.AtomicBoolean()
         val mockOkHttp = okhttp3.OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -1162,8 +1209,16 @@ class DvrControllerTest {
                     val buf = okio.Buffer()
                     req.body?.writeTo(buf)
                     postedBody = buf.readUtf8()
+                    posts.incrementAndGet()
+                }
+                if (retry && posts.get() > 0 && !retrying.get() && path.endsWith("/api/channels/recordings/")) {
+                    // The server started recording, but both the response and the immediate check failed.
+                    return@addInterceptor okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(503).message("Busy").body("{}".toResponseBody(null)).build()
                 }
                 val jsonBody = when {
+                    retrying.get() && path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
+                        """[{"id":99,"channel":42,"channel_name":"Sports HD","title":"Live Game","start_time":1699999990,"end_time":1700003600,"status":"recording"}]"""
                     path.endsWith("/api/accounts/users/me/") ->
                         """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
                     path.endsWith("/api/channels/channels/") ->
@@ -1217,11 +1272,25 @@ class DvrControllerTest {
             strings = FakeStrings,
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
-            nowMs = { NOW_MS },
+            nowMs = { now },
             sourceSecretProvider = secretsProvider,
             dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(mockOkHttp)),
         )
 
+        if (retry) {
+            try {
+                suspend fun book() = c.scheduleDispatcharrRecording(ch, "Live Game", NOW_MS - 600_000L, NOW_MS + 3_600_000L, 0, 0)
+                assertNotNull(book())
+                assertEquals(1, posts.get())
+                now += 45_000L
+                retrying.set(true)
+                assertNull(book())
+                assertEquals("the existing recording must satisfy the retry", 1, posts.get())
+            } finally {
+                parent.cancel()
+            }
+            return@runTest
+        }
         // Program started 10 min ago and ended 5 min ago; paddedStartMs clamps to NOW_MS - 10s,
         // so paddedEndSec MUST be >= (paddedStartMs + 60_000L) / 1000L (not startMs + 60_000L!).
         val err = c.scheduleDispatcharrRecording(
@@ -1576,6 +1645,38 @@ class DvrControllerTest {
     }
 
     @Test
+    fun recurringRulesReadLateGuideRatingsAndRefreshExistingBookings() {
+        val rule = AutoDvrRuleEntity(
+            id = "four-days", label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show",
+            channelId = "ch", createdAtEpochMs = 123L, prePaddingMinutes = 0, postPaddingMinutes = 0,
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        withRecurringRules(listOf(rule)) { _, db, _, _ ->
+            val start = startsOf(rule)[4]
+            val channel = checkNotNull(db.channelDao().getById("ch")).copy(tvgIdLower = "guide.us")
+            val later = com.dialbird.app.data.db.EpgProgramEntity(
+                sourceId = channel.sourceId, tvgIdLower = "guide.us", title = "CAFÉ",
+                startEpochSec = start / 1000, endEpochSec = start / 1000 + 3600, contentRating = "TV-MA",
+            )
+            db.epgProgramDao().insertBatch(listOf(later))
+            val planned = mutableListOf<Recording>()
+            suspend fun evaluate() = AutoDvrRuleEvaluator.evaluateAndSchedule(
+                rules = listOf(rule), upcomingPrograms = emptyList(), channels = listOf(channel),
+                existingRecordings = db.recordingDao().getAll(), nowSec = NOW_MS / 1000, guideDb = db,
+                scheduleFn = { item, _, _ -> planned.add(item) },
+            )
+            evaluate()
+            val booking = planned.first { it.startMs == start }
+            assertEquals(rule.id, booking.autoRuleId)
+            assertEquals("TV-MA", booking.contentRating)
+            db.recordingDao().insert(booking.copy(contentRating = ""))
+            evaluate()
+            assertEquals("TV-MA", db.recordingDao().find(booking.id)?.contentRating)
+            assertEquals("guide.us", db.epgProgramDao().searchDistinctEpgChannels("café").single().tvgId)
+        }
+    }
+
+    @Test
     fun movingARepeatingRuleReplacesItsUpcomingBookings() {
         val old = AutoDvrRuleEntity(
             id = "rule", label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show", channelId = "ch",
@@ -1588,7 +1689,7 @@ class DvrControllerTest {
                 id = id, channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
                 title = title, startMs = rawStart - 120_000L, endMs = rawStart + 3_600_000L, prePaddingMinutes = 2,
             )
-            db.recordingDao().insert(booking("from-rule", "Show", oldStart))
+            db.recordingDao().insert(booking("from-rule", "Show", oldStart).copy(autoRuleId = old.id))
             db.recordingDao().insert(booking("by-hand", "Show", oldStart + 5 * 3_600_000L))
 
             // Half an hour later, so the old booking overlaps the new time.
@@ -1615,7 +1716,7 @@ class DvrControllerTest {
             val oldStart = startsOf(old)[1]
             db.recordingDao().insert(
                 Recording(
-                    id = "from-rule", channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
+                    id = "from-rule", autoRuleId = old.id, channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
                     title = "Show", startMs = oldStart, endMs = oldStart + 3_600_000L,
                 ),
             )

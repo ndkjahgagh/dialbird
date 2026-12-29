@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fam_year">What year were you born?</string>
+    <string name="fam_year_help">This helps choose your viewing experience. Your answer stays on this device and is never saved.</string>
+    <string name="fam_digits">Year of birth</string>
+    <string name="fam_invalid">Enter a valid four-digit year.</string>
+    <string name="fam_continue">Continue</string>
+    <string name="fam_library">Family library</string>
+    <string name="fam_open">Open Dialbird</string>
+    <string name="fam_manage">Manage family library</string>
+    <string name="fam_demo">Try demo</string>
+    <string name="fam_privacy">Privacy policy</string>
+    <string name="fam_cancel">Cancel</string>
+    <string name="fam_setup">Create a family PIN</string>
+    <string name="fam_confirm">Confirm your family PIN</string>
+    <string name="fam_unlock">Enter your family PIN</string>
+    <string name="fam_pin">Family PIN</string>
+    <string name="fam_pin_help">Use 4–8 digits. Once set, this PIN is required to manage the family library or open the standard player.</string>
+    <string name="fam_mismatch">The PINs don’t match. Enter the first PIN again.</string>
+    <string name="fam_retry">Check your PIN and try again.</string>
+    <string name="fam_locked">Too many attempts. Try again in one minute.</string>
+    <string name="fam_error">Couldn’t verify the PIN. Try again.</string>
+    <string name="fam_backspace">Delete</string>
+    <string name="fam_parent_failed">Parent verification failed. Return to the family library to try again.</string>
+</resources>

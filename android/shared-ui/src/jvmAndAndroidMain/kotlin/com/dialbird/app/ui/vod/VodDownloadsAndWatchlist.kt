@@ -20,7 +20,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -47,7 +50,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
 import com.dialbird.app.PlexOwnership
-import com.dialbird.app.PlexUiState
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.ui.TvFocusRestoreScope
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
@@ -74,6 +80,7 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.serialization.json.Json
@@ -144,6 +151,56 @@ internal fun canMutateOfflineDownload(
 internal fun canDeleteOrPauseOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
     state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canDeleteOrPause(dl, state)
 
+/** Reuse the library's account-scoped renditions. A server-relative Plex
+ * path belongs to the active Plex route, never to the default URL resolver.
+ */
+internal fun downloadArtwork(dl: VodDownloadEntity, state: MainUiState?): Pair<String, String?> {
+    val path = dl.posterUrl
+    if (path.isBlank()) return "" to null
+    if (dl.sourceId != "plex" && dl.sourceId != "jellyfin") return path to null
+    if (state == null || dl.profileId != state.activeProfile.id) return "" to null
+    if (state.hideUnstartedEpisodeSpoilers && dl.itemKind.endsWith("_episode")) {
+        val started = state.progressByKey["${dl.sourceId}:${dl.itemId}"]?.positionMs?.let { it > 0L } == true
+        if (!started) return "" to null
+    }
+    if (dl.sourceId == "plex") {
+        val plex = state.plex
+        if (plex.homeSessionLocked || plex.activeBaseUrl.isBlank() ||
+            (dl.plexServerMachineId.isNotEmpty() && dl.plexServerMachineId != plex.serverMachineId) ||
+            (dl.plexUserUuid.isNotEmpty() && dl.plexUserUuid != plex.activeHomeUserUuid)
+        ) return "" to null
+        val media = PlexMediaItem(ratingKey = dl.itemId, key = "", title = dl.title, type = dl.itemKind.removePrefix("plex_"))
+        return PlexClient.buildImageUrl(plex.activeBaseUrl, path, "", 400, 600) to
+            PlexOwnership.artwork(plex, media, path, "poster:400x600:280x420")
+    }
+    val jf = state.jellyfin
+    if (jf.serverUrl.isBlank() || !path.startsWith(jf.serverUrl.trimEnd('/') + "/Items/")) return "" to null
+    val uri = path.toHttpUrlOrNull() ?: return "" to null
+    val segments = uri.pathSegments
+    val index = segments.lastIndexOf("Images")
+    if (index < 1 || index == segments.lastIndex) return "" to null
+    val target = JellyfinArtworkTarget(
+        segments[index - 1], segments.drop(index + 1).joinToString("/"), uri.queryParameter("tag").orEmpty(),
+    )
+    val account = buildJellyfinCacheAccountKey(state.activeProfile.id, jf.serverUrl, jf.username)
+    return target.url(jf.serverUrl, 280) to target.cacheKey(account, 280)
+}
+
+@Composable
+internal fun rememberWatchlistPoster(entry: VodWatchlistItem, state: MainUiState): String {
+    if (entry.sourceId != "jellyfin" || !state.hideUnstartedEpisodeSpoilers || entry.itemKind == "jellyfin_movie") {
+        return entry.posterUrl
+    }
+    val jf = state.jellyfin
+    // Legacy rows also used the series kind for episodes whose series ID
+    // was missing. Do not trust a persisted URL with no verified owner.
+    return remember(entry, jf) {
+        val item = (sequenceOf(jf.selectedDetailItem).filterNotNull() + jf.resumeItems + jf.nextUpItems +
+            jf.latestItems + jf.browseItems + jf.detailEpisodes).firstOrNull { it.id == entry.itemId }
+        item?.artworkTarget(wide = false, hideSpoilers = true)?.url(jf.serverUrl, 360).orEmpty()
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun VodDownloadsBody(
@@ -155,6 +212,7 @@ internal fun VodDownloadsBody(
     retryGeneration: Int = 0,
     entryFocusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
+    upFocusResolver: (() -> FocusRequester?)? = null,
     onChoosePlexProfile: (() -> Unit)? = null,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
@@ -253,7 +311,7 @@ internal fun VodDownloadsBody(
             .let { if (entryFocusRequester != null) it.focusRequester(entryFocusRequester) else it }
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = PaddingValues(bottom = if (state?.isTvDevice == true) 72.dp else 24.dp),
     ) {
         if (showPlexProfileHint) {
             item(key = "plex_downloads_unlock_hint", contentType = "plex_unlock_hint") {
@@ -280,7 +338,12 @@ internal fun VodDownloadsBody(
                 val usedBytesCap = storageCapGb.toLong() * 1024L * 1024L * 1024L
                 val overCap = storageCapGb > 0 && totalUsedBytes >= usedBytesCap
                 Text(
-                    text = "${stringResource(Res.string.settings_offline_max_storage_title)}: ${formatDownloadBytes(totalUsedBytes)} / $capLabel",
+                    text = stringResource(
+                        Res.string.vod_downloads_quota_summary,
+                        stringResource(Res.string.settings_offline_max_storage_title),
+                        formatDownloadBytes(totalUsedBytes), capLabel,
+                    ),
+                    style = TabularTextStyle,
                     color = if (overCap) DialbirdRose else DialbirdTextMuted,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -292,6 +355,8 @@ internal fun VodDownloadsBody(
                 VodDownloadEntity.STATUS_COMPLETED -> DialbirdLiveGreen
                 VodDownloadEntity.STATUS_FAILED -> DialbirdRose
                 VodDownloadEntity.STATUS_DOWNLOADING -> DialbirdGold
+                VodDownloadEntity.STATUS_PAUSED -> DialbirdTextMuted
+                VodDownloadEntity.STATUS_CANCELLED -> DialbirdTextSubtle
                 else -> DialbirdAccentText
             }
             val progressText = if (dl.totalBytes > 0L) {
@@ -318,15 +383,19 @@ internal fun VodDownloadsBody(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (dl.posterUrl.isNotBlank()) {
+                    val (url, cacheKey) = remember(
+                        dl.sourceId, dl.itemId, dl.itemKind, dl.profileId, dl.posterUrl, dl.plexServerMachineId, dl.plexUserUuid,
+                        state?.activeProfile?.id, state?.plex, state?.jellyfin, state?.hideUnstartedEpisodeSpoilers, state?.progressByKey,
+                    ) { downloadArtwork(dl, state) }
                     VodPosterArtwork(
                         title = dl.title,
-                        posterUrl = dl.posterUrl,
-                        imageLoader = if (dl.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader,
+                        posterUrl = url,
+                        imageLoader = if (dl.sourceId == "jellyfin") jfImageLoader else imageLoader,
                         retryGeneration = retryGeneration,
                         decodeWidthPx = 120,
                         decodeHeightPx = 180,
-                        cacheKey = null,
-                        isJellyfinArtwork = false,
+                        cacheKey = cacheKey,
+                        isJellyfinArtwork = dl.sourceId == "jellyfin",
                         modifier = Modifier
                             .width(52.dp)
                             .height(78.dp)
@@ -367,7 +436,7 @@ internal fun VodDownloadsBody(
                     }
                     if (progressText.isNotBlank()) {
                         Text(
-                            text = progressText,
+                            text = LocaleFormatters.isolateLtr(progressText, LocalLayoutDirection.current == LayoutDirection.Rtl),
                             color = DialbirdTextSubtle,
                             style = TabularTextStyle,
                             fontSize = 12.sp,
@@ -380,6 +449,7 @@ internal fun VodDownloadsBody(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(4.dp)
+                                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progressFraction, 0f..1f) }
                                     .drawBehind {
                                         val r = size.height / 2f
                                         drawRoundRect(trackColor, cornerRadius = CornerRadius(r, r))
@@ -389,6 +459,8 @@ internal fun VodDownloadsBody(
                                     },
                             )
                         }
+                    } else if (dl.status == VodDownloadEntity.STATUS_DOWNLOADING || dl.status == VodDownloadEntity.STATUS_QUEUED) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth(), color = statusColor)
                     }
                     val localizedErrorReason = when (dl.status) {
                         VodDownloadEntity.STATUS_FAILED -> dl.errorDetail.trim().takeIf { it.isNotEmpty() }?.let { detail ->
@@ -424,7 +496,7 @@ internal fun VodDownloadsBody(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val firstUpModifier = if (idx == 0 && upFocusRequester != null) {
-                            Modifier.focusProperties { up = upFocusRequester }
+                            Modifier.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester }
                         } else {
                             Modifier
                         }
@@ -465,6 +537,7 @@ internal fun VodDownloadsBody(
                             DialbirdActionPill(
                                 label = stringResource(Res.string.common_delete),
                                 accentTint = DialbirdRose,
+                                modifier = firstUpModifier,
                                 onClick = { pendingDelete = dl },
                             )
                         }
@@ -507,28 +580,30 @@ internal fun VodDownloadsBody(
 @Composable
 internal fun rememberUnifiedContinueArtwork(
     item: UnifiedContinueWatchingItem,
-    plex: PlexUiState,
+    state: MainUiState,
 ): Pair<String, String?> {
+    val plex = state.plex
+    val jf = item.jellyfinItem
+    if (item.source == ContinueWatchingSource.JELLYFIN && jf != null) {
+        val server = state.jellyfin.serverUrl
+        val account = remember(server, state.activeProfile.id, state.jellyfin.username) {
+            buildJellyfinCacheAccountKey(state.activeProfile.id, server, state.jellyfin.username)
+        }
+        return remember(account, jf, state.hideUnstartedEpisodeSpoilers) {
+            val wide = jf.type.equals("Episode", ignoreCase = true)
+            val width = if (wide) 448 else 280
+            val target = jf.artworkTarget(wide, state.hideUnstartedEpisodeSpoilers)
+            target?.url(server, width).orEmpty() to target?.cacheKey(account, width)
+        }
+    }
     val px = item.plexItem
-    if (item.source != ContinueWatchingSource.PLEX || px == null) {
-        return item.posterUrl to null
+    if (item.source == ContinueWatchingSource.PLEX && px != null) {
+        return rememberPlexShelfArtwork(
+            plex, px, px.type.equals("episode", true), state.hideUnstartedEpisodeSpoilers,
+        )
     }
-    val path = px.shelfArtworkPath(false)
-    val url = remember(plex.activeBaseUrl, px.ratingKey, path) {
-        plexItemArtworkUrl(plex, px)
-    }
-    val key = remember(
-        plex.artworkScope,
-        plex.artworkProfileId,
-        plex.activeHomeUserUuid,
-        plex.serverMachineId,
-        plex.sessionRevision,
-        px.ratingKey,
-        path,
-    ) {
-        PlexOwnership.artwork(plex, px, path, "poster:400x600:280x420")
-    }
-    return url to key
+    val serverItem = item.source == ContinueWatchingSource.PLEX || item.source == ContinueWatchingSource.JELLYFIN
+    return if (serverItem && state.hideUnstartedEpisodeSpoilers) "" to null else item.posterUrl to null
 }
 
 @Composable
@@ -536,21 +611,23 @@ internal fun UnifiedContinueWatchingShelf(
     items: List<UnifiedContinueWatchingItem>,
     imageLoader: ImageLoader,
     jfImageLoader: ImageLoader? = null,
-    plex: PlexUiState = PlexUiState(),
+    state: MainUiState,
+    focusRestore: TvFocusRestoreScope,
+    upFocus: FocusRequester? = null,
     retryGeneration: Int,
     isTvDevice: Boolean,
     isPhoneCompact: Boolean,
     rowEntryFocusRequester: FocusRequester? = null,
     onOpenItem: (UnifiedContinueWatchingItem) -> Unit,
 ) {
-    val uniqueItems = remember(items) { items.distinctBy { it.key } }
+    val uniqueItems = remember(items) { items.distinctBy { it.source to it.key } }
     if (uniqueItems.isEmpty()) return
-    val cardWidth = if (isTvDevice) 118.dp else if (isPhoneCompact) 108.dp else 132.dp
+    val cardWidth = if (isTvDevice) 144.dp else if (isPhoneCompact) 108.dp else 132.dp
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = stringResource(Res.string.vod_continue_watching),
             color = DialbirdWhite,
-            fontSize = 15.sp,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.semantics { heading() },
         )
@@ -559,23 +636,31 @@ internal fun UnifiedContinueWatchingShelf(
                 .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (isTvDevice) 10.dp else 4.dp),
         ) {
-            items(uniqueItems, key = { "ucw_${it.key}" }) { item ->
+            items(uniqueItems, key = { "ucw_${it.source}:${it.key}" }, contentType = { "resume" }) { item ->
                 val frac = (item.completionPercent / 100f).coerceIn(0f, 1f)
-                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, plex)
+                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state)
+                val focusKey = "ucw:${item.source}:${item.key}"
+                val episode = item.plexItem?.type.equals("episode", true) || item.jellyfinItem?.type.equals("Episode", true)
                 VodPosterCardBase(
                     title = item.title,
                     subtitle = item.subtitle,
                     rating = "",
                     posterUrl = resolvedPosterUrl,
-                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: imageLoader else imageLoader,
+                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader else imageLoader,
                     cacheKey = resolvedCacheKey,
                     retryGeneration = retryGeneration,
                     progressFraction = frac,
-                    isJellyfinArtwork = false,
-                    modifier = Modifier.width(cardWidth),
-                    onClick = { onOpenItem(item) },
+                    isJellyfinArtwork = item.source == ContinueWatchingSource.JELLYFIN,
+                    landscape = episode,
+                    modifier = Modifier.width(if (episode) 224.dp else cardWidth)
+                        .focusRequester(focusRestore.rememberRequester(focusKey))
+                        .focusProperties { up = upFocus ?: FocusRequester.Default },
+                    onClick = {
+                        focusRestore.mark(focusKey)
+                        onOpenItem(item)
+                    },
                 )
             }
         }
@@ -585,6 +670,9 @@ internal fun UnifiedContinueWatchingShelf(
 @Composable
 internal fun VodWatchlistShelf(
     items: List<VodWatchlistItem>,
+    state: MainUiState,
+    focusRestore: TvFocusRestoreScope,
+    upFocus: FocusRequester? = null,
     imageLoader: ImageLoader,
     jfImageLoader: ImageLoader? = null,
     retryGeneration: Int,
@@ -596,12 +684,12 @@ internal fun VodWatchlistShelf(
 ) {
     val active = remember(items) { items.filter { !it.deleted }.distinctBy { it.itemKey } }
     if (active.isEmpty()) return
-    val cardWidth = if (isTvDevice) 118.dp else if (isPhoneCompact) 108.dp else 132.dp
+    val cardWidth = if (isTvDevice) 144.dp else if (isPhoneCompact) 108.dp else 132.dp
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = stringResource(Res.string.vod_watchlist_title),
             color = DialbirdWhite,
-            fontSize = 15.sp,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.semantics { heading() },
         )
@@ -610,22 +698,27 @@ internal fun VodWatchlistShelf(
                 .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (isTvDevice) 10.dp else 4.dp),
         ) {
-            items(active, key = { "wl_${it.itemKey}" }) { entry ->
+            items(active, key = { "wl_${it.itemKey}" }, contentType = { "watchlist" }) { entry ->
+                val focusKey = "wl:${entry.itemKey}"
                 VodPosterCardBase(
                     title = entry.title,
                     subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
                     rating = "",
-                    posterUrl = entry.posterUrl,
-                    imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader,
+                    posterUrl = rememberWatchlistPoster(entry, state),
+                    imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader else imageLoader,
                     retryGeneration = retryGeneration,
                     progressFraction = 0f,
                     isInWatchlist = true,
                     onToggleWatchlist = { onToggleWatchlist(entry) },
-                    isJellyfinArtwork = false,
-                    modifier = Modifier.width(cardWidth),
-                    onClick = { onOpenItem(entry) },
+                    isJellyfinArtwork = entry.sourceId == "jellyfin",
+                    modifier = Modifier.width(cardWidth).focusRequester(focusRestore.rememberRequester(focusKey))
+                        .focusProperties { up = upFocus ?: FocusRequester.Default },
+                    onClick = {
+                        focusRestore.mark(focusKey)
+                        onOpenItem(entry)
+                    },
                 )
             }
         }
@@ -642,6 +735,8 @@ internal fun VodWatchlistAndContinueBody(
     retryGeneration: Int,
     entryFocusRequester: FocusRequester,
     upFocusRequester: FocusRequester,
+    state: MainUiState,
+    upFocusResolver: (() -> FocusRequester?)? = null,
     onOpenContinueWatching: (UnifiedContinueWatchingItem) -> Unit,
     onOpenWatchlistItem: (VodWatchlistItem) -> Unit,
     onRemoveWatchlistItem: (VodWatchlistItem) -> Unit,
@@ -653,7 +748,7 @@ internal fun VodWatchlistAndContinueBody(
             .fillMaxSize()
             .focusRequester(entryFocusRequester),
         verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = PaddingValues(bottom = if (state.isTvDevice) 72.dp else 24.dp),
     ) {
         if (uniqueContinue.isNotEmpty()) {
             item(key = "wl_tab_continue") {
@@ -665,10 +760,10 @@ internal fun VodWatchlistAndContinueBody(
                     modifier = Modifier.semantics { heading() },
                 )
             }
-            itemsIndexed(uniqueContinue, key = { _, it -> "wl_cw_${it.key}" }) { idx, item ->
+            itemsIndexed(uniqueContinue, key = { _, it -> "wl_cw_${it.source}:${it.key}" }, contentType = { _, _ -> "resume" }) { idx, item ->
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let { mod ->
-                        if (idx == 0) mod.focusProperties { up = upFocusRequester } else mod
+                        if (idx == 0) mod.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester } else mod
                     },
                     onClick = { onOpenContinueWatching(item) },
                 ) {
@@ -711,8 +806,8 @@ internal fun VodWatchlistAndContinueBody(
                     modifier = Modifier.semantics { heading() },
                 )
             }
-            itemsIndexed(uniqueWatchlist, key = { _, it -> "wl_item_${it.itemKey}" }) { idx, entry ->
-                val itemLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader
+            itemsIndexed(uniqueWatchlist, key = { _, it -> "wl_item_${it.itemKey}" }, contentType = { _, _ -> "watchlist" }) { idx, entry ->
+                val itemLoader = if (entry.sourceId == "jellyfin") jfImageLoader else imageLoader
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -720,7 +815,7 @@ internal fun VodWatchlistAndContinueBody(
                 ) {
                     DialbirdDoubleRingCard(
                         modifier = Modifier.weight(1f).let { mod ->
-                            if (uniqueContinue.isEmpty() && idx == 0) mod.focusProperties { up = upFocusRequester } else mod
+                            if (uniqueContinue.isEmpty() && idx == 0) mod.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester } else mod
                         },
                         onClick = { onOpenWatchlistItem(entry) },
                     ) {
@@ -732,13 +827,13 @@ internal fun VodWatchlistAndContinueBody(
                             if (entry.posterUrl.isNotBlank()) {
                                 VodPosterArtwork(
                                     title = entry.title,
-                                    posterUrl = entry.posterUrl,
+                                    posterUrl = rememberWatchlistPoster(entry, state),
                                     imageLoader = itemLoader,
                                     retryGeneration = retryGeneration,
                                     decodeWidthPx = 96,
                                     decodeHeightPx = 144,
                                     cacheKey = null,
-                                    isJellyfinArtwork = false,
+                                    isJellyfinArtwork = entry.sourceId == "jellyfin",
                                     modifier = Modifier
                                         .width(36.dp)
                                         .height(54.dp)
@@ -772,6 +867,9 @@ internal fun VodWatchlistAndContinueBody(
                     DialbirdActionPill(
                         label = stringResource(Res.string.vod_watchlist_remove),
                         accentTint = DialbirdRose,
+                        modifier = Modifier.focusProperties {
+                            if (uniqueContinue.isEmpty() && idx == 0) up = upFocusResolver?.invoke() ?: upFocusRequester
+                        },
                         onClick = { onRemoveWatchlistItem(entry) },
                     )
                 }

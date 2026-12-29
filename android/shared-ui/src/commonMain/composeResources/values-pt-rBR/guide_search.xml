@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="guide_library_scope">A busca inclui títulos já carregados em Sob demanda.</string>
+    <string name="guide_library_scope">A busca inclui títulos já carregados na biblioteca.</string>
     <string name="guide_tab_empty">Nenhum resultado nesta aba.</string>
 </resources>

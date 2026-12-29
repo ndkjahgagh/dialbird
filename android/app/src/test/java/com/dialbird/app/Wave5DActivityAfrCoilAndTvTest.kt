@@ -292,7 +292,7 @@ class Wave5DActivityAfrCoilAndTvTest {
             queryExtra = null,
             titleExtra = null,
             textExtra = null,
-            dataUriString = "https://dialbird.app/play?q=ESPN",
+            dataUriString = "https://example.invalid/play?q=ESPN",
         )
         assertNotNull(parsedUriFallback)
         assertEquals("ESPN", parsedUriFallback!!.query)
@@ -416,7 +416,8 @@ class Wave5DActivityAfrCoilAndTvTest {
             durationRaw = 1_000_000L,
         )
         assertNotNull(vlcCanceledWithExtras)
-        assertTrue(vlcCanceledWithExtras!!.completed) // 95% threshold reached
+        assertFalse(vlcCanceledWithExtras!!.completed) // The title-level preference decides.
+        assertEquals(950_000L, vlcCanceledWithExtras.positionMs)
 
         assertNull(
             ExternalPlayerLauncher.parseResultExtras(

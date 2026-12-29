@@ -263,7 +263,8 @@ object EffectiveGuideIdResolver {
                 val idx = reverseIndex
                 val csHits = idx.byCallSignNet["$cs\u0000$netHint"]?.filter { cid ->
                     val ci = idx.infoById[cid] ?: return@filter false
-                    ci.shiftTag == shift
+                    val country = countryOf(ch)
+                    ci.shiftTag == shift && (ci.country == null || country == null || ci.country == country)
                 }.orEmpty()
                 if (csHits.size == 1) {
                     result[ch.channelId] = csHits.first()

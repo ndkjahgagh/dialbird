@@ -57,6 +57,62 @@ class PlexCollectionRouteTest {
     }
 
     @Test
+    fun cappedCollectionPagesKeepRawOffsetsUntilCard75AndEndOfIndex() = runBlocking {
+        val offsets = mutableListOf<Int>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val start = checkNotNull(chain.request().url.queryParameter("X-Plex-Container-Start")).toInt()
+            offsets.add(start)
+            check(start in 0..119 && offsets.size <= 5)
+            val cards = (start + 1..minOf(120, start + 25)).joinToString(",") { id ->
+                // The first row lacks a rating key and must not change the next server offset.
+                if (id == 1) "{}" else """{"ratingKey":"$id","type":"collection","title":"Shelf $id"}"""
+            }
+            val body = """{"MediaContainer":{"offset":$start,"totalSize":"120","Metadata":[$cards]}}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val client = PlexClient(IptvHttpClient(http))
+        val cards = mutableListOf<String>()
+        var offset = 0
+        do {
+            val page = client.fetchSectionListing(
+                "https://203-0-113-20.abc.plex.direct:32400", "local", "test",
+                PlexCollectionRoute.index("7"), start = offset, size = 60,
+            )
+            offset = page.nextOffset
+            cards.addAll(page.items.map { it.ratingKey })
+        } while (page.hasMore)
+        assertEquals(listOf(0, 25, 50, 75, 100), offsets)
+        assertEquals(120, offset)
+        assertEquals((2..120).map { it.toString() }, cards)
+        assertEquals("75", cards[73])
+    }
+
+    @Test
+    fun staleContainerOffsetCannotLoopAndEmptyPagesStopEvenWithAnOutdatedTotal() {
+        val stale = """{"MediaContainer":{"offset":0,"totalSize":200,"Metadata":[{"ratingKey":"1","title":"First"}]}}"""
+        assertFailsWith<okio.IOException> {
+            PlexClient.parseSectionListing(stale, start = 60, size = 60)
+        }
+        val empty = """{"MediaContainer":{"offset":60,"totalSize":200,"Metadata":[]}}"""
+        val page = PlexClient.parseSectionListing(empty, start = 60, size = 60)
+        assertEquals(false, page.hasMore)
+        assertEquals(60, page.nextOffset)
+    }
+
+    @Test
+    fun unknownTotalsUseRawServerPageSizeAndCannotOverflow() {
+        val raw = """{"MediaContainer":{"Metadata":[{},{"title":"Second","ratingKey":"2"}]}}"""
+        val page = PlexClient.parseSectionListing(raw, start = 0, size = 2)
+        assertEquals(1, page.items.size)
+        assertEquals(2, page.nextOffset)
+        assertEquals(true, page.hasMore)
+        val last = PlexClient.parseSectionListing(raw, start = Int.MAX_VALUE - 1, size = 2)
+        assertEquals(Int.MAX_VALUE, last.nextOffset)
+        assertEquals(false, last.hasMore)
+    }
+
+    @Test
     fun rememberedServerMustBeUsableAndInTheCurrentAccount() {
         fun server(id: String) = PlexResourceServer(id, id, connections = listOf(PlexConnectionEndpoint("https://example.invalid")))
         val first = server("one")

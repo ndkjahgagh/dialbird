@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -102,13 +101,13 @@ internal fun JellyfinConfigDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_jellyfin_dialog_title),
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 560.dp,
         dismissEnabled = !busy,
         initialFocusRequester = firstFocus,
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

@@ -139,8 +139,8 @@ class ExternalPlayerDisclosureGateTest {
             positionRaw = 96_000L,
             durationRaw = 100_000L,
         )
-        assertTrue(completedByThreshold?.completed == true)
-        assertEquals(100_000L, completedByThreshold?.positionMs)
+        assertFalse(completedByThreshold!!.completed)
+        assertEquals(96_000L, completedByThreshold.positionMs)
 
         // VLC returns RESULT_CANCELED with genuine positive progress; zero/missing position must be rejected.
         val vlcCanceled = ExternalPlayerLauncher.parseResultExtras(

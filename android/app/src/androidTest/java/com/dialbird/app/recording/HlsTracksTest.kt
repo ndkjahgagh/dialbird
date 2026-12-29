@@ -53,6 +53,7 @@ class HlsTracksTest {
                 else -> error("Wrong URL $path")
             }
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(if (range == null) 200 else 206)
+                .apply { if (range != null) header("Content-Range", "bytes " + range.removePrefix("bytes=") + "/12") }
                 .message("fixture").body(data.toResponseBody()).build()
         }.build()
         try {

@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Android and shared code
+
+- Preserve the shape of video when filling a single-player surface, including heavily scaled, low-resolution sources. Picture-in-picture continues to use the visible video bounds.
+- Give longer phone tabs more space without moving the buttons when selection changes. Make navigation labels easier to read at large font sizes on foldables and tablets. Keep destinations reachable when the navigation rail needs to scroll.
+- Keep guide titles in view while panning, improve keyboard navigation in guide search and restore the selected station after catalog updates.
+- Migrate Room from schema 20 to 21. New automatic recordings track their rule. Older recordings and dismissals keep their existing data without acquiring a rule owner.
+- Apply the selected language to source status messages during setup. Add a local demo that lets people try the guide and player without entering provider details.
+- Keep the LAN editor’s change history when undo is interrupted and ask before removing an XMLTV feed.
+
+### Desktop and Apple platforms
+
+- Improve desktop player recovery when the video output changes, restore pop-out window placement and update Windows package resources.
+- Refine guide navigation and playback controls on Apple devices. Add coverage for guide focus, replay selection, localized labels and saved recordings.
+
 ## [3.9.1] - 2026-12-25 (`versionCode 391`)
 
 Room schema stays `v20`. This pre-Play-Console hardening release fixes a Smart Filter `rawLineupDigest` data-loss bug and targeted `3.9.0` regressions, improves Android/TV, Compose, ViewModel, and SMB playback efficiency, and cleans up Android manifest, ProGuard, dependency, and dead-code hygiene.

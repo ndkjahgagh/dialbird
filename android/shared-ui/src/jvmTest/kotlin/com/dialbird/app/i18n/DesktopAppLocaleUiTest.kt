@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -41,10 +42,13 @@ class DesktopAppLocaleUiTest {
         val languageTag = mutableStateOf("fr")
         val channelCount = mutableIntStateOf(2)
         var observedLayoutDirection: LayoutDirection? = null
+        val identities = mutableSetOf<Any>()
 
         setContent {
             val resolvedLocale = DesktopAppLocale.resolve(languageTag.value)
             ProvideAppResourceLocale(resolvedLocale) {
+                val identity = remember { Any() }
+                androidx.compose.runtime.SideEffect { identities += identity }
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = resolvedLocale) {
                     observedLayoutDirection = LocalLayoutDirection.current
                     Column {
@@ -125,6 +129,7 @@ class DesktopAppLocaleUiTest {
         assertEquals(LayoutDirection.Ltr, observedLayoutDirection)
 
         // The provider alone drives resolution; the JVM default was never touched.
+        assertEquals("Switching text resources must retain the composition", 1, identities.size)
         assertEquals(jvmDefaultBefore, Locale.getDefault())
     }
 

@@ -22,7 +22,6 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.i18n.ComposeResourceStrings
-import com.dialbird.app.i18n.ComposeSyncMessageResolver
 import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.recording.ProviderQuota
@@ -65,6 +64,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.GraphicsEnvironment
+import java.awt.Rectangle
 import java.awt.SystemTray
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -96,22 +96,51 @@ internal data class WindowBoundsSnapshot(
 )
 
 internal fun loadInitialWindowBounds(prefs: WindowsPreferencesStore): SavedWindowBounds {
-    val w = prefs.getInt(PREF_WIN_W, 1360).coerceIn(840, 3840)
-    val h = prefs.getInt(PREF_WIN_H, 820).coerceIn(540, 2160)
-    val maximized = prefs.getBoolean(PREF_WIN_MAX, false)
-    val hasPos = prefs.contains(PREF_WIN_X) && prefs.contains(PREF_WIN_Y)
-    if (!hasPos) {
-        return SavedWindowBounds(WindowPosition.PlatformDefault, w, h, maximized)
-    }
-    val x = prefs.getInt(PREF_WIN_X, 80)
-    val y = prefs.getInt(PREF_WIN_Y, 80)
-    val visibleOnAnyDisplay = runCatching {
-        GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.any { dev ->
-            val b = dev.defaultConfiguration.bounds
-            x in (b.x - 100)..(b.x + b.width - 120) && y in (b.y - 20)..(b.y + b.height - 120)
+    val displays = runCatching {
+        val environment = GraphicsEnvironment.getLocalGraphicsEnvironment()
+        val primary = environment.defaultScreenDevice
+        environment.screenDevices.sortedByDescending { it == primary }.mapNotNull {
+            DesktopMainWindowPolicies.usableBoundsForConfig(it.defaultConfiguration)
         }
-    }.getOrDefault(false)
-    val pos = if (visibleOnAnyDisplay) WindowPosition(x.dp, y.dp) else WindowPosition.PlatformDefault
+    }.getOrDefault(emptyList())
+    return restoreDesktopWindowBounds(
+        x = if (prefs.contains(PREF_WIN_X)) prefs.getInt(PREF_WIN_X) else null,
+        y = if (prefs.contains(PREF_WIN_Y)) prefs.getInt(PREF_WIN_Y) else null,
+        width = prefs.getInt(PREF_WIN_W, 1360),
+        height = prefs.getInt(PREF_WIN_H, 820),
+        maximized = prefs.getBoolean(PREF_WIN_MAX, false),
+        displays = displays,
+    )
+}
+
+internal fun restoreDesktopWindowBounds(
+    x: Int?,
+    y: Int?,
+    width: Int,
+    height: Int,
+    maximized: Boolean,
+    displays: List<Rectangle>,
+): SavedWindowBounds {
+    val screens = displays.filter { it.width > 0 && it.height > 0 }
+    val saved = if (x != null && y != null) Rectangle(x, y, width, height) else null
+    // Restore to the work area containing most of the window. The upper left corner can
+    // be above the taskbar or just across a seam between two differently scaled displays.
+    val match = saved?.let { bounds ->
+        screens.mapNotNull { screen ->
+            val overlap = screen.intersection(bounds)
+            if (overlap.width < 120 || overlap.height < 120) null
+            else screen to (overlap.width.toLong() * overlap.height)
+        }.maxByOrNull { it.second }?.first
+    }
+    val target = match ?: screens.firstOrNull()
+    val w = width.coerceAtLeast(840).coerceAtMost(target?.width ?: 3840)
+    val h = height.coerceAtLeast(540).coerceAtMost(target?.height ?: 2160)
+    val pos = if (match != null) {
+        WindowPosition(
+            saved.x.coerceIn(match.x, match.x + match.width - w).dp,
+            saved.y.coerceIn(match.y, match.y + match.height - h).dp,
+        )
+    } else WindowPosition.PlatformDefault
     return SavedWindowBounds(pos, w, h, maximized)
 }
 
@@ -305,7 +334,7 @@ internal class DesktopAppServices(
             } else {
                 runCatching { SwingUtilities.invokeAndWait { runCatching { store.onCleared() } } }
             }
-            runCatching { rawPlaybackEngine.shutdown() }
+            runCatching { playbackEngine.shutdown() }
             runCatching { uiBridge.close() }
             runCatching { trayManager.finishPreferenceWrites() }
             runCatching { dvrPlatform.close() }
@@ -538,6 +567,9 @@ internal class DesktopAppServices(
                 languageTagState.value = nextTag
             }
             val strings = ComposeResourceStrings { languageTagState.value }
+            appScope.launch(Dispatchers.IO) {
+                runSuspendCatching { strings.prewarmLanguageSwitches() }
+            }
             val artworkHost = JvmPlatformArtworkHost(cacheRootDir = desktopPaths.cacheDir)
             val dvrPlatform = WindowsRecordingScheduler(
                 paths = paths,
@@ -586,7 +618,7 @@ internal class DesktopAppServices(
                 dbProvider = ::getDb,
                 onShutdownJellyfinImageLoader = { artworkHost.shutdownJellyfinImageLoader() },
                 onClearArtworkCache = { artworkHost.clearArtworkCaches() },
-                syncMessageResolver = ComposeSyncMessageResolver { languageTagState.value },
+                syncMessageResolver = strings.syncMessages,
                 extraEpgScopePrefs = WindowsPreferencesStore(File(paths.rootDir, EXTRA_EPG_SCOPE_PREFS_FILE)),
                 credentialStore = creds,
             )

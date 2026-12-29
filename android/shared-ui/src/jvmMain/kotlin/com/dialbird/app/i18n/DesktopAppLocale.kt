@@ -5,7 +5,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.ProvidedValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import org.jetbrains.compose.resources.DensityQualifier
@@ -96,32 +95,30 @@ object DesktopAppLocale {
 /**
  * Provides a Compose resource environment bound to [locale], so `stringResource()` /
  * `pluralStringResource()` beneath it resolve in the in-app language regardless of the JVM default.
- * The subtree is keyed on the locale so text cached in `remember {}` blocks is rebuilt too.
+ * Replace only the resource provider. Keep remembered navigation, focus and player surfaces alive.
  *
  * Compose Multiplatform keeps `LocalComposeEnvironment` / `ComposeEnvironment` Kotlin-internal, so the
- * override is installed reflectively. If a future CMP release renames them, the subtree still re-keys and
+ * override is installed reflectively. If a future CMP release renames them, the application also
  * resolves through the JVM default locale, which [DesktopAppLocale.apply] keeps in sync with the selection.
  */
 @OptIn(InternalResourceApi::class)
 @Composable
 fun ProvideAppResourceLocale(locale: Locale, content: @Composable () -> Unit) {
-    key(locale.toLanguageTag()) {
-        val dark = isSystemInDarkTheme()
-        val density = LocalDensity.current.density
-        val override = remember(locale, dark, density) {
-            ComposeResourceStrings.newEnvironmentOrNull(
-                locale = locale,
-                theme = ThemeQualifier.selectByValue(dark),
-                density = DensityQualifier.selectByDensity(density),
-            )?.let { env ->
-                ComposeEnvironmentOverride.forEnvironment(env)
-            }
+    val dark = isSystemInDarkTheme()
+    val density = LocalDensity.current.density
+    val override = remember(locale, dark, density) {
+        ComposeResourceStrings.newEnvironmentOrNull(
+            locale = locale,
+            theme = ThemeQualifier.selectByValue(dark),
+            density = DensityQualifier.selectByDensity(density),
+        )?.let { env ->
+            ComposeEnvironmentOverride.forEnvironment(env)
         }
-        if (override != null) {
-            CompositionLocalProvider(override, content = content)
-        } else {
-            content()
-        }
+    }
+    if (override != null) {
+        CompositionLocalProvider(override, content = content)
+    } else {
+        content()
     }
 }
 

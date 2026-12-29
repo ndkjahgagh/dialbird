@@ -96,6 +96,8 @@ data class PlaylistSourceEntity(
     tableName = "channels",
     indices = [
         Index(value = ["sourceId", "visibility", "bucket"]),
+        Index(value = ["sourceId", "channelId"]),
+        Index(value = ["sourceId"]),
         Index(value = ["canonicalKey"]),
         Index(value = ["tvgIdLower"]),
     ],
@@ -238,6 +240,7 @@ data class ChannelFtsEntity(
     tableName = "epg_programs",
     indices = [
         Index(value = ["endEpochSec", "startEpochSec"]),
+        Index(value = ["startEpochSec"]),
         Index(value = ["tvgIdLower", "endEpochSec", "startEpochSec", "sourceId"]),
         Index(value = ["sourceId", "endEpochSec", "tvgIdLower"]),
         Index(value = ["sourceId", "feedKey", "startEpochSec", "endEpochSec"]),

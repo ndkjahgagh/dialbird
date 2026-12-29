@@ -12,7 +12,9 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
@@ -115,11 +117,23 @@ class RecurringRuleDialogTest {
     }
 
     @Test
+    fun presetsReflectBothPresetAndIndividualDayChoices() = dialogTest {
+        onNodeWithText("Repeating time").performScrollTo().performClick()
+        onNodeWithText("Every day").performScrollTo().performClick()
+        onNodeWithText("Every day").assertIsSelected()
+        onNodeWithText("Monday to Friday").assertIsNotSelected().performClick()
+        onNodeWithText("Monday to Friday").assertIsSelected()
+        onNodeWithText("Every day").assertIsNotSelected()
+        onNodeWithText("Monday").performScrollTo().assertIsOn().performClick()
+        onNodeWithText("Monday to Friday").assertIsNotSelected()
+    }
+
+    @Test
     fun aRepeatingRuleNeedsAChannelAndADayAndIsSavedPerDayPattern() = dialogTest { saved ->
         onNodeWithText("Repeating time").performScrollTo().performClick()
         waitForIdle()
         save()
-        onNodeWithText("Choose a channel to record.").assertExists()
+        onNodeWithText("Choose a channel to record.").assertExists().assertIsDisplayed()
 
         onNodeWithText("Choose a channel").performScrollTo().performClick()
         waitForIdle()
@@ -127,7 +141,7 @@ class RecurringRuleDialogTest {
         onNodeWithText("Alpha One").performClick()
         waitForIdle()
         save()
-        onNodeWithText("Choose at least one day.").assertExists()
+        onNodeWithText("Choose at least one day.").assertExists().assertIsDisplayed()
         assertNull(saved())
 
         onNodeWithText("Monday").performScrollTo().performClick()
@@ -231,6 +245,8 @@ class RecurringRuleDialogTest {
         onNodeWithText("Repeating time").assertExists()
         onNodeWithText("Scheduled").assertDoesNotExist()
         onNodeWithText("Monday to Friday · 23:00–01:00 (next day)", substring = true).assertExists()
+        onNodeWithContentDescription("Edit · Late").assertExists()
+        onNodeWithContentDescription("Delete · Late").assertExists()
     }
 
     @Test

@@ -2,7 +2,7 @@ package com.dialbird.app.player
 
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -130,7 +130,7 @@ internal object MpvStreamSecurity {
         if (trimmed.isEmpty()) return null
         if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
 
-        val androidUri = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val androidUri = runCatching { trimmed.toUri() }.getOrNull()
         val androidScheme = androidUri?.scheme?.takeIf { it.isNotBlank() }
         if (androidUri != null && androidScheme != null) {
             val decodedPath = androidUri.path

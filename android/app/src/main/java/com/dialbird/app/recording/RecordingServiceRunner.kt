@@ -19,10 +19,37 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+// A provider may persist bytes before flush, or even before throwing on a partial write.
+// A missing progress callback is never proof that it is safe to delete the first part.
+internal class ExternalWriteTracker {
+    @Volatile var attempted = false
+        private set
+    @Volatile var accepted = 0L
+        private set
+
+    fun wrap(sink: OutputStream): OutputStream = object : OutputStream() {
+        override fun write(b: Int) {
+            attempted = true
+            sink.write(b)
+            accepted++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len > 0) attempted = true
+            sink.write(b, off, len)
+            accepted += len
+        }
+
+        override fun flush() = sink.flush()
+        override fun close() = sink.close()
+    }
+}
 
 /** Each capture owns its resources until terminal persistence and wake-lock release. */
 internal class RecordingRun(
@@ -48,6 +75,7 @@ internal class RecordingRun(
     internal val activeIndexPublishJob = AtomicReference<Job?>(null)
     private val fallbackCleanupJob = AtomicReference<Job?>(null)
     private val fellBackToInternal = AtomicBoolean(false)
+    private val externalWrites = ExternalWriteTracker()
     private val externalBytesAtFallback = AtomicLong(0L)
     internal val latestAdMarkersJson = AtomicReference<String?>(null)
     private val failoverCountRef = AtomicInteger(0)
@@ -150,14 +178,14 @@ internal class RecordingRun(
             dir = directory,
             request = plan.primary,
             endMs = item.endMs,
-            outputStreamFactory = externalOutputFactory,
+            outputStreamFactory = externalOutputFactory?.let { open -> { open()?.let(externalWrites::wrap) } },
             onStorageFallback = { reason ->
                 storageFallback = true
                 fallbackMessage = reason
                 if (fellBackToInternal.compareAndSet(false, true)) {
-                    val extBytes = RecordingService.activeBytes[id] ?: 0L
+                    val extBytes = maxOf(RecordingService.activeBytes[id] ?: 0L, externalWrites.accepted)
                     externalBytesAtFallback.set(extBytes)
-                    if (extBytes < RecordingStorage.MIN_VALID_TS_BYTES) {
+                    if (!resumedAfterRestart && !externalWrites.attempted && extBytes < RecordingStorage.MIN_VALID_TS_BYTES) {
                         val staleSmb = activeSmbPath.getAndSet(null)
                         activeSmbTargetId.set(null)
                         val staleSaf = activeSafUri.getAndSet(null)
@@ -299,7 +327,8 @@ internal class RecordingRun(
                         var finalSafUri = activeSafUri.get()
                         var finalSmbPath = activeSmbPath.get()
                         var finalSmbTargetId = activeSmbTargetId.get()
-                        if (didFallback && extBytesBeforeFallback < RecordingStorage.MIN_VALID_TS_BYTES) {
+                        val preserveExternal = didFallback && (resumedAfterRestart || externalWrites.attempted)
+                if (didFallback && !preserveExternal && extBytesBeforeFallback < RecordingStorage.MIN_VALID_TS_BYTES) {
                             val smbToPurge = finalSmbPath ?: clearedSmbPathOnFallback.getAndSet(null)
                             val safToPurge = finalSafUri ?: clearedSafUriOnFallback.getAndSet(null)
                             if (!smbToPurge.isNullOrBlank() || !safToPurge.isNullOrBlank()) {
@@ -377,7 +406,7 @@ internal class RecordingRun(
                                 withContext(Dispatchers.IO) {
                                     val parsedUri = runCatching { finalSafUri.toUri() }.getOrNull()
                                     if (parsedUri != null) {
-                                        RecordingStorage.probeSafDocumentSize(service, parsedUri)
+                                        RecordingStorage.probeSafDocumentSize(service, parsedUri, if (didFallback) extBytesBeforeFallback else writtenBytes)
                                     } else {
                                         RecordingStorage.SafSizeProbe.Indeterminate
                                     }
@@ -431,7 +460,7 @@ internal class RecordingRun(
                                 withContext(Dispatchers.IO) {
                                     item.directory(service).deleteRecursively()
                                     // H01: never delete a SAF document whose final size probe was indeterminate.
-                                    if (!finalSafUri.isNullOrBlank() && decision.deleteSaf) {
+                                    if (!finalSafUri.isNullOrBlank() && decision.deleteSaf && !preserveExternal) {
                                         val safDel = RecordingStorage.deleteSafDocumentResult(service, finalSafUri)
                                         if (safDel is SafDeleteResult.Deleted || safDel is SafDeleteResult.NotFound) {
                                             persistSafUri = null
@@ -439,7 +468,7 @@ internal class RecordingRun(
                                     }
                                 }
                                 // Never wipe smbRelativePath or delete NAS file if the NAS is merely unreachable right now.
-                                if (!finalSmbPath.isNullOrBlank() && decision.deleteSmb && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
+                                if (!finalSmbPath.isNullOrBlank() && decision.deleteSmb && !preserveExternal && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                     if (service.isTimeoutShutdown.get()) {
                                         val delBudget = minOf(smbBudget.remainingMs(0L), RecordingService.ON_TIMEOUT_SMB_PURGE_CAP_MS)
                                         if (delBudget > 0L) {

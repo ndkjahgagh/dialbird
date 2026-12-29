@@ -4,17 +4,16 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainActivity
-import com.dialbird.app.MainViewModel
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.ui.enterPlayerForTest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -83,12 +82,13 @@ class ParentalAccessTest {
             db.channelDao().insertBatch(listOf(locked, open))
             db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Parent test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
             val launched = ActivityScenario.launch(MainActivity::class.java).also { scenario = it }
-            lateinit var vm: MainViewModel
-            launched.onActivity { vm = ViewModelProvider(it)[MainViewModel::class.java] }
+            val vm = launched.enterPlayerForTest()
             withTimeout(15_000) { vm.uiState.first { s -> s.allEnabledChannels.any { it.channelId == locked.channelId } } }
             withContext(Dispatchers.Main) {
                 assertNull(vm.submitParentPin("7901", true))
+                assertTrue("Creating the PIN should unlock this session", vm.uiState.value.parent.unlocked)
                 vm.changeParentRules(vm.uiState.value.parent.copy(groups = setOf(locked.bucket), lockReplays = true))
+                assertTrue(locked.bucket in vm.uiState.value.parent.groups)
                 assertTrue(vm.canAccessRecording(recording))
             }
             launched.moveToState(Lifecycle.State.CREATED)

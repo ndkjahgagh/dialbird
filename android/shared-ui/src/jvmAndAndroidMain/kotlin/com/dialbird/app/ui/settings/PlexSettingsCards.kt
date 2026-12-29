@@ -15,7 +15,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
+import com.dialbird.app.ui.theme.dialbirdSliderColors
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,10 +30,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import com.dialbird.app.i18n.LocaleFormatters
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -52,7 +58,6 @@ import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.plex.PlexHomeUser
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.TvFocusRestoreScope
@@ -61,7 +66,6 @@ import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
-import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
@@ -489,7 +493,9 @@ internal fun PlexAvSettingsCard(
                     color = DialbirdWhite,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics { heading() },
                 )
+                val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                 plex.smbMappings.forEach { mapping ->
                     val target = listOfNotNull(
                         mapping.smbShare.takeIf { it.isNotBlank() },
@@ -501,15 +507,17 @@ internal fun PlexAvSettingsCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${mapping.serverPathPrefix} → $target",
+                            text = LocaleFormatters.isolateLtr("${mapping.serverPathPrefix} → $target", rtl),
                             color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(end = 8.dp),
                         )
+                        val deleteLabel = stringResource(Res.string.common_delete)
                         DialbirdActionPill(
-                            label = stringResource(Res.string.common_delete),
+                            label = deleteLabel,
+                            contentDescription = "$deleteLabel · ${LocaleFormatters.isolateLtr(mapping.serverPathPrefix, rtl)}",
                             accentTint = DialbirdRose,
                             onClick = {
                                 viewModel.plex.removeSmbMapping(mapping.id.ifBlank { mapping.serverPathPrefix })
@@ -661,7 +669,7 @@ internal fun PlexAvSettingsCard(
                         DoviProfile7Mode.FORCE_HDR10 -> Res.string.settings_av_dovi_force_hdr10
                     }
                     DialbirdActionPill(
-                        label = stringResource(labelRes),
+                        label = stringResource(labelRes) + if (mode == DoviProfile7Mode.CONVERT_TO_8_1) " (Media3)" else "",
                         selected = state.doviProfile7Mode == mode,
                         accentTint = DialbirdGold,
                         selectable = true,
@@ -728,8 +736,9 @@ internal fun PlexAvSettingsCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            val brightnessLabel = stringResource(Res.string.settings_av_pgs_brightness_title, displayedPgsPct)
             Text(
-                text = stringResource(Res.string.settings_av_pgs_brightness_title, displayedPgsPct),
+                text = brightnessLabel,
                 color = DialbirdWhite,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -740,16 +749,18 @@ internal fun PlexAvSettingsCard(
                 fontSize = 12.sp,
             )
             if (!state.isTvDevice) {
+                val percentage = stringResource(Res.string.settings_unit_percent_fmt, displayedPgsPct.toString())
                 Slider(
+                    modifier = Modifier.semantics {
+                        contentDescription = brightnessLabel
+                        stateDescription = percentage
+                    },
                     value = sliderPct,
                     onValueChange = { sliderPct = it },
                     onValueChangeFinished = { viewModel.settings.setPgsHdrBrightnessPercent(sliderPct.roundToInt()) },
                     valueRange = 30f..100f,
                     steps = 13,
-                    colors = SliderDefaults.colors(
-                        thumbColor = DialbirdAccentText,
-                        activeTrackColor = DialbirdAccentText,
-                    ),
+                    colors = dialbirdSliderColors(),
                 )
             }
             FlowRow(
@@ -835,12 +846,12 @@ internal fun PlexSignInSettingsDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_plex_sign_in_btn),
         onDismissRequest = onDismiss,
         maxWidth = 640.dp,
         initialFocusRequester = primaryFocus,
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -895,13 +906,13 @@ internal fun PlexHomeUserSwitcherDialog(
     )
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_plex_switch_user_btn),
         onDismissRequest = onDismiss,
         maxWidth = 420.dp,
         dismissEnabled = !busy,
         initialFocusRequester = firstUserFocus.takeIf { users.isNotEmpty() },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

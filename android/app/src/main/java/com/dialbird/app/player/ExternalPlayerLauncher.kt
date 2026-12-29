@@ -284,8 +284,8 @@ object ExternalPlayerLauncher {
 
         val effectivePos = (parsedPos ?: if (completedByFlag) parsedDur else 0L).coerceAtLeast(0L)
         val safeDur = parsedDur.coerceAtLeast(0L)
-        val completed = completedByFlag ||
-            (safeDur > 0L && (effectivePos.coerceIn(0L, safeDur) * 100L) / safeDur >= 95L)
+        // The caller knows the title span and the user's watched threshold.
+        val completed = completedByFlag
         return ExternalPlayerPlaybackResult(
             positionMs = if (completed && safeDur > 0L) safeDur else effectivePos,
             durationMs = safeDur,

@@ -141,6 +141,19 @@ class CastLeaseTest {
     }
 
     @Test
+    fun receiverReplacementCannotBeStoppedByAnOldLease() {
+        assertTrue(matchesUnattendedSession("original", "original", sameInstance = false))
+        assertFalse(matchesUnattendedSession("original", "replacement", sameInstance = true))
+        assertFalse(matchesUnattendedSession(null, null, sameInstance = false))
+        assertTrue(matchesUnattendedSession("original", null, sameInstance = true))
+        val tracker = UnattendedMediaTracker("same-content", "our-load")
+        assertTrue(tracker.isOurs(MediaStatus.PLAYER_STATE_PLAYING, "same-content"))
+        assertFalse(tracker.isFinished(MediaStatus.PLAYER_STATE_PLAYING, "same-content", "our-load"))
+        assertFalse(tracker.isOurs(MediaStatus.PLAYER_STATE_PLAYING, "same-content", "new-load"))
+        assertTrue(tracker.isFinished(MediaStatus.PLAYER_STATE_PLAYING, "same-content", "new-load"))
+    }
+
+    @Test
     fun trackerIgnoresStatusFromBeforeOurMediaAndDetectsItsEnd() {
         val tracker = UnattendedMediaTracker("ours")
         assertFalse(tracker.isFinished(MediaStatus.PLAYER_STATE_IDLE, ""))

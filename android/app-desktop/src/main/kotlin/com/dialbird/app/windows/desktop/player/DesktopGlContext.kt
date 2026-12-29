@@ -4,6 +4,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.sun.jna.Function
 import com.sun.jna.Memory
+import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
@@ -61,6 +62,9 @@ interface DesktopGlContext : AutoCloseable {
         const val GL_STREAM_READ = 0x88E1
         const val GL_MAP_READ_BIT = 0x0001
         const val GL_PACK_ALIGNMENT = 0x0D05
+        const val GL_PACK_ROW_LENGTH = 0x0D02
+        const val GL_PACK_SKIP_ROWS = 0x0D03
+        const val GL_PACK_SKIP_PIXELS = 0x0D04
 
         internal fun glCallingConvention(isWindows: Boolean = Platform.isWindows()): Int =
             if (isWindows) Function.ALT_CONVENTION else Function.C_CONVENTION
@@ -74,6 +78,24 @@ interface DesktopGlContext : AutoCloseable {
             DesktopOs.MACOS -> MacOsCglGlContext.createOffscreenPboSurface(sharedContext)
         }
     }
+}
+
+/** CPU-rendered GL followed by PBO readback is slower than the direct software output. */
+internal fun isSoftwareRendererName(renderer: String): Boolean {
+    val name = renderer.trim().lowercase()
+    return "llvmpipe" in name || "softpipe" in name || "swrast" in name || "lavapipe" in name ||
+        "swiftshader" in name || "software rasterizer" in name || "apple software renderer" in name ||
+        "gdi generic" in name || "microsoft basic render driver" in name
+}
+
+internal fun isSoftwareGlRenderer(context: DesktopGlContext): Boolean {
+    if (java.lang.Boolean.getBoolean("dialbird.mpv.allowSoftwareGlPbo")) return false
+    val renderer = runCatching {
+        val ptr = context.getProcAddress("glGetString") ?: return@runCatching null
+        val getString = Function.getFunction(ptr, DesktopGlContext.glCallingConvention())
+        getString.invokePointer(arrayOf<Any?>(0x1F01 /* GL_RENDERER */))?.getString(0L)
+    }.getOrNull() ?: return false
+    return isSoftwareRendererName(renderer)
 }
 
 /**
@@ -101,7 +123,7 @@ internal interface GlPipelineBindings {
     fun bindBuffer(target: Int, bufferId: Int)
     fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int)
     fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer?
-    fun unmapBuffer(target: Int)
+    fun unmapBuffer(target: Int): Boolean
 }
 
 internal class JnaGlPipelineBindings(
@@ -313,7 +335,7 @@ internal class JnaGlPipelineBindings(
 
     override fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int) {
         args4[0] = boxGlEnum(target)
-        args4[1] = size
+        args4[1] = pointerSized(size)
         args4[2] = data
         args4[3] = usage
         try {
@@ -325,15 +347,18 @@ internal class JnaGlPipelineBindings(
 
     override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? {
         args4[0] = boxGlEnum(target)
-        args4[1] = offset
-        args4[2] = length
+        args4[1] = pointerSized(offset)
+        args4[2] = pointerSized(length)
         args4[3] = boxGlEnum(access)
         return glMapBufferRangeFn!!.invokePointer(args4)
     }
 
-    override fun unmapBuffer(target: Int) {
+    private fun pointerSized(value: Long): Number =
+        if (Native.POINTER_SIZE == 8) value else Math.toIntExact(value)
+
+    override fun unmapBuffer(target: Int): Boolean {
         args1[0] = boxGlEnum(target)
-        glUnmapBufferFn!!.invoke(args1)
+        return glUnmapBufferFn!!.invokeInt(args1) and 0xff != 0
     }
 
     private companion object {
@@ -518,10 +543,10 @@ internal class GlFboPboPipeline internal constructor(
         if (!ensureSizeCurrent(w, h)) return false
 
         gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
-        val rendered = renderIntoFbo(fboId)
-        if (!rendered) {
+        try {
+            if (!renderIntoFbo(fboId)) return false
+        } finally {
             gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
-            return false
         }
 
         val byteSize = w.toLong() * h.toLong() * 4L
@@ -531,10 +556,21 @@ internal class GlFboPboPipeline internal constructor(
         // libmpv leaves framebuffer 0 bound after rendering. A surfaceless EGL context has no default framebuffer,
         // so reading without rebinding fails and shows black.
         gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
-        gl.pixelStorei(DesktopGlContext.GL_PACK_ALIGNMENT, 4)
-        gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, currentPbo)
-        gl.readPixels(0, 0, w, h, DesktopGlContext.GL_BGRA, DesktopGlContext.GL_UNSIGNED_BYTE, null)
-        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
+        try {
+            gl.pixelStorei(DesktopGlContext.GL_PACK_ALIGNMENT, 4)
+            gl.pixelStorei(DesktopGlContext.GL_PACK_ROW_LENGTH, 0)
+            gl.pixelStorei(DesktopGlContext.GL_PACK_SKIP_ROWS, 0)
+            gl.pixelStorei(DesktopGlContext.GL_PACK_SKIP_PIXELS, 0)
+            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, currentPbo)
+            gl.readPixels(0, 0, w, h, DesktopGlContext.GL_BGRA, DesktopGlContext.GL_UNSIGNED_BYTE, null)
+            if (drainGlErrors() != DesktopGlContext.GL_NO_ERROR) {
+                forceImmediateNextFrame.set(true)
+                return false
+            }
+        } finally {
+            gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
+            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
+        }
 
         val forced = forceImmediateNextFrame.getAndSet(false)
         val immediate = immediateReadbackMode || forced
@@ -543,53 +579,46 @@ internal class GlFboPboPipeline internal constructor(
             hasPrimedReadback = hasPrimedReadback,
             immediate = immediate,
         )
-        when (action) {
-            ReadbackAction.PRIME_ONLY_SKIP_READ -> {
-                // Frame 0 (or an immediate seek/pause frame) already drained the previous PBO;
-                // currentPbo now holds a fresh unread frame for the next async double-buffered tick.
-                gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
-                hasPrimedReadback = true
-                writeIndex = 1 - writeIndex
-                return false
-            }
-            ReadbackAction.READ_CURRENT_IMMEDIATE -> {
-                hasEmittedInitialFrame = true
-                // currentPbo is drained right now, so no unread frame remains queued in the PBO ring.
-                hasPrimedReadback = false
-                writeIndex = 1 - writeIndex
-                return mapAndCopyPbo(currentPbo, dstNativePtr, byteSize)
-            }
-            ReadbackAction.READ_PREV_ASYNC -> {
-                // prevPbo holds an unread frame from the previous tick; currentPbo is now primed for the next tick.
-                hasPrimedReadback = true
-                writeIndex = 1 - writeIndex
-                return mapAndCopyPbo(prevPbo, dstNativePtr, byteSize)
-            }
+        if (action == ReadbackAction.PRIME_ONLY_SKIP_READ) {
+            hasPrimedReadback = true
+            writeIndex = 1 - writeIndex
+            return false
         }
+        val readPbo = if (action == ReadbackAction.READ_CURRENT_IMMEDIATE) currentPbo else prevPbo
+        if (!mapAndCopyPbo(readPbo, dstNativePtr, byteSize)) {
+            // A failed map or corrupted unmap cannot consume an immediate flush.
+            // Discard the queued previous stream frame, including on a same-size seek.
+            forceImmediateNextFrame.set(true)
+            return false
+        }
+        hasEmittedInitialFrame = true
+        hasPrimedReadback = action == ReadbackAction.READ_PREV_ASYNC
+        writeIndex = 1 - writeIndex
+        return true
     }
 
     private fun mapAndCopyPbo(readPbo: Int, dstNativePtr: Pointer, byteSize: Long): Boolean {
         gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, readPbo)
-        val mapped = gl.mapBufferRange(
-            DesktopGlContext.GL_PIXEL_PACK_BUFFER,
-            0L,
-            byteSize,
-            DesktopGlContext.GL_MAP_READ_BIT,
-        )
-        if (mapped == null) {
-            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
-            return false
-        }
         try {
-            val srcBuf = mapped.getByteBuffer(0L, byteSize).order(ByteOrder.nativeOrder())
-            val dstBuf = cachedDstBuffer(dstNativePtr, byteSize)
-            dstBuf.clear()
-            dstBuf.put(srcBuf)
+            val mapped = gl.mapBufferRange(
+                DesktopGlContext.GL_PIXEL_PACK_BUFFER,
+                0L,
+                byteSize,
+                DesktopGlContext.GL_MAP_READ_BIT,
+            ) ?: return false
+            var valid = false
+            try {
+                val srcBuf = mapped.getByteBuffer(0L, byteSize).order(ByteOrder.nativeOrder())
+                val dstBuf = cachedDstBuffer(dstNativePtr, byteSize)
+                dstBuf.clear()
+                dstBuf.put(srcBuf)
+            } finally {
+                valid = gl.unmapBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER)
+            }
+            return valid
         } finally {
-            gl.unmapBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER)
             gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
         }
-        return true
     }
 
     private fun cachedDstBuffer(dstNativePtr: Pointer, byteSize: Long): ByteBuffer {

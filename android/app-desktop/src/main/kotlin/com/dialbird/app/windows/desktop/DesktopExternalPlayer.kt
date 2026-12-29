@@ -46,6 +46,7 @@ object DesktopExternalPlayer {
         val cancelExpiry: () -> Unit = {},
         /** M163: Used when a child exits within the fast-exit grace window (e.g., VLC/wrapper hand-off). */
         val activeCallCount: () -> Int = { 0 },
+        val idleDurationMs: () -> Long? = { null },
         val onUnregistered: ((() -> Unit) -> Unit) = {},
     )
 
@@ -386,6 +387,7 @@ object DesktopExternalPlayer {
                     unregisterProxySession = unregister,
                     cancelExpiry = cancelExpiry,
                     activeCallCount = { proxy.activeCallCount(proxyUrl) },
+                    idleDurationMs = { proxy.idleDurationMs(proxyUrl) },
                     onUnregistered = { hook ->
                         if (unregistered.get()) runCatching { hook() }
                         else unregisterHookRef.set(hook)
@@ -520,7 +522,9 @@ object DesktopExternalPlayer {
                             TimeUnit.MILLISECONDS,
                         )
                     }
-                } else if (now >= idleDeadlineMs) {
+                } else if (now >= idleDeadlineMs &&
+                    (prepared.idleDurationMs() ?: Long.MAX_VALUE) >= FAST_EXIT_IDLE_MS
+                ) {
                     runCatching { prepared.unregisterProxySession() }
                 } else {
                     runCatching { scheduler.schedule(this, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS) }

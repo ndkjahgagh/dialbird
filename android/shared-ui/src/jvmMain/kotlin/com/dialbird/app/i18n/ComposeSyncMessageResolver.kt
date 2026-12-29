@@ -8,7 +8,6 @@ import org.jetbrains.compose.resources.PluralStringResource
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /** Compose resource for each [SyncStringKey] (plural keys map to [toComposePluralResource] instead). */
@@ -66,10 +65,29 @@ class ComposeSyncMessageResolver(
     private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
     private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()
 
-    private fun currentTag(): String =
-        DialbirdLocales.resolveSupportedLocale(
-            languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() },
-        ).tag
+    private fun currentTag(): String = DialbirdLocales.resolveSupportedLocale(languageTagProvider()).tag
+
+    suspend fun prewarm(languageTag: String = currentTag()) {
+        val tag = DialbirdLocales.resolveSupportedLocale(languageTag).tag
+        val env = ComposeResourceStrings.environmentOrNullForTag(tag)
+        for (key in SyncStringKey.entries) {
+            val string = key.toComposeResource()
+            if (string != null) {
+                val cacheKey = tag to string
+                if (!templateCache.containsKey(cacheKey)) {
+                    templateCache.putIfAbsent(cacheKey, ComposeResourceStrings.fetchStringTemplate(env, string))
+                }
+                continue
+            }
+            val plural = key.toComposePluralResource() ?: continue
+            for (count in ComposeTemplateFormatter.sampleCounts(tag)) {
+                val cacheKey = Triple(tag, plural, ComposeTemplateFormatter.pluralBucketFor(tag, count))
+                if (!pluralTemplateCache.containsKey(cacheKey)) {
+                    pluralTemplateCache.putIfAbsent(cacheKey, ComposeResourceStrings.fetchPluralTemplate(env, plural, count))
+                }
+            }
+        }
+    }
 
     override fun resolveString(key: SyncStringKey, fallback: String, vararg args: Any): String {
         val res = key.toComposeResource()

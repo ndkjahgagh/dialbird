@@ -5,6 +5,13 @@ import DialbirdCore
 
 final class AppleTopShelfAndModelsTests: XCTestCase {
 
+    func testChannelHintsRequireAnExplicitFrameRateAndPreferTitle() {
+        let policy = ChannelDirectoryPolicy.shared
+        XCTAssertEqual(policy.formatChannelHint(heightPx: 1080, title: "Sports FHD", tvgName: ""), "FHD")
+        XCTAssertEqual(policy.formatChannelHint(heightPx: 1080, title: "Sports 50fps", tvgName: "Sports 60fps"), "FHD50")
+        XCTAssertEqual(policy.formatChannelHint(heightPx: 720, title: "Sports", tvgName: "Sports 60fps"), "HD60")
+    }
+
     override func setUp() {
         super.setUp()
         AppleCryptoBridge.shared.register()
@@ -499,7 +506,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
                 failoverCount: 0,
                 originDevice: originDevice,
                 smbTargetId: nil,
-                contentRating: ""
+                contentRating: "",
+                autoRuleId: nil
             )
         }
 

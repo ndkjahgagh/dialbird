@@ -612,7 +612,7 @@ class UserSyncAndEpgRemediationTest {
                     remote = checkNotNull(spec.rawBody).decodeToString()
                     HttpRawResponse(204, spec.url, ByteArray(0))
                 } else {
-                    remote?.let { HttpRawResponse(200, spec.url, it.encodeToByteArray()) }
+                    remote?.let { HttpRawResponse(200, spec.url, it.encodeToByteArray(), headers = mapOf("ETag" to listOf("\"fixture-version\""))) }
                         ?: HttpRawResponse(404, spec.url, ByteArray(0))
                 }
             },
@@ -660,7 +660,7 @@ class UserSyncAndEpgRemediationTest {
     }
 
     @Test
-    fun oversizedUploadDropsOnlyItsOldestTombstones() {
+    fun oversizedUploadPreservesUnsentDeletions() {
         val active = SyncedFavorite(channelId = "active", updatedAtEpochMs = 1L)
         val payload = UserSyncPayload(
             favorites = listOf(active) + (1..3_000).map {
@@ -668,18 +668,15 @@ class UserSyncAndEpgRemediationTest {
             },
         )
         fun decode(json: String) = UserSyncRepository.syncPayloadJson.decodeFromString<UserSyncPayload>(json)
-        val encoded = UserSyncRepository.encryptWithinSizeLimit(payload) { json ->
-            if (decode(json).favorites.size > 1_000) {
+        var attempts = 0
+        assertFailsWith<BackupValidationException> {
+            UserSyncRepository.encryptWithinSizeLimit(payload) { json ->
+                attempts++
+                assertEquals(payload.favorites, decode(json).favorites)
                 throw BackupValidationException(BackupValidationError.TOO_LARGE, "Too large")
             }
-            json
         }
-        val kept = decode(encoded).favorites
-        assertEquals(active, kept.single { !it.deleted })
-        val deleted = kept.filter { it.deleted }.map { it.updatedAtEpochMs }
-        assertTrue(deleted.size >= UserSyncRepository.MAX_FAVORITE_TOMBSTONES)
-        assertEquals((4_000L downTo 4_001L - deleted.size).toList(), deleted.sortedDescending())
-
+        assertEquals(1, attempts)
         assertFailsWith<BackupValidationException> {
             UserSyncRepository.encryptWithinSizeLimit(payload.copy(favorites = listOf(active))) {
                 throw BackupValidationException(BackupValidationError.TOO_LARGE, "Too large")

@@ -1,6 +1,8 @@
-# Dialbird Build, Verification & Release Deployment (`v3.8.1`)
+# Dialbird Build, Verification & Release Deployment (`v3.9.1`)
 
-**Dialbird** (`com.dialbird.app`, `versionCode = 381`, `versionName = "3.8.1"`, Windows MSIX `3.8.1.0`, Apple `3.8.1` / `381`, Room schema `v19`) is built, tested, and published via **GitHub Actions & GitHub Releases** (`https://github.com/ndkjahgagh/dialbird/releases`), with local signed builds on Windows for Google Play (`.aab`/`.apk`) and Windows Desktop (`DialbirdDesktop-*.zip` / `DialbirdDesktop.msix`).
+The **Dialbird 3.9.1** source defaults to Android build `394` (`com.dialbird.app`), Apple build `394`, Windows MSIX `3.9.1.0` and Room schema `21`. The Android verification build uses provisional code `395`. Check all Google Play tracks and drafts before assigning the next release code. Keep `android/gradle.properties` and `apple/project.yml` in sync when changing the build number.
+
+GitHub Actions runs the platform checks. Published packages are listed on [GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases). Local Windows builds produce signed Google Play and Windows Desktop packages.
 
 ---
 
@@ -65,8 +67,8 @@ It writes these files to `dist/`:
 
 | File | Use |
 | :--- | :--- |
-| `dialbird-release.aab`, `Dialbird-3.8.1.aab` | Google Play upload |
-| `dialbird-release.apk`, `Dialbird-3.8.1.apk` | Universal APK (`arm64-v8a` and `armeabi-v7a`) |
+| `dialbird-release.aab`, `Dialbird-3.9.1.aab` | Google Play upload |
+| `dialbird-release.apk`, `Dialbird-3.9.1.apk` | Universal APK (`arm64-v8a` and `armeabi-v7a`) |
 | `dialbird-release-arm64-v8a.apk`, `dialbird-release-armeabi-v7a.apk` | Smaller APKs for one ABI |
 
 **ARMv7 libraries.** Rebuild the five project ARMv7 libraries on Linux with `android/scripts/rebuild-armv7-runtime.sh`, the pinned source commits, Cargo lockfile and NDK 30.0.16248370. Each JNI input keeps its linker symbol table, because the release checks compare it with the shipped library. Use a filesystem that supports atomic directory exchange; under WSL, that means a checkout or output directory on its native Linux filesystem.
@@ -100,19 +102,19 @@ Every public Windows release publishes a companion LGPL corresponding-source arc
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\scripts\build-msix.ps1 `
-  -Version 3.8.1.0 `
+  -Version 3.9.1.0 `
   -CertPfxPath C:\path\to\release-signing.pfx `
   -RequireReleaseSourceMaterials `
-  -ReleaseSourceMaterialsZip .\windows\dist\DialbirdDesktop-3.8.1-windows-x86_64-lgpl-sources.zip `
+  -ReleaseSourceMaterialsZip .\windows\dist\DialbirdDesktop-3.9.1-windows-x86_64-lgpl-sources.zip `
   -ReleaseSourceMaterialsSha256 <64-hex-sha256> `
-  -ReleaseSourceUrl https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.1/DialbirdDesktop-3.8.1-windows-x86_64-lgpl-sources.zip
+  -ReleaseSourceUrl https://github.com/ndkjahgagh/dialbird/releases/download/v3.9.1/DialbirdDesktop-3.9.1-windows-x86_64-lgpl-sources.zip
 ```
 
 - You can also run the Windows LGPL verifier standalone (locally with `windows/.tools/mpv-lgpl/libmpv-2.dll`, or in source-only CI with `--allow-missing-dll`):
 
 ```text
 python windows/scripts/verify_windows_lgpl_release.py --verify-local
-python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.8.1-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.1/DialbirdDesktop-3.8.1-windows-x86_64-lgpl-sources.zip --app-version 3.8.1 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
+python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.9.1-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://github.com/ndkjahgagh/dialbird/releases/download/v3.9.1/DialbirdDesktop-3.9.1-windows-x86_64-lgpl-sources.zip --app-version 3.9.1 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
 ```
 
 ### Continuous Integration
@@ -140,13 +142,13 @@ Optional settings: `DIALBIRD_DISPATCHARR_PROFILE`, `DIALBIRD_DISPATCHARR_USER` a
 
 ## 3. Google Play Console Release Workflow
 
-1. **Check the two service URLs.** In `android/shared-ui/src/commonMain/composeResources/values/strings.xml`, confirm that `privacy_policy_url` (`https://dialbird.app/privacy`) and `feedback_endpoint_url` (`https://dialbird.app/api/feedback`) match your live Dialbird endpoints. To change them, see [PLAY_STORE_SUBMISSION.md](PLAY_STORE_SUBMISSION.md#5-customizing-privacy_policy_url--feedback_endpoint_url).
+1. **Verify privacy and feedback.** Confirm the shared Compose policy and Apple `privacy_policy_url` both use [the public policy](https://dialbird.pages.dev/privacy). Check the TV QR code, contact form and `POST https://dialbird.pages.dev/api/feedback` using the [release checks](PLAY_STORE_SUBMISSION.md#5-privacy-and-feedback-release-checks).
 2. **Build.** Run `.\android\build-local.ps1` and confirm that the unit tests, lint, signature, 16 KiB ELF alignment, locale filter and debug-symbol checks all pass.
-3. **Upload.** In **Google Play Console**, upload `dist/Dialbird-3.8.1.aab` and move it through `Internal testing` → `Closed testing` → `Production`.
+3. **Upload.** In **Google Play Console**, upload `dist/Dialbird-3.9.1.aab` and move it through `Internal testing` → `Closed testing` → `Production`.
 4. **Configure the listing:**
    - Enable **Google Play App Signing** with your RSA-4096 upload key.
    - Opt into the **Android TV** form factor.
-   - Paste the store listing, the Bring-Your-Own-Playlist disclaimer, the Data Safety mapping, the IARC responses, and the foreground service declarations from [PLAY_STORE_SUBMISSION.md](PLAY_STORE_SUBMISSION.md).
+   - Set **App content → Privacy policy** to `https://dialbird.pages.dev/privacy`. Review the store listing, Data safety answers, IARC responses and foreground service declarations in [PLAY_STORE_SUBMISSION.md](PLAY_STORE_SUBMISSION.md) before submitting.
 
 ---
 
@@ -162,7 +164,7 @@ adb devices
 adb connect <DEVICE_IP>:5555
 
 # Install or upgrade the release APK
-adb install -r .\dist\Dialbird-3.8.1.apk
+adb install -r .\dist\Dialbird-3.9.1.apk
 
 # Launch Dialbird
 adb shell monkey -p com.dialbird.app -c android.intent.category.LAUNCHER 1

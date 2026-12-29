@@ -190,9 +190,9 @@ $langOptions
   </form>""" } else ""}${if (includeSmb) { val smb = LanOnboardingI18n.smbStringsFor(lang); """
   <form id="smbForm" class="card" onsubmit="event.preventDefault();saveSmb()">
     <label for="smbHost">${htmlEscape(smb.hostLabel)}</label>
-    <input id="smbHost" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.50" />
+    <input id="smbHost" required pattern=".*\S.*" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.50" />
     <div class="row">
-      <div><label for="smbShare">${htmlEscape(smb.shareLabel)}</label><input id="smbShare" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="recordings" /></div>
+      <div><label for="smbShare">${htmlEscape(smb.shareLabel)}</label><input id="smbShare" required pattern=".*\S.*" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="recordings" /></div>
       <div><label for="smbSubdir">${htmlEscape(smb.subdirLabel)}</label><input id="smbSubdir" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" value="Dialbird" /></div>
     </div>
     <div class="row">
@@ -339,10 +339,25 @@ function showMsg(ok, text) { showBanner('msg', ok, text); }
 function showJfMsg(ok, text) { showBanner('jfMsg', ok, text); }
 function showSmbMsg(ok, text) { showBanner('smbMsg', ok, text); }
 function showRestoreMsg(ok, text) { showBanner('restoreMsg', ok, text); }
+function setupPin() {
+  var input = document.getElementById('pin');
+  var digits = input.value.trim().replace(/[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f\uff10-\uff19]/g,function(c){
+    var n = c.charCodeAt(0);
+    return String(n - (n >= 0xff10 ? 0xff10 : n >= 0x966 ? 0x966 : n >= 0x6f0 ? 0x6f0 : 0x660));
+  });
+  if (!/^[0-9]{6}$/.test(digits)) {
+    input.setCustomValidity(${jsonEscape(s.errPinInvalid + " (" + s.pinPlaceholder + ")")});
+    input.reportValidity();
+    input.setCustomValidity('');
+    input.focus();
+    return '';
+  }
+  return digits;
+}
 async function saveSmb() {
   var btn = document.getElementById('smbSaveBtn');
   if (!btn || btn.disabled) return;
-  var pin = document.getElementById('pin').value.trim();
+  var pin = setupPin(); if (!pin) return;
   var payload = {
     enabled: true,
     host: document.getElementById('smbHost').value.trim(),
@@ -370,7 +385,7 @@ async function saveSmb() {
 async function saveJellyfin() {
   var btn = document.getElementById('jfSaveBtn');
   if (!btn || btn.disabled) return;
-  var pin = document.getElementById('pin').value.trim();
+  var pin = setupPin(); if (!pin) return;
   var payload = {
     serverUrl: document.getElementById('jfUrl').value.trim(),
     username: document.getElementById('jfUser').value.trim(),
@@ -394,7 +409,7 @@ async function saveSource() {
   var btn = document.getElementById('saveBtn');
   if (btn.disabled) return;
   var p=document.getElementById('preset').value;
-  var pin=document.getElementById('pin').value.trim();
+  var pin=setupPin(); if(!pin)return;
   var payload={
     name:document.getElementById('name').value.trim(),
     preset:p,
@@ -434,7 +449,7 @@ async function restoreBackup(){
   if (btn.disabled) return;
   var f=document.getElementById('bakFile').files[0];
   if(!f){showRestoreMsg(false,T.selectFile);return;}
-  var pin=document.getElementById('pin').value.trim();
+  var pin=setupPin(); if(!pin)return;
   if (f.size > 2097152) { showRestoreMsg(false, T.tooLarge); return; }
   btn.disabled = true;
   btn.textContent = T.restoring;

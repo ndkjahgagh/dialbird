@@ -54,7 +54,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 20,
+    version = 21,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -463,6 +463,15 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE recordings ADD COLUMN autoRuleId TEXT")
+                connection.execSQL("CREATE INDEX IF NOT EXISTS index_channels_sourceId_channelId ON channels(sourceId, channelId)")
+                connection.execSQL("CREATE INDEX IF NOT EXISTS index_channels_sourceId ON channels(sourceId)")
+                connection.execSQL("CREATE INDEX IF NOT EXISTS index_epg_programs_startEpochSec ON epg_programs(startEpochSec)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -483,6 +492,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_17_18,
             MIGRATION_18_19,
             MIGRATION_19_20,
+            MIGRATION_20_21,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

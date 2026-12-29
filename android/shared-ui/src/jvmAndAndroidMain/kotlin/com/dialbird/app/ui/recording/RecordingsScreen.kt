@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -23,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -30,7 +33,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.dialbird.app.ui.adaptiveDialogProperties
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.AutoDvrRuleEntity
@@ -52,6 +55,7 @@ import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.rememberPlatformExactAlarmSettingsLauncher
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.*
 import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.shared.ui.generated.resources.*
@@ -63,6 +67,76 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
+
+@Composable
+internal fun RecordingTrashDialog(
+    trashed: List<Recording>,
+    zone: TimeZone,
+    use24HourTime: Boolean,
+    isTv: Boolean,
+    onRestore: (Recording) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val locale = rememberActiveDialbirdLocale()
+    val close = remember { FocusRequester() }
+    val actions = rememberTvFocusRestoreScope()
+    val list = rememberLazyListState()
+    var restoring by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    // The dialog stays open when its last item returns to the library. The outer screen's
+    // dismissal effect cannot restore a button that disappeared inside this dialog.
+    LaunchedEffect(restoring, trashed, isTv) {
+        val (id, index) = restoring ?: return@LaunchedEffect
+        if (!isTv || trashed.any { it.id == id }) return@LaunchedEffect
+        actions.evict(id)
+        if (trashed.isEmpty()) {
+            withFrameNanos { }
+            close.requestFocusSafely()
+        } else {
+            val next = index.coerceAtMost(trashed.lastIndex)
+            val target = actions.rememberRequester(trashed[next].id)
+            if (!target.requestFocusSafely()) {
+                list.scrollToItem(next + 1) // The explanation occupies index zero.
+                withFrameNanos { }
+                if (!target.requestFocusSafely()) close.requestFocusSafely()
+            }
+        }
+        restoring = null
+    }
+    AdaptiveDialogScaffold(
+        title = stringResource(Res.string.recordings_trash),
+        onDismissRequest = onDismiss,
+        maxWidth = 560.dp,
+        closeFocusRequester = close,
+        autoFocusCloseOnTv = true,
+    ) {
+        LazyColumn(
+            state = list,
+            modifier = Modifier.heightIn(max = 390.dp).weight(1f, fill = false),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "trash_intro", contentType = "trash_text") {
+                Text(stringResource(Res.string.recordings_trash_explanation), color = DialbirdTextMuted, fontSize = 14.sp)
+            }
+            if (trashed.isEmpty()) {
+                item(key = "trash_empty", contentType = "trash_text") {
+                    Text(stringResource(Res.string.recordings_trash_empty), color = DialbirdWhite)
+                }
+            }
+            itemsIndexed(trashed, key = { _, item -> "trash_row_${item.id}" }, contentType = { _, _ -> "trashed_recording" }) { index, item ->
+                DialbirdInfoCard(
+                    title = item.title,
+                    body = readableDateTimeLabel(item.startMs, zone, use24HourTime, locale),
+                    actionLabel = stringResource(Res.string.recordings_restore),
+                    actionFocusRequester = actions.rememberRequester(item.id),
+                    onAction = {
+                        if (isTv) restoring = item.id to index
+                        onRestore(item)
+                    },
+                )
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -318,6 +392,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
     }
     val focusRestore = rememberTvFocusRestoreScope()
+    // Target the list, so a disappearing row can fall back to an attached action
+    // even if New Recording and Trash are both unavailable or offscreen.
+    val listEntry = remember { FocusRequester() }
     val anyModalOpen = picker || target != null || showAddRuleDialog || editingRule != null || remove != null || moreItem != null || showTrash ||
         removeServer != null || removeRule != null || state.pendingForceRemoveRecording != null
     RestoreFocusOnOverlayDismiss(
@@ -325,16 +402,18 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         restoreTargetProvider = {
             if (lastPlayedId != null) playedCardFocus else focusRestore.restoreTarget()
         },
+        fallbackTarget = listEntry,
         enabled = state.isTvDevice,
     )
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestore.restoreTarget() },
+        fallbackTarget = listEntry,
         enabled = state.isTvDevice,
     )
     LazyColumn(
         state = listState,
-        modifier = Modifier.focusRestorer(),
+        modifier = Modifier.focusRequester(listEntry).focusRestorer(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(bottom = 28.dp),
     ) {
@@ -506,7 +585,11 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         items(allowed, key = { it.id }, contentType = { "rec_card" }) { item ->
             val isChasePlayReady = item.status == Recording.ACTIVE && item.id in chasePlayReadyIds
             val progressKey = PlaybackProgressEntity.buildKey("recording", item.id)
-            val progress = state.progressByKey[progressKey]
+            // Show the recorded position, but use the actual resume policy (including the
+            // user's watched threshold and later multipart segments) to choose Play vs Resume.
+            val progress = state.progressByKey[progressKey]?.takeIf {
+                !replaysLocked && it.profileId == owner && viewModel.getSavedWatchProgress("recording", item.id) != null
+            }
             val restoreReq = if (item.id == lastPlayedId) playedCardFocus else null
             val canMoveToTrash = mayManageTrash && viewModel.dvr.isTrashEligible(item)
             LocalRecordingCard(
@@ -541,30 +624,14 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
     }
     if (showTrash && mayManageTrash) {
-        AdaptiveDialogScaffold(
-            title = stringResource(Res.string.recordings_trash),
-            onDismissRequest = { showTrash = false },
-            maxWidth = 560.dp,
-            autoFocusCloseOnTv = true,
-        ) {
-            Text(stringResource(Res.string.recordings_trash_explanation), color = DialbirdTextMuted, fontSize = 14.sp)
-            if (trashed.isEmpty()) {
-                Text(stringResource(Res.string.recordings_trash_empty), color = DialbirdWhite)
-            }
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 390.dp).weight(1f, fill = false),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(trashed, key = { it.id }) { item ->
-                    DialbirdInfoCard(
-                        title = item.title,
-                        body = readableDateTimeLabel(item.startMs, zone, state.use24HourTime, activeLocale),
-                        actionLabel = stringResource(Res.string.recordings_restore),
-                        onAction = { changeTrash(item, false) },
-                    )
-                }
-            }
-        }
+        RecordingTrashDialog(
+            trashed = trashed,
+            zone = zone,
+            use24HourTime = state.use24HourTime,
+            isTv = state.isTvDevice,
+            onRestore = { changeTrash(it, false) },
+            onDismiss = { showTrash = false },
+        )
     }
     if (picker) {
         RecordingChannelPickerDialog(
@@ -747,7 +814,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
         Dialog(
             onDismissRequest = { playingServer = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = adaptiveDialogProperties(secure = state.parent.enabled && state.parent.unlocked),
         ) {
             key(syntheticItem.id, state.activeProfile.id) {
                 SavedPlayer(
@@ -767,7 +834,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     if (current != null) {
         Dialog(
             onDismissRequest = { playing = null; playFromStart = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = adaptiveDialogProperties(secure = state.parent.enabled && state.parent.unlocked),
         ) {
             key(current.id, state.activeProfile.id) {
                 SavedPlayer(

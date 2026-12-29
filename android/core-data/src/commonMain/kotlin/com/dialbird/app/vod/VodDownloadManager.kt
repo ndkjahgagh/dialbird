@@ -153,6 +153,13 @@ class VodDownloadManager(
                     existing.itemKind == itemKind && existing.itemId == itemId &&
                     existing.plexServerMachineId == plexServerMachineId && existing.plexUserUuid == plexUserUuid
                 ) { "Download ID belongs to a different item" }
+                if (sourceId == "plex") {
+                    val prior = OfflineDownloadMetadataCodec.decode(existing.markersJson).plexVersionKey
+                    require(prior.isEmpty() || prior == OfflineDownloadMetadataCodec.decode(markersJson).plexVersionKey) {
+                        ERR_PLEX_VERSION_MISSING
+                    }
+                }
+                DownloadPromotion.recover(dao, fileSystem, normalizedDir, existing, nowMs())?.let { return@withClaim it }
                 val (rebasedExisting, existingPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
                     entry = existing,
                     normalizedDir = normalizedDir,
@@ -289,6 +296,7 @@ class VodDownloadManager(
         val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
             markersJsonOrEmpty = markersJson,
             markers = item.markers,
+            plexVersionKey = plexVersionKey(item.primaryMedia),
             contentRating = item.contentRating,
             ratingKnown = true,
             serverIdentity = plexServerMachineId,
@@ -400,6 +408,7 @@ class VodDownloadManager(
             ConcurrentDownloadCoordinator.withClaim(key) {
                 val rawFreshEntry = dao.getById(cleanId)
                     ?: throw CancellationException("VOD download record missing: $cleanId")
+                DownloadPromotion.recover(dao, fileSystem, normalizedDir, rawFreshEntry, nowMs())?.let { return@withClaim it }
                 val (freshEntry, rebasedPath) = OfflineSidecarFetcher.rebaseEntryForDownload(
                     entry = rawFreshEntry,
                     normalizedDir = normalizedDir,
@@ -518,6 +527,10 @@ class VodDownloadManager(
                 if (fresh.status != VodDownloadEntity.STATUS_DOWNLOADING &&
                     fresh.status != VodDownloadEntity.STATUS_QUEUED
                 ) {
+                    return@withClaim
+                }
+                if (DownloadPromotion.recover(dao, fileSystem, normalizedDir, fresh, nowMs()) != null) {
+                    reconciled++
                     return@withClaim
                 }
                 val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
@@ -886,16 +899,22 @@ class VodDownloadManager(
             "${profileId}_${serverMachineId.ifBlank { "default" }}_${plexUserUuid.ifBlank { "owner" }}_${itemKind}_$ratingKey",
         )
 
-        /** The first version keeps the title's own ID. Another version is a different file, so it gets its own. */
+        /** Plex may reorder Media on every rescan. Never use its index as a version identity. */
+        fun plexVersionKey(version: PlexMediaVersion?): String {
+            val partId = version?.startPart?.id ?: 0L
+            if (partId > 0L) return partId.toString()
+            return version?.id?.takeIf { it > 0L }?.let { "media:$it" }.orEmpty()
+        }
+
         fun plexVersionDownloadId(
             profileId: String,
             titleDownloadId: String,
             media: List<PlexMediaVersion>,
             version: PlexMediaVersion?,
-        ): String = if (version == null || version === media.firstOrNull()) {
-            titleDownloadId
-        } else {
-            iptvIdentityKey(profileId, titleDownloadId, "plex_version", (version.startPart?.id ?: version.id).toString())
+        ): String {
+            val key = plexVersionKey(version)
+            return if (key.isBlank() || media.size < 2) titleDownloadId
+            else iptvIdentityKey(profileId, titleDownloadId, "plex_version", key)
         }
 
         fun plexTranscodeDownloadId(profileId: String, baseDownloadId: String, mode: PlexDownloadMode): String =
@@ -921,15 +940,23 @@ class VodDownloadManager(
         fun plexTranscodeVersion(row: VodDownloadEntity, media: List<PlexMediaVersion>): PlexMediaVersion? {
             val mode = PlexDownloadMode.fromString(row.downloadMode)
             val titleId = row.plexTitleDownloadId()
-            return media.firstOrNull { version ->
-                val baseId = plexVersionDownloadId(row.profileId, titleId, media, version)
-                plexTranscodeDownloadId(row.profileId, baseId, mode) == row.downloadId
+            val recorded = OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey
+            if (recorded.isNotBlank()) return media.singleOrNull { plexVersionKey(it) == recorded }
+            // Legacy non-primary IDs identify a part even after it becomes the only version.
+            val match = media.singleOrNull { version ->
+                val key = plexVersionKey(version)
+                val baseId = iptvIdentityKey(row.profileId, titleId, "plex_version", key)
+                key.isNotBlank() && plexTranscodeDownloadId(row.profileId, baseId, mode) == row.downloadId
             }
+            if (match != null) return match
+            if (row.downloadId == plexTranscodeDownloadId(row.profileId, titleId, mode)) return media.singleOrNull()
+            return null
         }
 
-        /** True when a transcoded [row] was made from a version other than the title's first. Older IDs name no version. */
+        /** A version-specific row must not restart using the current default when its identity cannot be matched. */
         fun isOtherPlexTranscodeVersion(row: VodDownloadEntity): Boolean =
-            row.downloadId.startsWith(IDENTITY_KEY_PREFIX) && row.downloadId != plexTranscodeDownloadId(
+            OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey.isNotBlank() ||
+                row.downloadId.startsWith(IDENTITY_KEY_PREFIX) && row.downloadId != plexTranscodeDownloadId(
                 row.profileId, row.plexTitleDownloadId(), PlexDownloadMode.fromString(row.downloadMode),
             )
 

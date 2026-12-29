@@ -455,14 +455,12 @@ class V340GoGreenCoreDataTest {
         val rStrong = transport.readTextWithEtag(cfg, "profiles/sync.json")
         assertEquals(""""strong-etag-3"""", rStrong.etag)
 
-        transport.writeText(cfg, "profiles/sync.json", "{}", expectedEtag = """W/"weak-etag-1"""")
-        transport.writeText(cfg, "profiles/sync.json", "{}", expectedEtag = """w/"weak-lower-2"""")
+        assertFailsWith<IOException> { transport.writeText(cfg, "profiles/sync.json", "{}", expectedEtag = """W/"weak-etag-1"""") }
+        assertFailsWith<IOException> { transport.writeText(cfg, "profiles/sync.json", "{}", expectedEtag = """w/"weak-lower-2"""") }
         transport.writeText(cfg, "profiles/sync.json", "{}", expectedEtag = """"strong-etag-3"""")
 
-        assertEquals(3, seenWriteHeaders.size)
-        assertFalse("If-Match" in seenWriteHeaders[0])
-        assertFalse("If-Match" in seenWriteHeaders[1])
-        assertEquals(""""strong-etag-3"""", seenWriteHeaders[2]["If-Match"])
+        assertEquals(1, seenWriteHeaders.size)
+        assertEquals(""""strong-etag-3"""", seenWriteHeaders.single()["If-Match"])
     }
 
     @Test

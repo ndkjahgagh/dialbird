@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">Videos en familia</string>
+    <string name="family_lib_intro">Elige un video para verlo sin conexión.</string>
+    <string name="family_lib_empty">Un adulto puede añadir más videos de este dispositivo.</string>
+    <string name="family_lib_privacy">Privacidad</string>
+    <string name="family_lib_parent">Para padres</string>
+    <string name="family_lib_manage">Elegir videos para la familia</string>
+    <string name="family_lib_instructions">Elige videos MP4 que hayas revisado para menores. Dialbird guarda una copia privada en este dispositivo. Al eliminarla se conserva el original. Hasta 12 videos, 512 MB cada uno y 2 GB en total.</string>
+    <string name="family_lib_add">Añadir video</string>
+    <string name="family_lib_done">Listo</string>
+    <string name="family_lib_busy">Actualizando videos…</string>
+    <string name="family_lib_added">Video añadido.</string>
+    <string name="family_lib_removed">Copia eliminada.</string>
+    <string name="family_lib_failed">No se pudo actualizar la biblioteca. Comprueba el espacio libre y elige un MP4 local del dispositivo.</string>
+    <string name="family_lib_no_picker">Este dispositivo no tiene un selector de archivos compatible.</string>
+    <string name="family_lib_number">Video %1$d</string>
+    <string name="family_lib_remove">Eliminar</string>
+    <string name="family_lib_remove_number">Eliminar video %1$d</string>
+    <string name="family_lib_sample">Atardecer en el lago</string>
+    <string name="family_lib_error">No se puede reproducir este video en el dispositivo.</string>
+    <string name="family_lib_back">Atrás</string>
+    <string name="family_lib_rewind">Retroceder 10 segundos</string>
+    <string name="family_lib_forward">Avanzar 10 segundos</string>
+    <string name="family_lib_play">Reproducir</string>
+    <string name="family_lib_pause">Pausa</string>
+    <string name="family_lib_replay">Repetir</string>
+</resources>

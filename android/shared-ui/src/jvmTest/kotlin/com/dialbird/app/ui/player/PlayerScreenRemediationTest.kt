@@ -1,6 +1,9 @@
 package com.dialbird.app.ui.player
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -12,25 +15,34 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.test.withKeyDown
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import coil3.compose.LocalPlatformContext
 import coil3.request.CachePolicy
@@ -38,6 +50,7 @@ import coil3.request.ImageRequest
 import coil3.size.Size
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActiveSeriesEpisodeOption
+import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.JellyfinChapterInfo
 import com.dialbird.app.JellyfinTrickplayTileSpec
@@ -54,10 +67,12 @@ import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.BroadcastLoudnessMode
@@ -72,6 +87,8 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.ui.LocalDesktopMuteToggle
+import com.dialbird.app.sports.LiveScoreAlert
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformSubtitleOverlay
 import com.dialbird.app.ui.LocalPlatformVideoSurface
@@ -80,11 +97,15 @@ import com.dialbird.app.ui.PlatformFoldingState
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.dialbirdPlatformBackDispatch
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
+import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
+import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
@@ -95,15 +116,24 @@ import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.common_cancel
 import com.dialbird.shared.ui.generated.resources.common_close
+import com.dialbird.shared.ui.generated.resources.common_options
 import com.dialbird.shared.ui.generated.resources.common_global
 import com.dialbird.shared.ui.generated.resources.common_ms_plus_short
 import com.dialbird.shared.ui.generated.resources.common_pause
 import com.dialbird.shared.ui.generated.resources.common_play
 import com.dialbird.shared.ui.generated.resources.common_reset
+import com.dialbird.shared.ui.generated.resources.common_send_feedback
+import com.dialbird.shared.ui.generated.resources.player_channel_entry_banner
 import com.dialbird.shared.ui.generated.resources.err_no_backup_feed
 import com.dialbird.shared.ui.generated.resources.guide_column_channel
+import com.dialbird.shared.ui.generated.resources.player_auto_skip_label
+import com.dialbird.shared.ui.generated.resources.player_captions
 import com.dialbird.shared.ui.generated.resources.player_chapters_button
+import com.dialbird.shared.ui.generated.resources.player_subtitle_sync_label
+import com.dialbird.shared.ui.generated.resources.player_subtitle_sync_reset
+import com.dialbird.shared.ui.generated.resources.vod_play_now
 import com.dialbird.shared.ui.generated.resources.player_episodes_adjacent_title
 import com.dialbird.shared.ui.generated.resources.player_go_back_to
 import com.dialbird.shared.ui.generated.resources.player_mini_guide
@@ -141,12 +171,76 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class PlayerScreenRemediationTest {
+    @Test
+    fun trickplayFitsPortraitAndUltrawideInOneFixedViewport() {
+        val portrait = trickplayDestination(160f, 90f, 9, 16)
+        val wide = trickplayDestination(160f, 90f, 32, 9)
+        assertEquals(90f, portrait.height, 0.001f)
+        assertEquals(9f / 16f, portrait.width / portrait.height, 0.001f)
+        assertEquals(160f, wide.width, 0.001f)
+        assertEquals(32f / 9f, wide.width / wide.height, 0.001f)
+        assertEquals(90f, trickplayDestination(160f, 90f, 0, 0).height, 0.001f)
+    }
+
+    @Test
+    fun settingsPreviewReservesItsHeightAndExposesOnlyOneOutlineLabel() = runComposeUiTest {
+        var style by mutableStateOf(CaptionStylePrefs(textScalePercent = 75, edgeType = 1))
+        setContent {
+            com.dialbird.app.ui.settings.cards.CaptionStylePreview(
+                style = style,
+                label = "Sample",
+                modifier = Modifier.testTag("caption-preview"),
+            )
+        }
+        val preview = onNodeWithTag("caption-preview")
+        val height = preview.fetchSemanticsNode().size.height
+        onNodeWithText("Sample").assertIsDisplayed()
+        style = style.copy(textScalePercent = 200)
+        waitForIdle()
+        onNodeWithText("Sample").assertIsDisplayed()
+        assertEquals(height, preview.fetchSemanticsNode().size.height)
+        style = style.copy(edgeType = 2, bgAlphaPercent = 0)
+        waitForIdle()
+        onNodeWithText("Sample").assertIsDisplayed()
+        assertEquals(height, preview.fetchSemanticsNode().size.height)
+    }
+
+    @Test
+    fun nonSeekableMediaAndUnbufferedLiveStreamsNeverOfferSeekActions() {
+        assertFalse(canSeekInPlayer(isLiveStream = false, isSeekable = false, liveTimeshiftSec = 0))
+        assertFalse(canSeekInPlayer(isLiveStream = true, isSeekable = false, liveTimeshiftSec = 60))
+        assertFalse(canSeekInPlayer(isLiveStream = true, isSeekable = true, liveTimeshiftSec = 0))
+        assertTrue(canSeekInPlayer(isLiveStream = false, isSeekable = true, liveTimeshiftSec = 0))
+        assertTrue(canSeekInPlayer(isLiveStream = true, isSeekable = true, liveTimeshiftSec = 60))
+    }
+
+    @Test
+    fun touchAndRemoteTimeshiftPreviewsUseSameBoundedDistanceFromLive() {
+        val window = 120_000L
+        assertEquals(-30_000L, liveSeekDeltaMs(30_000L, window, 0.5f))
+        assertEquals(30_000L, liveSeekDeltaMs(30_000L, window, 1.2f))
+        assertEquals(-90_000L, liveSeekDeltaMs(30_000L, window, -0.2f))
+        assertEquals(60_000L, previewBehindLiveMs(30_000L, window, -30_000L))
+        assertEquals(0L, previewBehindLiveMs(30_000L, window, 45_000L))
+        assertEquals(window, previewBehindLiveMs(30_000L, window, -120_000L))
+    }
+
+    @Test
+    fun captionBrightnessTracksOutputAndPreservesUserColorOnReturnToSdr() {
+        val color = 0x80ff0000.toInt()
+        assertEquals(color, com.dialbird.app.ui.captionForegroundForOutput(color, false))
+        assertEquals(0x71c70000, com.dialbird.app.ui.captionForegroundForOutput(color, true))
+        assertEquals(0xe0c7c7c7.toInt(), com.dialbird.app.ui.captionForegroundForOutput(-1, true))
+        assertEquals(-1, com.dialbird.app.ui.captionForegroundForOutput(-1, false))
+    }
+
 
     @After
     fun tearDownKeys() {
@@ -1410,6 +1504,141 @@ class PlayerScreenRemediationTest {
     }
 
     @Test
+    fun subtitleSyncOwnsFocusThenRestoresCaptionsAndAutoHide() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val captions = runBlocking { getString(Res.string.player_captions) }
+            val sync = runBlocking { getString(Res.string.player_subtitle_sync_label) }
+            val reset = runBlocking { getString(Res.string.player_subtitle_sync_reset) }
+            val plus = runBlocking { getString(Res.string.common_ms_plus_short, 50) }
+            val pause = runBlocking { getString(Res.string.common_pause) }
+            setTvPlayer(fixture)
+            openFromOsdPill(captions)
+            onNode(hasText(sync) and hasAnyAncestor(isDialog())).performClick()
+            settlePlayer()
+            onNodeWithText(pause).assertDoesNotExist()
+            onNodeWithText(reset).assertIsFocused()
+            mainClock.advanceTimeBy(7_500L)
+            onNodeWithText(plus).assertIsDisplayed().performTouchInput { click() }
+            settlePlayer()
+            assertEquals(50L, fixture.store.uiState.value.captionStyle.offsetMs)
+            onNodeWithText(reset).requestFocus()
+            onNodeWithText(reset).performKeyInput { pressKey(Key.Enter) }
+            settlePlayer()
+            assertEquals(0L, fixture.store.uiState.value.captionStyle.offsetMs)
+            onNodeWithText(reset).performKeyInput { pressKey(Key.Escape) }
+            settlePlayer()
+            osdPill(captions).assertIsFocused()
+            mainClock.advanceTimeBy(7_500L)
+            settlePlayer()
+            onNodeWithText(pause).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun recoveryReplacesPendingUpNextAndTransportUntilDismissed() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val pause = runBlocking { getString(Res.string.common_pause) }
+            val playNow = runBlocking { getString(Res.string.vod_play_now) }
+            val options = runBlocking { getString(Res.string.common_options) }
+            setTvPlayer(fixture)
+            updateSinglePlayer(fixture) { it.copy(upNextCountdownSec = 5, nextEpisodeTitle = "Part two") }
+            settlePlayer()
+            onNodeWithText(playNow).assertIsDisplayed().assertIsFocused()
+            updateSinglePlayer(fixture) { it.copy(errorMessage = "Unable to resume") }
+            settlePlayer()
+            onNodeWithText(pause).assertDoesNotExist()
+            onNodeWithText(playNow).assertDoesNotExist()
+            onNodeWithText("Unable to resume").assertIsDisplayed()
+            onNodeWithText(options).assertIsDisplayed().performTouchInput { click() }
+            settlePlayer()
+            assertEquals(1, onAllNodes(isDialog()).fetchSemanticsNodes().size)
+            closeDialog()
+            updateSinglePlayer(fixture) { it.copy(errorMessage = null) }
+            settlePlayer()
+            onNodeWithText(playNow).assertIsDisplayed().assertIsFocused()
+            onNodeWithText(playNow).performKeyInput { pressKey(Key.Escape) }
+            settlePlayer()
+            onNodeWithText(playNow).assertDoesNotExist()
+            osdPill(pause).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun twoHundredPercentTextKeepsOneNoticeAboveTheMeasuredTransport() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val session = PlayerSessionUiState(PlayerAudioSyncScope.GLOBAL).apply {
+                autoSkipBannerSegmentType = MediaSegmentType.INTRO
+            }
+            val ui = PlayerScreenUiState()
+            val progress = PlayerProgressState().apply { positionMs = 5_000L }
+            val focus = PlayerFocusRequesters()
+            val segment = JellyfinMediaSegment(id = "intro", type = MediaSegmentType.INTRO, startMs = 0L, endMs = 30_000L)
+            val skip = runBlocking { getString(Res.string.player_skip_intro) }
+            val auto = runBlocking {
+                getString(Res.string.player_auto_skip_label, getString(DialbirdStringMappers.mediaSegmentTypeRes(MediaSegmentType.INTRO)))
+            }
+            val playNow = runBlocking { getString(Res.string.vod_play_now) }
+            val cancel = runBlocking { getString(Res.string.common_cancel) }
+            var footerHeight by mutableStateOf(188.dp)
+            var footerClicks = 0
+            setContent {
+                val state by fixture.store.uiState.collectAsStateMultiplatform()
+                val sp = state.singlePlayer.copy(isPlexPlayback = true, activeMediaSegments = listOf(segment))
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                        Box(Modifier.size(720.dp, 540.dp)) {
+                            PlayerTransportStack(
+                                showTransport = true,
+                                notice = { mod ->
+                                    PlayerPlaybackNotice(
+                                        state, sp, ui, session, progress, fixture.store, focus,
+                                        showUpNextCard = sp.upNextCountdownSec > 0,
+                                        localOsdInteractive = true,
+                                        modifier = mod,
+                                    )
+                                },
+                                header = {},
+                            ) {
+                                Box(Modifier.fillMaxWidth().height(footerHeight).testTag("transport").clickable { footerClicks++ })
+                            }
+                        }
+                    }
+                }
+            }
+            fun assertClear(label: String) {
+                val card = onNodeWithText(label).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val footer = onNodeWithTag("transport").fetchSemanticsNode().boundsInRoot
+                assertTrue("Notice bottom ${card.bottom} reached transport at ${footer.top}", card.bottom <= footer.top)
+            }
+            settlePlayer()
+            assertClear(skip)
+            onNodeWithText(auto).assertDoesNotExist()
+            runOnIdle { progress.positionMs = 31_000L }
+            settlePlayer()
+            assertClear(auto)
+            onNodeWithText(skip).assertDoesNotExist()
+            runOnIdle {
+                progress.positionMs = 5_000L
+                footerHeight = 224.dp
+                updateSinglePlayer(fixture) { it.copy(upNextCountdownSec = 5, nextEpisodeTitle = "Part two") }
+            }
+            settlePlayer()
+            assertClear(playNow)
+            assertClear(cancel)
+            onNodeWithText(skip).assertDoesNotExist()
+            onNodeWithText(auto).assertDoesNotExist()
+            onNodeWithText(cancel).performTouchInput { click() }
+            settlePlayer()
+            assertEquals(0, footerClicks)
+            assertEquals(0, fixture.store.uiState.value.singlePlayer.upNextCountdownSec)
+            assertClear(skip)
+        }
+    }
+
+    @Test
     fun streamVariantsDialogReleasesPlayerWhenOnlyOneVariantRemains() = runComposeUiTest {
         createStoreFixture().use { fixture ->
             openTestVodSession(fixture)
@@ -1560,5 +1789,520 @@ class PlayerScreenRemediationTest {
             assertEquals(1, fullscreenToggles)
             assertEquals(noBackupToast, fixture.store.toastState.value?.message)
         }
+    }
+
+    @Test
+    fun restrictedAudioWithNoTracksFocusesCloseWithoutEnablingSyncEdits() = runComposeUiTest {
+        val close = runBlocking { getString(Res.string.common_close) }
+        var dismissed = false
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    TrackSelectionDialog(
+                        findSubtitles = {},
+                        mode = TrackPickerMode.AUDIO,
+                        tracks = emptyList(),
+                        audioSyncState = PlayerAudioSyncUiState(false, PlayerAudioSyncScope.GLOBAL, 0, 0, false, canEdit = false),
+                        onSelectAudioSyncScope = { error("restricted") },
+                        captionOffsetMs = 0L,
+                        onAdjustAudioSync = { error("restricted") },
+                        onAdjustCaptionOffset = { error("audio only") },
+                        onOpenEdgeSyncBar = { error("audio only") },
+                        onSelect = { error("no tracks") },
+                        onDismiss = { dismissed = true },
+                    )
+                }
+            }
+        }
+        settlePlayer()
+        onNodeWithText(close).assertIsDisplayed().assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        settlePlayer()
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun catchupReportScrollsWithRemoteAfterLoadingAndReturnsToClose() = runComposeUiTest {
+        val close = runBlocking { getString(Res.string.common_close) }
+        var report by mutableStateOf(CatchupDiagnosticsState(isLoading = true))
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CatchupDiagnosticsDialog(report, "UTC", 0) {}
+                }
+            }
+        }
+        settlePlayer()
+        onNodeWithText(close).assertIsFocused()
+        runOnIdle { report = CatchupDiagnosticsState(error = "Long diagnostic message\n".repeat(100)) }
+        settlePlayer()
+        fun press(key: Key) {
+            onNode(isFocused()).performKeyInput { pressKey(key) }
+            settlePlayer()
+        }
+        fun offset() = onNode(isFocused()).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        press(Key.DirectionDown)
+        val before = offset()
+        press(Key.DirectionDown)
+        assertTrue(offset() > before)
+        press(Key.DirectionUp)
+        assertEquals(0f, offset(), 0f)
+        press(Key.DirectionUp)
+        onNodeWithText(close).assertIsFocused()
+    }
+
+    @Test
+    fun upNextKeepsRemoteTraversalInsideItsTwoActions() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val play = runBlocking { getString(Res.string.vod_play_now) }
+            val cancel = runBlocking { getString(Res.string.common_cancel) }
+            setTvPlayer(fixture)
+            updateSinglePlayer(fixture) { it.copy(upNextCountdownSec = 5, nextEpisodeTitle = "Part two") }
+            settlePlayer()
+            onNodeWithText(play).assertIsFocused().performKeyInput { pressKey(Key.DirectionRight) }
+            settlePlayer()
+            onNodeWithText(cancel).assertIsFocused().performKeyInput { pressKey(Key.Tab) }
+            settlePlayer()
+            onNodeWithText(play).assertIsFocused().performKeyInput { pressKey(Key.DirectionUp) }
+            settlePlayer()
+            onNodeWithText(play).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun desktopGuideMuteAndChannelKeysWorkOnBothSidesOfTheTransport() = runComposeUiTest {
+        createStoreFixture(channelCount = 3).use { fixture ->
+            openCatchupChannel(fixture)
+            val guide = runBlocking { getString(Res.string.player_mini_guide) }
+            val pause = runBlocking { getString(Res.string.common_pause) }
+            val original = fixture.store.uiState.value.singlePlayer.activeChannelId
+            var mutes = 0
+            setContent {
+                val state by fixture.store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalDesktopMuteToggle provides { mutes++ },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                                PlayerScreen(fixture.store, state.copy(isTvDevice = false))
+                            }
+                        }
+                    }
+                }
+            }
+            settlePlayer()
+            fun press(key: Key) {
+                onNode(isFocused()).performKeyInput { pressKey(key) }
+                settlePlayer()
+            }
+            fun prepare(hidden: Boolean) {
+                if (hidden) {
+                    mainClock.advanceTimeBy(7_500L)
+                    settlePlayer()
+                    onNodeWithText(pause).assertDoesNotExist()
+                } else {
+                    onNodeWithText(pause).assertIsDisplayed()
+                }
+            }
+            fun zap(key: Key, hidden: Boolean): String {
+                prepare(hidden)
+                val previous = fixture.store.uiState.value.singlePlayer.activeChannelId
+                press(key)
+                val next = runBlocking {
+                    withTimeout(5_000L) {
+                        fixture.store.uiState.first { it.singlePlayer.activeChannelId != previous }
+                    }.singlePlayer.activeChannelId
+                }
+                settlePlayer()
+                onNodeWithText(pause).assertIsDisplayed()
+                return next
+            }
+            onNode(isFocused()).performKeyInput {
+                withKeyDown(Key.CtrlLeft) { pressKey(Key.M) }
+                withKeyDown(Key.AltLeft) { pressKey(Key.G) }
+                withKeyDown(Key.CtrlLeft) { pressKey(Key.PageDown) }
+            }
+            settlePlayer()
+            assertEquals(0, mutes)
+            onNodeWithText(guide).assertDoesNotExist()
+            assertEquals(original, fixture.store.uiState.value.singlePlayer.activeChannelId)
+
+            for (hidden in listOf(false, true)) {
+                prepare(hidden)
+                press(Key.G)
+                onNodeWithText(guide).assertIsDisplayed()
+                val previous = mutes
+                press(Key.M)
+                assertEquals(previous, mutes)
+                press(Key.Escape)
+                onNodeWithText(guide).assertDoesNotExist()
+                prepare(hidden)
+                press(Key.M)
+                assertEquals(previous + 1, mutes)
+                val next = zap(Key.PageUp, hidden)
+                assertEquals(original, zap(Key.PageDown, hidden))
+                assertEquals(next, zap(Key.Plus, hidden))
+                assertEquals(original, zap(Key.Minus, hidden))
+            }
+        }
+    }
+
+    @Test
+    fun pipClearsRecordAndRecoveryFeedbackAndReservesFourPixelsAtUnitDensity() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openCatchupChannel(fixture)
+            var pip by mutableStateOf(false)
+            val pause = runBlocking { getString(Res.string.common_pause) }
+            val record = runBlocking { getString(Res.string.recordings_dialog_record_live) }
+            val options = runBlocking { getString(Res.string.common_options) }
+            val feedback = runBlocking { getString(Res.string.common_send_feedback) }
+            setContent {
+                val state by fixture.store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalPlatformSubtitleOverlay provides { _, _, _, modifier ->
+                        Box(modifier.testTag("subtitle-content"))
+                    },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                            val size = if (pip) Modifier.size(240.dp, 135.dp) else Modifier.size(1280.dp, 720.dp)
+                            Box(size.testTag("viewport")) {
+                                PlayerScreen(
+                                    viewModel = fixture.store,
+                                    state = state.copy(
+                                        isTvDevice = true,
+                                        isInPictureInPictureMode = pip,
+                                        subUseMargins = true,
+                                        enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            fun enterAndLeavePip() {
+                assertEquals(1, onAllNodes(isDialog()).fetchSemanticsNodes().size)
+                runOnIdle { pip = true }
+                settlePlayer()
+                onNode(isDialog()).assertDoesNotExist()
+                onNodeWithText(pause).assertDoesNotExist()
+                onNode(isFocused()).assertDoesNotExist()
+                val pane = onNodeWithTag("viewport").fetchSemanticsNode().boundsInRoot
+                val captions = onNodeWithTag("subtitle-content").fetchSemanticsNode().boundsInRoot
+                assertEquals(pane.deflate(4f), captions)
+                runOnIdle { pip = false }
+                settlePlayer()
+                onNode(isDialog()).assertDoesNotExist()
+                onNode(isFocused()).assertExists()
+            }
+            settlePlayer()
+            onNodeWithText(pause).performKeyInput { pressKey(Key.ProgramRed) }
+            settlePlayer()
+            onNodeWithText(record).assertIsDisplayed()
+            enterAndLeavePip()
+            updateSinglePlayer(fixture) { it.copy(errorMessage = "Unavailable") }
+            settlePlayer()
+            onNodeWithText(options).assertIsDisplayed().performClick()
+            settlePlayer()
+            onNodeWithText(feedback).assertIsDisplayed().performClick()
+            settlePlayer()
+            onNode(hasText(options) and hasAnyAncestor(isDialog())).assertDoesNotExist()
+            enterAndLeavePip()
+            onNode(isFocused() and hasClickAction()).assertIsDisplayed()
+            updateSinglePlayer(fixture) { it.copy(errorMessage = null) }
+            settlePlayer()
+            onNode(isFocused()).performKeyInput { pressKey(Key.Enter) }
+            settlePlayer()
+            onNodeWithText(pause).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun scoreAndNumericEntryReplaceTransientBadgesWithoutOverlappingFadeFrames() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            val zone = TimeZone.getTimeZone("UTC")
+            val clock = formatEpochClock(3600L, zone, true, Locale.ENGLISH)
+            val number = runBlocking { getString(Res.string.player_channel_entry_banner, "42") }
+            val diagnostics = PlayerDiagnosticsState().apply {
+                popupPills = listOf("HD")
+                showStreamLockPopup = true
+            }
+            val ui = PlayerScreenUiState().apply { showOsd = false }
+            val session = PlayerSessionUiState(PlayerAudioSyncScope.GLOBAL)
+            val gestures = PlayerGestureHudState()
+            val focus = PlayerFocusRequesters()
+            var entry by mutableStateOf("")
+            var score by mutableStateOf<LiveScoreAlert?>(null)
+            setContent {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(
+                        LocalDensity provides Density(1f, 2f),
+                        LocalMinuteClockEpoch provides 3_600_000L,
+                    ) {
+                        val state = MainUiState(
+                            showCornerClock = true, use24HourTime = true, showFormatBadges = true, activeScoreAlert = score,
+                        )
+                        Box(Modifier.size(720.dp, 360.dp)) {
+                            PlayerVideoOverlaysHost(
+                                viewModel = fixture.store, state = state, sp = state.singlePlayer, activeChannel = null,
+                                uiState = ui, sessionState = session, diagnosticsState = diagnostics,
+                                gestureHud = gestures, focusRequesters = focus, playbackSessionKey = "hud",
+                                activeTimeZone = zone, activeLocale = Locale.ENGLISH, isRtl = false,
+                                isCasting = false, isMobileTouch = false, hasModalOpen = false,
+                                effectiveRecoveryVisible = false, showTransport = ui.showOsd, channelNumberBuffer = entry,
+                                trickplayImageLoader = null, trickplayCacheScope = "",
+                            )
+                        }
+                    }
+                }
+            }
+            settlePlayer()
+            onNodeWithText("HD").assertIsDisplayed()
+            onNodeWithText(clock).assertIsDisplayed()
+            mainClock.autoAdvance = false
+            runOnIdle { score = LiveScoreAlert("event", "League", "Final", "") }
+            mainClock.advanceTimeBy(64L)
+            onNodeWithText("Final").assertIsDisplayed()
+            onNodeWithText("HD").assertDoesNotExist()
+            mainClock.advanceTimeBy(400L)
+            runOnIdle { entry = "42" }
+            mainClock.advanceTimeBy(64L)
+            onNodeWithText(number).assertIsDisplayed()
+            onNodeWithText(clock).assertDoesNotExist()
+            onNodeWithText("Final").assertDoesNotExist()
+            onNodeWithText("HD").assertDoesNotExist()
+            mainClock.autoAdvance = true
+            runOnIdle {
+                score = null
+                ui.showOsd = true
+                ui.topOsdHeightPx = 144
+            }
+            settlePlayer()
+            assertTrue(onNodeWithText(number).fetchSemanticsNode().boundsInRoot.top >= 152f)
+            runOnIdle {
+                entry = ""
+                diagnostics.showStreamLockPopup = false
+                gestures.show("Volume", 0.5f)
+            }
+            settlePlayer()
+            assertTrue(onNodeWithText("Volume").assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top >= 152f)
+        }
+    }
+
+    @Test
+    fun offscreenActiveVariantAndChapterReceiveRemoteFocusOnOpen() = runComposeUiTest {
+        val variants = List(64) { StreamVariantOption("id$it", "Feed $it", "https://example.invalid/$it") }
+        val chapters = List(64) { JellyfinChapterInfo(it, "Scene $it", it * 1_000L) }
+        var showChapters by mutableStateOf(false)
+        var selected: String? = null
+        var position by mutableStateOf(51_500L)
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    if (showChapters) {
+                        JellyfinChaptersDialog(
+                            chapters = chapters, currentPosMs = position, isRtl = false,
+                            onSelectChapter = { selected = it.name }, onDismiss = {},
+                        )
+                    } else {
+                        StreamVariantsDialog(
+                            variants = variants, activeVariantId = "id57", activeChannelId = "",
+                            onSelectVariant = { selected = it.label }, onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+        settlePlayer()
+        onNodeWithText("Feed 57").assertIsDisplayed().assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        settlePlayer()
+        assertEquals("Feed 57", selected)
+        runOnIdle { showChapters = true }
+        settlePlayer()
+        onNodeWithText("Scene 51").assertIsDisplayed().assertIsFocused()
+        runOnIdle { position = 52_000L }
+        settlePlayer()
+        // The live highlight may move without taking focus from the viewer.
+        onNodeWithText("Scene 51").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        settlePlayer()
+        assertEquals("Scene 51", selected)
+    }
+
+    @Test
+    fun drawerAndRecentPanelsConsumeInteriorTapsAndDismissOutsideWithoutTogglingFullscreen() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openCatchupChannel(fixture)
+            val guide = runBlocking { getString(Res.string.player_mini_guide) }
+            val recent = runBlocking { getString(Res.string.player_recent_channels) }
+            val pause = runBlocking { getString(Res.string.common_pause) }
+            var toggles = 0
+            setContent {
+                val state by fixture.store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalToggleFullscreen provides { toggles++ },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(1280.dp, 720.dp).testTag("player").dialbirdPlatformBackDispatch()) {
+                                PlayerScreen(fixture.store, state.copy(isTvDevice = false))
+                            }
+                        }
+                    }
+                }
+            }
+            settlePlayer()
+            mainClock.advanceTimeBy(7_500L)
+            settlePlayer()
+            val player = onNodeWithTag("player")
+            for ((key, title) in listOf(Key.DirectionRight to guide, Key.DirectionLeft to recent)) {
+                onNode(isFocused()).performKeyInput { pressKey(key) }
+                settlePlayer()
+                val panelTitle = onNodeWithText(title).assertIsDisplayed()
+                panelTitle.performTouchInput { doubleClick() }
+                settlePlayer()
+                panelTitle.assertIsDisplayed()
+                val centerX = panelTitle.fetchSemanticsNode().boundsInRoot.center.x
+                player.performTouchInput {
+                    val x = if (centerX > width * 0.5f) width * 0.2f else width * 0.8f
+                    doubleClick(center.copy(x = x, y = height * 0.15f))
+                }
+                settlePlayer()
+                panelTitle.assertDoesNotExist()
+                onNodeWithText(pause).assertDoesNotExist()
+                assertEquals(0, toggles)
+                assertTrue(fixture.engine.seekTargets.isEmpty())
+                assertEquals(0, fixture.engine.pauseCount.get())
+            }
+            player.performTouchInput { doubleClick() }
+            settlePlayer()
+            assertEquals(1, toggles)
+        }
+    }
+
+    @Test
+    fun changingSpeedRestartsPositionSamplingWithoutLosingDelayedSubtitleSeekDetection() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val state = fixture.store.uiState.value
+            val progress = PlayerProgressState()
+            var speed by mutableStateOf(1f)
+            var jumps = 0
+            fixture.engine.currentPosMs = 1_000L
+            mainClock.autoAdvance = false
+            try {
+                setContent {
+                    PlayerProgressPollerLeaf(
+                        viewModel = fixture.store,
+                        sp = state.singlePlayer.copy(playbackSpeed = speed),
+                        liveTimeshiftSec = 0,
+                        jellyfinSkipMode = state.jellyfinSkipMode,
+                        positiveSubtitleDelayActive = true,
+                        showOsd = false, isTabletopMode = false,
+                        progressState = progress,
+                        onAutoSkipSegment = { error("No segments in fixture") },
+                        onSeekDiscontinuity = { jumps++ },
+                    )
+                }
+                mainClock.advanceTimeBy(80L)
+                assertEquals(1_000L, progress.positionMs)
+                fixture.engine.currentPosMs = 1_160L
+                mainClock.advanceTimeBy(80L)
+                assertEquals("The existing poll interval has not elapsed", 1_000L, progress.positionMs)
+                runOnIdle { speed = 2f }
+                mainClock.advanceTimeBy(80L)
+                assertEquals("A new playback speed must resample immediately", 1_160L, progress.positionMs)
+                assertEquals(0, jumps)
+                fixture.engine.currentPosMs = 20_000L
+                mainClock.advanceTimeBy(520L)
+                assertEquals(20_000L, progress.positionMs)
+                assertEquals(1, jumps)
+                runOnIdle { speed = 0.5f }
+                mainClock.advanceTimeBy(80L)
+                assertEquals(1, jumps)
+            } finally {
+                mainClock.autoAdvance = true
+            }
+        }
+    }
+
+    @Test
+    fun guideRowsWithMixedScheduleDataKeepTheirHeightWhileFocusMoves() = runComposeUiTest {
+        createStoreFixture(channelCount = 3).use { fixture ->
+            val channels = fixture.channels
+            val start = System.currentTimeMillis() / 1_000L - 600L
+            val guide = channels.filterIndexed { i, _ -> i % 2 == 0 }.associate { channel ->
+                channel.channelId to List(3) { index ->
+                    EpgProgramEntity(
+                        sourceId = channel.sourceId, tvgIdLower = channel.channelId,
+                        startEpochSec = start + index * 3600L, endEpochSec = start + (index + 1) * 3600L,
+                        title = "Program $index", description = "",
+                    )
+                }
+            }
+            var selected: ChannelEntity? = null
+            setContent {
+                // Match PlayerScreen. Non-video cards intentionally scale up on focus.
+                CompositionLocalProvider(LocalIsTvDevice provides true, LocalVideoOverlaySurface provides true) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp).desktopTvDpadFocusFallback(true)) {
+                            PlayerMiniGuide(
+                                viewModel = fixture.store, previewOwner = "test" to ParentRules(),
+                                visibleChannels = channels, unhealthyChannelIds = emptySet(), showUnhealthyFeeds = true,
+                                useSideDrawer = true, favoriteIds = emptySet(), buckets = emptyList(),
+                                activeChannelId = channels.first().channelId, epgByChannelId = guide,
+                                epgSummaryEpochSec = start + 600L, activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                use24Hour = true, onSelectChannel = { selected = it }, onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+            settlePlayer()
+            fun row(i: Int) = onNodeWithText(channels[i].title).assertIsDisplayed()
+            fun bounds() = channels.indices.map { row(it).fetchSemanticsNode().boundsInRoot }
+            val original = bounds()
+            assertTrue("The scheduled and unscheduled fixtures must differ", original[0].height > original[1].height)
+            for ((index, next) in listOf(0, 1, 2, 1, 0, 1, 2).zipWithNext()) {
+                row(index).assertIsFocused()
+                assertEquals(original, bounds())
+                val key = if (next > index) Key.DirectionDown else Key.DirectionUp
+                row(index).performKeyInput { pressKey(key) }
+                settlePlayer()
+            }
+            row(2).assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            settlePlayer()
+            assertEquals(channels[2], selected)
+        }
+    }
+
+    @Test
+    fun oneControlSeekOnlyInvalidatesCaptionsOnce() {
+        val session = PlayerSessionUiState(PlayerAudioSyncScope.GLOBAL)
+        session.markExplicitSeek(100)
+        session.observeSubtitleJump(600)
+        assertEquals(1, session.subtitleSeekGeneration)
+        session.observeSubtitleJump(900)
+        assertEquals(2, session.subtitleSeekGeneration)
+        session.markExplicitSeek(1_000)
+        session.observeSubtitleJump(5_000)
+        assertEquals(4, session.subtitleSeekGeneration)
+    }
+
+    @Test
+    fun restrictedAudioSyncShowsOverrideWithoutEditingEitherScope() {
+        val sync = resolveAudioSyncUiState("id", true, true, true, 125, 50, PlayerAudioSyncScope.GLOBAL)
+        assertEquals(125, sync.displayedOffsetMs)
+        applyAudioSyncAdjustment(sync, "id", 75, { _, _ -> error("channel edit") }, { error("global edit") })
     }
 }

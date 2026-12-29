@@ -3,6 +3,7 @@ package com.dialbird.app.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.window.DialogProperties
 import coil3.request.ImageRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +36,13 @@ expect fun ProvidePlatformBackHost(content: @Composable () -> Unit)
 
 expect fun Modifier.dialbirdPlatformBackDispatch(): Modifier
 
+/** Software keyboard visibility, including floating keyboards with no bottom inset. */
+@Composable
+internal expect fun platformImeVisible(): Boolean
+
 internal expect fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier
+
+internal expect fun adaptiveDialogProperties(secure: Boolean): DialogProperties
 
 @Composable
 expect fun PlatformDialogWindowEffect(

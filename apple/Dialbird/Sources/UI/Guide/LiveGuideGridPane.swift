@@ -1,6 +1,24 @@
 import SwiftUI
 import DialbirdCore
 
+/// Pin row controls and the header together without publishing scroll offsets as view state.
+private struct PinnedGuideColumn: ViewModifier {
+    @Environment(\.layoutDirection) private var direction
+
+    func body(content: Content) -> some View {
+        let rtl = direction == .rightToLeft
+        content
+            .visualEffect { effect, geometry in
+                effect.offset(x: GuideTimelineGeometry.channelPinOffset(
+                    viewport: geometry.bounds(of: .scrollView(axis: .horizontal)),
+                    columnWidth: geometry.size.width,
+                    rightToLeft: rtl
+                ))
+            }
+            .zIndex(2)
+    }
+}
+
 /// DST-safe 7-day time-grid pane + windowed EPG loader split from `LiveGuideView` (`A-MOD-1`, `A-PARITY-1`, `A-PERF-3`).
 extension LiveGuideView {
     var activeGridGeometry: GuideTimelineGeometry {
@@ -10,10 +28,11 @@ extension LiveGuideView {
     }
 
     func replayReturn(_ st: MainUiState) -> AppleGuideReplayReturn? {
-        guard st.isTvDevice, st.activeSection == .tvGuide, st.tvGuideGridMode,
+        guard st.activeSection == .tvGuide || st.activeSection == .favorites || st.activeSection == .allChannels,
               st.pendingDirectoryFocusRestore, !st.singlePlayer.isSinglePlayerOpen,
-              let channelId = st.lastReturnedChannelId,
-              let start = st.lastReturnedProgramStartSec?.int64Value else { return nil }
+              !st.showProfilePicker, !st.isProfileSelectionRequired,
+              let channelId = st.lastReturnedChannelId, !channelId.isEmpty else { return nil }
+        let start = st.lastReturnedProgramStartSec?.int64Value ?? AppleGuideProgramFocusKey.emptyRow
         return AppleGuideReplayReturn(
             profileId: st.activeProfile.id, sequence: st.returnToDirectoryFocusSeq,
             target: AppleGuideProgramFocusKey(channelId: channelId, programStartEpochSec: start)
@@ -62,11 +81,11 @@ extension LiveGuideView {
         let fallbackProgs = AppleModelBuilders.shared.programsInWindowForChannel(
             state: st, channelId: channel.channelId, windowStartSec: windowStart, windowEndSec: windowEnd
         )
-        let program = Self.visibleProgram(
+        let program = replay.hasProgram ? Self.visibleProgram(
             startSec: replay.target.programStartEpochSec,
             programs: windowPrograms[channel.channelId] ?? fallbackProgs,
             windowStart: windowStart, geometry: geometry
-        )
+        ) : nil
         inspectedSearchKey = nil
         inspectedChannel = channel
         inspectedProgram = program
@@ -82,7 +101,7 @@ extension LiveGuideView {
 
     @ViewBuilder
     func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+        let nowSec = guideNowSec
         let geometry = activeGridGeometry
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
         let slotFloorSec = geometry.localSlotFloorSec(nowSec: nowSec, timeZone: tz)
@@ -93,8 +112,9 @@ extension LiveGuideView {
             return nil
         }()
         let replay = restoreIndex == nil ? nil : request
-        let offset = replay?.offsetSteps(nowSec: nowSec, geometry: geometry, timeZone: tz)
-            ?? gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz)
+        let offset = replay.flatMap {
+            $0.hasProgram ? $0.offsetSteps(nowSec: nowSec, geometry: geometry, timeZone: tz) : nil
+        } ?? gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz)
         let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: offset, timeZone: tz)
         let windowEnd = windowStart + geometry.windowDurationSeconds
         let load = AppleGuideWindowLoad(
@@ -111,7 +131,7 @@ extension LiveGuideView {
                     if result == .unavailable { cancelReplayReturn() }
                 }
         } else {
-            VStack(spacing: 0) {
+            DialbirdHeaderLayout(reserved: guideRowHeight + 60) {
                 // A-PARITY-1: DST-safe 7-day calendar jump pills + +/-2h window controls.
                 HStack(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -120,7 +140,7 @@ extension LiveGuideView {
                                 cancelReplayReturn()
                                 setGridOffset(offset - 4, nowSec: nowSec, geometry: geometry, timeZone: tz)
                             } label: {
-                                DialbirdPill(title: model.loc("guide_time_jump_minus_2h"), icon: "chevron.left")
+                                DialbirdPill(title: model.loc("guide_time_jump_minus_2h"), icon: "chevron.backward")
                             }
                             .buttonStyle(.dialbirdPillFocus)
 
@@ -160,7 +180,7 @@ extension LiveGuideView {
                                 cancelReplayReturn()
                                 setGridOffset(offset + 4, nowSec: nowSec, geometry: geometry, timeZone: tz)
                             } label: {
-                                DialbirdPill(title: model.loc("guide_time_jump_plus_2h"), icon: "chevron.right")
+                                DialbirdPill(title: model.loc("guide_time_jump_plus_2h"), icon: "chevron.forward")
                             }
                             .buttonStyle(.dialbirdPillFocus)
                         }
@@ -178,7 +198,7 @@ extension LiveGuideView {
                 .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
 
                 gridSearchMatchesStrip(liveNowMatches: liveNowMatches, programMatches: programMatches, state: st, timeZone: tz)
-
+            } content: {
                 ScrollViewReader { proxy in
                     ScrollView([.vertical, .horizontal]) {
                         LazyVStack(alignment: .leading, spacing: 6, pinnedViews: [.sectionHeaders]) {
@@ -225,6 +245,7 @@ extension LiveGuideView {
                         }
                         .padding(14)
                     }
+                    .focusSection()
                     .onChange(of: destination, initial: true) { _, result in
                         if result == .unavailable { cancelReplayReturn() }
                     }
@@ -256,9 +277,9 @@ extension LiveGuideView {
                     .foregroundStyle(theme.liveGreen)
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(Array(liveNowMatches.enumerated()), id: \.offset) { _, hit in
+                DialbirdShelf {
+                    LazyHStack(spacing: 10) {
+                        ForEach(liveNowMatches, id: \.channel.channelId) { hit in
                             let ch = hit.channel
                             let displayTitle = model.store.resolveDisplayChannelTitle(channel: ch, state: st)
                             let headline = !hit.verifiedGameLabel.isEmpty ? hit.verifiedGameLabel : (hit.program?.title ?? displayTitle)
@@ -313,9 +334,9 @@ extension LiveGuideView {
         }
 
         if !programMatches.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Array(programMatches.enumerated()), id: \.offset) { _, hit in
+            DialbirdShelf {
+                LazyHStack(spacing: 10) {
+                    ForEach(programMatches, id: \.guideMatchKey) { hit in
                         Button {
                             handleProgramMatchTap(hit)
                         } label: {
@@ -328,7 +349,7 @@ extension LiveGuideView {
                                     .font(DialbirdTheme.font(11, weight: .medium))
                                     .foregroundStyle(theme.accentText)
                                     .lineLimit(1)
-                                Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
+                                Text("\(DialbirdTimeFormatter.programWindow(startSec: hit.program.startEpochSec, endSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                     .font(DialbirdTheme.font(10))
                                     .foregroundStyle(theme.textMuted)
                             }
@@ -361,8 +382,10 @@ extension LiveGuideView {
                 .foregroundStyle(theme.textMuted)
                 .padding(.horizontal, 10)
                 .frame(width: geometry.channelColumnWidth, alignment: .leading)
+                .background(theme.drawer)
+                .modifier(PinnedGuideColumn())
 
-            ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
                 ForEach(0..<geometry.slotCount, id: \.self) { idx in
                     let t = windowStart + Int64(idx) * geometry.slotSeconds
                     Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
@@ -370,7 +393,6 @@ extension LiveGuideView {
                         .foregroundStyle(theme.accentText)
                         .padding(.horizontal, 6)
                         .frame(width: geometry.slotWidth, alignment: .leading)
-                        .offset(x: geometry.slotHeaderX(slotIndex: idx) - geometry.timelineOriginX)
                 }
             }
             .frame(width: geometry.totalGridWidth, alignment: .leading)
@@ -379,7 +401,9 @@ extension LiveGuideView {
                     Circle()
                         .fill(theme.accent)
                         .frame(width: 6, height: 6)
-                        .offset(x: playheadOffsetX - 3, y: 3)
+                        .padding(.leading, geometry.markerInset(at: playheadOffsetX, width: 6))
+                        .offset(y: 3)
+                        .accessibilityHidden(true)
                         .allowsHitTesting(false)
                 }
             }
@@ -387,6 +411,20 @@ extension LiveGuideView {
         .padding(.vertical, 6)
         .frame(width: geometry.totalRowWidth, alignment: .leading)
         .background(theme.drawer)
+    }
+
+    private func inspectGridProgram(_ program: EpgProgramEntity, channel: ChannelEntity, state: MainUiState) {
+        if let preview = state.guidePreviewChannelId, preview != channel.channelId {
+            model.store.stopGuidePreview()
+        }
+        inspectedSearchKey = nil
+        inspectedChannel = channel
+        inspectedProgram = program
+        lastFocusRestoreKey = AppleGuideProgramFocusKey(
+            channelId: channel.channelId, programStartEpochSec: program.startEpochSec
+        )
+        lastChannelFocusRestoreId = channel.channelId
+        if !isInspectorSplit { showCompactInspector = true }
     }
 
     @ViewBuilder
@@ -406,6 +444,12 @@ extension LiveGuideView {
         load: AppleGuideWindowLoad,
         state st: MainUiState
     ) -> some View {
+        let segments = progs.isEmpty ? [] : Self.buildTimelineSegments(
+            programs: progs, windowStart: windowStart, windowEnd: windowEnd, geometry: geometry
+        )
+        #if !os(tvOS)
+        let compact = segments.filter { $0.compactProgram != nil }
+        #endif
         HStack(spacing: geometry.columnGap) {
             HStack(spacing: 6) {
                 Button {
@@ -413,7 +457,13 @@ extension LiveGuideView {
                     activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
                 } label: {
                     HStack(spacing: 6) {
+                        #if os(tvOS)
                         ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: isInspectorSplit ? 32 : 26)
+                        #else
+                        if compact.isEmpty || isInspectorSplit {
+                            ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: isInspectorSplit ? 32 : 26)
+                        }
+                        #endif
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
                                 .font(DialbirdTheme.font(isInspectorSplit ? 13 : 12, weight: .semibold))
@@ -434,6 +484,27 @@ extension LiveGuideView {
                     }
                 }
 
+                #if !os(tvOS)
+                if !compact.isEmpty {
+                    Menu {
+                        ForEach(compact) { segment in
+                            if let program = segment.compactProgram {
+                                let time = DialbirdTimeFormatter.formatClockTime(
+                                    epochSec: program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale
+                                )
+                                Button("\(time) · \(program.title)") {
+                                    inspectGridProgram(program, channel: ch, state: st)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("\(model.loc("nav_tv_guide")), \(model.store.resolveDisplayChannelTitle(channel: ch, state: st))")
+                }
+                #endif
                 if isInspectorSplit {
                     Button {
                         model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
@@ -449,18 +520,12 @@ extension LiveGuideView {
                 }
             }
             .padding(.horizontal, isInspectorSplit ? 10 : 6)
-            .frame(width: geometry.channelColumnWidth, height: 58)
+            .frame(width: geometry.channelColumnWidth, height: guideRowHeight)
             .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? theme.cardFocused : theme.card))
+            .background(theme.canvas)
+            .modifier(PinnedGuideColumn())
 
             ZStack(alignment: .leading) {
-                if let playheadOffsetX {
-                    Rectangle()
-                        .fill(theme.accent.opacity(0.45))
-                        .frame(width: 2, height: 58)
-                        .offset(x: playheadOffsetX - 1)
-                        .allowsHitTesting(false)
-                }
-
                 if progs.isEmpty {
                     Button {
                         if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
@@ -479,7 +544,7 @@ extension LiveGuideView {
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(theme.textSubtle)
                             .padding(.horizontal, 10)
-                            .frame(width: geometry.totalGridWidth, height: 58, alignment: .leading)
+                            .frame(width: geometry.totalGridWidth, height: guideRowHeight, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 8).fill(theme.card.opacity(0.6)))
                     }
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
@@ -487,12 +552,6 @@ extension LiveGuideView {
                         channelId: ch.channelId, programStartEpochSec: AppleGuideProgramFocusKey.emptyRow
                     ))
                 } else {
-                    let segments = Self.buildTimelineSegments(
-                        programs: progs,
-                        windowStart: windowStart,
-                        windowEnd: windowEnd,
-                        geometry: geometry
-                    )
                     HStack(spacing: 0) {
                         ForEach(segments) { seg in
                             switch seg {
@@ -503,13 +562,13 @@ extension LiveGuideView {
                                     if gapFillWidth > 0 {
                                         RoundedRectangle(cornerRadius: gapWidth >= 12 ? 8 : 3)
                                             .fill(theme.card.opacity(0.28))
-                                            .frame(width: gapFillWidth, height: 58)
+                                            .frame(width: gapFillWidth, height: guideRowHeight)
                                     } else {
-                                        Color.clear.frame(width: gapWidth, height: 58)
+                                        Color.clear.frame(width: gapWidth, height: guideRowHeight)
                                     }
                                 }
                                 .padding(.horizontal, gapGutter)
-                                .frame(width: gapWidth, height: 58)
+                                .frame(width: gapWidth, height: guideRowHeight)
                             case .program(_, let prog, let cellWidth):
                                 let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
                                 let pFocusKey = AppleGuideProgramFocusKey(channelId: ch.channelId, programStartEpochSec: prog.startEpochSec)
@@ -518,17 +577,7 @@ extension LiveGuideView {
                                 let innerPad: CGFloat = cellWidth >= 56 ? 8 : (cellWidth >= 28 ? 3 : 0)
                                 let timeText = DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
                                 Button {
-                                    if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
-                                        model.store.stopGuidePreview()
-                                    }
-                                    inspectedSearchKey = nil
-                                    inspectedChannel = ch
-                                    inspectedProgram = prog
-                                    lastFocusRestoreKey = pFocusKey
-                                    lastChannelFocusRestoreId = ch.channelId
-                                    if !isInspectorSplit {
-                                        showCompactInspector = true
-                                    }
+                                    inspectGridProgram(prog, channel: ch, state: st)
                                 } label: {
                                     Group {
                                         if cellWidth >= 28 {
@@ -543,10 +592,11 @@ extension LiveGuideView {
                                                     .lineLimit(1)
                                             }
                                             .padding(.horizontal, innerPad)
-                                            .frame(width: innerWidth, height: 58, alignment: .leading)
+                                            .frame(width: innerWidth, height: guideRowHeight, alignment: .leading)
                                         } else {
-                                            Color.clear
-                                                .frame(width: innerWidth, height: 58)
+                                            Capsule().fill(theme.accentText)
+                                                .frame(width: min(4, innerWidth), height: guideRowHeight * 0.5)
+                                                .frame(width: innerWidth, height: guideRowHeight)
                                         }
                                     }
                                     .background(
@@ -559,11 +609,26 @@ extension LiveGuideView {
                                     )
                                     .clipped()
                                     .padding(.horizontal, cellGutter)
-                                    .frame(width: cellWidth, height: 58, alignment: .leading)
+                                    .frame(width: cellWidth, height: guideRowHeight, alignment: .leading)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: cellWidth >= 12 ? 8 : 3, focusedScale: 1.02))
                                 .focused($focusedProgramKey, equals: pFocusKey)
+                                .overlay(alignment: prog.endEpochSec > windowEnd - geometry.slotSeconds ? .trailing : .leading) {
+                                    if cellWidth < AppleGuideTimelineSegment.minimumTouchWidth && focusedProgramKey == pFocusKey {
+                                        Text("\(timeText) · \(prog.title)")
+                                            .font(DialbirdTheme.font(12, weight: .bold))
+                                            .lineLimit(2)
+                                            .foregroundStyle(theme.textPrimary)
+                                            .padding(.horizontal, 8)
+                                            .frame(width: geometry.slotWidth, height: guideRowHeight, alignment: .leading)
+                                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.cardFocused))
+                                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.focusRing, lineWidth: 3))
+                                            .allowsHitTesting(false)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                .zIndex(focusedProgramKey == pFocusKey ? 1 : 0)
                                 .accessibilityLabel("\(model.store.resolveDisplayChannelTitle(channel: ch, state: st)), \(prog.title), \(timeText)")
                             }
                         }
@@ -571,7 +636,17 @@ extension LiveGuideView {
                     .frame(width: geometry.totalGridWidth, alignment: .leading)
                 }
             }
-            .frame(width: geometry.totalGridWidth, height: 58, alignment: .leading)
+            .frame(width: geometry.totalGridWidth, height: guideRowHeight, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if let playheadOffsetX {
+                    Rectangle()
+                        .fill(theme.accent.opacity(0.8))
+                        .frame(width: 2)
+                        .padding(.leading, geometry.markerInset(at: playheadOffsetX, width: 2))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
         }
         .frame(width: geometry.totalRowWidth, alignment: .leading)
         .id(ch.channelId)

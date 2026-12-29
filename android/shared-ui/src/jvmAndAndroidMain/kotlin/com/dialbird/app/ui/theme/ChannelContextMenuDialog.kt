@@ -3,7 +3,7 @@ package com.dialbird.app.ui.theme
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import com.dialbird.app.ui.DialbirdCheckGlyph
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
@@ -450,7 +452,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = backupSearchQuery,
                                 onValueChange = { backupSearchQuery = it },
-                                label = { Text(stringResource(Res.string.guide_ctx_backup_search), color = DialbirdTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(Res.string.guide_ctx_backup_search)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -591,7 +593,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = epgSearchQuery,
                                 onValueChange = { epgSearchQuery = it },
-                                label = { Text(stringResource(Res.string.guide_ctx_search_epg_channels), color = DialbirdTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(Res.string.guide_ctx_search_epg_channels)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -642,7 +644,10 @@ fun ChannelContextMenuDialog(
                                 }
                                 else -> {
                                     val displayed = epgOptions.take(12)
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Column(
+                                        modifier = Modifier.selectableGroup(),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         displayed.forEach { option ->
                                             EpgChannelOptionRow(
                                                 option = option,
@@ -667,7 +672,7 @@ fun ChannelContextMenuDialog(
                                 ClubhouseTextField(
                                     value = customTvgDraft,
                                     onValueChange = { customTvgDraft = it },
-                                    label = { Text(stringResource(Res.string.guide_ctx_custom_tvgid_label), color = DialbirdTextMuted, fontSize = 12.sp) },
+                                    label = { Text(stringResource(Res.string.guide_ctx_custom_tvgid_label)) },
                                     singleLine = true,
                                     forceLtr = true,
                                     modifier = Modifier.fillMaxWidth(),
@@ -685,7 +690,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = customTvgDraft,
                                 onValueChange = { customTvgDraft = it },
-                                label = { Text(stringResource(Res.string.guide_ctx_custom_tvgid_label), color = DialbirdTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(Res.string.guide_ctx_custom_tvgid_label)) },
                                 singleLine = true,
                                 forceLtr = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -744,23 +749,31 @@ private fun EpgChannelOptionRow(
             .background(bg)
             .border(borderWidth, borderColor, DialbirdShapeControl)
             .onFocusChanged { focused = it.hasFocus }
-            .clickable(
+            .selectable(
+                selected = selected,
                 interactionSource = interactionSource,
                 indication = indication,
-                role = Role.Button,
+                role = Role.RadioButton,
                 onClick = onClick,
             )
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Text(
-            text = LocaleFormatters.bidiWrap(option.tvgId, isRtl),
-            color = titleColor,
-            fontSize = 13.sp,
-            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (selected) DialbirdCheckGlyph(tint = titleColor, size = 16.dp)
+            else Spacer(Modifier.size(16.dp))
+            Text(
+                text = LocaleFormatters.bidiWrap(option.tvgId, isRtl),
+                color = titleColor,
+                fontSize = 13.sp,
+                fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         if (option.sampleTitle.isNotBlank()) {
             Text(
                 text = option.sampleTitle,

@@ -5,9 +5,11 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
@@ -16,11 +18,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ClassificationMode
@@ -68,6 +72,201 @@ class SourceGroupFilterDialogTest {
     }
 
     private fun label(id: StringResource) = runBlocking { getString(id) }
+
+    @Test
+    fun rejectedPlaylistShowsAVisibleErrorAndCanBeCorrectedInAShortWindow() =
+        runDesktopComposeUiTest(width = 360, height = 184) {
+            // 360 x 248 dp split window, minus system bars and host chrome.
+            val store = InMemorySecretStore()
+            val saved = mutableListOf<String>()
+            setContent {
+                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                        ProvidePlatformBackHost {
+                            SourceEditorDialog(
+                                target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                                secretStore = store,
+                                onDismiss = {},
+                                onSave = { _, secrets, _, done -> saved.add(secrets.playlistUrl); done(true) },
+                                onCatchupOffsetSaved = { _, _ -> },
+                                onLoadDraftGroups = { _, _ -> emptyList() },
+                            )
+                        }
+                    }
+                }
+            }
+            val save = onNodeWithText(label(Res.string.source_save_and_sync))
+            val error = label(Res.string.source_err_m3u_url)
+            for (action in listOf(save, onNodeWithText(label(Res.string.common_cancel)))) {
+                val button = action.assertIsDisplayed().fetchSemanticsNode()
+                assertEquals(button.size.height.toFloat(), button.boundsInWindow.height, 1f)
+            }
+            save.performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+            waitForIdle()
+            onNodeWithText(error).assertIsDisplayed()
+            assertTrue(saved.isEmpty())
+            val url = "https://example.org/channels.m3u"
+            onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
+                .assertIsDisplayed().performTextReplacement(url)
+            onNodeWithText(error).assertDoesNotExist()
+            save.assertIsDisplayed().performClick()
+            waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
+            assertEquals(listOf(url), saved)
+        }
+
+    @Test
+    fun failedSaveScrollsToGeneralErrorEvenWithHttpNoticeAndCanRetry() =
+        runDesktopComposeUiTest(width = 360, height = 184) {
+            val store = InMemorySecretStore()
+            var attempts = 0
+            var dismissed = false
+            setContent {
+                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                        ProvidePlatformBackHost {
+                            SourceEditorDialog(
+                                target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                                secretStore = store,
+                                onDismiss = { dismissed = true },
+                                onSave = { _, _, _, done -> done(++attempts > 1) },
+                                onCatchupOffsetSaved = { _, _ -> },
+                                onLoadDraftGroups = { _, _ -> emptyList() },
+                            )
+                        }
+                    }
+                }
+            }
+            val save = onNodeWithText(label(Res.string.source_save_and_sync))
+            val error = label(Res.string.source_err_save_failed)
+            val warning = label(Res.string.source_http_warning)
+            onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
+                .performScrollTo().performTextReplacement("http://example.org/channels.m3u")
+            onNodeWithText(warning).assertExists()
+            onNodeWithText(label(Res.string.source_show_advanced)).performScrollTo()
+            save.assertIsDisplayed().performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+            waitForIdle()
+            onNodeWithText(error).assertIsDisplayed()
+            onNodeWithText(warning).assertExists()
+            assertTrue(!dismissed)
+            save.assertIsEnabled().performClick()
+            waitUntil(timeoutMillis = 5_000) { dismissed }
+            assertEquals(2, attempts)
+        }
+
+    @Test
+    fun collapsedInvalidOffsetsReopenAndClearWhenCorrected() = runComposeUiTest {
+        val store = InMemorySecretStore()
+        val saved = mutableListOf<Int>()
+        var catchup: Int? = null
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                            secretStore = store,
+                            onDismiss = {},
+                            onSave = { source, _, _, done -> saved.add(source.epgOffsetMinutes); done(true) },
+                            onCatchupOffsetSaved = { _, minutes -> catchup = minutes },
+                            onLoadDraftGroups = { _, _ -> emptyList() },
+                        )
+                    }
+                }
+            }
+        }
+        onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
+            .performScrollTo().performTextReplacement("https://example.org/channels.m3u")
+        onNodeWithText(label(Res.string.source_show_advanced)).performScrollTo().performClick()
+        val save = onNodeWithText(label(Res.string.source_save_and_sync))
+        for ((fieldLabel, errorLabel, valid) in listOf(
+            Triple(Res.string.source_epg_offset_label, Res.string.source_err_epg_offset, "-30"),
+            Triple(Res.string.source_catchup_offset_label, Res.string.source_err_catchup_offset, "-720"),
+        )) {
+            val field = onNode(hasSetTextAction() and hasText(label(fieldLabel)))
+            field.performScrollTo().performTextReplacement("721")
+            onNodeWithText(label(Res.string.source_hide_advanced)).performScrollTo().performClick()
+            field.assertDoesNotExist()
+            save.performClick()
+            val error = label(errorLabel)
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+            waitForIdle()
+            assertTrue(saved.isEmpty())
+            onNodeWithText(error).assertIsDisplayed()
+            field.assertIsDisplayed().performTextReplacement(valid)
+            onNodeWithText(error).assertDoesNotExist()
+        }
+        save.performClick()
+        waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
+        assertEquals(listOf(-30), saved)
+        assertEquals(-720, catchup)
+    }
+
+    @Test
+    fun grantedPlaylistsShowTheirOwnNamesAndTypedProvidersAreNotQueried() = runComposeUiTest {
+        val first = "content://example.test/document/msf%3A18"
+        val second = "content://example.test/document/msf%3A20"
+        val labels = mapOf(first to "Sample.m3u", second to "Other.m3u")
+        val queried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val bridge = object : PlatformUiBridge {
+            override fun hasPersistedReadPermission(uriString: String) = uriString in labels
+            override fun playlistDocumentName(uriString: String): String? {
+                queried.add(uriString)
+                return labels[uriString]
+            }
+        }
+        val store = InMemorySecretStore()
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                            secretStore = store,
+                            onDismiss = {},
+                            onSave = { _, _, _, _ -> error("Unexpected save") },
+                            onCatchupOffsetSaved = { _, _ -> },
+                            onLoadDraftGroups = { _, _ -> emptyList() },
+                        )
+                    }
+                }
+            }
+        }
+        val field = onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
+        for ((reference, name) in labels) {
+            field.performScrollTo().performTextReplacement(reference)
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText(name).performScrollTo().assertIsDisplayed()
+            onNode(hasSetTextAction() and hasText(reference)).assertExists()
+        }
+        field.performScrollTo().performTextReplacement("content://other.test/document/untrusted")
+        waitForIdle()
+        labels.values.forEach { onNodeWithText(it).assertDoesNotExist() }
+        assertEquals(labels.keys, queried.toSet())
+    }
+
+    @Test
+    fun shortGroupPickerScrollsFromSearchAndBulkActionsToLastResult() =
+        runDesktopComposeUiTest(width = 360, height = 256) {
+            var selected: Collection<String>? = null
+            showSavedFilter(
+                load = { List(32) { SourceGroupSummary("Feed $it", -1) } },
+                save = { selected = it },
+            )
+            val list = onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasSetTextAction())
+            onNode(hasSetTextAction()).assertIsDisplayed().performTextInput("Feed")
+            val bulk = label(Res.string.source_groups_select_visible)
+            list.performScrollToNode(hasText(bulk))
+            onNodeWithText(bulk).assertIsDisplayed()
+            for (name in listOf("Feed 0", "Feed 31")) {
+                list.performScrollToNode(hasText(name))
+                onNodeWithText(name).assertIsDisplayed().performClick()
+            }
+            onNodeWithText(label(Res.string.source_groups_save_sync)).assertIsEnabled().performClick()
+            assertEquals(setOf("Local", "Feed 0", "Feed 31"), selected?.toSet())
+        }
 
     @Test
     fun draftDiscoveryRetriesWithoutSavingAndCommitsOnlyTheChosenGroups() = runComposeUiTest {

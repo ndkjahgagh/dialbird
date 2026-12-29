@@ -5,31 +5,35 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.SurfaceTexture
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.core.net.toUri
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.CaptioningManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -43,7 +47,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
@@ -51,20 +57,22 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import com.dialbird.app.MainViewModel
+import com.dialbird.app.LocalVideoSurfaceFrameRates
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
+import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.NativeSubtitleCueBridge
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.mediaTrackOptions
 import com.dialbird.app.player.PgsMergeSubtitleParserFactory
 import com.dialbird.app.player.TextCue
 import com.dialbird.app.player.VideoAspectMode
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
@@ -128,6 +136,137 @@ private fun fitRatioInBox(boxW: Int, boxH: Int, ratio: Float): IntSize {
     }
 }
 
+internal fun videoOutputSize(boxW: Int, boxH: Int, mode: VideoAspectMode, displayRatio: Float?): IntSize {
+    val w = boxW.coerceAtLeast(1)
+    val h = boxH.coerceAtLeast(1)
+    val ratio = when (mode) {
+        VideoAspectMode.FILL -> null
+        VideoAspectMode.FIT -> displayRatio?.takeIf { it.isFinite() && it > 0f }
+        VideoAspectMode.RATIO_16_9 -> 16f / 9f
+        VideoAspectMode.RATIO_4_3 -> 4f / 3f
+    }
+    return if (ratio == null) IntSize(w, h) else fitRatioInBox(w, h, ratio)
+}
+
+// MediaCodec's center crop can quantize the source rectangle before scaling. For example,
+// cropping 320x180 to 140 rows in a 784x350 viewport scales Y by 2.5 but X by 2.45.
+// Scale the complete image uniformly, then clip in display pixels at the visible frame.
+internal fun videoFillSize(frame: IntSize, displayRatio: Float?): IntSize {
+    val ratio = displayRatio?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.4f, 3.2f) ?: return frame
+    return if (ratio > frame.width.toFloat() / frame.height) {
+        IntSize((frame.height * ratio).roundToInt(), frame.height)
+    } else {
+        IntSize(frame.width, (frame.width / ratio).roundToInt())
+    }
+}
+
+private fun SinglePlayerAspectInfo.streamRatio(): Float = when {
+    displayAspectRatio in 0.4f..3.2f -> displayAspectRatio
+    decodedWidth > 0 && decodedHeight > 0 -> (decodedWidth.toFloat() / decodedHeight).coerceIn(0.4f, 3.2f)
+    else -> 16f / 9f
+}
+
+private fun VideoSize.displayRatio(): Float? =
+    if (width <= 0 || height <= 0) null
+    else (width * pixelWidthHeightRatio / height).takeIf { it.isFinite() && it > 0f }
+
+private fun Modifier.reportVideoBounds(onBoundsChanged: ((VideoBoundsPx?) -> Unit)?): Modifier {
+    if (onBoundsChanged == null) return this
+    return onGloballyPositioned { coordinates ->
+        val bounds = coordinates.boundsInWindow()
+        onBoundsChanged(
+            VideoBoundsPx(
+                left = bounds.left.roundToInt(),
+                top = bounds.top.roundToInt(),
+                right = bounds.right.roundToInt(),
+                bottom = bounds.bottom.roundToInt(),
+            ),
+        )
+    }
+}
+
+internal data class VideoOutputLayout(val visible: IntSize, val renderer: IntSize)
+
+internal fun videoOutputLayout(
+    box: IntSize,
+    mode: VideoAspectMode,
+    ratio: Float?,
+    cropInView: Boolean = true,
+    nativeLetterbox: Boolean = false,
+): VideoOutputLayout {
+    val visible = videoOutputSize(box.width, box.height, mode, ratio)
+    val renderer = when {
+        nativeLetterbox -> IntSize(box.width.coerceAtLeast(1), box.height.coerceAtLeast(1))
+        cropInView && mode == VideoAspectMode.FILL -> videoFillSize(visible, ratio)
+        else -> visible
+    }
+    return VideoOutputLayout(visible, renderer)
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun videoScalingMode(mode: VideoAspectMode, cropInView: Boolean = true): Int =
+    if (!cropInView && mode == VideoAspectMode.FILL) {
+        C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+    } else {
+        C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+    }
+
+@Composable
+internal fun VideoOutputFrame(
+    modifier: Modifier,
+    mode: VideoAspectMode,
+    ratio: Float?,
+    onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
+    cropInView: Boolean = true,
+    nativeLetterbox: Boolean = false,
+    content: @Composable (Modifier) -> Unit,
+) {
+    BoxWithConstraints(modifier.clipToBounds(), contentAlignment = Alignment.Center) {
+        val (visible, renderer) = videoOutputLayout(
+            IntSize(constraints.maxWidth, constraints.maxHeight), mode, ratio, cropInView, nativeLetterbox,
+        )
+        val density = LocalDensity.current
+        val frame = with(density) { Modifier.size(visible.width.toDp(), visible.height.toDp()) }
+            .reportVideoBounds(onBoundsChanged)
+        if (nativeLetterbox) {
+            // mpv applies aspect and panscan itself and needs the bars for subtitle margins.
+            // Report only the centered video rectangle to the PiP source animation.
+            content(with(density) { Modifier.size(renderer.width.toDp(), renderer.height.toDp()) })
+            Box(frame)
+        } else if (cropInView) {
+            Box(frame.clipToBounds(), contentAlignment = Alignment.Center) {
+                content(with(density) { Modifier.requiredSize(renderer.width.toDp(), renderer.height.toDp()) })
+            }
+        } else {
+            content(frame)
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+private fun rememberPlayerRatio(player: ExoPlayer?, released: Boolean): Float? {
+    val active = player?.takeIf { it.isSafeToTouch(released) }
+    var ratio by remember(active) { mutableStateOf(active?.videoSize?.displayRatio()) }
+    DisposableEffect(active) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                ratio = videoSize.displayRatio()
+            }
+        }
+        active?.addListener(listener)
+        onDispose { if (active != null && !active.isReleased) active.removeListener(listener) }
+    }
+    return ratio
+}
+
+internal fun shouldMountAssOverlay(
+    enabled: Boolean,
+    slotId: Int,
+    hasPlayerBounds: Boolean,
+    isInsetOrTile: Boolean,
+): Boolean = enabled && slotId == 0 && hasPlayerBounds && !isInsetOrTile
+
 /**
  * Configures API 34+ (`UPSIDE_DOWN_CAKE`) `SurfaceView` lifecycle to follow view attachment so
  * PiP and Compose visibility transitions do not prematurely tear down active video surfaces.
@@ -155,8 +294,8 @@ fun AndroidPlatformVideoSurface(
     useTextureView: Boolean,
     isOverlaySurface: Boolean,
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
-    isMultiViewTile: Boolean = false,
     modifier: Modifier = Modifier,
+    isMultiViewTile: Boolean = false,
 ) {
     val poolRev by viewModel.playerPoolRevision.collectAsStateWithLifecycle()
     val activeEngineBackend by viewModel.activeEngineBackendFlow.collectAsStateWithLifecycle()
@@ -164,6 +303,10 @@ fun AndroidPlatformVideoSurface(
     val slot = remember(poolRev, slotId) { viewModel.playerPool.getSlot(slotId) }
     val player = slot?.takeUnless { it.released }?.player
     val isSlotReleased = { slot?.released == true }
+    // Only the single player's video plane participates in the activity's AFR policy.
+    val frameRates = LocalVideoSurfaceFrameRates.current.takeIf {
+        slotId == 0 && onBoundsChanged != null && !isOverlaySurface && !isMultiViewTile && !isMultiViewSection
+    }
     val useLibMpvSurface = activeEngineBackend == AndroidMpvPlaybackEngine.BACKEND_NAME &&
         slotId == 0 &&
         !isMultiViewTile &&
@@ -171,146 +314,86 @@ fun AndroidPlatformVideoSurface(
 
     if (useLibMpvSurface) {
         val mpvEngine = viewModel.mpvPlaybackEngine
-        if (isOverlaySurface) {
-            val mpvSurfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
-            DisposableEffect(mpvEngine, slotId) {
-                val sv = mpvSurfaceRef.value
-                if (sv != null) {
-                    mpvEngine.attachSurfaceView(slotId, sv)
-                }
-                onDispose {
-                    val view = mpvSurfaceRef.value
-                    if (view != null) {
-                        mpvEngine.detachSurfaceView(slotId, view)
-                    }
-                }
-            }
-            AndroidView(
-                modifier = modifier.clipToBounds(),
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        applyApi34SurfaceLifecycle()
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        mpvSurfaceRef.value = this
-                        mpvEngine.attachSurfaceView(slotId, this)
-                    }
-                },
-                update = { view ->
-                    if (mpvSurfaceRef.value !== view) {
-                        mpvSurfaceRef.value = view
-                        mpvEngine.attachSurfaceView(slotId, view)
-                    }
-                },
-                onRelease = { view ->
-                    mpvEngine.detachSurfaceView(slotId, view)
-                    if (mpvSurfaceRef.value === view) {
-                        mpvSurfaceRef.value = null
-                    }
-                },
-            )
-            return
-        }
-
         val spAspect by viewModel.singlePlayerAspectFlow.collectAsStateWithLifecycle()
-        val mpvSurfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
-        val attachedMpvSurfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
-        DisposableEffect(mpvEngine, slotId) {
-            val sv = mpvSurfaceRef.value
-            if (sv != null && attachedMpvSurfaceRef.value !== sv) {
-                mpvEngine.attachSurfaceView(slotId, sv)
-                attachedMpvSurfaceRef.value = sv
-            }
-            mpvEngine.setAspectMode(slotId, aspectMode)
-            onDispose {
-                val view = mpvSurfaceRef.value
-                if (view != null) {
-                    mpvEngine.detachSurfaceView(slotId, view)
-                }
-                attachedMpvSurfaceRef.value = null
-            }
-        }
-        LaunchedEffect(mpvEngine, slotId, aspectMode) {
-            mpvEngine.setAspectMode(slotId, aspectMode)
-        }
-
-        BoxWithConstraints(
-            modifier = modifier.clipToBounds(),
-            contentAlignment = Alignment.Center,
-        ) {
-            val density = LocalDensity.current
-            val boxW = constraints.maxWidth.coerceAtLeast(1)
-            val boxH = constraints.maxHeight.coerceAtLeast(1)
-            val streamRatio = when {
-                spAspect.displayAspectRatio in 0.4f..3.2f -> spAspect.displayAspectRatio
-                spAspect.decodedWidth > 0 && spAspect.decodedHeight > 0 ->
-                    (spAspect.decodedWidth.toFloat() / spAspect.decodedHeight.toFloat()).coerceIn(0.4f, 3.2f)
-                else -> 16f / 9f
-            }
-            val targetSize: IntSize = when (aspectMode) {
-                VideoAspectMode.FILL -> IntSize(boxW, boxH)
-                VideoAspectMode.FIT -> fitRatioInBox(boxW, boxH, streamRatio)
-                VideoAspectMode.RATIO_16_9 -> fitRatioInBox(boxW, boxH, 16f / 9f)
-                VideoAspectMode.RATIO_4_3 -> fitRatioInBox(boxW, boxH, 4f / 3f)
-            }
-            val wDp = with(density) { targetSize.width.toDp() }
-            val hDp = with(density) { targetSize.height.toDp() }
-            val lastAppliedMpvAspect = remember { mutableStateOf<VideoAspectMode?>(null) }
-
-            AndroidView(
-                modifier = Modifier
-                    .size(width = wDp, height = hDp)
-                    .onGloballyPositioned { coordinates ->
-                        if (onBoundsChanged != null) {
-                            val bounds = coordinates.boundsInWindow()
-                            onBoundsChanged(
-                                VideoBoundsPx(
-                                    left = bounds.left.roundToInt(),
-                                    top = bounds.top.roundToInt(),
-                                    right = bounds.right.roundToInt(),
-                                    bottom = bounds.bottom.roundToInt(),
-                                ),
+        val mediaOverlayZOrder = needsPreAttachOverlay(isOverlaySurface, Build.VERSION.SDK_INT)
+        // The rounded guide cards request composited output. libmpv still needs a native
+        // SurfaceView, so match the 8dp card outline without changing the playback backend.
+        val preview = useTextureView && !isOverlaySurface && onBoundsChanged == null
+        val initialMargins = remember(viewModel) { viewModel.uiState.value.subUseMargins }
+        val useMargins by remember(viewModel) {
+            viewModel.uiState.map { it.subUseMargins }.distinctUntilChanged()
+        }.collectAsStateWithLifecycle(initialValue = initialMargins)
+        key(mpvEngine, slotId, mediaOverlayZOrder, preview) {
+            VideoOutputFrame(
+                modifier, aspectMode, spAspect.streamRatio(), onBoundsChanged,
+                cropInView = false,
+                nativeLetterbox = onBoundsChanged != null && !isOverlaySurface,
+            ) { videoModifier ->
+                AndroidView(
+                    modifier = videoModifier,
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            applyApi34SurfaceLifecycle()
+                            if (Build.VERSION.SDK_INT >= 36) {
+                                compositionOrder = tileCompositionOrder(isOverlaySurface)
+                            } else if (mediaOverlayZOrder) {
+                                setZOrderMediaOverlay(true)
+                            }
+                            if (preview) {
+                                val radius = 8f * resources.displayMetrics.density
+                                outlineProvider = object : android.view.ViewOutlineProvider() {
+                                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                                        outline.setRoundRect(0, 0, view.width, view.height, radius)
+                                    }
+                                }
+                                clipToOutline = true
+                            }
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
                             )
+                            frameRates?.bind(holder)
+                            mpvEngine.attachSurfaceView(slotId, this)
                         }
                     },
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        applyApi34SurfaceLifecycle()
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        mpvSurfaceRef.value = this
-                        mpvEngine.attachSurfaceView(slotId, this)
-                        attachedMpvSurfaceRef.value = this
-                        mpvEngine.setAspectMode(slotId, aspectMode)
-                        lastAppliedMpvAspect.value = aspectMode
-                    }
-                },
-                update = { view ->
-                    val surfaceChanged = mpvSurfaceRef.value !== view || attachedMpvSurfaceRef.value !== view
-                    mpvSurfaceRef.value = view
-                    if (surfaceChanged) {
-                        mpvEngine.attachSurfaceView(slotId, view)
-                        attachedMpvSurfaceRef.value = view
-                    }
-                    if (surfaceChanged || lastAppliedMpvAspect.value != aspectMode) {
-                        mpvEngine.setAspectMode(slotId, aspectMode)
-                        lastAppliedMpvAspect.value = aspectMode
-                    }
-                },
-                onRelease = { view ->
-                    mpvEngine.detachSurfaceView(slotId, view)
-                    if (mpvSurfaceRef.value === view) {
-                        mpvSurfaceRef.value = null
-                    }
-                },
-            )
+                    update = { view ->
+                        if (Build.VERSION.SDK_INT >= 36) {
+                            val order = tileCompositionOrder(isOverlaySurface)
+                            if (view.compositionOrder != order) view.compositionOrder = order
+                        }
+                    },
+                    onRelease = { view ->
+                        frameRates?.unbind(view.holder)
+                        mpvEngine.detachSurfaceView(slotId, view)
+                    },
+                )
+            }
+            LaunchedEffect(aspectMode, useMargins) {
+                mpvEngine.setAspectMode(slotId, aspectMode, useMargins)
+            }
         }
         return
     }
+
+    val bypassAspectWrapper = shouldBypassSinglePlayerAspectWrapper(
+        isOverlaySurface = isOverlaySurface,
+        isMultiViewTile = isMultiViewTile,
+        slotId = slotId,
+        slotIsMultiView = slot?.isMultiViewMode == true,
+        activeSectionIsMultiView = isMultiViewSection,
+        onBoundsChanged = onBoundsChanged,
+    )
+    val compactRatio = if (useTextureView || bypassAspectWrapper) {
+        // Tiles must never borrow slot zero's ratio. The parent already sizes FIT tiles
+        // correctly before Media3 has a decoded size, so unknown ratios use the whole box.
+        val ratio = rememberPlayerRatio(player, isSlotReleased())
+        LaunchedEffect(player, aspectMode, useTextureView) {
+            if (player != null && player.isSafeToTouch(isSlotReleased())) {
+                player.videoScalingMode = videoScalingMode(aspectMode, cropInView = useTextureView)
+            }
+        }
+        ratio
+    } else null
 
     if (useTextureView) {
         // P0-08: On handheld TextureView paths, defer ExoPlayer.setVideoTextureView until
@@ -319,7 +402,11 @@ fun AndroidPlatformVideoSurface(
         val textureRef = remember { mutableStateOf<TextureView?>(null) }
         val attachedTexturePlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
         val pendingTexturePlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
-        val bindTextureWhenAvailable: (TextureView, ExoPlayer?) -> Unit = { view, targetPlayer ->
+        val latestSlotReleased by rememberUpdatedState(isSlotReleased)
+        val bindTextureWhenAvailable: (TextureView, ExoPlayer?) -> Unit = bind@{ view, targetPlayer ->
+            if (!view.isAvailable && pendingTexturePlayerRef.value === targetPlayer &&
+                view.surfaceTextureListener != null
+            ) return@bind
             pendingTexturePlayerRef.value = targetPlayer
             if (targetPlayer != null && targetPlayer.isSafeToTouch(isSlotReleased())) {
                 if (view.isAvailable) {
@@ -334,10 +421,11 @@ fun AndroidPlatformVideoSurface(
                             width: Int,
                             height: Int,
                         ) {
+                            if (textureRef.value !== view || view.surfaceTextureListener !== this) return
                             view.surfaceTextureListener = null
                             val p = pendingTexturePlayerRef.value
-                            if (p != null && p.isSafeToTouch(isSlotReleased()) && attachedTexturePlayerRef.value !== p) {
-                                p.safeSetVideoTextureView(view, isSlotReleased())
+                            if (p != null && p.isSafeToTouch(latestSlotReleased()) && attachedTexturePlayerRef.value !== p) {
+                                p.safeSetVideoTextureView(view, latestSlotReleased())
                                 attachedTexturePlayerRef.value = p
                             }
                         }
@@ -372,55 +460,47 @@ fun AndroidPlatformVideoSurface(
                 attachedTexturePlayerRef.value = null
             }
         }
-        AndroidView(
-            modifier = modifier.clipToBounds(),
-            factory = { ctx ->
-                TextureView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    textureRef.value = this
-                    if (slot?.isMultiViewMode == true) {
-                        slot.tileView = WeakReference(this)
+        VideoOutputFrame(modifier, aspectMode, compactRatio, onBoundsChanged) { videoModifier ->
+            AndroidView(
+                modifier = videoModifier,
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        textureRef.value = this
+                        if (slot?.isMultiViewMode == true) {
+                            slot.tileView = WeakReference(this)
+                        }
+                        bindTextureWhenAvailable(this, player)
                     }
-                    bindTextureWhenAvailable(this, player)
-                }
-            },
-            update = { view ->
-                val needsAttach = textureRef.value !== view || attachedTexturePlayerRef.value !== player
-                textureRef.value = view
-                if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
-                    slot.tileView = WeakReference(view)
-                }
-                if (needsAttach && player != null) {
-                    bindTextureWhenAvailable(view, player)
-                }
-            },
-            onRelease = { view ->
-                if (slot != null && slot.tileView?.get() === view) slot.tileView = null
-                pendingTexturePlayerRef.value = null
-                if (attachedTexturePlayerRef.value == null) {
-                    view.surfaceTextureListener = null
-                }
-                player?.safeClearVideoTextureView(view, isSlotReleased())
-                if (textureRef.value === view) {
-                    textureRef.value = null
-                }
-                attachedTexturePlayerRef.value = null
-            },
-        )
+                },
+                update = { view ->
+                    val needsAttach = textureRef.value !== view || attachedTexturePlayerRef.value !== player
+                    textureRef.value = view
+                    if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
+                        slot.tileView = WeakReference(view)
+                    }
+                    if (needsAttach && player != null) {
+                        bindTextureWhenAvailable(view, player)
+                    }
+                },
+                onRelease = { view ->
+                    if (slot != null && slot.tileView?.get() === view) slot.tileView = null
+                    player?.safeClearVideoTextureView(view, isSlotReleased())
+                    if (textureRef.value === view) {
+                        pendingTexturePlayerRef.value = null
+                        if (attachedTexturePlayerRef.value == null) view.surfaceTextureListener = null
+                        textureRef.value = null
+                        attachedTexturePlayerRef.value = null
+                    }
+                },
+            )
+        }
         return
     }
 
-    val bypassAspectWrapper = shouldBypassSinglePlayerAspectWrapper(
-        isOverlaySurface = isOverlaySurface,
-        isMultiViewTile = isMultiViewTile,
-        slotId = slotId,
-        slotIsMultiView = slot?.isMultiViewMode == true,
-        activeSectionIsMultiView = isMultiViewSection,
-        onBoundsChanged = onBoundsChanged,
-    )
 
     if (bypassAspectWrapper) {
         val mediaOverlayZOrder = needsPreAttachOverlay(isOverlaySurface, Build.VERSION.SDK_INT)
@@ -441,53 +521,57 @@ fun AndroidPlatformVideoSurface(
                     attachedBypassPlayerRef.value = null
                 }
             }
-            AndroidView(
-                modifier = modifier.clipToBounds(),
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        applyApi34SurfaceLifecycle()
+            // A separate SurfaceView layer can show through sibling tiles on older Android.
+            // Keep both inset and grid layers physically bounded by their tile.
+            VideoOutputFrame(modifier, aspectMode, compactRatio, onBoundsChanged, cropInView = false) { videoModifier ->
+                AndroidView(
+                    modifier = videoModifier,
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            applyApi34SurfaceLifecycle()
+                            if (Build.VERSION.SDK_INT >= 36) {
+                                compositionOrder = tileCompositionOrder(isOverlaySurface)
+                            }
+                            if (mediaOverlayZOrder) {
+                                setZOrderMediaOverlay(true)
+                            }
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            surfaceRef.value = this
+                            if (slot?.isMultiViewMode == true) {
+                                slot.tileView = WeakReference(this)
+                            }
+                            player?.safeSetVideoSurfaceView(this, isSlotReleased())
+                            attachedBypassPlayerRef.value = player
+                        }
+                    },
+                    update = { view ->
                         if (Build.VERSION.SDK_INT >= 36) {
-                            compositionOrder = tileCompositionOrder(isOverlaySurface)
+                            val order = tileCompositionOrder(isOverlaySurface)
+                            if (view.compositionOrder != order) view.compositionOrder = order
                         }
-                        if (mediaOverlayZOrder) {
-                            setZOrderMediaOverlay(true)
+                        val needsAttach = surfaceRef.value !== view || attachedBypassPlayerRef.value !== player
+                        surfaceRef.value = view
+                        if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
+                            slot.tileView = WeakReference(view)
                         }
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        surfaceRef.value = this
-                        if (slot?.isMultiViewMode == true) {
-                            slot.tileView = WeakReference(this)
+                        if (needsAttach && player != null) {
+                            player.safeSetVideoSurfaceView(view, isSlotReleased())
+                            attachedBypassPlayerRef.value = player
                         }
-                        player?.safeSetVideoSurfaceView(this, isSlotReleased())
-                        attachedBypassPlayerRef.value = player
-                    }
-                },
-                update = { view ->
-                    if (Build.VERSION.SDK_INT >= 36) {
-                        val order = tileCompositionOrder(isOverlaySurface)
-                        if (view.compositionOrder != order) view.compositionOrder = order
-                    }
-                    val needsAttach = surfaceRef.value !== view || attachedBypassPlayerRef.value !== player
-                    surfaceRef.value = view
-                    if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
-                        slot.tileView = WeakReference(view)
-                    }
-                    if (needsAttach && player != null) {
-                        player.safeSetVideoSurfaceView(view, isSlotReleased())
-                        attachedBypassPlayerRef.value = player
-                    }
-                },
-                onRelease = { view ->
-                    if (slot != null && slot.tileView?.get() === view) slot.tileView = null
-                    player?.safeClearVideoSurfaceView(view, isSlotReleased())
-                    if (surfaceRef.value === view) {
-                        surfaceRef.value = null
-                    }
-                    attachedBypassPlayerRef.value = null
-                },
-            )
+                    },
+                    onRelease = { view ->
+                        if (slot != null && slot.tileView?.get() === view) slot.tileView = null
+                        player?.safeClearVideoSurfaceView(view, isSlotReleased())
+                        if (surfaceRef.value === view) {
+                            surfaceRef.value = null
+                            attachedBypassPlayerRef.value = null
+                        }
+                    },
+                )
+            }
         }
         return
     }
@@ -501,14 +585,19 @@ fun AndroidPlatformVideoSurface(
             .map { it.useLibassForAss to it.pgsHdrBrightnessPercent }
             .distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = initialAssPrefs)
-    val useLibassForAss = assPrefs.first && slotId == 0 && !isOverlaySurface && !isMultiViewTile && !isMultiViewSection
-    val assBrightnessPercent = assPrefs.second
+    val useLibassForAss = shouldMountAssOverlay(
+        enabled = assPrefs.first,
+        slotId = slotId,
+        hasPlayerBounds = onBoundsChanged != null,
+        isInsetOrTile = isOverlaySurface || isMultiViewTile || isMultiViewSection,
+    )
+    val subtitleSnapshot by NativeSubtitleCueBridge.slot0State.collectAsStateWithLifecycle()
+    val assBrightnessPercent = subtitleBrightnessPercent(subtitleSnapshot.hdrFormat, assPrefs.second)
     val assController = viewModel.assOverlayController
     val assRenderRevision by assController.renderRevision.collectAsStateWithLifecycle()
     val surfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
     val assOverlaySurfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
     val attachedPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
-    val appliedScalingAspectRef = remember { mutableStateOf<VideoAspectMode?>(null) }
     DisposableEffect(player) {
         val sv = surfaceRef.value
         if (sv != null && player != null && player.isSafeToTouch(isSlotReleased())) {
@@ -516,16 +605,7 @@ fun AndroidPlatformVideoSurface(
                 player.safeSetVideoSurfaceView(sv, isSlotReleased())
                 attachedPlayerRef.value = player
             }
-            if (appliedScalingAspectRef.value != aspectMode) {
-                runCatching {
-                    player.videoScalingMode = if (aspectMode == VideoAspectMode.FILL) {
-                        C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-                    } else {
-                        C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                    }
-                    appliedScalingAspectRef.value = aspectMode
-                }
-            }
+            player.videoScalingMode = videoScalingMode(aspectMode)
         }
         onDispose {
             val view = surfaceRef.value
@@ -533,37 +613,23 @@ fun AndroidPlatformVideoSurface(
                 player?.safeClearVideoSurfaceView(view, isSlotReleased())
             }
             attachedPlayerRef.value = null
-            appliedScalingAspectRef.value = null
         }
     }
-    LaunchedEffect(player, aspectMode) {
-        if (player != null && player.isSafeToTouch(isSlotReleased())) {
-            runCatching {
-                player.videoScalingMode = if (aspectMode == VideoAspectMode.FILL) {
-                    C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-                } else {
-                    C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                }
-            }
-        }
-    }
-    DisposableEffect(useLibassForAss, assController, viewModel.playerPool) {
-        if (useLibassForAss) {
-            viewModel.playerPool.bindAssOverlayController(assController)
-            assOverlaySurfaceRef.value?.let { assController.attachSurfaceView(it) }
-        } else {
+    fun releaseAssOverlay(view: SurfaceView) {
+        if (assController.detachSurfaceView(view)) {
             viewModel.playerPool.bindAssOverlayController(null)
-            assController.detachSurfaceView()
         }
-        onDispose {
-            viewModel.playerPool.bindAssOverlayController(null)
-            assController.detachSurfaceView()
-        }
+        if (assOverlaySurfaceRef.value === view) assOverlaySurfaceRef.value = null
     }
-    LaunchedEffect(useLibassForAss, assController, spAspect.decodedWidth, spAspect.decodedHeight, assBrightnessPercent) {
+    LaunchedEffect(useLibassForAss, assController, spAspect, aspectMode, assBrightnessPercent) {
         if (useLibassForAss) {
             if (spAspect.decodedWidth > 0 && spAspect.decodedHeight > 0) {
-                assController.setVideoSize(spAspect.decodedWidth, spAspect.decodedHeight)
+                assController.setVideoSize(
+                    spAspect.decodedWidth,
+                    spAspect.decodedHeight,
+                    spAspect.streamRatio(),
+                    cropToFill = aspectMode == VideoAspectMode.FILL,
+                )
             }
             assController.setHdrBrightnessPercent(assBrightnessPercent)
         }
@@ -589,6 +655,7 @@ fun AndroidPlatformVideoSurface(
                     newPosition: Player.PositionInfo,
                     reason: Int,
                 ) {
+                    assController.onSeek()
                     assTriggerEpoch++
                 }
 
@@ -605,7 +672,8 @@ fun AndroidPlatformVideoSurface(
         }
     }
     LaunchedEffect(useLibassForAss, assController, player, assIsPlaying, assTriggerEpoch, assRenderRevision, assBrightnessPercent) {
-        if (!useLibassForAss || !assController.isTrackLoaded) {
+        if (!useLibassForAss) return@LaunchedEffect
+        if (!assController.isTrackLoaded) {
             // M165: Clear any previously painted ASS frame immediately when subtitles are turned
             // off or switched to a non-ASS track, even while playback is paused.
             assController.clearIfStale()
@@ -614,16 +682,10 @@ fun AndroidPlatformVideoSurface(
         if (player == null || !player.isSafeToTouch(isSlotReleased())) {
             return@LaunchedEffect
         }
-        suspend fun renderCurrentAssFrame() {
+        fun renderCurrentAssFrame() {
             if (!player.isSafeToTouch(isSlotReleased())) return
             val posMs = runCatching { player.currentPosition }.getOrDefault(-1L)
-            if (posMs >= 0L) {
-                withContext(Dispatchers.Default) {
-                    if (assController.isTrackLoaded) {
-                        assController.renderAtTimeMs(posMs)
-                    }
-                }
-            }
+            if (posMs >= 0L) assController.requestFallbackFrame(posMs, assIsPlaying)
         }
         // Always paint once on state/seek/pause/brightness/surface transitions.
         renderCurrentAssFrame()
@@ -651,76 +713,45 @@ fun AndroidPlatformVideoSurface(
         val density = LocalDensity.current
         val boxW = constraints.maxWidth.coerceAtLeast(1)
         val boxH = constraints.maxHeight.coerceAtLeast(1)
-        val streamRatio = when {
-            spAspect.displayAspectRatio in 0.4f..3.2f -> spAspect.displayAspectRatio
-            spAspect.decodedWidth > 0 && spAspect.decodedHeight > 0 ->
-                (spAspect.decodedWidth.toFloat() / spAspect.decodedHeight.toFloat()).coerceIn(0.4f, 3.2f)
-            else -> 16f / 9f
-        }
-        val targetSize: IntSize = when (aspectMode) {
-            VideoAspectMode.FILL -> IntSize(boxW, boxH)
-            VideoAspectMode.FIT -> fitRatioInBox(boxW, boxH, streamRatio)
-            VideoAspectMode.RATIO_16_9 -> fitRatioInBox(boxW, boxH, 16f / 9f)
-            VideoAspectMode.RATIO_4_3 -> fitRatioInBox(boxW, boxH, 4f / 3f)
-        }
+        val targetSize = videoOutputSize(boxW, boxH, aspectMode, spAspect.streamRatio())
         val wDp = with(density) { targetSize.width.toDp() }
         val hDp = with(density) { targetSize.height.toDp() }
 
-        AndroidView(
-            modifier = Modifier
-                .size(width = wDp, height = hDp)
-                .onGloballyPositioned { coordinates ->
-                    if (onBoundsChanged != null) {
-                        val bounds = coordinates.boundsInWindow()
-                        onBoundsChanged(
-                            VideoBoundsPx(
-                                left = bounds.left.roundToInt(),
-                                top = bounds.top.roundToInt(),
-                                right = bounds.right.roundToInt(),
-                                bottom = bounds.bottom.roundToInt(),
-                            ),
+        VideoOutputFrame(Modifier, aspectMode, spAspect.streamRatio(), onBoundsChanged) { videoModifier ->
+            AndroidView(
+                modifier = videoModifier,
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        applyApi34SurfaceLifecycle()
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
                         )
+                        surfaceRef.value = this
+                        frameRates?.bind(holder)
+                        player?.safeSetVideoSurfaceView(this, isSlotReleased())
+                        attachedPlayerRef.value = player
                     }
                 },
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    applyApi34SurfaceLifecycle()
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    surfaceRef.value = this
-                    player?.safeSetVideoSurfaceView(this, isSlotReleased())
-                    attachedPlayerRef.value = player
-                }
-            },
-            update = { view ->
-                val surfaceChanged = surfaceRef.value !== view || attachedPlayerRef.value !== player
-                surfaceRef.value = view
-                if (player != null && player.isSafeToTouch(isSlotReleased())) {
-                    if (surfaceChanged) {
+                update = { view ->
+                    val surfaceChanged = surfaceRef.value !== view || attachedPlayerRef.value !== player
+                    surfaceRef.value = view
+                    if (surfaceChanged && player != null && player.isSafeToTouch(isSlotReleased())) {
+                        player.videoScalingMode = videoScalingMode(aspectMode)
                         player.safeSetVideoSurfaceView(view, isSlotReleased())
                         attachedPlayerRef.value = player
                     }
-                    if (surfaceChanged || appliedScalingAspectRef.value != aspectMode) {
-                        runCatching {
-                            player.videoScalingMode = if (aspectMode == VideoAspectMode.FILL) {
-                                C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-                            } else {
-                                C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                            }
-                            appliedScalingAspectRef.value = aspectMode
-                        }
+                },
+                onRelease = { view ->
+                    frameRates?.unbind(view.holder)
+                    player?.safeClearVideoSurfaceView(view, isSlotReleased())
+                    if (surfaceRef.value === view) {
+                        surfaceRef.value = null
+                        attachedPlayerRef.value = null
                     }
-                }
-            },
-            onRelease = { view ->
-                player?.safeClearVideoSurfaceView(view, isSlotReleased())
-                if (surfaceRef.value === view) {
-                    surfaceRef.value = null
-                }
-            },
-        )
+                },
+            )
+        }
 
         if (useLibassForAss) {
             // Isolated sibling transparent overlay SurfaceView for native libass ASS/SSA subtitles,
@@ -735,6 +766,7 @@ fun AndroidPlatformVideoSurface(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                         assOverlaySurfaceRef.value = this
+                        viewModel.playerPool.bindAssOverlayController(assController)
                         assController.attachSurfaceView(this)
                     }
                 },
@@ -742,19 +774,31 @@ fun AndroidPlatformVideoSurface(
                     val needsAttach = assOverlaySurfaceRef.value !== view
                     assOverlaySurfaceRef.value = view
                     if (needsAttach) {
+                        viewModel.playerPool.bindAssOverlayController(assController)
                         assController.attachSurfaceView(view)
                     }
                 },
-                onRelease = { view ->
-                    assController.detachSurfaceView()
-                    if (assOverlaySurfaceRef.value === view) {
-                        assOverlaySurfaceRef.value = null
-                    }
-                },
+                onRelease = { view -> releaseAssOverlay(view) },
             )
         }
     }
 }
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun subtitleBrightnessPercent(hdrFormat: String, requested: Int): Int =
+    if (hdrFormat.isBlank() || hdrFormat.equals("SDR", ignoreCase = true)) {
+        PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
+    } else {
+        PgsMergeSubtitleParserFactory.clampBrightnessPercent(requested)
+    }
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun anchoredBitmapStart(anchorPosition: Float, length: Float, anchorType: Int): Float =
+    when (anchorType) {
+        Cue.ANCHOR_TYPE_END -> anchorPosition - length
+        Cue.ANCHOR_TYPE_MIDDLE -> anchorPosition - length * 0.5f
+        else -> anchorPosition
+    }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
@@ -769,12 +813,34 @@ fun AndroidPlatformSubtitleOverlay(
     val systemCaptioning = remember(context, systemCaptionStyleEnabled) {
         context.getSystemService(CaptioningManager::class.java)
     }
-    val activeSystemCaptioning = systemCaptioning?.takeIf { systemCaptionStyleEnabled && it.isEnabled }
+    var systemStyleRevision by remember(systemCaptioning) { mutableIntStateOf(0) }
+    DisposableEffect(systemCaptioning, systemCaptionStyleEnabled) {
+        val manager = systemCaptioning?.takeIf { systemCaptionStyleEnabled }
+        val listener = object : CaptioningManager.CaptioningChangeListener() {
+            override fun onEnabledChanged(enabled: Boolean) { systemStyleRevision++ }
+            override fun onFontScaleChanged(fontScale: Float) { systemStyleRevision++ }
+            override fun onUserStyleChanged(userStyle: CaptioningManager.CaptionStyle) { systemStyleRevision++ }
+        }
+        manager?.addCaptioningChangeListener(listener)
+        onDispose { manager?.removeCaptioningChangeListener(listener) }
+    }
+    val activeSystemCaptioning = remember(systemCaptioning, systemCaptionStyleEnabled, systemStyleRevision) {
+        systemCaptioning?.takeIf { systemCaptionStyleEnabled && it.isEnabled }
+    }
     val activeSystemStyle = activeSystemCaptioning?.userStyle
     val activeSystemFontScale = activeSystemCaptioning?.fontScale
-    val compatStyle = remember(normalizedStyle, activeSystemCaptioning, activeSystemStyle) {
+    val isHdr = LocalCaptionHdr.current
+    val compatStyle = remember(normalizedStyle, activeSystemCaptioning, activeSystemStyle, systemStyleRevision, isHdr) {
         if (activeSystemCaptioning != null) {
-            CaptionStyleCompat.createFromCaptionStyle(activeSystemCaptioning.userStyle)
+            val system = CaptionStyleCompat.createFromCaptionStyle(activeSystemCaptioning.userStyle)
+            if (!isHdr) system else CaptionStyleCompat(
+                captionForegroundForOutput(system.foregroundColor, isHdr),
+                system.backgroundColor,
+                system.windowColor,
+                system.edgeType,
+                system.edgeColor,
+                system.typeface,
+            )
         } else {
             val bgAlpha = ((normalizedStyle.bgAlphaPercent * 255) / 100).coerceIn(0, 255)
             val bgColor = AndroidColor.argb(bgAlpha, 0, 0, 0)
@@ -800,8 +866,12 @@ fun AndroidPlatformSubtitleOverlay(
             SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (normalizedStyle.textScalePercent / 100f)
         }
     }
+    // Only cues emitted by the shared presentation queue are visible here. The current native
+    // cue list can be ahead of the requested offset, or belong to the position before a seek.
+    val nativeSnapshot by NativeSubtitleCueBridge.slot0State.collectAsStateWithLifecycle()
     val textMedia3Cues = remember(cues) {
-        cues.map { tc ->
+        cues.mapNotNull { tc ->
+            if (tc.text.isEmpty()) return@mapNotNull null
             Cue.Builder()
                 .setText(tc.text)
                 .apply {
@@ -812,80 +882,61 @@ fun AndroidPlatformSubtitleOverlay(
                 .build()
         }
     }
-    val nativeSnapshot by NativeSubtitleCueBridge.slot0State.collectAsStateWithLifecycle()
-    val effectiveCues = if (nativeSnapshot.isMedia3Slot0Active &&
-        (nativeSnapshot.cues.isNotEmpty() || cues.isEmpty())
-    ) {
-        nativeSnapshot.cues
-    } else {
-        textMedia3Cues
-    }
-    val hasBitmapCues = remember(effectiveCues) {
-        effectiveCues.any { it.bitmap != null }
-    }
-    val shouldDimBitmaps = hasBitmapCues &&
-        !nativeSnapshot.hdrFormat.equals("SDR", ignoreCase = true) &&
-        nativeSnapshot.pgsHdrBrightnessPercent < PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
-    val hdrDimScale = if (shouldDimBitmaps) {
-        PgsMergeSubtitleParserFactory.computeBrightnessScale(nativeSnapshot.pgsHdrBrightnessPercent)
-    } else {
-        1f
-    }
-    val hdrDimPaint = remember { Paint() }
-    val lastAppliedScale = remember { mutableFloatStateOf(1f) }
-    val appliedOverlayState = remember { SubtitleOverlayAppliedState() }
-    val applyHdrDimLayer: (SubtitleView) -> Unit = { view ->
-        if (shouldDimBitmaps) {
-            val filterChanged = lastAppliedScale.floatValue != hdrDimScale || hdrDimPaint.colorFilter == null
-            if (filterChanged) {
-                hdrDimPaint.colorFilter = ColorMatrixColorFilter(
-                    ColorMatrix(
-                        floatArrayOf(
-                            hdrDimScale, 0f, 0f, 0f, 0f,
-                            0f, hdrDimScale, 0f, 0f, 0f,
-                            0f, 0f, hdrDimScale, 0f, 0f,
-                            0f, 0f, 0f, 1f, 0f,
-                        ),
-                    ),
-                )
-                lastAppliedScale.floatValue = hdrDimScale
-            }
-            if (view.layerType != View.LAYER_TYPE_HARDWARE) {
-                view.setLayerType(View.LAYER_TYPE_HARDWARE, hdrDimPaint)
-            } else if (filterChanged) {
-                view.setLayerPaint(hdrDimPaint)
-            }
-        } else {
-            if (view.layerType != View.LAYER_TYPE_NONE) {
-                view.setLayerType(View.LAYER_TYPE_NONE, null)
-            }
-            lastAppliedScale.floatValue = 1f
+    val bitmaps = remember(cues, nativeSnapshot.generation) {
+        cues.mapNotNull { tc ->
+            // An evicted image must never be replaced with a newer, mistimed image.
+            tc.bitmapId?.let { NativeSubtitleCueBridge.bitmap(it, nativeSnapshot.generation) }
         }
     }
+    val scale = PgsMergeSubtitleParserFactory.computeBrightnessScale(
+        subtitleBrightnessPercent(nativeSnapshot.hdrFormat, nativeSnapshot.pgsHdrBrightnessPercent),
+    )
+    val bitmapModifier = if (bitmaps.isEmpty()) modifier else modifier.drawWithCache {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        if (scale < 1f) {
+            paint.colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(scale, scale, scale, 1f) })
+        }
+        val destinations = bitmaps.map { cue ->
+            val bitmap = requireNotNull(cue.bitmap)
+            val width = cue.size.takeIf { it != Cue.DIMEN_UNSET }?.times(size.width) ?: bitmap.width.toFloat()
+            val height = cue.bitmapHeight.takeIf { it != Cue.DIMEN_UNSET }?.times(size.height)
+                ?: (width * bitmap.height / bitmap.width)
+            val x = cue.position.takeIf { it != Cue.DIMEN_UNSET }?.times(size.width)
+                ?.let { anchoredBitmapStart(it, width, cue.positionAnchor) } ?: (size.width - width) / 2f
+            val y = cue.line.takeIf { it != Cue.DIMEN_UNSET }?.times(size.height)
+                ?.let { anchoredBitmapStart(it, height, cue.lineAnchor) } ?: size.height - height
+            bitmap to android.graphics.RectF(x, y, x + width, y + height)
+        }
+        onDrawBehind {
+            // Apply the filter to the subtitle pixels only. No fullscreen hardware layer.
+            val canvas = drawContext.canvas.nativeCanvas
+            for ((bitmap, rect) in destinations) {
+                if (!bitmap.isRecycled) canvas.drawBitmap(bitmap, null, rect, paint)
+            }
+        }
+    }
+    val appliedOverlayState = remember { SubtitleOverlayAppliedState() }
 
     AndroidView(
-        modifier = modifier,
+        modifier = bitmapModifier,
         factory = { ctx ->
             SubtitleView(ctx).apply {
                 setApplyEmbeddedStyles(false)
                 setApplyEmbeddedFontSizes(false)
                 setStyle(compatStyle)
                 setFractionalTextSize(textSizeFraction)
-                applyHdrDimLayer(this)
-                setCues(effectiveCues)
+                setCues(textMedia3Cues)
                 appliedOverlayState.record(
                     view = this,
                     style = compatStyle,
                     textSizeFraction = textSizeFraction,
-                    shouldDimBitmaps = shouldDimBitmaps,
-                    hdrDimScale = hdrDimScale,
-                    cues = effectiveCues,
+                    cues = textMedia3Cues,
                 )
             }
         },
         update = { view ->
             // PL-P2-1: Diff every SubtitleView property before mutating so parent recompositions
-            // do not cause redundant invalidations or LAYER_TYPE_HARDWARE GPU uploads.
+            // do not cause redundant invalidations or repeated text layout.
             val viewChanged = appliedOverlayState.lastView !== view
             if (viewChanged) {
                 view.setApplyEmbeddedStyles(false)
@@ -897,22 +948,14 @@ fun AndroidPlatformSubtitleOverlay(
             if (viewChanged || appliedOverlayState.lastTextSizeFraction != textSizeFraction) {
                 view.setFractionalTextSize(textSizeFraction)
             }
-            if (viewChanged ||
-                appliedOverlayState.lastShouldDimBitmaps != shouldDimBitmaps ||
-                appliedOverlayState.lastHdrDimScale != hdrDimScale
-            ) {
-                applyHdrDimLayer(view)
-            }
-            if (viewChanged || appliedOverlayState.lastCues != effectiveCues) {
-                view.setCues(effectiveCues)
+            if (viewChanged || appliedOverlayState.lastCues != textMedia3Cues) {
+                view.setCues(textMedia3Cues)
             }
             appliedOverlayState.record(
                 view = view,
                 style = compatStyle,
                 textSizeFraction = textSizeFraction,
-                shouldDimBitmaps = shouldDimBitmaps,
-                hdrDimScale = hdrDimScale,
-                cues = effectiveCues,
+                cues = textMedia3Cues,
             )
         },
     )
@@ -923,23 +966,17 @@ private class SubtitleOverlayAppliedState {
     var lastView: SubtitleView? = null
     var lastStyle: CaptionStyleCompat? = null
     var lastTextSizeFraction: Float = Float.NaN
-    var lastShouldDimBitmaps: Boolean = false
-    var lastHdrDimScale: Float = Float.NaN
     var lastCues: List<Cue>? = null
 
     fun record(
         view: SubtitleView,
         style: CaptionStyleCompat,
         textSizeFraction: Float,
-        shouldDimBitmaps: Boolean,
-        hdrDimScale: Float,
         cues: List<Cue>,
     ) {
         lastView = view
         lastStyle = style
         lastTextSizeFraction = textSizeFraction
-        lastShouldDimBitmaps = shouldDimBitmaps
-        lastHdrDimScale = hdrDimScale
         lastCues = cues
     }
 }
@@ -962,12 +999,39 @@ internal fun clampSavedRecordingSeekPositionMs(
 @androidx.annotation.OptIn(UnstableApi::class)
 class AndroidSavedRecordingPlayer(
     internal val exoPlayer: ExoPlayer,
+    private val appContext: android.content.Context? = null,
 ) : PlatformSavedRecordingPlayer {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timelineWindow = Timeline.Window()
+    private var cachedPartDurations: List<Long>? = null
     private val _state = MutableStateFlow(SavedRecordingPlaybackState())
     override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
+    private val availableTracks = MutableStateFlow(SavedRecordingTracks())
+    override val tracks: StateFlow<SavedRecordingTracks> = availableTracks.asStateFlow()
     private var released = false
+    override val displayAspectRatio: Float?
+        get() = if (isPlayerReleased) null else exoPlayer.videoSize.displayRatio()
+
+    override fun selectTrack(type: TrackType, option: MediaTrackOption?) {
+        if (isPlayerReleased) return
+        val kind = when (type) {
+            TrackType.AUDIO -> C.TRACK_TYPE_AUDIO
+            TrackType.TEXT -> C.TRACK_TYPE_TEXT
+            else -> return
+        }
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(kind)
+            .setTrackTypeDisabled(kind, type == TrackType.TEXT && option == null)
+        if (option != null) {
+            // A recording can roll over to another part while the menu is open.
+            val choices = if (type == TrackType.AUDIO) tracks.value.audio else tracks.value.subtitles
+            if (option !in choices) return
+            val group = exoPlayer.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            if (group.type != kind || option.trackIndex !in 0 until group.length || !group.isTrackSupported(option.trackIndex)) return
+            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(option.trackIndex)))
+        }
+        exoPlayer.trackSelectionParameters = builder.build()
+    }
 
     internal val isPlayerReleased: Boolean
         get() = released || exoPlayer.isReleased
@@ -983,11 +1047,21 @@ class AndroidSavedRecordingPlayer(
     }
 
     private val listener = object : Player.Listener {
+        override fun onTracksChanged(tracks: Tracks) {
+            val context = appContext ?: return
+            if (isPlayerReleased) return
+            availableTracks.value = SavedRecordingTracks(
+                audio = tracks.mediaTrackOptions(context, C.TRACK_TYPE_AUDIO),
+                subtitles = tracks.mediaTrackOptions(context, C.TRACK_TYPE_TEXT),
+            )
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             publishState(hasErrorOverride = true)
         }
 
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            cachedPartDurations = null
             publishState()
         }
 
@@ -1032,7 +1106,8 @@ class AndroidSavedRecordingPlayer(
         if (isPlayerReleased) return
         val pbState = exoPlayer.playbackState
         val hasErr = hasErrorOverride ?: (exoPlayer.playerError != null)
-        val partDurations = extractPartDurations(exoPlayer.currentTimeline)
+        val partDurations = cachedPartDurations ?: extractPartDurations(exoPlayer.currentTimeline)
+            .also { cachedPartDurations = it }
         val partCount = partDurations.size.coerceAtLeast(exoPlayer.mediaItemCount).coerceAtLeast(1)
         val curPart = exoPlayer.currentMediaItemIndex.coerceIn(0, partCount - 1)
         val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -1052,7 +1127,8 @@ class AndroidSavedRecordingPlayer(
 
     override fun setMediaItems(uriStrings: List<String>, startPartIndex: Int, startPositionMs: Long) {
         if (isPlayerReleased) return
-        val items = uriStrings.map { MediaItem.fromUri(Uri.parse(it)) }
+        cachedPartDurations = null
+        val items = uriStrings.map { MediaItem.fromUri(it.toUri()) }
         val startPart = startPartIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         val startPos = startPositionMs.coerceAtLeast(0L)
         if (startPart > 0 || startPos > 0L) {
@@ -1074,7 +1150,8 @@ class AndroidSavedRecordingPlayer(
         uriStrings.forEach { raw ->
             if (isPlayerReleased) return
             if (existingUris.add(raw)) {
-                exoPlayer.addMediaItem(MediaItem.fromUri(Uri.parse(raw)))
+                cachedPartDurations = null
+                exoPlayer.addMediaItem(MediaItem.fromUri(raw.toUri()))
                 appended = true
             }
         }
@@ -1157,15 +1234,7 @@ fun AndroidPlatformSavedVideoSurface(
     val savedPlayer = player as? AndroidSavedRecordingPlayer
     val androidPlayer = savedPlayer?.exoPlayer
     val isSavedPlayerReleased = { savedPlayer?.isPlayerReleased == true }
-    var videoRatio by remember(androidPlayer) {
-        val vs = androidPlayer?.takeIf { it.isSafeToTouch(isSavedPlayerReleased()) }?.videoSize ?: VideoSize.UNKNOWN
-        val initRatio = if (vs.width > 0 && vs.height > 0) {
-            ((vs.width.toFloat() * vs.pixelWidthHeightRatio) / vs.height.toFloat()).coerceIn(0.4f, 3.2f)
-        } else {
-            16f / 9f
-        }
-        mutableFloatStateOf(initRatio)
-    }
+    val videoRatio = rememberPlayerRatio(androidPlayer, isSavedPlayerReleased()) ?: (16f / 9f)
     val surfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
     val attachedSavedPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
 
@@ -1178,21 +1247,7 @@ fun AndroidPlatformSavedVideoSurface(
             attachedSavedPlayerRef.value = androidPlayer
             runCatching { androidPlayer.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT }
         }
-        val listener = object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    val computed = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
-                    videoRatio = computed.coerceIn(0.4f, 3.2f)
-                }
-            }
-        }
-        if (androidPlayer != null && androidPlayer.isSafeToTouch(isSavedPlayerReleased())) {
-            runCatching { androidPlayer.addListener(listener) }
-        }
         onDispose {
-            if (androidPlayer != null && androidPlayer.isSafeToTouch(isSavedPlayerReleased())) {
-                runCatching { androidPlayer.removeListener(listener) }
-            }
             val view = surfaceRef.value
             if (view != null) {
                 androidPlayer?.safeClearVideoSurfaceView(view, isSavedPlayerReleased())
@@ -1210,7 +1265,7 @@ fun AndroidPlatformSavedVideoSurface(
         val density = LocalDensity.current
         val boxW = constraints.maxWidth.coerceAtLeast(1)
         val boxH = constraints.maxHeight.coerceAtLeast(1)
-        val targetSize = fitRatioInBox(boxW, boxH, videoRatio)
+        val targetSize = videoOutputSize(boxW, boxH, VideoAspectMode.FIT, videoRatio)
         val wDp = with(density) { targetSize.width.toDp() }
         val hDp = with(density) { targetSize.height.toDp() }
 
@@ -1224,8 +1279,11 @@ fun AndroidPlatformSavedVideoSurface(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
                     surfaceRef.value = this
-                    androidPlayer?.safeSetVideoSurfaceView(this, isSavedPlayerReleased())
-                    attachedSavedPlayerRef.value = androidPlayer
+                    androidPlayer?.takeIf { it.isSafeToTouch(isSavedPlayerReleased()) }?.let { active ->
+                        runCatching { active.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT }
+                        active.safeSetVideoSurfaceView(this, isSavedPlayerReleased())
+                        attachedSavedPlayerRef.value = active
+                    }
                 }
             },
             update = { view ->
@@ -1241,8 +1299,45 @@ fun AndroidPlatformSavedVideoSurface(
                 androidPlayer?.safeClearVideoSurfaceView(view, isSavedPlayerReleased())
                 if (surfaceRef.value === view) {
                     surfaceRef.value = null
+                    attachedSavedPlayerRef.value = null
                 }
             },
+        )
+        if (androidPlayer != null && androidPlayer.isSafeToTouch(isSavedPlayerReleased())) {
+            SavedRecordingCaptions(androidPlayer, Modifier.size(width = wDp, height = hDp))
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+private fun SavedRecordingCaptions(player: ExoPlayer, modifier: Modifier) {
+    var cues by remember(player) { mutableStateOf<List<Cue>>(emptyList()) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                cues = cueGroup.cues
+            }
+        }
+        if (!player.isReleased) {
+            player.addListener(listener)
+            cues = player.currentCues.cues
+        }
+        onDispose {
+            if (!player.isReleased) player.removeListener(listener)
+        }
+    }
+    if (cues.isNotEmpty()) {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                SubtitleView(context).apply {
+                    setUserDefaultStyle()
+                    setUserDefaultTextSize()
+                }
+            },
+            update = { it.setCues(cues) },
+            onRelease = { it.setCues(null) },
         )
     }
 }

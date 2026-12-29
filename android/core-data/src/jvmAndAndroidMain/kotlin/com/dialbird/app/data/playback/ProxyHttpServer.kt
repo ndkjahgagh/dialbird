@@ -492,20 +492,24 @@ internal class ProxyHttpServer(
             output.write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
         }
 
+        internal const val CHUNK_HEADROOM = 10
+
         internal fun writeChunk(output: OutputStream, buf: ByteArray, offset: Int, length: Int) {
             if (length <= 0) return
-            val hex = length.toString(16)
-            val headerLen = hex.length + 2
-            val frame = ByteArray(headerLen + length + 2)
-            for (i in 0 until hex.length) {
-                frame[i] = hex[i].code.toByte()
+            // The caller leaves room around the payload for framing. Only the
+            // digits and CRLF change between reads, even for long-running streams.
+            require(offset >= CHUNK_HEADROOM && length <= buf.size - offset - 2)
+            var pos = offset
+            buf[--pos] = '\n'.code.toByte()
+            buf[--pos] = '\r'.code.toByte()
+            var value = length
+            while (value > 0) {
+                buf[--pos] = "0123456789abcdef"[value and 15].code.toByte()
+                value = value ushr 4
             }
-            frame[hex.length] = '\r'.code.toByte()
-            frame[hex.length + 1] = '\n'.code.toByte()
-            System.arraycopy(buf, offset, frame, headerLen, length)
-            frame[headerLen + length] = '\r'.code.toByte()
-            frame[headerLen + length + 1] = '\n'.code.toByte()
-            output.write(frame)
+            buf[offset + length] = '\r'.code.toByte()
+            buf[offset + length + 1] = '\n'.code.toByte()
+            output.write(buf, pos, offset - pos + length + 2)
         }
 
         internal fun writeFinalChunk(output: OutputStream) {
@@ -517,6 +521,7 @@ internal class ProxyHttpServer(
             code: Int,
             text: String,
             keepAlive: Boolean = false,
+            headOnly: Boolean = false,
         ) {
             val bytes = text.toByteArray(StandardCharsets.UTF_8)
             writeHttpHeaders(
@@ -529,7 +534,7 @@ internal class ProxyHttpServer(
                 keepAlive = keepAlive,
                 chunked = false,
             )
-            output.write(bytes)
+            if (!headOnly) output.write(bytes)
             output.flush()
         }
     }

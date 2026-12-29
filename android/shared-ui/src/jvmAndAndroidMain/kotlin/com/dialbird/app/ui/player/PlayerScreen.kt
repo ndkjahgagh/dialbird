@@ -1,17 +1,19 @@
 package com.dialbird.app.ui.player
 
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -20,6 +22,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.CaptionStylePresets
@@ -34,6 +37,7 @@ import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.VideoBoundsPx
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.recording.RecordDialog
 import com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs
 import com.dialbird.app.ui.rememberChannelNumberInput
@@ -56,6 +60,8 @@ import com.dialbird.shared.ui.generated.resources.player_seek_plus_15s
 import com.dialbird.shared.ui.generated.resources.player_unlock_controls
 import com.dialbird.shared.ui.generated.resources.sports_feed_offline_toast
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.getString
@@ -175,7 +181,7 @@ fun PlayerScreen(
 
         val toggleFullscreen = LocalToggleFullscreen.current
         val desktopMuteToggle = LocalDesktopMuteToggle.current
-        if (uiState.feedbackOpen) FeedbackDialog { uiState.feedbackOpen = false }
+        if (uiState.feedbackOpen && !state.isInPictureInPictureMode) FeedbackDialog(state) { uiState.feedbackOpen = false }
         val recoveryVisible = sp.errorMessage != null || sp.stallDetected
         val effectiveRecoveryVisible = recoveryVisible && !uiState.touchLocked
         LaunchedEffect(effectiveRecoveryVisible) {
@@ -202,17 +208,30 @@ fun PlayerScreen(
             selectedScope = sessionState.audioSyncScope,
         )
 
+        // When a dialog loses its backing data the return pill has also left composition.
+        // Forget just that requester so the normal fallback can focus Play/Pause.
+        fun forgetFocusTarget(target: FocusRequester) {
+            if (flags.lastOsdFocusTarget === target) flags.lastOsdFocusTarget = null
+        }
+
         // UI-PB-P1-10: Dismiss Record dialog immediately if DVR or mutation restriction changes.
         LaunchedEffect(activeChannel, state.enabledModules.effectiveDvr, state.isMutationRestricted) {
-            if ((activeChannel == null || !state.enabledModules.effectiveDvr || state.isMutationRestricted) && sessionState.showRecord) {
+            if (activeChannel == null || !state.enabledModules.effectiveDvr || state.isMutationRestricted) {
+                forgetFocusTarget(focusRequesters.osdRecord)
                 sessionState.showRecord = false
             }
         }
         LaunchedEffect(sp.feedOptions.size) {
-            if (sp.feedOptions.size <= 1 && uiState.showBroadcastPicker) uiState.showBroadcastPicker = false
+            if (sp.feedOptions.size <= 1) {
+                forgetFocusTarget(focusRequesters.osdBroadcasts)
+                uiState.showBroadcastPicker = false
+            }
         }
         LaunchedEffect(adjacentEpisodes.size) {
-            if (adjacentEpisodes.size <= 1 && uiState.showEpisodeSwitcher) uiState.showEpisodeSwitcher = false
+            if (adjacentEpisodes.size <= 1) {
+                forgetFocusTarget(focusRequesters.osdEpisodes)
+                uiState.showEpisodeSwitcher = false
+            }
         }
         val canShowGoBack = activeChannel?.hasCatchup == true &&
             !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
@@ -221,18 +240,31 @@ fun PlayerScreen(
         // Failover can replace the channel while one of these is open. A flag left set would keep
         // hasModalOpen true with nothing on screen, or bring the dialog back on a later channel.
         LaunchedEffect(canShowGoBack) {
-            if (!canShowGoBack) uiState.showGoBackToModal = false
+            if (!canShowGoBack) {
+                forgetFocusTarget(focusRequesters.osdGoBack)
+                uiState.showGoBackToModal = false
+            }
         }
         LaunchedEffect(canShowStreamVariants) {
-            if (!canShowStreamVariants) uiState.showStreamVariants = false
+            if (!canShowStreamVariants) {
+                forgetFocusTarget(focusRequesters.osdVariants)
+                uiState.showStreamVariants = false
+            }
         }
         LaunchedEffect(canShowChapters) {
-            if (!canShowChapters) uiState.showChaptersSheet = false
+            if (!canShowChapters) {
+                forgetFocusTarget(focusRequesters.osdChapters)
+                uiState.showChaptersSheet = false
+            }
         }
         LaunchedEffect(sp.isLiveStream) {
-            if (!sp.isLiveStream) uiState.osdOpenedByZap = false
+            if (!sp.isLiveStream) {
+                forgetFocusTarget(focusRequesters.osdMiniGuide)
+                forgetFocusTarget(focusRequesters.osdRecord)
+                uiState.osdOpenedByZap = false
+            }
         }
-        val canShowRecordDialog = sessionState.showRecord && activeChannel != null && state.enabledModules.effectiveDvr && !state.isMutationRestricted
+        val canShowRecordDialog = !state.isInPictureInPictureMode && sessionState.showRecord && activeChannel != null && state.enabledModules.effectiveDvr && !state.isMutationRestricted
         if (canShowRecordDialog) {
             val recordNowSec = remember(activeChannel.channelId) { System.currentTimeMillis() / 1000L }
             val program = EpgSelectionPolicy.selectCurrentAndNext(
@@ -248,8 +280,11 @@ fun PlayerScreen(
                 viewModel,
             ) { sessionState.showRecord = false }
         }
-        val diag30s by viewModel.channelDiagnostics30sFlow.collectAsStateMultiplatform()
-        val showChannelDiag30sModal = diag30s.isRunning || diag30s.report != null || diag30s.error != null
+        val showChannelDiag30sModal by remember(viewModel) {
+            viewModel.channelDiagnostics30sFlow
+                .map { it.isRunning || it.report != null || it.error != null }
+                .distinctUntilChanged()
+        }.collectAsStateMultiplatform(initial = false)
         val showCatchupDiagnosticsModal = state.catchupDiagnostics.isLoading ||
             state.catchupDiagnostics.report != null ||
             state.catchupDiagnostics.error != null ||
@@ -263,9 +298,16 @@ fun PlayerScreen(
             (uiState.showStreamVariants && canShowStreamVariants) || (uiState.showChaptersSheet && canShowChapters)
         val hasModalOpen = hasDialogModalOpen || uiState.showMiniGuide || uiState.showRecentStrip
         // M242: Do not gate Up Next on !sp.isPaused — handleSlotStreamEnded pauses slot 0 before starting the countdown.
-        val showUpNextCard = sp.upNextCountdownSec > 0 &&
+        val showUpNextCard = sp.upNextCountdownSec > 0 && !isCasting &&
             !state.isInPictureInPictureMode && !uiState.touchLocked && !hasModalOpen && !effectiveRecoveryVisible
-        val localOsdInteractive = !isCasting && uiState.showOsd && !uiState.osdOpenedByZap
+        val priorityAction = effectiveRecoveryVisible || showUpNextCard || state.isInPictureInPictureMode
+        LaunchedEffect(priorityAction, sessionState.showEdgeSubtitleSyncBar) {
+            if (priorityAction) sessionState.showEdgeSubtitleSyncBar = false
+        }
+        val exclusiveOverlay = effectiveRecoveryVisible || sessionState.showEdgeSubtitleSyncBar
+        val showTransport = !isCasting && uiState.showOsd && !uiState.touchLocked &&
+            !state.isInPictureInPictureMode && !uiState.showMiniGuide && !uiState.showRecentStrip && !exclusiveOverlay
+        val localOsdInteractive = showTransport && !uiState.osdOpenedByZap
         val requestExternalPlayer = {
             if (viewModel.hasAcknowledgedExternalPlayerWarning()) {
                 platformUi.openCurrentStreamInExternalPlayer(viewModel)
@@ -274,10 +316,19 @@ fun PlayerScreen(
             }
         }
 
+        fun stillSeekable(): Boolean {
+            val latest = viewModel.uiState.value
+            val current = latest.singlePlayer
+            return current.isSinglePlayerOpen && current.activeChannelId == sp.activeChannelId &&
+                current.activeEpisodeId == sp.activeEpisodeId && current.isLiveStream == sp.isLiveStream &&
+                canSeekInPlayer(current.isLiveStream, current.isSeekable, latest.liveTimeshiftSec)
+        }
+
         fun flushCoalescedSeek() {
             sessionState.coalescedSeekJob?.cancel()
             sessionState.coalescedSeekJob = null
-            if (!sessionState.seekCoalescer.isActive) {
+            if (!sessionState.seekCoalescer.isActive || !stillSeekable()) {
+                sessionState.seekCoalescer.cancel()
                 sessionState.coalescedSeekTargetMs = null
                 return
             }
@@ -300,6 +351,7 @@ fun PlayerScreen(
         }
 
         fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
+            if (!stillSeekable()) return
             uiState.bumpOsdTimer()
             val isLiveTimeshift = sp.isLiveStream
             // The HUD poller sleeps while hidden. Refresh only the first key in each seek burst.
@@ -316,7 +368,9 @@ fun PlayerScreen(
                 deltaMs = deltaMs,
                 isLiveTimeshift = isLiveTimeshift,
             )
-            sessionState.coalescedSeekTargetMs = if (isLiveTimeshift) null else previewTarget
+            sessionState.coalescedSeekTargetMs = if (isLiveTimeshift) {
+                sessionState.seekCoalescer.accumulatedDeltaMs
+            } else previewTarget
             sessionState.coalescedSeekJob?.cancel()
             val delayMs = if (isRepeat) 240L else 420L
             sessionState.coalescedSeekJob = scope.launch {
@@ -325,11 +379,12 @@ fun PlayerScreen(
             }
         }
 
-        DisposableEffect(playbackSessionKey) {
+        DisposableEffect(playbackSessionKey, sp.isSeekable, state.liveTimeshiftSec) {
             onDispose {
                 sessionState.coalescedSeekJob?.cancel()
                 sessionState.coalescedSeekJob = null
                 sessionState.seekCoalescer.cancel()
+                sessionState.coalescedSeekTargetMs = null
             }
         }
 
@@ -347,8 +402,8 @@ fun PlayerScreen(
             )
         }
 
-        LaunchedEffect(uiState.touchLocked) {
-            if (uiState.touchLocked) {
+        LaunchedEffect(uiState.touchLocked, state.isInPictureInPictureMode) {
+            if (uiState.touchLocked || state.isInPictureInPictureMode) {
                 uiState.showOsd = false
                 uiState.showMiniGuide = false
                 uiState.showRecentStrip = false
@@ -408,8 +463,11 @@ fun PlayerScreen(
             showOsd = uiState.showOsd,
             isTabletopMode = uiState.isTabletopMode,
             progressState = progressState,
-            onAutoSkipSegment = { sessionState.autoSkipBannerSegmentType = it },
-            onSeekDiscontinuity = sessionState::markSubtitleSeekDiscontinuity,
+        onAutoSkipSegment = {
+            sessionState.markSubtitleSeekDiscontinuity()
+            sessionState.autoSkipBannerSegmentType = it
+        },
+        onSeekDiscontinuity = sessionState::observeSubtitleJump,
         )
 
         PlayerTelemetryCollectorLeaf(
@@ -421,7 +479,7 @@ fun PlayerScreen(
             decodedWidth = sp.decodedWidth,
             isCasting = isCasting,
             showOsd = uiState.showOsd,
-            showStatsForNerds = state.showStatsForNerds,
+            showStatsForNerds = state.showStatsForNerds && !state.isInPictureInPictureMode && !uiState.touchLocked && !hasModalOpen,
             showFormatBadges = state.showFormatBadges,
             diagnosticsState = diagnosticsState,
         )
@@ -448,10 +506,12 @@ fun PlayerScreen(
             }
         }
 
-        var wasShowUpNext by remember { mutableStateOf(false) }
-        LaunchedEffect(localOsdInteractive, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, effectiveRecoveryVisible, uiState.touchLocked, uiState.unlockButtonVisible, showUpNextCard) {
-            val upNextJustAppeared = showUpNextCard && !wasShowUpNext
-            wasShowUpNext = showUpNextCard
+        LaunchedEffect(
+            localOsdInteractive, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, effectiveRecoveryVisible,
+            uiState.touchLocked, uiState.unlockButtonVisible, showUpNextCard, uiState.isTabletopMode,
+            state.isInPictureInPictureMode,
+        ) {
+            if (state.isInPictureInPictureMode) return@LaunchedEffect
             if (!hasModalOpen && !sessionState.showEdgeSubtitleSyncBar) {
                 delay(40L)
                 if (uiState.touchLocked) {
@@ -462,8 +522,9 @@ fun PlayerScreen(
                     }
                 } else if (effectiveRecoveryVisible) {
                     runCatching { focusRequesters.retry.requestFocus() }
-                } else if (showUpNextCard && (upNextJustAppeared || !localOsdInteractive)) {
-                    runCatching { focusRequesters.upNextPlay.requestFocus() }
+                } else if (showUpNextCard) {
+                    // The card is remounted on the video pane when folding.
+                    focusRequesters.upNextPlay.requestFocusSafely()
                 } else if (localOsdInteractive) {
                     val suppressFocusSteal = uiState.osdRevealedByPointer && !state.isTvDevice
                     uiState.osdRevealedByPointer = false
@@ -478,13 +539,6 @@ fun PlayerScreen(
                 } else if (!sessionState.isSkipSegmentFocused) {
                     runCatching { focusRequesters.surface.requestFocus() }
                 }
-            }
-        }
-
-        LaunchedEffect(sessionState.showEdgeSubtitleSyncBar, uiState.touchLocked, hasModalOpen, isMobileTouch) {
-            if (sessionState.showEdgeSubtitleSyncBar && !uiState.touchLocked && !hasModalOpen && !isMobileTouch) {
-                delay(40L)
-                focusRequesters.edgeSubtitleSync.requestFocusSafely()
             }
         }
 
@@ -568,6 +622,23 @@ fun PlayerScreen(
             Modifier
         }
 
+        val notice: @Composable (Modifier) -> Unit = { modifier ->
+            if (!isCasting && !state.isInPictureInPictureMode && !uiState.touchLocked && !hasModalOpen && !exclusiveOverlay) {
+                PlayerPlaybackNotice(
+                    state = state,
+                    sp = sp,
+                    uiState = uiState,
+                    sessionState = sessionState,
+                    progressState = progressState,
+                    viewModel = viewModel,
+                    focusRequesters = focusRequesters,
+                    showUpNextCard = showUpNextCard,
+                    localOsdInteractive = localOsdInteractive,
+                    modifier = modifier,
+                )
+            }
+        }
+
         PlaybackFrame(
             state = state,
             slotsFlow = viewModel.playbackEngine.slots,
@@ -577,7 +648,7 @@ fun PlayerScreen(
                 uiState.isTabletopMode = tabletop
                 if (tabletop) uiState.showOsd = true
             },
-            showScrims = !isCasting && uiState.showOsd && !uiState.touchLocked && !hasModalOpen && !state.isInPictureInPictureMode,
+            showScrims = showTransport && !hasModalOpen,
             modifier = Modifier
                 .fillMaxSize()
                 .then(touchLockSemantics)
@@ -605,9 +676,19 @@ fun PlayerScreen(
                     onStepCoalescedSeek = ::stepCoalescedSeek,
                     onFlushCoalescedSeek = ::flushCoalescedSeek,
                 )
+                // Compose Desktop needs explicit directional traversal once an action owns focus.
+                // Preview and child handlers retain first refusal for seeking and live channel keys.
+                .desktopTvDpadFocusFallback(state.isTvDevice || showUpNextCard || exclusiveOverlay)
                 .focusRequester(focusRequesters.surface)
-                .focusable((uiState.touchLocked && !uiState.unlockButtonVisible) || (!uiState.touchLocked && (!localOsdInteractive || sessionState.coalescedSeekTargetMs != null) && !hasModalOpen && !effectiveRecoveryVisible && !sessionState.showEdgeSubtitleSyncBar))
+                .focusable(
+                    !state.isInPictureInPictureMode && (
+                        (uiState.touchLocked && !uiState.unlockButtonVisible) ||
+                            (!uiState.touchLocked && (!localOsdInteractive || sessionState.coalescedSeekTargetMs != null) &&
+                                !hasModalOpen && !exclusiveOverlay && !showUpNextCard)
+                        ),
+                )
                 .playerGestureSurface(
+                    blockedByAction = exclusiveOverlay || showUpNextCard,
                     viewModel = viewModel,
                     state = state,
                     sp = sp,
@@ -625,6 +706,17 @@ fun PlayerScreen(
                     seekPlus15Label = seekPlus15Label,
                     toggleFullscreen = toggleFullscreen,
                 ),
+            videoBackdrop = {
+                if (diagnosticsState.isRadioStation && activeChannel != null) {
+                    PlayerRadioStationOverlay(
+                        activeChannel = activeChannel,
+                        currentProgramTitle = sp.currentProgramTitle,
+                        subtitle = sp.subtitle,
+                        isTvDevice = state.isTvDevice,
+                        compact = state.isInPictureInPictureMode,
+                    )
+                }
+            },
             videoOverlays = {
                 PlayerVideoOverlaysHost(
                     viewModel = viewModel,
@@ -633,7 +725,6 @@ fun PlayerScreen(
                     activeChannel = activeChannel,
                     uiState = uiState,
                     sessionState = sessionState,
-                    progressState = progressState,
                     diagnosticsState = diagnosticsState,
                     gestureHud = gestureHud,
                     focusRequesters = focusRequesters,
@@ -645,12 +736,18 @@ fun PlayerScreen(
                     isMobileTouch = isMobileTouch,
                     hasModalOpen = hasModalOpen,
                     effectiveRecoveryVisible = effectiveRecoveryVisible,
-                    showUpNextCard = showUpNextCard,
-                    localOsdInteractive = localOsdInteractive,
+                    showTransport = showTransport,
                     channelNumberBuffer = channelNumberBuffer,
                     trickplayImageLoader = trickplayImageLoader,
                     trickplayCacheScope = trickplayCacheScope,
                 )
+                if (uiState.isTabletopMode) {
+                    // The controls occupy a different pane, so no transport
+                    // height is subtracted from the video.
+                    Box(Modifier.align(Alignment.BottomEnd)) {
+                        notice(Modifier.padding(end = 24.dp, bottom = 28.dp))
+                    }
+                }
             },
         ) {
             if (state.isInPictureInPictureMode) return@PlaybackFrame
@@ -696,6 +793,8 @@ fun PlayerScreen(
                 onFlushCoalescedSeek = ::flushCoalescedSeek,
                 onRotatePlayback = onRotatePlayback,
                 onEnterPip = onEnterPip,
+                showTransport = showTransport,
+                notice = { if (!uiState.isTabletopMode) notice(it) },
             )
 
             PlayerModalDialogsHost(
@@ -707,7 +806,6 @@ fun PlayerScreen(
                 prevAdjacentEpisode = prevAdjacentEpisode,
                 nextAdjacentEpisode = nextAdjacentEpisode,
                 audioSyncState = audioSyncState,
-                diag30s = diag30s,
                 uiState = uiState,
                 sessionState = sessionState,
                 progressState = progressState,

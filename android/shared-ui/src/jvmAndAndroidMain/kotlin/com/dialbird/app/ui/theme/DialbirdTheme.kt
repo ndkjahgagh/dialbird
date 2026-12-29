@@ -50,6 +50,8 @@ data class DialbirdPalette(
     val overlayWarningText: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayWarningText),
     val overlayDivider: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayDivider),
     val overlayLogoPlate: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayLogoPlate),
+    val inferredConfidence: Color = if (isDark) Color(0xFF60A5FA) else Color(0xFF24617A),
+    val nationalConfidence: Color = if (isDark) Color(0xFFA78BFA) else Color(0xFF494978),
 )
 
 private fun DialbirdPaletteTokenSet.toComposePalette(): DialbirdPalette = DialbirdPalette(
@@ -162,8 +164,8 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         surfaceContainerLowest = palette.card,
         surfaceContainerLow = palette.canvas,
         surfaceContainer = palette.drawer,
-        surfaceContainerHigh = palette.card,
-        surfaceContainerHighest = palette.cardFocused,
+        surfaceContainerHigh = palette.cardFocused,
+        surfaceContainerHighest = palette.pillIdle,
         surfaceTint = palette.accent,
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
@@ -202,7 +204,7 @@ fun resolveIsDarkTheme(
     }
 }
 
-private fun contrastFor(a: Color, b: Color): Float {
+internal fun contrastFor(a: Color, b: Color): Float {
     val high = maxOf(a.luminance(), b.luminance())
     val low = minOf(a.luminance(), b.luminance())
     return (high + 0.05f) / (low + 0.05f)

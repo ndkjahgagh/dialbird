@@ -47,12 +47,71 @@ internal class MpvProviderDrain {
 }
 
 /**
- * Whether a native `MPVLib` handle has a surface attached. Shared by every holder that uses the
- * handle, so an attach queued by a retired holder is visible to the holder that reuses it.
+ * Shared across holder reuse. A view may disappear while its native attach is queued, and
+ * dispose skips queued operations. Keep retired leases until detach or final quiescence.
  */
 internal class MpvNativeSurfaceState {
     @Volatile
     var attached: Boolean = false
+
+    @Volatile
+    private var current: Lease? = null
+    private val pending = mutableSetOf<Lease>()
+
+    class Lease(private val onReleased: (Lease) -> Unit) {
+        private val released = java.util.concurrent.CountDownLatch(1)
+
+        fun signalRelease() {
+            released.countDown()
+            onReleased(this)
+        }
+
+        fun awaitRelease(timeoutMs: Long = MpvSerialExecutor.DEFAULT_SURFACE_DETACH_TIMEOUT_MS): Boolean =
+            try {
+                released.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+    }
+
+    @Synchronized
+    fun acquire(onReleased: (Lease) -> Unit): Lease =
+        current ?: Lease(onReleased).also { pending.add(it); current = it }
+
+    @Synchronized
+    fun retire(): Lease? = current.also { current = null }
+
+    // Only the native executor reads and changes the attachment flag in production.
+    fun attachOrResize(
+        lease: Lease,
+        isValid: () -> Boolean,
+        attach: () -> Unit,
+        resize: () -> Unit,
+        restoreOutput: () -> Unit,
+    ) {
+        if (current !== lease || !isValid()) return
+        val firstAttach = !attached
+        if (firstAttach) {
+            attach()
+            attached = true
+        }
+        if (current !== lease) return
+        resize()
+        if (firstAttach && current === lease) restoreOutput()
+    }
+
+    fun finishDetach(lease: Lease?) {
+        if (lease != null && synchronized(this) { pending.remove(lease) }) lease.signalRelease()
+    }
+
+    fun finishDisposal() {
+        val remaining = synchronized(this) {
+            current = null
+            pending.toList().also { pending.clear() }
+        }
+        remaining.forEach { it.signalRelease() }
+    }
 }
 
 /**

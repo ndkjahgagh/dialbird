@@ -355,6 +355,8 @@ internal object SlotWatchdogController {
         val player = slot.player
         slot.tileLivenessTracker.reset()
         slot.fpsCollapseDetector.reset()
+        slot.tileOutput.reset(slot.videoOutputGuard)
+        slot.renderedSurface = null
         slot.firstFrameRendered = false
         slot.renderedChannel.value = null
         slot.audioConfirmed = false
@@ -483,7 +485,9 @@ internal object SlotWatchdogController {
                 tunnelingActive = slot.tunnelingActive,
                 tunnelingAlreadyFailed = isTunnelingAlreadyFailed(slot.slotIndex),
                 hdrFallbackAttempted = isHdrFallbackAttempted(slot.slotIndex),
-                isDolbyVisionOrHdr10Plus = HdrBitstreamRewriters.hdr10RetryCanChange(slot.player.videoFormat),
+                isDolbyVisionOrHdr10Plus = slot.player.videoFormat.let { format ->
+                    HdrBitstreamRewriters.hdr10RetryCanChange(format, slot.hasFrameHdr10Plus(format))
+                },
             )
             when (action) {
                 IptvPlayerPool.Companion.BlackScreenWatchdogAction.NONE -> Unit

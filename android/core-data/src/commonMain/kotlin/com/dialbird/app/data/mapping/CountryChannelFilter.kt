@@ -452,9 +452,7 @@ object CountryChannelFilter {
         if (dotIdx <= 0 || dotIdx >= clean.length - 1) return null
         var suffix = clean.substring(dotIdx + 1)
         // Strip trailing digits such as ".us2" or ".uk1"
-        while (suffix.isNotEmpty() && suffix.last().isDigit()) {
-            suffix = suffix.dropLast(1)
-        }
+        suffix = suffix.trimEnd { it.isDigit() }
         if (suffix.length !in 2..3) return null
         val up = suffix.uppercase()
         ISO_ALIAS_TO_CODE[up]?.let { return it }

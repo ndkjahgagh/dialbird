@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.WebSourceSubmission
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.extractBadgeCode
+import com.dialbird.app.ui.takeGraphemes
 import com.dialbird.app.ui.settings.hasMeaningfulRedactedFeedback
 import com.dialbird.app.ui.settings.redactFeedbackText
 import org.junit.Assert.assertEquals
@@ -17,6 +18,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Dialbird255UiAuditTest {
+
+    @Test
+    fun homeMonogramKeepsOneCompleteCharacterAcrossEmojiAndCombiningMarks() {
+        for (initial in listOf("👩🏾‍💻", "🇧🇷", "⭐️", "e\u0301", "🏴‍☠️", "हि")) {
+            assertEquals(initial, takeGraphemes(initial + " News", 1))
+        }
+        assertEquals("🇺🇸", takeGraphemes("🇺🇸🇨🇦", 1))
+    }
 
     @Test
     fun extractBadgeCodeIsGraphemeSafeAcrossScriptsAndSpaces() {

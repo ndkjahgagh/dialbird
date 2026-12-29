@@ -39,8 +39,26 @@ object CatalogSortPolicy {
     fun foldGroupKey(raw: String): String = SmartChannelMapper.normalizeProviderText(raw).uppercase()
 
     /** P16-02: True only when hidden groups actually mask enabled channels (stale hiddenGroups never hide failing-source sync errors). */
-    fun hiddenCausesEmpty(hiddenGroups: Set<String>, allEnabledChannels: List<ChannelEntity>): Boolean =
-        hiddenGroups.isNotEmpty() && allEnabledChannels.isNotEmpty()
+    fun hiddenCausesEmpty(
+        hiddenGroups: Set<String>,
+        allEnabledChannels: List<ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+        countryFilter: CountryFilterConfig = CountryFilterConfig(),
+        parent: ParentRules? = null,
+        sourceTypeBySourceId: Map<String, String> = emptyMap(),
+        favoriteChannelIds: Set<String> = emptySet(),
+    ): Boolean {
+        if (hiddenGroups.isEmpty()) return false
+        val folded = hiddenGroups.mapTo(hashSetOf()) { foldGroupKey(it) }
+        return allEnabledChannels.any { ch ->
+            val pref = channelPrefs[ch.channelId]
+            val custom = pref?.customGroup?.trim()?.takeIf { it.isNotEmpty() }
+            ch.visibility == "visible" && pref?.hidden != true && ch.channelId !in favoriteChannelIds &&
+                foldGroupKey(custom ?: ch.bucket) in folded &&
+                (parent == null || ParentalGate.allowsChannel(ch, parent, custom)) &&
+                (!countryFilter.isActive || CountryChannelFilter.matches(ch, countryFilter, sourceTypeBySourceId[ch.sourceId]))
+        }
+    }
 
     fun filterAndSortVisible(
         allEnabled: List<ChannelEntity>,

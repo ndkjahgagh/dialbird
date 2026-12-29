@@ -291,10 +291,19 @@ $argsXml
         return runLaunchctl("launchctl", "start", taskName).map { Unit }
     }
 
+    override fun reusableRecordingIds(candidates: Set<String>): Set<String> {
+        if (candidates.isEmpty()) return emptySet()
+        // One launchctl call for the full batch. The orphan inventory alone also contains unloaded plists.
+        val loaded = loadedRecordingIds()
+        return candidates.filterTo(mutableSetOf()) { id ->
+            id in loaded && plistFile(recordingTaskName(id)).let { it.isFile && it.length() > 0L }
+        }
+    }
+
     override fun queryTaskExists(taskName: String): Boolean {
         validateLabel(taskName)
         val file = plistFile(taskName)
-        if (!file.isFile) return false
+        if (!file.isFile || file.length() == 0L) return false
         return runLaunchctl("launchctl", "list", taskName).isSuccess
     }
 
@@ -411,6 +420,14 @@ $argsXml
         }
         // Also inspect loaded launchd jobs so completed recordings whose .plist was deleted during
         // self-cleanup (without synchronous self-bootout) are discovered and booted out by cleanup.
+        ids.addAll(loadedRecordingIds())
+        return ids
+    }
+
+    private fun loadedRecordingIds(): Set<String> {
+        val prefix = "$scopedLabelPrefix."
+        val recoveryLabel = logonRecoveryTaskName()
+        val ids = LinkedHashSet<String>()
         val loadedOutput = runCatching { runLaunchctl("launchctl", "list").getOrNull() }.getOrNull()
         if (!loadedOutput.isNullOrBlank()) {
             for (rawLine in loadedOutput.lineSequence()) {

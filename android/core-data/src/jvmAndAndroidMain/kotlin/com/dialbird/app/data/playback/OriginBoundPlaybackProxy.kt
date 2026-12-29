@@ -112,9 +112,11 @@ class OriginBoundPlaybackProxy internal constructor(
         val pinnedOriginIps: Set<String> = ProxySsrfPolicy.defaultPinnedOriginIps(allowedOrigin, allowPrivateLan, allowLoopback),
         /** Credential-free Referer/Origin added to requests that leave [allowedOrigin]. */
         val crossOriginHeaders: Map<String, String> = emptyMap(),
+        val externalSubtitle: Boolean = false,
     ) {
         val upstreamConnections = ProxyTrustStore.SessionConnections()
         val mediaBytes = AtomicLong()
+        @Volatile var lastActivityNs = System.nanoTime()
         @Volatile var emptyHttpResponse = false
         @Volatile private var lazyOriginZone: OriginIpZone = originZone
         @Volatile private var lazyPinnedIps: Set<String> = pinnedOriginIps
@@ -252,6 +254,7 @@ class OriginBoundPlaybackProxy internal constructor(
         allowLoopback: Boolean = allowPrivateLan && isLoopbackHttpUrl(targetUrl),
         verifyHost: String? = null,
         forwardReferrerCrossOrigin: Boolean = false,
+        externalSubtitle: Boolean = false,
     ): String {
         check(!closed.get()) { "OriginBoundPlaybackProxy is closed" }
         val parsed = targetUrl.trim().toParsedHttpUrlOrNull()
@@ -283,6 +286,7 @@ class OriginBoundPlaybackProxy internal constructor(
             allowLoopback = allowLoopback,
             verifyHost = verifyHost?.trim()?.takeIf { it.isNotEmpty() },
             primaryTarget = parsed.toString(),
+            externalSubtitle = externalSubtitle,
             primaryParsedUrl = parsed,
             originZone = originPin.zone,
             pinnedOriginIps = originPin.pinnedOriginIps,
@@ -325,6 +329,7 @@ class OriginBoundPlaybackProxy internal constructor(
             allowPrivateLan = allowPrivateLan,
             allowLoopback = allowLoopback,
             verifyHost = verifyHost,
+            externalSubtitle = true,
         )
     }
 
@@ -355,6 +360,11 @@ class OriginBoundPlaybackProxy internal constructor(
         return sessionFailures[sid]?.failure
     }
 
+    fun idleDurationMs(proxyUrlOrSessionId: String): Long? {
+        val session = sessionIdOf(proxyUrlOrSessionId)?.let { sessions[it] } ?: return null
+        return (System.nanoTime() - session.lastActivityNs).coerceAtLeast(0L) / 1_000_000L
+    }
+
     fun activeCallCount(proxyUrlOrSessionId: String): Int {
         val sid = sessionIdOf(proxyUrlOrSessionId) ?: return 0
         return activeCalls[sid]?.size ?: 0
@@ -375,7 +385,7 @@ class OriginBoundPlaybackProxy internal constructor(
         session = session,
         manifestLeftLanZone = manifestLeftLanZone,
         manifestStillSameOrigin = manifestStillSameOrigin,
-    )
+    )?.readUtf8() ?: throw java.io.IOException("Playlist exceeds rewrite budget")
 
     internal fun rewriteDashManifestForProxy(
         manifestText: String,
@@ -449,6 +459,7 @@ class OriginBoundPlaybackProxy internal constructor(
     }
 
     private fun untrackCall(sessionId: String, call: Call) {
+        sessions[sessionId]?.lastActivityNs = System.nanoTime()
         activeCalls.computeIfPresent(sessionId) { _, set ->
             set.remove(call)
             if (set.isEmpty()) null else set
@@ -494,6 +505,7 @@ class OriginBoundPlaybackProxy internal constructor(
     }
 
     private fun writeProxyFailure(
+        method: String,
         output: OutputStream,
         session: ProxySession,
         kind: ProxyFailureKind,
@@ -503,7 +515,7 @@ class OriginBoundPlaybackProxy internal constructor(
         keepAlive: Boolean,
     ): Boolean {
         recordProxyFailure(session.sessionId, kind, code, primaryKey)
-        ProxyHttpServer.writePlainError(output, code, text, keepAlive = keepAlive)
+        ProxyHttpServer.writePlainError(output, code, text, keepAlive = keepAlive, headOnly = method == "HEAD")
         return keepAlive
     }
 
@@ -527,7 +539,7 @@ class OriginBoundPlaybackProxy internal constructor(
     ): ProxyHttpServer.RequestOutcome {
         val method = request.method
         if (method != "GET" && method != "HEAD") {
-            ProxyHttpServer.writePlainError(output, 405, "Method Not Allowed", keepAlive = false)
+            ProxyHttpServer.writePlainError(output, 405, "Method Not Allowed", keepAlive = false, headOnly = method == "HEAD")
             return ProxyHttpServer.RequestOutcome(keepAlive = false)
         }
 
@@ -535,12 +547,12 @@ class OriginBoundPlaybackProxy internal constructor(
         val pathOnly = target.substringBefore('?')
         val pathSegments = pathOnly.trimStart('/').split('/')
         if (pathSegments.size < 2 || pathSegments[1] != "fetch") {
-            ProxyHttpServer.writePlainError(output, 404, "Not Found", keepAlive = false)
+            ProxyHttpServer.writePlainError(output, 404, "Not Found", keepAlive = false, headOnly = method == "HEAD")
             return ProxyHttpServer.RequestOutcome(keepAlive = false)
         }
         val suppliedTokenBytes = pathSegments[0].toByteArray(StandardCharsets.US_ASCII)
         if (!MessageDigest.isEqual(tokenBytes, suppliedTokenBytes)) {
-            ProxyHttpServer.writePlainError(output, 403, "Forbidden", keepAlive = false)
+            ProxyHttpServer.writePlainError(output, 403, "Forbidden", keepAlive = false, headOnly = method == "HEAD")
             return ProxyHttpServer.RequestOutcome(keepAlive = false)
         }
 
@@ -553,7 +565,7 @@ class OriginBoundPlaybackProxy internal constructor(
             val sid = query["s"].orEmpty()
             val foundSession = sessions[sid]
             if (foundSession == null) {
-                ProxyHttpServer.writePlainError(output, 404, "Unknown session", keepAlive = false)
+                ProxyHttpServer.writePlainError(output, 404, "Unknown session", keepAlive = false, headOnly = method == "HEAD")
                 return ProxyHttpServer.RequestOutcome(keepAlive = false)
             }
             val rawEncodedUrl = query["u"].orEmpty()
@@ -567,7 +579,7 @@ class OriginBoundPlaybackProxy internal constructor(
             val candidateUpstream = upstreamUrl?.toParsedHttpUrlOrNull()
             primaryKey = candidateUpstream?.let { primaryKeyFor(foundSession, it.toString()) }
             if (candidateUpstream == null || !isAllowedUpstreamUrl(candidateUpstream, foundSession)) {
-                val keep = writeProxyFailure(
+                val keep = writeProxyFailure(method,
                     output = output,
                     session = foundSession,
                     kind = ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -603,7 +615,7 @@ class OriginBoundPlaybackProxy internal constructor(
             val sid = pathSegments[2]
             val foundSession = sessions[sid]
             if (foundSession == null) {
-                ProxyHttpServer.writePlainError(output, 404, "Unknown session", keepAlive = false)
+                ProxyHttpServer.writePlainError(output, 404, "Unknown session", keepAlive = false, headOnly = method == "HEAD")
                 return ProxyHttpServer.RequestOutcome(keepAlive = false)
             }
             val baseUrlStr = runCatching {
@@ -611,7 +623,7 @@ class OriginBoundPlaybackProxy internal constructor(
             }.getOrNull()
             val parsedBase = baseUrlStr?.toParsedHttpUrlOrNull()
             if (parsedBase == null || !isAllowedUpstreamUrl(parsedBase, foundSession)) {
-                val keep = writeProxyFailure(
+                val keep = writeProxyFailure(method,
                     output = output,
                     session = foundSession,
                     kind = ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -624,7 +636,7 @@ class OriginBoundPlaybackProxy internal constructor(
             }
             val tail = ProxyManifestRewriter.extractDashFetchTail(target)
             if (tail == null || !ProxyManifestRewriter.isSafeRelativeFetchTail(tail)) {
-                val keep = writeProxyFailure(
+                val keep = writeProxyFailure(method,
                     output = output,
                     session = foundSession,
                     kind = ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -640,7 +652,7 @@ class OriginBoundPlaybackProxy internal constructor(
                 OriginKey.from(candidateUpstream) != OriginKey.from(parsedBase) ||
                 !isAllowedUpstreamUrl(candidateUpstream, foundSession)
             ) {
-                val keep = writeProxyFailure(
+                val keep = writeProxyFailure(method,
                     output = output,
                     session = foundSession,
                     kind = ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -664,7 +676,7 @@ class OriginBoundPlaybackProxy internal constructor(
             session = foundSession
             parsedUpstream = candidateUpstream
         } else {
-            ProxyHttpServer.writePlainError(output, 404, "Not Found", keepAlive = false)
+            ProxyHttpServer.writePlainError(output, 404, "Not Found", keepAlive = false, headOnly = method == "HEAD")
             return ProxyHttpServer.RequestOutcome(keepAlive = false)
         }
 
@@ -694,6 +706,7 @@ class OriginBoundPlaybackProxy internal constructor(
         val method = request.method
         val allowKeepAlive = request.clientAllowsKeepAlive
         var current = initialTarget
+        var fetchWhole = session.externalSubtitle
         var stillSameOrigin = initialLineage.stillSameOrigin &&
             ProxySsrfPolicy.isEquivalentSessionOrigin(OriginKey.from(current), session)
         var leftLanZone = initialLineage.leftLanZone
@@ -737,9 +750,9 @@ class OriginBoundPlaybackProxy internal constructor(
                 val zoneFailure = preflightDnsZoneFailure(current, allowPrivateForHop, client.dns, pinnedIpsForHop)
                 if (zoneFailure != null) {
                     return if (zoneFailure == ProxyFailureKind.UPSTREAM_UNREACHABLE) {
-                        writeProxyFailure(output, session, zoneFailure, 502, "Upstream connection failed", primaryKey, allowKeepAlive)
+                        writeProxyFailure(method, output, session, zoneFailure, 502, "Upstream connection failed", primaryKey, allowKeepAlive)
                     } else {
-                        writeProxyFailure(output, session, zoneFailure, 403, "Blocked upstream target", primaryKey, allowKeepAlive)
+                        writeProxyFailure(method, output, session, zoneFailure, 403, "Blocked upstream target", primaryKey, allowKeepAlive)
                     }
                 }
             }
@@ -811,7 +824,9 @@ class OriginBoundPlaybackProxy internal constructor(
             if (!mergedCookie.isNullOrBlank()) {
                 reqBuilder.header("Cookie", mergedCookie)
             }
-            if (rangeHeader != null) {
+            fetchWhole = fetchWhole || ProxyManifestRewriter.isM3uOrPlsHint(current, null) ||
+                ProxyManifestRewriter.isExplicitDashManifest(current, null)
+            if (rangeHeader != null && !fetchWhole) {
                 reqBuilder.header("Range", stripPlaybackHeaderControls(rangeHeader))
             }
 
@@ -824,9 +839,9 @@ class OriginBoundPlaybackProxy internal constructor(
                     if (call.isCanceled()) return false
                     val kind = classifyUpstreamCallFailure(t)
                     return if (kind == ProxyFailureKind.UPSTREAM_UNREACHABLE) {
-                        writeProxyFailure(output, session, kind, 502, "Upstream connection failed", primaryKey, allowKeepAlive)
+                        writeProxyFailure(method, output, session, kind, 502, "Upstream connection failed", primaryKey, allowKeepAlive)
                     } else {
-                        writeProxyFailure(output, session, kind, 403, "Blocked upstream connection", primaryKey, allowKeepAlive)
+                        writeProxyFailure(method, output, session, kind, 403, "Blocked upstream connection", primaryKey, allowKeepAlive)
                     }
                 }
                 if (currentHttpUrl != null && allowSessionCookies) {
@@ -846,7 +861,7 @@ class OriginBoundPlaybackProxy internal constructor(
                         resp.close()
                     }
                     if (location.isNullOrBlank() || hops >= MAX_REDIRECTS) {
-                        return writeProxyFailure(
+                        return writeProxyFailure(method,
                             output,
                             session,
                             ProxyFailureKind.UPSTREAM_INVALID,
@@ -858,7 +873,7 @@ class OriginBoundPlaybackProxy internal constructor(
                     }
                     val resolvedNext = current.resolve(location)
                     if (resolvedNext == null) {
-                        return writeProxyFailure(
+                        return writeProxyFailure(method,
                             output,
                             session,
                             ProxyFailureKind.UPSTREAM_INVALID,
@@ -869,7 +884,7 @@ class OriginBoundPlaybackProxy internal constructor(
                         )
                     }
                     if (isBlockedHttpsDowngrade(current, resolvedNext, session)) {
-                        return writeProxyFailure(
+                        return writeProxyFailure(method,
                             output,
                             session,
                             ProxyFailureKind.BLOCKED_HTTPS_DOWNGRADE,
@@ -880,7 +895,7 @@ class OriginBoundPlaybackProxy internal constructor(
                         )
                     }
                     if (!isAllowedUpstreamUrl(resolvedNext, session)) {
-                        return writeProxyFailure(
+                        return writeProxyFailure(method,
                             output,
                             session,
                             ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -892,7 +907,7 @@ class OriginBoundPlaybackProxy internal constructor(
                     }
                     val nextIsLoopback = isLoopbackHttpUrl(resolvedNext.toString())
                     if (nextIsLoopback && !session.allowLoopback) {
-                        return writeProxyFailure(
+                        return writeProxyFailure(method,
                             output,
                             session,
                             ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -913,7 +928,7 @@ class OriginBoundPlaybackProxy internal constructor(
                             leftLanZone ||
                             !nextSameOrigin
                         ) {
-                            return writeProxyFailure(
+                            return writeProxyFailure(method,
                                 output,
                                 session,
                                 ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -932,6 +947,26 @@ class OriginBoundPlaybackProxy internal constructor(
                     continue
                 }
 
+                if (resp.code == 206 && method != "HEAD") {
+                    val type = resp.header("Content-Type")
+                    val prefix = ProxyManifestRewriter.peekPrefixBytes(resp).toString(StandardCharsets.UTF_8)
+                    if (fetchWhole || ProxyManifestRewriter.isM3uOrPlsHint(current, type) ||
+                        ProxyManifestRewriter.isExplicitDashManifest(current, type) ||
+                        ProxyManifestRewriter.isCandidateXmlForDash(type) ||
+                        ProxyManifestRewriter.looksLikeHlsPlaylistText(prefix) ||
+                        ProxyManifestRewriter.looksLikePlsPlaylistText(prefix)
+                    ) {
+                        resp.close()
+                        if (fetchWhole || rangeHeader == null) {
+                            return writeProxyFailure(method, output, session, ProxyFailureKind.UPSTREAM_INVALID,
+                                502, "Incomplete playlist", primaryKey, allowKeepAlive)
+                        }
+                        // The server identified a manifest only after seeing our request.
+                        // Re-fetch once without Range before rewriting any URLs.
+                        fetchWhole = true
+                        continue
+                    }
+                }
                 return resp.use { finalResp ->
                     relayFinalResponse(
                         session = session,
@@ -981,8 +1016,23 @@ class OriginBoundPlaybackProxy internal constructor(
             ByteArray(0)
         }
         val sniffedText = if (sniffedBytes.isNotEmpty()) sniffedBytes.toString(StandardCharsets.UTF_8) else ""
+        if (session.externalSubtitle && sniffedBytes.size >= 2 &&
+            ((sniffedBytes[0] == (-1).toByte() && sniffedBytes[1] == (-2).toByte()) ||
+                (sniffedBytes[0] == (-2).toByte() && sniffedBytes[1] == (-1).toByte()))
+        ) {
+            val utf8 = readBoundedBytes(finalResp, MAX_PLAYLIST_BYTES)?.let(::transcodeSubtitle)
+                ?: return writeProxyFailure(method, output, session, ProxyFailureKind.BLOCKED_BY_POLICY,
+                    403, "Unsupported subtitle format", primaryKey, allowKeepAlive)
+            ProxyHttpServer.writeHttpHeaders(
+                output = output, code = 200, reason = "OK", contentType = "text/plain; charset=utf-8",
+                contentLength = utf8.size.toLong(), extraHeaders = "", keepAlive = allowKeepAlive,
+            )
+            output.write(utf8)
+            output.flush()
+            return allowKeepAlive
+        }
         if (ProxyManifestRewriter.hasAmbiguousPlaylistPrefix(sniffedBytes, sniffedText)) {
-            return writeProxyFailure(
+            return writeProxyFailure(method,
                 output, session, ProxyFailureKind.BLOCKED_BY_POLICY,
                 403, "Unsupported playlist encoding or prefix", primaryKey, allowKeepAlive,
             )
@@ -999,7 +1049,7 @@ class OriginBoundPlaybackProxy internal constructor(
             sniffedBytes.isNotEmpty() &&
             ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(sniffedBytes, sniffedText)
         if (sniffedBlockedPlaylist || declaredOtherPlaylist) {
-            return writeProxyFailure(
+            return writeProxyFailure(method,
                 output,
                 session,
                 ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -1018,7 +1068,7 @@ class OriginBoundPlaybackProxy internal constructor(
         if (shouldBufferForInspection) {
             val bodyBytes = readBoundedBytes(finalResp, MAX_PLAYLIST_BYTES)
             if (bodyBytes == null) {
-                return writeProxyFailure(
+                return writeProxyFailure(method,
                     output,
                     session,
                     ProxyFailureKind.UPSTREAM_INVALID,
@@ -1031,28 +1081,26 @@ class OriginBoundPlaybackProxy internal constructor(
             if (checkEmpty && bodyBytes.isEmpty()) session.emptyHttpResponse = true
             val rawText = bodyBytes.toString(StandardCharsets.UTF_8)
             if (looksLikeHls && looksLikeHlsPlaylistText(rawText)) {
-                val rewritten = rewriteHlsPlaylistForProxy(
+                val rewritten = manifestRewriter.rewriteHlsPlaylistForProxy(
                     manifestText = rawText,
                     playlistBaseUrl = current,
                     session = session,
                     manifestLeftLanZone = manifestLeftLanZone,
                     manifestStillSameOrigin = manifestStillSameOrigin,
-                )
-                val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
+                ) ?: return writeProxyFailure(method, output, session, ProxyFailureKind.UPSTREAM_INVALID,
+                    502, "Playlist exceeds rewrite budget", primaryKey, allowKeepAlive)
                 ProxyHttpServer.writeHttpHeaders(
                     output = output,
                     code = finalResp.code,
                     reason = finalResp.message.ifBlank { "OK" },
                     contentType = ProxyManifestRewriter.HLS_PLAYLIST_CONTENT_TYPE,
-                    contentLength = outBytes.size.toLong(),
+                    contentLength = rewritten.size,
                     extraHeaders = "",
                     keepAlive = allowKeepAlive,
                     chunked = false,
                     keepAliveTimeoutSeconds = keepAliveTimeoutSeconds,
                 )
-                if (outBytes.isNotEmpty()) {
-                    output.write(outBytes)
-                }
+                rewritten.writeTo(output)
                 output.flush()
                 return allowKeepAlive
             } else if ((looksLikePls || ProxyManifestRewriter.looksLikePlsPlaylistText(rawText)) &&
@@ -1064,7 +1112,7 @@ class OriginBoundPlaybackProxy internal constructor(
                     session = session,
                     manifestLeftLanZone = manifestLeftLanZone,
                     manifestStillSameOrigin = manifestStillSameOrigin,
-                ) ?: return writeProxyFailure(
+                ) ?: return writeProxyFailure(method,
                     output,
                     session,
                     ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -1099,7 +1147,7 @@ class OriginBoundPlaybackProxy internal constructor(
                     manifestStillSameOrigin = manifestStillSameOrigin,
                 )
                 if (rewritten == null) {
-                    return writeProxyFailure(
+                    return writeProxyFailure(method,
                         output,
                         session,
                         ProxyFailureKind.UPSTREAM_INVALID,
@@ -1129,7 +1177,7 @@ class OriginBoundPlaybackProxy internal constructor(
             } else if (ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText(rawText) ||
                 ((looksLikeHls || looksLikePls) && ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(bodyBytes, rawText))
             ) {
-                return writeProxyFailure(
+                return writeProxyFailure(method,
                     output,
                     session,
                     ProxyFailureKind.BLOCKED_BY_POLICY,
@@ -1198,9 +1246,10 @@ class OriginBoundPlaybackProxy internal constructor(
         var bytesWritten = 0L
         var cleanEof = false
         finalResp.body.byteStream().use { stream ->
-            val buf = ByteArray(64 * 1024)
+            val offset = if (useChunked) ProxyHttpServer.CHUNK_HEADROOM else 0
+            val buf = ByteArray(offset + 64 * 1024 + 2)
             while (!closed.get()) {
-                val n = stream.read(buf)
+                val n = stream.read(buf, offset, 64 * 1024)
                 if (n <= 0) {
                     if (checkEmpty && contentLenHint < 0L && session.mediaBytes.get() == 0L) {
                         session.emptyHttpResponse = true
@@ -1211,7 +1260,7 @@ class OriginBoundPlaybackProxy internal constructor(
                 session.mediaBytes.addAndGet(n.toLong())
                 bytesWritten += n.toLong()
                 if (useChunked) {
-                    ProxyHttpServer.writeChunk(output, buf, 0, n)
+                    ProxyHttpServer.writeChunk(output, buf, offset, n)
                 } else {
                     output.write(buf, 0, n)
                 }
@@ -1383,6 +1432,22 @@ class OriginBoundPlaybackProxy internal constructor(
 
         val guardedDns: IptvHttpClient.CachedIpv4FirstDns
             get() = ProxyTrustStore.guardedDns
+
+        internal fun transcodeSubtitle(body: ByteArray): ByteArray? {
+            val text = runCatching {
+                StandardCharsets.UTF_16.newDecoder().decode(java.nio.ByteBuffer.wrap(body)).toString()
+            }.getOrNull() ?: return null
+            if ('\u0000' in text) return null
+            val prefix = text.trimStart().take(4096)
+            val lines = prefix.lineSequence()
+            val initial = lines.firstOrNull().orEmpty().trim()
+            val srtTime = Regex("""\d{1,3}:\d{2}:\d{2}[,.]\d{3}\s+-->\s+\d{1,3}:\d{2}:\d{2}[,.]\d{3}.*""")
+            val valid = initial == "WEBVTT" || initial.startsWith("WEBVTT ") ||
+                initial.equals("[Script Info]", ignoreCase = true) ||
+                srtTime.matches(initial) ||
+                (initial.toLongOrNull() != null && srtTime.matches(lines.drop(1).firstOrNull()?.trim().orEmpty()))
+            return if (valid) text.toByteArray(StandardCharsets.UTF_8) else null
+        }
 
         fun defaultClient(): OkHttpClient = ProxyTrustStore.defaultClient()
 

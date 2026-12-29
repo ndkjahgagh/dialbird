@@ -13,17 +13,30 @@ body{margin:0;padding:16px;background:#000;color:#ECE9E0;font-family:system-ui,-
 h1{margin:0;font-size:20px;color:#4ADE80}
 .bar,.tabs,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .card{background:#0D1110;border:1px solid #2A3531;border-radius:10px;padding:12px;margin-bottom:12px}
-input,select{background:#070908;color:#ECE9E0;border:1px solid #4A5752;border-radius:7px;padding:7px 9px;font-size:13px}
+input,select{background:#070908;color:#ECE9E0;border:1px solid #718B80;border-radius:7px;padding:7px 9px;font-size:13px}
 input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid #E07A47;outline-offset:2px}
 button,.btn{background:#2E946B;color:#08100C;border:none;border-radius:7px;padding:8px 12px;font-weight:700;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
-button.sec,.btn.sec{background:#16201C;color:#ECE9E0;border:1px solid #4A5752}
-button.tab.on{background:#4ADE80;color:#05100A}
+button.sec,.btn.sec,button.tab{background:#16201C;color:#ECE9E0;border:1px solid #718B80}
+button.tab.on{background:#4ADE80;color:#05100A;border-color:#4ADE80;text-decoration:underline;text-underline-offset:3px}
 button.warn{background:#401B1B;color:#FCA5A5;border:1px solid #F87171}
-button:disabled{opacity:.5;cursor:wait}
+button:disabled{opacity:.5;cursor:not-allowed}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:7px 6px;border-bottom:1px solid #1E2723;text-align:start;vertical-align:middle}
 th{color:#A5B2AA;font-size:11px;text-transform:uppercase}
-td input,td select{width:100%;min-width:95px}
+td input:not([type=checkbox]),td select{width:100%;min-width:95px}
+td .bk{display:block;min-width:10rem;max-width:13rem;margin-bottom:4px}
+td .bkInfo{white-space:nowrap}
+.row>*{max-width:100%}
+@media (max-width:760px),(pointer:coarse){
+  body{padding:8px}
+  input,select,button,.btn{min-height:44px;min-width:44px}
+  input,select{font-size:16px}
+  label.muted,.btn{display:inline-flex;align-items:center}
+  input[type=checkbox]{margin:0;vertical-align:middle}
+  #pane-ch .ov{--channel-width:min(30vw,9rem);scroll-padding-inline-start:var(--channel-width)}
+  #pane-ch tr>:first-child{position:sticky;inset-inline-start:0;background:#0D1110;z-index:1;min-width:var(--channel-width);max-width:var(--channel-width);overflow-wrap:anywhere}
+  #pane-ch td:not(:first-child) input:not([type=checkbox]){min-width:8rem}
+}
 .tag{display:inline-block;padding:2px 6px;border-radius:5px;background:#16201C;color:#4ADE80;font-size:11px;font-weight:700}
 .tag.dim{color:#A5B2AA}
 .tag.err{color:#FCA5A5;background:#351515}
@@ -40,11 +53,11 @@ td input,td select{width:100%;min-width:95px}
 <div class="wrap">
   <div class="top">
     <div>
-      <h1 data-i18n="heading">Dialbird LAN Editor</h1>
+      <h1 id="editorHeading" data-i18n="heading">Dialbird LAN Editor</h1>
       <div class="muted" data-i18n="subtitle">Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.</div>
     </div>
     <div class="bar">
-      <select id="langSel" aria-label="Language" onchange="switchLanguage(this.value)">
+      <select id="langSel" data-i18n-label="langLabel" onchange="switchLanguage(this.value)">
         <option value="en">English</option>
         <option value="es">Español</option>
         <option value="zh-CN">简体中文</option>
@@ -53,42 +66,42 @@ td input,td select{width:100%;min-width:95px}
         <option value="pt-BR">Português (Brasil)</option>
         <option value="fr">Français</option>
       </select>
-      <input id="pin" type="password" inputmode="numeric" dir="ltr" maxlength="6" placeholder="6-digit PIN" data-i18n-ph="pinPlaceholder" aria-label="Setup PIN" style="width:120px" />
+      <input id="pin" onkeydown="submitOnEnter(event,loadCatalog)" type="password" inputmode="numeric" dir="ltr" maxlength="6" placeholder="6-digit PIN" data-i18n-ph="pinPlaceholder" data-i18n-label="pinPlaceholder" style="width:120px" />
       <button id="loadBtn" onclick="loadCatalog()" data-i18n="loadCatalog">Load Catalog</button>
       <a id="setupLink" class="btn sec" href="/" data-i18n="backSetup">Source &amp; NAS Setup</a>
     </div>
   </div>
   <div id="statusMsg" class="msg" role="status" aria-live="polite"></div>
-  <div class="tabs" style="margin-bottom:12px">
-    <button class="tab on" data-tab="ch" onclick="setTab('ch')" data-i18n="tabChannels">Channels</button>
-    <button class="tab" data-tab="grp" onclick="setTab('grp')" data-i18n="tabGroups">Groups</button>
-    <button class="tab" data-tab="epg" onclick="setTab('epg')" data-i18n="tabEpg">EPG Sources</button>
-    <button class="tab" data-tab="dup" onclick="setTab('dup')" data-i18n="tabDups">Duplicates &amp; Probe</button>
-    <button class="tab" data-tab="undo" onclick="setTab('undo')"><span data-i18n="tabUndo">Undo</span> (<span id="undoCnt">0</span>)</button>
+  <div class="tabs" role="tablist" aria-labelledby="editorHeading" onkeydown="tabKey(event)" style="margin-bottom:12px">
+    <button class="tab on" data-tab="ch" id="tab-ch" role="tab" aria-selected="true" tabindex="0" aria-controls="pane-ch" onclick="setTab('ch')" data-i18n="tabChannels">Channels</button>
+    <button class="tab" data-tab="grp" id="tab-grp" role="tab" aria-selected="false" tabindex="-1" aria-controls="pane-grp" onclick="setTab('grp')" data-i18n="tabGroups">Groups</button>
+    <button class="tab" data-tab="epg" id="tab-epg" role="tab" aria-selected="false" tabindex="-1" aria-controls="pane-epg" onclick="setTab('epg')" data-i18n="tabEpg">EPG Sources</button>
+    <button class="tab" data-tab="dup" id="tab-dup" role="tab" aria-selected="false" tabindex="-1" aria-controls="pane-dup" onclick="setTab('dup')" data-i18n="tabDups">Duplicates &amp; Probe</button>
+    <button class="tab" data-tab="undo" id="tab-undo" role="tab" aria-selected="false" tabindex="-1" aria-controls="pane-undo" onclick="setTab('undo')"><span data-i18n="tabUndo">Undo</span> (<span id="undoCnt">0</span>)</button>
   </div>
 
-  <div id="pane-ch" class="pane on card">
+  <div id="pane-ch" role="tabpanel" aria-labelledby="tab-ch" class="pane on card">
     <div class="row" style="margin-bottom:10px">
-      <input id="chSearch" placeholder="Search title, group, TVG ID..." data-i18n-ph="searchPlaceholder" oninput="chPage=0;renderChannels()" style="flex:1 1 200px" />
-      <select id="chSrc" onchange="chPage=0;renderChannels()"><option value="">All Sources</option></select>
-      <select id="chGrp" onchange="chPage=0;renderChannels()"><option value="">All Groups</option></select>
+      <input id="chSearch" data-i18n-label="searchPlaceholder" placeholder="Search title, group, TVG ID..." data-i18n-ph="searchPlaceholder" oninput="chPage=0;renderChannels()" style="flex:1 1 200px" />
+      <select id="chSrc" data-i18n-label="allSources" onchange="chPage=0;renderChannels()"><option value="" data-i18n="allSources">All Sources</option></select>
+      <select id="chGrp" data-i18n-label="allGroups" onchange="chPage=0;renderChannels()"><option value="" data-i18n="allGroups">All Groups</option></select>
       <label class="muted"><input id="chOnlyHidden" type="checkbox" onchange="chPage=0;renderChannels()" /> <span data-i18n="hiddenOnly">Hidden only</span></label>
       <button class="sec" onclick="bulkHide(true,this)" data-i18n="hideShown">Hide Shown</button>
       <button class="sec" onclick="bulkHide(false,this)" data-i18n="showShown">Show Shown</button>
     </div>
-    <div class="muted" id="chCount" style="margin-bottom:6px">Enter PIN and click Load Catalog.</div>
+    <div class="muted" id="chCount" aria-live="polite" style="margin-bottom:6px">Enter PIN and click Load Catalog.</div>
     <div class="ov"><table>
       <thead><tr><th data-i18n="colChannel">Channel</th><th data-i18n="colCustomTitle">Custom Title</th><th data-i18n="colCustomGroup">Custom Group</th><th data-i18n="colCustomTvg">Custom TVG ID</th><th data-i18n="colBackup">Backup</th><th data-i18n="colFav">Fav</th><th data-i18n="colShow">Show</th><th data-i18n="colSave">Save</th></tr></thead>
       <tbody id="chBody"></tbody>
     </table></div>
     <div class="row" style="margin-top:10px;justify-content:space-between">
-      <button class="sec" id="prevPg" onclick="chPage--;renderChannels()" data-i18n="prev">Prev</button>
+      <button class="sec" id="prevPg" disabled onclick="chPage--;renderChannels()" data-i18n="prev">Prev</button>
       <span class="muted" id="pgInfo"></span>
-      <button class="sec" id="nextPg" onclick="chPage++;renderChannels()" data-i18n="next">Next</button>
+      <button class="sec" id="nextPg" disabled onclick="chPage++;renderChannels()" data-i18n="next">Next</button>
     </div>
   </div>
 
-  <div id="pane-grp" class="pane card">
+  <div id="pane-grp" role="tabpanel" aria-labelledby="tab-grp" hidden class="pane card">
     <div class="muted" style="margin-bottom:8px" data-i18n="grpHelp">Toggle visibility, adjust group order, or rename channel custom group across a group.</div>
     <div class="ov"><table>
       <thead><tr><th data-i18n="colGroupKey">Group Key</th><th data-i18n="colChannels">Channels</th><th data-i18n="colRenameTo">Rename Channels To</th><th data-i18n="colVisible">Visible</th><th data-i18n="colOrder">Order</th><th data-i18n="colSave">Save</th></tr></thead>
@@ -96,11 +109,11 @@ td input,td select{width:100%;min-width:95px}
     </table></div>
   </div>
 
-  <div id="pane-epg" class="pane card">
+  <div id="pane-epg" role="tabpanel" aria-labelledby="tab-epg" hidden class="pane card">
     <div class="row" style="margin-bottom:10px">
-      <input id="epgName" placeholder="EPG Name (optional)" data-i18n-ph="epgNamePlaceholder" style="flex:1 1 160px" />
-      <input id="epgUrl" type="url" dir="ltr" placeholder="https://example.com/guide.xml.gz" style="flex:2 1 260px" />
-      <button onclick="epgAdd(this)" data-i18n="addXmltv">Add XMLTV</button>
+      <input id="epgName" data-i18n-label="epgNamePlaceholder" placeholder="EPG Name (optional)" data-i18n-ph="epgNamePlaceholder" style="flex:1 1 160px" />
+      <input id="epgUrl" onkeydown="submitOnEnter(event,function(){epgAdd(document.getElementById('epgAddBtn'));})" data-i18n-label="epgUrlLabel" type="url" dir="ltr" placeholder="https://example.com/guide.xml.gz" style="flex:2 1 260px" />
+      <button id="epgAddBtn" onclick="epgAdd(this)" data-i18n="addXmltv">Add XMLTV</button>
       <button class="sec" onclick="epgAction('sync','',this)" data-i18n="syncEpgNow">Sync EPG Now</button>
     </div>
     <div class="ov"><table>
@@ -109,12 +122,15 @@ td input,td select{width:100%;min-width:95px}
     </table></div>
   </div>
 
-  <div id="pane-dup" class="pane card">
+  <div id="pane-dup" role="tabpanel" aria-labelledby="tab-dup" hidden class="pane card">
     <div class="row" style="margin-bottom:10px">
       <button id="probeBtn" onclick="probeSelected()" data-i18n="probeSelected">Probe Selected (max 25)</button>
-      <button class="warn" onclick="cancelProbe()" data-i18n="cancelProbe">Cancel Probe</button>
+      <button class="warn" id="cancelBtn" disabled onclick="cancelProbe()" data-i18n="cancelProbe">Cancel Probe</button>
       <button class="sec" onclick="selectDupCluster(true)" data-i18n="selectUnchecked">Select Unchecked</button>
-      <span class="muted" id="probeSummary">Select duplicate streams to check HTTP reachability &amp; latency.</span>
+      <button id="dupPrev" disabled class="sec" onclick="dupPage--;renderDups()" data-i18n="prev">Prev</button>
+<span id="dupPage"></span>
+<button id="dupNext" disabled class="sec" onclick="dupPage++;renderDups()" data-i18n="next">Next</button>
+<span class="muted" id="probeSummary" role="status" aria-live="polite">Select duplicate streams to check HTTP reachability &amp; latency.</span>
     </div>
     <div class="ov"><table>
       <thead><tr><th data-i18n="colPick">Pick</th><th data-i18n="colCluster">Group / Cluster</th><th data-i18n="colChannel">Channel</th><th data-i18n="colSource">Source</th><th data-i18n="colQuality">Quality</th><th data-i18n="colProbeResult">Probe Result</th><th data-i18n="colAction">Action</th></tr></thead>
@@ -123,7 +139,7 @@ td input,td select{width:100%;min-width:95px}
     </table></div>
   </div>
 
-  <div id="pane-undo" class="pane card">
+  <div id="pane-undo" role="tabpanel" aria-labelledby="tab-undo" hidden class="pane card">
     <div class="row" style="margin-bottom:10px">
       <button id="undoBtn" onclick="undoLast()" data-i18n="undoLast">Undo Last Change</button>
       <span class="muted" data-i18n="undoHelp">Replays prior channel/group state to dialbird on this LAN session.</span>
@@ -137,6 +153,8 @@ var DEFAULT_I18N={
   pageTitle:'Dialbird LAN Playlist & EPG Editor',
   heading:'Dialbird LAN Editor',
   subtitle:'Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.',
+  langLabel:'Language',
+  epgUrlLabel:'XMLTV EPG URL',
   pinPlaceholder:'6-digit PIN',
   loadCatalog:'Load Catalog',
   backSetup:'Source & NAS Setup',
@@ -202,6 +220,8 @@ var DEFAULT_I18N={
   pauseBtn:'Pause',
   enableBtn:'Enable',
   removeBtn:'Remove',
+  removeQuestion:'Remove this XMLTV guide? This cannot be undone.',
+  languageQuestion:'Changing language reloads the editor. Unsaved edits, probe results and undo history will be lost. Continue?',
   addedEpg:'Added EPG',
   doneLabel:'Done',
   probeOk:'OK',
@@ -228,14 +248,17 @@ var DEFAULT_I18N={
 };
 var LANG=window.__DIALBIRD_LANG__||'en';
 var T=Object.assign({},DEFAULT_I18N,window.__DIALBIRD_I18N__||{});
-var CAT={channels:[],groups:[],extraEpgs:[]},PROBE=Object.create(null),UNDO=[],chPage=0,PG_SIZE=40,busy=false;
+var CAT={channels:[],groups:[],extraEpgs:[]},PROBE=Object.create(null),UNDO=[],chPage=0,dupPage=0,PG_SIZE=40,busy=false;
 function fmt(s,vars){return String(s).replace(/\{(\w+)\}/g,function(_,k){return vars&&vars[k]!=null?vars[k]:'';});}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function normalizeDigits(s){return (s||'').replace(/[\u0660-\u0669]/g,function(c){return String(c.charCodeAt(0)-0x0660);}).replace(/[\u06F0-\u06F9]/g,function(c){return String(c.charCodeAt(0)-0x06F0);});}
+function normalizeDigits(s){return (s||'').replace(/[\u0966-\u096F]/g,function(c){return String(c.charCodeAt(0)-0x0966);}).replace(/[\u0660-\u0669]/g,function(c){return String(c.charCodeAt(0)-0x0660);}).replace(/[\u06F0-\u06F9]/g,function(c){return String(c.charCodeAt(0)-0x06F0);});}
 function pinVal(){return normalizeDigits(document.getElementById('pin').value).trim();}
 function showStatus(ok,txt){var el=document.getElementById('statusMsg');el.className='msg '+(ok?'ok':'err');el.textContent=txt;}
 function applyI18n(){
   document.title=T.pageTitle;
+  document.documentElement.lang=LANG;
+  document.documentElement.dir=LANG==='ar'?'rtl':'ltr';
+  document.querySelectorAll('[data-i18n-label]').forEach(function(el){el.setAttribute('aria-label',T[el.dataset.i18nLabel]);});
   document.querySelectorAll('[data-i18n]').forEach(function(el){var k=el.dataset.i18n;if(T[k])el.textContent=T[k];});
   document.querySelectorAll('[data-i18n-ph]').forEach(function(el){var k=el.dataset.i18nPh;if(T[k])el.placeholder=T[k];});
   document.getElementById('chCount').textContent=T.enterPinPrompt;
@@ -252,13 +275,47 @@ function applyI18n(){
     if(savedPin&&!document.getElementById('pin').value)document.getElementById('pin').value=savedPin;
   }catch(_){}
 }
+function submitOnEnter(event,action){
+  if(event.key!=='Enter'||event.repeat||event.isComposing||event.keyCode===229)return;
+  event.preventDefault();
+  if(!busy)action();
+}
 function switchLanguage(next){
+  if(next===LANG)return;
+  if(busy||!window.confirm(T.languageQuestion)){
+    document.getElementById('langSel').value=LANG;
+    return;
+  }
   try{var p=pinVal();if(p)sessionStorage.setItem('dialbird_editor_pin',p);else sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}
   window.location.href='/editor?lang='+encodeURIComponent(next||'en');
 }
 function setTab(id){
-  document.querySelectorAll('.tab').forEach(function(b){b.classList.toggle('on',b.dataset.tab===id);});
-  document.querySelectorAll('.pane').forEach(function(p){p.classList.toggle('on',p.id==='pane-'+id);});
+  document.querySelectorAll('.tab').forEach(function(b){
+    var selected=b.dataset.tab===id;
+    b.classList.toggle('on',selected);
+    b.setAttribute('aria-selected',String(selected));
+    b.tabIndex=selected?0:-1;
+  });
+  document.querySelectorAll('.pane').forEach(function(p){
+    p.hidden=p.id!=='pane-'+id;
+    p.classList.toggle('on',!p.hidden);
+  });
+}
+function tabKey(event){
+  var tabs=Array.from(document.querySelectorAll('.tab')),index=tabs.indexOf(event.target);
+  if(index<0)return;
+  var forward=document.documentElement.dir==='rtl'?-1:1;
+  switch(event.key){
+    case 'ArrowLeft':index-=forward;break;
+    case 'ArrowRight':index+=forward;break;
+    case 'Home':index=0;break;
+    case 'End':index=tabs.length-1;break;
+    default:return;
+  }
+  event.preventDefault();
+  var tab=tabs[(index+tabs.length)%tabs.length];
+  setTab(tab.dataset.tab);
+  tab.focus();
 }
 async function api(path,method,body){
   var hdrs={'X-Setup-Pin':pinVal(),'X-Setup-Lang':LANG};
@@ -268,7 +325,9 @@ async function api(path,method,body){
   var t=await r.text(),d={};
   if(t){try{d=JSON.parse(t);}catch(_){if(!r.ok)throw new Error('HTTP '+r.status);throw new Error(T.invalidResponse);}}
   if(r.status===401||r.status===403){try{sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}}
-  if(!r.ok||d.ok===false)throw new Error(d.error||('HTTP '+r.status));
+  // The server answers cancellation with an empty, unsuccessful probe response.
+  if(path==='/api/editor/probe'&&r.status===200&&d.ok===false&&!d.error&&Array.isArray(d.results)&&!d.results.length)return d;
+  if(!r.ok||d.ok===false)throw new Error(d.error||(r.ok?T.invalidResponse:'HTTP '+r.status));
   return d;
 }
 async function postChunks(path,patches,onChunkCommitted){
@@ -289,26 +348,43 @@ function upsertPendingUndoTop(entry,label,chList,grpList){
   renderUndo();
   return entry;
 }
+function replaceCatalog(d){
+  CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
+  chPage=dupPage=0;
+  PROBE=Object.create(null);
+  document.getElementById('probeSummary').textContent=T.probeHint;
+  fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+}
 async function loadCatalog(){
   if(busy)return;
   var btn=document.getElementById('loadBtn');btn.disabled=true;busy=true;
   try{
     var d=await api('/api/editor/catalog');
-    CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
-    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    replaceCatalog(d);
     showStatus(true,fmt(T.loadedSummary,{channels:CAT.channels.length,groups:CAT.groups.length}));
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;btn.disabled=false;}
+}
+// Encode every real group, including the empty name. Only All uses an empty option value.
+function groupValue(name){return 'g:'+name;}
+function channelGroup(c){
+  if(c.customGroup&&c.customGroup.trim())return c.customGroup;
+  if(c.bucket&&c.bucket.trim())return c.bucket;
+  return c.rawGroup&&c.rawGroup.trim()?c.rawGroup:'';
+}
+function groupCaption(name){
+  if(!name)return T.ungrouped;
+  return name===T.ungrouped||name===T.allGroups||name.startsWith('“')?'“'+name+'”':name;
 }
 function fillFilters(){
   var sEl=document.getElementById('chSrc'),gEl=document.getElementById('chGrp');
   var prevSrc=sEl.value,prevGrp=gEl.value;
   var srcs=Object.create(null),grps=Object.create(null);
-  CAT.channels.forEach(function(c){srcs[c.sourceId]=c.sourceName||c.sourceId;grps[c.customGroup||c.bucket||c.rawGroup||'']=1;});
+  CAT.channels.forEach(function(c){srcs[c.sourceId]=c.sourceName||c.sourceId;grps[channelGroup(c)]=1;});
   sEl.innerHTML='<option value="">'+esc(T.allSources)+'</option>'+Object.keys(srcs).map(function(k){return'<option value="'+esc(k)+'">'+esc(srcs[k])+'</option>';}).join('');
-  gEl.innerHTML='<option value="">'+esc(T.allGroups)+'</option>'+Object.keys(grps).sort().map(function(g){return'<option value="'+esc(g)+'">'+esc(g||T.ungrouped)+'</option>';}).join('');
+  gEl.innerHTML='<option value="">'+esc(T.allGroups)+'</option>'+Object.keys(grps).sort().map(function(g){return'<option value="'+esc(groupValue(g))+'">'+esc(groupCaption(g))+'</option>';}).join('');
   sEl.value=(prevSrc&&Object.prototype.hasOwnProperty.call(srcs,prevSrc))?prevSrc:'';
-  gEl.value=(prevGrp&&Object.prototype.hasOwnProperty.call(grps,prevGrp))?prevGrp:'';
+  gEl.value=(prevGrp.startsWith('g:')&&Object.prototype.hasOwnProperty.call(grps,prevGrp.slice(2)))?prevGrp:'';
 }
 function filteredChannels(){
   var q=document.getElementById('chSearch').value.trim().toLowerCase();
@@ -316,8 +392,8 @@ function filteredChannels(){
   var hidOnly=document.getElementById('chOnlyHidden').checked;
   return CAT.channels.filter(function(c){
     if(src&&c.sourceId!==src)return false;
-    var cg=c.customGroup||c.bucket||c.rawGroup||'';
-    if(grp&&cg!==grp)return false;
+    var cg=channelGroup(c);
+    if(grp&&groupValue(cg)!==grp)return false;
     if(hidOnly&&!c.hidden)return false;
     if(q&&(((c.title||'')+' '+(c.customTitle||'')+' '+cg+' '+(c.tvgId||'')+' '+(c.customTvgId||'')).toLowerCase().indexOf(q)<0))return false;
     return true;
@@ -332,6 +408,12 @@ function backupOptions(curId){
   }
   return opts;
 }
+function pageBackups(btn,delta){
+  var sel=btn.parentNode.querySelector('.bk');
+  sel.dataset.page=String(Math.max(0,(Number(sel.dataset.page)||0)+delta));
+  delete sel.dataset.hydrated;
+  hydrateBackupSelect(sel);
+}
 function hydrateBackupSelect(sel){
   if(sel.dataset.hydrated==='1')return;
   sel.dataset.hydrated='1';
@@ -343,7 +425,16 @@ function hydrateBackupSelect(sel){
   autoOpt.value='';autoOpt.textContent=T.autoLabel;
   frag.appendChild(autoOpt);
   var MAX_OPTS=200,added=0,seenCur=false;
+  var last=Math.max(0,Math.ceil((CAT.channels.length-1)/MAX_OPTS)-1);
+  var page=Math.min(last,Number(sel.dataset.page)||0),skip=page*MAX_OPTS;
+  sel.dataset.page=String(page);
+  if(last>0){
+    sel.parentNode.querySelector('.bkPrev').disabled=page===0;
+  sel.parentNode.querySelector('.bkNext').disabled=page>=last;
+    sel.parentNode.querySelector('.bkInfo').textContent=(page+1)+' / '+(last+1);
+  }
   function appendOpt(c){
+    if(skip>0){skip--;return;}
     var opt=document.createElement('option');
     opt.value=c.channelId;
     opt.textContent=(c.customTitle||c.title).slice(0,28);
@@ -363,13 +454,17 @@ function hydrateBackupSelect(sel){
   }
   if(curId&&!seenCur){
     var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
-    appendOpt(curCh||{channelId:curId,title:curId});
+    skip=0;appendOpt(curCh||{channelId:curId,title:curId});
   }
   sel.innerHTML='';
   sel.appendChild(frag);
   sel.value=curId;
 }
-function renderChannels(){
+function renderChannels(savedId){
+  var keep=Object.create(null);
+  if(savedId)document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
+    if(row.dataset.id!==savedId)keep[row.dataset.id]=row;
+  });
   var list=filteredChannels(),maxPg=Math.max(0,Math.ceil(list.length/PG_SIZE)-1);
   if(chPage>maxPg)chPage=maxPg;if(chPage<0)chPage=0;
   var slice=list.slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
@@ -384,14 +479,19 @@ function renderChannels(){
       '<td><input class="ct" aria-label="'+esc(T.colCustomTitle+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customTitle)+'" placeholder="'+esc(c.title)+'"/></td>'+
       '<td><input class="cg" aria-label="'+esc(T.colCustomGroup+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customGroup)+'" placeholder="'+esc(c.bucket||c.rawGroup)+'"/></td>'+
       '<td><input class="tvg" aria-label="'+esc(T.colCustomTvg+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customTvgId)+'" placeholder="'+esc(c.tvgId)+'"/></td>'+
-      '<td><select class="bk" aria-label="'+esc(T.colBackup+' · '+(c.customTitle||c.title))+'" onfocus="hydrateBackupSelect(this)" onmousedown="hydrateBackupSelect(this)">'+backupOptions(c.backupChannelId)+'</select></td>'+
+      '<td><select class="bk" aria-label="'+esc(T.colBackup+' · '+(c.customTitle||c.title))+'" onfocus="hydrateBackupSelect(this)" onmousedown="hydrateBackupSelect(this)">'+backupOptions(c.backupChannelId)+'</select>'+
+      (CAT.channels.length>201?'<button disabled class="sec bkPrev" aria-label="'+esc(T.prev+' · '+T.colBackup+' · '+(c.customTitle||c.title))+'" onclick="pageBackups(this,-1)">'+esc(T.prev)+'</button> <span class="bkInfo">1 / '+Math.ceil((CAT.channels.length-1)/200)+'</span> <button class="sec bkNext" aria-label="'+esc(T.next+' · '+T.colBackup+' · '+(c.customTitle||c.title))+'" onclick="pageBackups(this,1)">'+esc(T.next)+'</button>':'')+'</td>'+
       '<td><input class="fav" aria-label="'+esc(T.colFav+' · '+(c.customTitle||c.title))+'" type="checkbox"'+(c.favorite?' checked':'')+' style="width:auto"/></td>'+
       '<td><input class="vis" aria-label="'+esc(T.colShow+' · '+(c.customTitle||c.title))+'" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
       '<td><button class="sec" aria-label="'+esc(T.colSave+' · '+(c.customTitle||c.title))+'" onclick="saveChannelRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
+  if(savedId)document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
+    var draft=keep[row.dataset.id];
+    if(draft)row.replaceWith(draft);
+  });
 }
-function pushUndo(lbl,chPatches,grpPatches){
-  UNDO.unshift({label:lbl,channelPatches:chPatches||[],groupPatches:grpPatches||[]});
+function pushUndo(lbl,chPatches,grpPatches,priorGroups){
+  UNDO.unshift({label:lbl,channelPatches:chPatches||[],groupPatches:grpPatches||[],priorGroups:priorGroups});
   if(UNDO.length>25)UNDO.pop();
   renderUndo();
 }
@@ -413,16 +513,18 @@ async function saveChannelRow(btn){
   try{
     var oldCustomGroup=orig.customGroup||'';
     await api('/api/editor/channels','POST',{patches:[patch]});
-    pushUndo(T.editPrefix+(orig.customTitle||orig.title),[prev],[]);
+    pushUndo(T.editPrefix+(orig.customTitle||orig.title),[prev],[],oldCustomGroup!==patch.customGroup?CAT.groups:null);
     Object.assign(orig,patch);
-    if(oldCustomGroup!==patch.customGroup){fillFilters();}
+    if(oldCustomGroup!==patch.customGroup){rebuildGroupsFromChannels();fillFilters();renderGroups();}
+    renderChannels(id);renderDups();
     showStatus(true,T.savedPrefix+(orig.customTitle||orig.title));
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;btn.disabled=false;}
 }
 async function bulkHide(hideVal,btn){
   if(busy)return;
-  var list=filteredChannels().slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
+  var shown=new Set(Array.from(document.querySelectorAll('#chBody tr[data-id]'),function(row){return row.dataset.id;}));
+  var list=CAT.channels.filter(function(c){return shown.has(c.channelId);});
   if(!list.length)return;
   var prev=[],patches=[];
   list.forEach(function(c){
@@ -447,19 +549,26 @@ async function bulkHide(hideVal,btn){
       undoEntry.label=(hideVal?T.hideActionPrefix:T.showActionPrefix)+committedCount;
       renderUndo();
     });
-    renderChannels();showStatus(true,fmt(T.updatedChannels,{count:patches.length}));
+    renderChannels();renderDups();showStatus(true,fmt(T.updatedChannels,{count:patches.length}));
   }catch(e){await refreshAfterFailure(e);}
   finally{busy=false;if(btn)btn.disabled=false;}
 }
 async function refreshAfterFailure(err){
   try{
     var d=await api('/api/editor/catalog');
-    CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
-    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    replaceCatalog(d);
   }catch(_){}
   showStatus(false,err&&(err.message||err));
 }
-function renderGroups(){
+function renderGroups(savedKey){
+  var drafts=new Map();
+  document.querySelectorAll('#grpBody tr[data-gk]').forEach(function(row){
+    if(row.dataset.gk===savedKey)return;
+    var name=row.querySelector('.rn'),visible=row.querySelector('.gvis');
+    if(name.value||visible.checked!==visible.defaultChecked){
+      drafts.set(row.dataset.gk,{name:name.value,visible:visible.checked,dirty:visible.checked!==visible.defaultChecked});
+    }
+  });
   document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g){
     return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+esc(g.channelCount)+'</td>'+
       '<td><input class="rn" aria-label="'+esc(T.colRenameTo+' · '+g.groupKey)+'" maxlength="60" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
@@ -467,6 +576,12 @@ function renderGroups(){
       '<td><button class="sec" aria-label="'+esc(T.colOrder+' ↑'+' · '+(g.groupKey))+'" onclick="moveGrp(this,-1)">↑</button> <button class="sec" aria-label="'+esc(T.colOrder+' ↓'+' · '+(g.groupKey))+'" onclick="moveGrp(this,1)">↓</button></td>'+
       '<td><button class="sec" aria-label="'+esc(T.colSave+' · '+(g.groupKey))+'" onclick="saveGroupRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
+  if(drafts.size)document.querySelectorAll('#grpBody tr[data-gk]').forEach(function(row){
+    var draft=drafts.get(row.dataset.gk);
+    if(!draft)return;
+    row.querySelector('.rn').value=draft.name;
+    if(draft.dirty)row.querySelector('.gvis').checked=draft.visible;
+  });
 }
 async function moveGrp(btn,delta){
   if(busy)return;
@@ -474,10 +589,11 @@ async function moveGrp(btn,delta){
   var idx=CAT.groups.findIndex(function(x){return x.groupKey===gk;});
   if(idx<0)return;
   var ni=idx+delta;if(ni<0||ni>=CAT.groups.length)return;
-  var prevByKey=Object.create(null);
-  CAT.groups.forEach(function(g,i){prevByKey[g.groupKey]={groupKey:g.groupKey,sortOrder:g.sortOrder!=null?g.sortOrder:i};});
+  var prevByKey=Object.create(null),groupByKey=Object.create(null);
+  CAT.groups.forEach(function(g,i){groupByKey[g.groupKey]=g;prevByKey[g.groupKey]={groupKey:g.groupKey,sortOrder:g.sortOrder!=null?g.sortOrder:i};});
   var next=CAT.groups.slice();next.splice(ni,0,next.splice(idx,1)[0]);
-  var patches=next.map(function(g,i){return{groupKey:g.groupKey,sortOrder:i};});
+  var patches=next.map(function(g,i){return{groupKey:g.groupKey,sortOrder:i};})
+    .filter(function(p){return groupByKey[p.groupKey].sortOrder!==p.sortOrder;});
   busy=true;btn.disabled=true;
   var undoEntry=null;
   try{
@@ -485,23 +601,24 @@ async function moveGrp(btn,delta){
       var chunkPrev=[];
       for(var k=s;k<e;k++){
         var gkItem=patches[k].groupKey;
-        var grpObj=CAT.groups.find(function(x){return x.groupKey===gkItem;});
+        var grpObj=groupByKey[gkItem];
         if(grpObj)grpObj.sortOrder=patches[k].sortOrder;
         if(prevByKey[gkItem])chunkPrev.push(prevByKey[gkItem]);
       }
       undoEntry=upsertPendingUndoTop(undoEntry,T.reorderLabel,[],chunkPrev);
+      undoEntry.priorGroups=CAT.groups;
     });
     CAT.groups=next;renderGroups();
   }
   catch(e){await refreshAfterFailure(e);}
   finally{busy=false;btn.disabled=false;}
 }
-function rebuildGroupsFromChannels(){
+function rebuildGroupsFromChannels(priorGroups){
   var meta=Object.create(null);
-  CAT.groups.forEach(function(g){meta[g.groupKey]={hidden:g.hidden,sortOrder:g.sortOrder};});
+  (priorGroups||[]).concat(CAT.groups).forEach(function(g){meta[g.groupKey]=g;});
   var counts=Object.create(null);
   CAT.channels.forEach(function(c){
-    var k=c.customGroup||c.bucket||c.rawGroup;
+    var k=channelGroup(c);
     if(!k)return;
     counts[k]=(counts[k]||0)+1;
   });
@@ -519,20 +636,20 @@ async function saveGroupRow(btn){
   try{
     if(rn&&rn!==gk){
       var dest=CAT.groups.find(function(x){return x.groupKey===rn;});
-      var moved=CAT.channels.filter(function(c){return (c.customGroup||c.bucket||c.rawGroup)===gk;});
+      var moved=CAT.channels.filter(function(c){return channelGroup(c)===gk;});
       var prev=moved.map(function(c){return {channelId:c.channelId,customGroup:c.customGroup||''};});
       await api('/api/editor/groups','POST',{patches:[{groupKey:gk,renameTo:rn,hidden:hid,sortOrder:g.sortOrder}]});
+      pushUndo(T.groupPrefix+gk,prev,[{groupKey:gk,hidden:prevHid,sortOrder:g.sortOrder}],CAT.groups);
       // Merge into an existing group without changing that group's visibility or order.
-      if(!dest)CAT.groups.push({groupKey:rn,hidden:hid,sortOrder:g.sortOrder});
+      if(!dest)CAT.groups=CAT.groups.concat({groupKey:rn,hidden:hid,sortOrder:g.sortOrder});
       moved.forEach(function(c){c.customGroup=rn;});
-      pushUndo(T.groupPrefix+gk,prev,[{groupKey:gk,hidden:prevHid,sortOrder:g.sortOrder}]);
       rebuildGroupsFromChannels();
-      fillFilters();renderChannels();renderGroups();renderDups();
+      fillFilters();renderChannels();renderGroups(gk);renderDups();
     }else{
       await api('/api/editor/groups','POST',{patches:[{groupKey:gk,hidden:hid}]});
       g.hidden=hid;
       pushUndo(T.groupPrefix+gk,[],[{groupKey:gk,hidden:prevHid}]);
-      renderGroups();
+      renderGroups(gk);
     }
     showStatus(true,T.savedGroupPrefix+gk);
   }catch(e){await refreshAfterFailure(e);}
@@ -541,7 +658,7 @@ async function saveGroupRow(btn){
 function renderEpg(){
   document.getElementById('epgBody').innerHTML=CAT.extraEpgs.map(function(e){
     return'<tr data-eid="'+esc(e.id)+'"><td>'+esc(e.name)+'</td><td>'+esc(e.displayHost)+'</td><td>'+esc(e.programCount)+'</td><td>'+esc(e.enabled?T.enabledLabel:T.pausedLabel)+(e.lastError?'<br><span class="tag err">'+esc(e.lastError)+'</span>':'')+'</td>'+
-      '<td><button class="sec" onclick="epgRowAct(this,\'toggle\')">'+esc(e.enabled?T.pauseBtn:T.enableBtn)+'</button> <button class="warn" onclick="epgRowAct(this,\'remove\')">'+esc(T.removeBtn)+'</button></td></tr>';
+      '<td><button class="sec" aria-label="'+esc((e.enabled?T.pauseBtn:T.enableBtn)+' · '+(e.name||e.displayHost))+'" onclick="epgRowAct(this,\'toggle\')">'+esc(e.enabled?T.pauseBtn:T.enableBtn)+'</button> <button class="warn" aria-label="'+esc(T.removeBtn+' · '+(e.name||e.displayHost))+'" onclick="epgRowAct(this,\'remove\')">'+esc(T.removeBtn)+'</button></td></tr>';
   }).join('');
 }
 function epgRowAct(btn,act){
@@ -556,20 +673,22 @@ async function epgAdd(btn){
     var d=await api('/api/editor/epg','POST',{action:'add',name:name,url:url});
     document.getElementById('epgUrl').value='';
     var cat=await api('/api/editor/catalog');
-    CAT={channels:cat.channels||[],groups:cat.groups||[],extraEpgs:cat.extraEpgs||[]};
-    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    replaceCatalog(cat);
     showStatus(true,d.message||T.addedEpg);
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;if(btn)btn.disabled=false;}
 }
 async function epgAction(act,id,btn){
   if(busy)return;
+  if(act==='remove'){
+    var epg=CAT.extraEpgs.find(function(entry){return String(entry.id)===String(id);});
+    if(!epg||!window.confirm(T.removeQuestion+'\n'+(epg.name||epg.displayHost)))return;
+  }
   busy=true;if(btn)btn.disabled=true;
   try{
     var d=await api('/api/editor/epg','POST',{action:act,id:id});
     var cat=await api('/api/editor/catalog');
-    CAT={channels:cat.channels||[],groups:cat.groups||[],extraEpgs:cat.extraEpgs||[]};
-    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    replaceCatalog(cat);
     showStatus(true,d.message||T.doneLabel);
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;if(btn)btn.disabled=false;}
@@ -577,7 +696,7 @@ async function epgAction(act,id,btn){
 function dupClusters(){
   var map=Object.create(null);
   CAT.channels.forEach(function(c){
-    var k=c.canonicalKey||(c.title||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
+    var k=c.canonicalKey||(c.title||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu,'');
     if(!k)return;(map[k]=map[k]||[]).push(c);
   });
   var out=[];
@@ -586,13 +705,18 @@ function dupClusters(){
 }
 function renderDups(){
   var rows=dupClusters();
-  document.getElementById('dupCount').textContent=rows.length>200?'200 / '+rows.length:'';
-  document.getElementById('dupBody').innerHTML=rows.slice(0,200).map(function(x){
+  var pages=Math.max(1,Math.ceil(rows.length/200));
+  dupPage=Math.max(0,Math.min(dupPage,pages-1));
+  document.getElementById('dupPrev').disabled=dupPage===0;
+  document.getElementById('dupNext').disabled=dupPage>=pages-1;
+  document.getElementById('dupPage').textContent=fmt(T.pageInfo,{cur:dupPage+1,total:pages});
+  document.getElementById('dupCount').textContent=rows.length>200?Math.min(rows.length,(dupPage+1)*200)+' / '+rows.length:'';
+  document.getElementById('dupBody').innerHTML=rows.slice(dupPage*200,(dupPage+1)*200).map(function(x){
     var c=x.c,p=PROBE[c.channelId];
     var pHtml=p?(p.ok?'<span class="tag">'+esc(T.probeOk)+' '+esc(p.statusCode)+' ('+esc(p.latencyMs)+'ms)</span>':'<span class="tag err">'+esc(T.probeFail)+' '+esc(p.statusCode||p.error)+'</span>'):'<span class="tag dim">'+esc(T.notProbed)+'</span>';
-    return'<tr><td><input type="checkbox" class="dpk" aria-label="'+esc(T.colChannel+' · '+(c.customTitle||c.title))+'" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
-      '<td>'+esc(x.k)+'</td><td>'+esc(c.customTitle||c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||c.heightPx||'-')+'</td>'+
-      '<td>'+pHtml+'</td><td><button class="sec" data-cid="'+esc(c.channelId)+'" data-hid="'+(c.hidden?'0':'1')+'" onclick="quickHide(this)">'+esc(c.hidden?T.unhideBtn:T.hideBtn)+'</button></td></tr>';
+    return'<tr><td><input type="checkbox" class="dpk" aria-label="'+esc(T.colPick+' · '+(c.customTitle||c.title)+' · '+(c.sourceName||c.channelId))+'" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
+      '<td>'+esc(x.k)+'</td><td>'+esc(c.customTitle||c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||(c.heightPx?c.heightPx+'p':'-'))+'</td>'+
+      '<td>'+pHtml+'</td><td><button class="sec" aria-label="'+esc((c.hidden?T.unhideBtn:T.hideBtn)+' · '+(c.customTitle||c.title)+' · '+(c.sourceName||c.channelId))+'" data-cid="'+esc(c.channelId)+'" data-hid="'+(c.hidden?'0':'1')+'" onclick="quickHide(this)">'+esc(c.hidden?T.unhideBtn:T.hideBtn)+'</button></td></tr>';
   }).join('')||'<tr><td colspan="7" class="muted">'+esc(T.noDups)+'</td></tr>';
 }
 function selectDupCluster(unprobed){
@@ -615,24 +739,51 @@ async function quickHide(btn){
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;btn.disabled=false;}
 }
+var activeProbe=null;
 async function probeSelected(){
   if(busy)return;
   var ids=[];document.querySelectorAll('.dpk:checked').forEach(function(cb){if(ids.length<25)ids.push(cb.value);});
   if(!ids.length){showStatus(false,T.selectProbeFirst);return;}
-  var btn=document.getElementById('probeBtn');btn.disabled=true;busy=true;
-  document.getElementById('probeSummary').textContent=fmt(T.probingMsg,{count:ids.length});
+  var btn=document.getElementById('probeBtn'),cancel=document.getElementById('cancelBtn');
+  var summary=document.getElementById('probeSummary');
+  activeProbe={cancelTask:null};
+  var suspended=[];
+  busy=true;btn.disabled=true;cancel.disabled=false;
   try{
+    ids.forEach(function(id){delete PROBE[id];});
+    renderDups();
+    // Keep tab navigation and cancellation available. Restore only controls enabled at entry.
+    document.querySelectorAll('button:enabled:not(.tab):not(#cancelBtn),input:enabled,select:enabled').forEach(function(el){
+      suspended.push(el);
+      el.disabled=true;
+    });
+    summary.textContent=fmt(T.probingMsg,{count:ids.length});
     var d=await api('/api/editor/probe','POST',{channelIds:ids});
+    if(d.ok===false||(activeProbe.cancelTask&&await activeProbe.cancelTask)){
+      summary.textContent=T.probeCancelled;
+      return;
+    }
     (d.results||[]).forEach(function(r){PROBE[r.channelId]=r;});
     renderDups();
     var up=(d.results||[]).filter(function(r){return r.ok;}).length;
-    document.getElementById('probeSummary').textContent=fmt(T.probeDone,{up:up,total:(d.results||[]).length});
-  }catch(e){showStatus(false,e.message||e);}
-  finally{busy=false;btn.disabled=false;}
+    summary.textContent=fmt(T.probeDone,{up:up,total:(d.results||[]).length});
+  }catch(e){summary.textContent=T.probeHint;showStatus(false,e.message||e);}
+  finally{
+    cancel.disabled=true;
+    // Cancellation is server-wide. Don't let a late request cancel the next batch.
+    if(activeProbe.cancelTask)await activeProbe.cancelTask;
+    suspended.forEach(function(el){el.disabled=false;});
+    activeProbe=null;busy=false;btn.disabled=false;
+  }
 }
-async function cancelProbe(){
-  try{await api('/api/editor/probe/cancel','POST',{});document.getElementById('probeSummary').textContent=T.probeCancelled;}
-  catch(e){showStatus(false,e.message||e);}
+function cancelProbe(){
+  if(!activeProbe||activeProbe.cancelTask)return;
+  document.getElementById('cancelBtn').disabled=true;
+  activeProbe.cancelTask=api('/api/editor/probe/cancel','POST',{}).then(function(){
+    document.getElementById('probeSummary').textContent=T.probeCancelled;
+    return true;
+  }).catch(function(e){showStatus(false,e.message||e);return false;});
+  return activeProbe.cancelTask;
 }
 async function undoLast(){
   if(busy)return;
@@ -662,15 +813,22 @@ async function undoLast(){
       var grpBatch=u.groupPatches.slice(0,250);
       await api('/api/editor/groups','POST',{patches:grpBatch});
       grpBatch.forEach(function(p){
-        var g=grpByKey[p.groupKey];if(!g){g={groupKey:p.groupKey};CAT.groups.push(g);}
+        var g=grpByKey[p.groupKey];if(!g){g={groupKey:p.groupKey};grpByKey[p.groupKey]=g;CAT.groups.push(g);chGroupTouched=true;}
         if(p.hidden!=null)g.hidden=!!p.hidden;
         if(p.sortOrder!=null)g.sortOrder=p.sortOrder;
       });
       u.groupPatches.splice(0,grpBatch.length);
     }
     var index=UNDO.indexOf(u);if(index>=0)UNDO.splice(index,1);renderUndo();
-    if(chGroupTouched)rebuildGroupsFromChannels();
-    CAT.groups.sort(function(a,b){return(a.sortOrder-b.sortOrder)||a.groupKey.localeCompare(b.groupKey);});
+    if(chGroupTouched)rebuildGroupsFromChannels(u.priorGroups);
+    if(u.priorGroups){
+      var position=new Map(u.priorGroups.map(function(g,i){return [g.groupKey,i];}));
+      CAT.groups.sort(function(a,b){
+        var ai=position.has(a.groupKey)?position.get(a.groupKey):position.size;
+        var bi=position.has(b.groupKey)?position.get(b.groupKey):position.size;
+        return(a.sortOrder-b.sortOrder)||ai-bi;
+      });
+    }
     fillFilters();renderChannels();renderGroups();renderDups();
     showStatus(true,T.undidPrefix+u.label);
   }catch(e){renderUndo();await refreshAfterFailure(e);}

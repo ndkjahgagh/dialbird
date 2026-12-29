@@ -38,8 +38,8 @@ import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -100,6 +100,9 @@ internal fun SmbDvrConfigDialog(
     var saving by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var testedDraft by remember(host, share, subdir, username, domain, password, passwordModified, allowLegacySmb2) {
+        mutableStateOf(false)
+    }
     var confirmClearSmb by remember { mutableStateOf(false) }
     val firstFocus = remember { FocusRequester() }
     val clearFocus = remember { FocusRequester() }
@@ -123,8 +126,7 @@ internal fun SmbDvrConfigDialog(
     LaunchedEffect(smbState.testing, isTv) {
         if (wasTesting && !smbState.testing && isTv) {
             withFrameNanos { }
-            val ok = runCatching { testFocus.requestFocus() }.isSuccess
-            if (!ok) runCatching { firstFocus.requestFocus() }
+            if (!testFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
         }
         wasTesting = smbState.testing
     }
@@ -137,6 +139,7 @@ internal fun SmbDvrConfigDialog(
     val errClearFailed = stringResource(Res.string.err_source_change_failed)
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_dvr_smb_dialog_title),
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 580.dp,
@@ -163,7 +166,7 @@ internal fun SmbDvrConfigDialog(
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
-                    !smbState.testResultMessage.isNullOrBlank() -> {
+                    testedDraft && !smbState.testResultMessage.isNullOrBlank() -> {
                         val msg = smbState.testResultMessage.orEmpty()
                         val isOk = smbState.testResultOk == true
                         Text(
@@ -194,6 +197,7 @@ internal fun SmbDvrConfigDialog(
                         focusRequester = testFocus,
                     ) {
                         localError = null
+                        testedDraft = true
                         onTest(
                             host.trim(),
                             share.trim(),
@@ -303,7 +307,6 @@ internal fun SmbDvrConfigDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -333,6 +336,7 @@ internal fun SmbDvrConfigDialog(
                     localError = null
                 },
                 enabled = !busy,
+                isError = localError == errNonLan || (localError == errHostShare && host.isBlank()),
                 label = { Text(stringResource(Res.string.settings_dvr_smb_host_label)) },
                 singleLine = true,
                 forceLtr = true,
@@ -346,6 +350,7 @@ internal fun SmbDvrConfigDialog(
                     localError = null
                 },
                 enabled = !busy,
+                isError = localError == errInvalidShare || (localError == errHostShare && share.isBlank()),
                 label = { Text(stringResource(Res.string.settings_dvr_smb_share_label)) },
                 singleLine = true,
                 forceLtr = true,
@@ -358,6 +363,7 @@ internal fun SmbDvrConfigDialog(
                     localError = null
                 },
                 enabled = !busy,
+                isError = localError == errInvalidSubdir,
                 label = { Text(stringResource(Res.string.settings_dvr_smb_subdir_label)) },
                 singleLine = true,
                 forceLtr = true,

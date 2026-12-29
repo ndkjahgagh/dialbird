@@ -4,6 +4,20 @@ import DialbirdCore
 
 final class AppleAuditRemediationTests: XCTestCase {
 
+    func testGuidePinsOnlyAtLeadingEdgeAndLeavesRoomForAiringActions() {
+        func offset(_ origin: CGFloat, rtl: Bool = false, width: CGFloat = 320) -> CGFloat {
+            GuideTimelineGeometry.channelPinOffset(
+                viewport: CGRect(x: origin, y: 0, width: width, height: 64),
+                columnWidth: 132, rightToLeft: rtl
+            )
+        }
+        XCTAssertEqual(offset(-14), 0)
+        XCTAssertEqual(offset(80), 80)
+        XCTAssertEqual(offset(-174, rtl: true), 0)
+        XCTAssertEqual(offset(-268, rtl: true), -80)
+        XCTAssertEqual(offset(80, width: 150), 0)
+    }
+
     func testDarkOverlayThemeAlwaysUsesDarkTokens() {
         let light = DialbirdTheme.resolve(
             mode: .light,
@@ -92,6 +106,29 @@ final class AppleAuditRemediationTests: XCTestCase {
             XCTAssertTrue(rows.contains(min(250, anchor + page)))
             XCTAssertLessThanOrEqual(rows.count, 96)
         }
+    }
+
+    @MainActor
+    func testNarrowGuideActionsPreserveRealProgrammeWidthsAndExcludeGaps() {
+        let air = makeProgram(id: 1, start: 1_000, end: 1_120, title: "News")
+        let short = AppleGuideTimelineSegment.program(id: "short", program: air, width: 9)
+        XCTAssertEqual(short.compactProgram?.id, air.id)
+        XCTAssertEqual(short.width, 9)
+        XCTAssertNil(AppleGuideTimelineSegment.program(id: "normal", program: air, width: 44).compactProgram)
+        XCTAssertNil(AppleGuideTimelineSegment.gap(id: "gap", width: 9).compactProgram)
+    }
+
+    @MainActor
+    func testChannelOnlyReturnFindsTheListRowWithoutComputingASentinelTimestamp() {
+        let channel = makeChannel(hasCatchup: false, catchupDays: 0)
+        let request = AppleGuideReplayReturn(
+            profileId: "a", sequence: 4,
+            target: AppleGuideProgramFocusKey(channelId: channel.channelId, programStartEpochSec: AppleGuideProgramFocusKey.emptyRow)
+        )
+        XCTAssertFalse(request.hasProgram)
+        XCTAssertEqual(request.offsetSteps(nowSec: 1_700_000_400, geometry: GuideTimelineGeometry()), 0)
+        XCTAssertEqual(request.destination(rows: [channel], filterReady: true, catalogReady: true), .row(0))
+        XCTAssertEqual(request.destination(rows: [], filterReady: true, catalogReady: true), .unavailable)
     }
 
     @MainActor

@@ -6,54 +6,58 @@ extension LiveGuideView {
     @ViewBuilder
     func keypadJumpSheet(_ st: MainUiState) -> some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                Text(keypadDigits.isEmpty ? "—" : keypadDigits)
-                    .font(DialbirdTheme.font(34, weight: .bold).monospacedDigit())
-                    .foregroundStyle(theme.textPrimary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(theme.card))
+            ScrollView {
+                VStack(spacing: 16) {
+                    Text(keypadDigits.isEmpty ? "—" : keypadDigits)
+                        .font(DialbirdTheme.font(34, weight: .bold).monospacedDigit())
+                        .foregroundStyle(theme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(theme.card))
 
-                let rows: [[String]] = [
-                    ["1", "2", "3"],
-                    ["4", "5", "6"],
-                    ["7", "8", "9"],
-                    ["C", "0", "⌫"]
-                ]
-                ForEach(rows, id: \.self) { row in
-                    HStack(spacing: 12) {
-                        ForEach(row, id: \.self) { key in
-                            Button {
-                                switch key {
-                                case "C":
-                                    keypadDigits = ""
-                                case "⌫":
-                                    if !keypadDigits.isEmpty { keypadDigits.removeLast() }
-                                default:
-                                    if keypadDigits.count < 6 { keypadDigits.append(key) }
+                    let rows: [[String]] = [
+                        ["1", "2", "3"],
+                        ["4", "5", "6"],
+                        ["7", "8", "9"],
+                        ["C", "0", "⌫"]
+                    ]
+                    ForEach(rows, id: \.self) { row in
+                        HStack(spacing: 12) {
+                            ForEach(row, id: \.self) { key in
+                                Button {
+                                    switch key {
+                                    case "C":
+                                        keypadDigits = ""
+                                    case "⌫":
+                                        if !keypadDigits.isEmpty { keypadDigits.removeLast() }
+                                    default:
+                                        if keypadDigits.count < 6 { keypadDigits.append(key) }
+                                    }
+                                } label: {
+                                    Text(key)
+                                        .font(DialbirdTheme.font(20, weight: .bold))
+                                        .frame(maxWidth: .infinity, minHeight: 48)
+                                        .background(RoundedRectangle(cornerRadius: 10).fill(theme.pillIdle))
+                                        .foregroundStyle(theme.textPrimary)
                                 }
-                            } label: {
-                                Text(key)
-                                    .font(DialbirdTheme.font(20, weight: .bold))
-                                    .frame(maxWidth: .infinity, minHeight: 48)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(theme.pillIdle))
-                                    .foregroundStyle(theme.textPrimary)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                                .accessibilityLabel(key == "C" ? model.loc("common_clear") :
+                                                    key == "⌫" ? model.loc("common_delete") : key)
                             }
-                            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                         }
                     }
-                }
 
-                Button(model.loc("guide_keypad_tune")) {
-                    let entry = keypadDigits
-                    showKeypadSheet = false
-                    _ = model.store.jumpToChannelNumber(numberStr: entry)
+                    Button(model.loc("guide_keypad_tune")) {
+                        let entry = keypadDigits
+                        showKeypadSheet = false
+                        _ = model.store.jumpToChannelNumber(numberStr: entry)
+                    }
+                    .buttonStyle(.dialbirdPrimary)
+                    .tint(theme.accent)
+                    .disabled(keypadDigits.isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(theme.accent)
-                .disabled(keypadDigits.isEmpty)
+                .padding(20)
             }
-            .padding(20)
             .navigationTitle(model.loc("guide_keypad_title"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -125,7 +129,7 @@ struct SavedGuideSearchSheetView: View {
             Form {
                 if !entries.isEmpty {
                     Section(model.loc("guide_saved_searches")) {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        DialbirdShelf {
                             HStack(spacing: 8) {
                                 ForEach(entries, id: \.name) { entry in
                                     Button {
@@ -162,7 +166,7 @@ struct SavedGuideSearchSheetView: View {
                     ))
                     .dialbirdTextFieldStyle()
 
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    DialbirdShelf {
                         HStack(spacing: 8) {
                             ForEach([GuideSearchTime.any, .weeknights, .weekends], id: \.self) { slot in
                                 Button {
@@ -208,7 +212,7 @@ struct SavedGuideSearchSheetView: View {
                             failed = true
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                     .disabled(!isValid || isFull)
 
@@ -279,7 +283,7 @@ struct AppleGroupsSheet: View {
         let filteredNames = filteredRows.map(\.name)
         let foldedHidden = Set(st.hiddenGroups.map { CatalogSortPolicy.shared.foldGroupKey(raw: $0) })
         let maxPrefs = Int(ConfigBackupCodec.shared.MAX_GROUP_PREFS)
-        let overLimit = st.groupPrefs.count > maxPrefs || (cachedRows.count > maxPrefs && st.hiddenGroups.count > maxPrefs)
+        let overLimit = Int(AppleGuideRows.shared.groupPrefCount(state: st)) > maxPrefs || (cachedRows.count > maxPrefs && st.hiddenGroups.count > maxPrefs)
         let cacheKey = "\(st.catalogRevision)|\(st.enabledChannelCount)"
 
         NavigationStack {
@@ -308,7 +312,7 @@ struct AppleGroupsSheet: View {
                                 model.store.restoreGroupPrefsSnapshot(snapshot: snap)
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
                         .disabled(undoSnapshot == nil || st.isMutationRestricted)
                     }
@@ -341,7 +345,7 @@ struct AppleGroupsSheet: View {
                                 }
                                 .disabled(st.isMutationRestricted)
 
-                                if !st.isMutationRestricted {
+                            if !st.isMutationRestricted, !isHidden, let order = st.buckets.firstIndex(of: row.name) {
                                     Button {
                                         model.store.moveGroupOrder(groupKey: row.name, delta: -1)
                                     } label: {
@@ -349,6 +353,7 @@ struct AppleGroupsSheet: View {
                                             .font(.system(size: 12, weight: .semibold))
                                     }
                                     .buttonStyle(.bordered)
+                                .disabled(order == 0)
                                     .accessibilityLabel(model.loc("a11y_move_up", row.name))
 
                                     Button {
@@ -358,6 +363,7 @@ struct AppleGroupsSheet: View {
                                             .font(.system(size: 12, weight: .semibold))
                                     }
                                     .buttonStyle(.bordered)
+                                .disabled(order + 1 >= st.buckets.count)
                                     .accessibilityLabel(model.loc("a11y_move_down", row.name))
                                 }
                             }
@@ -374,20 +380,12 @@ struct AppleGroupsSheet: View {
             .task(id: cacheKey) {
                 let snapshotBox = UncheckedSendable(value: st)
                 let worker = Task.detached(priority: .userInitiated) { () -> [GroupRow] in
-                    let prefs = snapshotBox.value.channelPrefs
-                    var map: [String: Int] = [:]
-                    for (idx, ch) in snapshotBox.value.allEnabledChannels.enumerated() {
-                        if (idx & 1023) == 0 && Task.isCancelled { return [] }
-                        let raw = prefs[ch.channelId]?.customGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let grp = (raw?.isEmpty == false ? raw! : ch.bucket)
-                        if !grp.isEmpty { map[grp, default: 0] += 1 }
+                    let groups = AppleGuideRows.shared.groups(state: snapshotBox.value) {
+                        KotlinBoolean(bool: Task.isCancelled)
                     }
-                    return map.keys.sorted().map { name in
-                        GroupRow(
-                            name: name,
-                            folded: CatalogSortPolicy.shared.foldGroupKey(raw: name),
-                            count: map[name] ?? 0
-                        )
+                    guard !Task.isCancelled else { return [] }
+                    return groups.map {
+                        GroupRow(name: $0.name, folded: $0.folded, count: Int($0.channelCount))
                     }
                 }
                 let rows = await withTaskCancellationHandler {
@@ -417,6 +415,8 @@ struct AppleHiddenChannelsSheet: View {
 
     @State private var hiddenRows: [HiddenRow] = []
     @State private var isLoading = true
+    @State private var restoring = false
+    @State private var restoreFailed = false
 
     var body: some View {
         let _ = model.catalogSlice
@@ -428,13 +428,26 @@ struct AppleHiddenChannelsSheet: View {
                 if !hiddenRows.isEmpty {
                     Section {
                         Button(model.loc("guide_show_all_channels")) {
-                            guard !model.currentState.isMutationRestricted else { return }
-                            for row in hiddenRows {
-                                model.store.setChannelHidden(channelId: row.channelId, hidden: false, title: row.title)
+                            guard !model.currentState.isMutationRestricted, !restoring else { return }
+                            let owner = st.activeProfile.id
+                            let requested = hiddenRows.map(\.channelId)
+                            restoring = true
+                            restoreFailed = false
+                            Task {
+                                defer { restoring = false }
+                                let restored = (try? await model.store.showHiddenChannels(
+                                    profileId: owner, channelIds: requested
+                                )) ?? []
+                                guard model.currentState.activeProfile.id == owner else { return }
+                                let completed = Set(restored)
+                                hiddenRows.removeAll { completed.contains($0.channelId) }
+                                restoreFailed = !hiddenRows.isEmpty
                             }
-                            hiddenRows = []
                         }
-                        .disabled(st.isMutationRestricted)
+                        .disabled(st.isMutationRestricted || restoring)
+                        if restoreFailed {
+                            Text(model.loc("apple_unhide_error", fallback: "Some channels could not be restored.")).foregroundStyle(theme.error)
+                        }
                     }
                 }
                 Section {
@@ -462,7 +475,7 @@ struct AppleHiddenChannelsSheet: View {
                                     hiddenRows.removeAll { $0.channelId == row.channelId }
                                 }
                                 .buttonStyle(.bordered)
-                                .disabled(st.isMutationRestricted)
+                            .disabled(st.isMutationRestricted || restoring)
                             }
                         }
                     }
@@ -477,17 +490,12 @@ struct AppleHiddenChannelsSheet: View {
             .task(id: cacheKey) {
                 let snapshotBox = UncheckedSendable(value: st)
                 let worker = Task.detached(priority: .userInitiated) { () -> [HiddenRow] in
-                    let prefs = snapshotBox.value.channelPrefs
-                    let hiddenIds = Set(prefs.compactMap { $0.value.hidden ? $0.key : nil })
-                    guard !hiddenIds.isEmpty else { return [] }
-                    var found: [HiddenRow] = []
-                    for (idx, ch) in snapshotBox.value.allEnabledChannels.enumerated() {
-                        if (idx & 1023) == 0 && Task.isCancelled { return [] }
-                        if hiddenIds.contains(ch.channelId) {
-                            let custom = prefs[ch.channelId]?.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let title = (custom?.isEmpty == false ? custom! : ch.title)
-                            found.append(HiddenRow(channelId: ch.channelId, title: title, bucket: ch.bucket))
-                        }
+                    let hidden = AppleGuideRows.shared.hidden(state: snapshotBox.value) {
+                        KotlinBoolean(bool: Task.isCancelled)
+                    }
+                    guard !Task.isCancelled else { return [] }
+                    let found = hidden.map {
+                        HiddenRow(channelId: $0.channelId, title: $0.title, bucket: $0.bucket)
                     }
                     return found.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
                 }

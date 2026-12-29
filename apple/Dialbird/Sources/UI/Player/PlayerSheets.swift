@@ -1,6 +1,56 @@
 import SwiftUI
 import DialbirdCore
 
+enum PlayerSleepTimer {
+    // A running timer restored from outside this view has no known preset.
+    static func selection(isRunning: Bool, chosen: Int?) -> Int? {
+        guard isRunning else { return 0 }
+        return chosen == 0 ? nil : chosen
+    }
+}
+
+/// Filter the queue against current profile rules only when the picker needs it.
+/// Transport clock changes do not need to bridge or filter the entire queue.
+struct PlayerEpisodePicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    @Binding var panel: PlayerOverlayView.Panel?
+
+    var body: some View {
+        let sp = model.playerSlice.singlePlayer
+        let episodes = model.store.getAdjacentSeriesEpisodes()
+        NavigationStack {
+            List {
+                ForEach(episodes, id: \.episodeId) { ep in
+                    let isCur = ep.isCurrent || ep.episodeId == sp.activeEpisodeId
+                    Button {
+                        _ = model.store.switchActiveSeriesEpisode(episodeId: ep.episodeId)
+                        panel = nil
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("S\(ep.seasonNumber)E\(ep.episodeNumber) · \(ep.title)")
+                                    .font(DialbirdTheme.font(14, weight: .semibold))
+                            }
+                            Spacer()
+                            if isCur {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(theme.accentText)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("player_episodes"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { panel = nil }
+                }
+            }
+        }
+    }
+}
+
 /// Player modal sheets (Tracks/Options, Manual Catchup, Catchup Diagnostics, UA Recovery, Variants, Episodes, Chapters)
 /// split from `PlayerOverlayView` (`A-MOD-1`, `A-MOD-2`, `A-PARITY-2`).
 extension PlayerOverlayView {
@@ -36,8 +86,7 @@ extension PlayerOverlayView {
                                 Button("\(pct)%") {
                                     model.setAudioGainPercent(pct, channelId: chId)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(currentGain == pct ? theme.darkOverlayTheme.accent : theme.pillIdle)
+                                .buttonStyle(.dialbirdChoice(currentGain == pct))
                             }
                             Button("+10%") {
                                 model.setAudioGainPercent(min(200, currentGain + 10), channelId: chId)
@@ -90,7 +139,7 @@ extension PlayerOverlayView {
                         Text(model.loc("settings_engine_compatibility")).tag(PlaybackEnginePreference.compatibility)
                     }
                     Button(model.loc("player_engine_reload_stream")) {
-                        showTracksSheet = false
+                        panel = nil
                         model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
                     }
                     .buttonStyle(.bordered)
@@ -143,8 +192,8 @@ extension PlayerOverlayView {
                 if let activeCh = activeChannel(for: sp, state: st) {
                     Section(model.loc("catchup_diagnostics_section")) {
                         Button(model.loc("catchup_test_btn")) {
-                            showTracksSheet = false
-                            model.runCatchupDiagnostics(channel: activeCh)
+                            panel = nil
+                            pendingDiagnostics = activeCh
                         }
                     }
                 }
@@ -167,7 +216,7 @@ extension PlayerOverlayView {
                     Section(model.loc("vod_offline_downloads_title")) {
                         Button(model.loc("vod_download_btn")) {
                             _ = model.store.downloadActiveIptvVodItem()
-                            showTracksSheet = false
+                            panel = nil
                         }
                         .buttonStyle(.bordered)
                     }
@@ -183,7 +232,7 @@ extension PlayerOverlayView {
                                 set: { newMode in
                                     model.setPlexPreferredPlaybackMode(newMode)
                                     if plexTarget != nil {
-                                        showTracksSheet = false
+                                        panel = nil
                                         model.store.changeActivePlexPlaybackMode(mode: newMode)
                                     }
                                 }
@@ -209,12 +258,11 @@ extension PlayerOverlayView {
                                 .font(DialbirdTheme.font(13, weight: .semibold))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ForEach([30, 50, 70, 85, 100], id: \.self) { pct in
+                                    ForEach(DialbirdTheme.pgsBrightnessPresets, id: \.self) { pct in
                                         Button("\(pct)%") {
                                             model.store.setPgsHdrBrightnessPercent(percent: Int32(pct))
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(st.pgsHdrBrightnessPercent == Int32(pct) ? theme.darkOverlayTheme.accent : theme.pillIdle)
+                                        .buttonStyle(.dialbirdChoice(st.pgsHdrBrightnessPercent == Int32(pct)))
                                     }
                                 }
                             }
@@ -256,7 +304,7 @@ extension PlayerOverlayView {
                 }
 
                 Section(model.loc("player_captions_subtitles")) {
-                    Button(model.loc("player_captions_off_disable")) {
+                    Button {
                         model.store.selectSubtitleTrack(option: nil)
                         if sp.isPlexPlayback,
                            let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
@@ -268,6 +316,12 @@ extension PlayerOverlayView {
                                     subtitleStreamId: 0
                                 )
                             }
+                        }
+                    } label: {
+                        HStack {
+                            Text(model.loc("player_captions_off_disable"))
+                            Spacer()
+                            if !sp.subtitleTracks.contains(where: \.isSelected) { Image(systemName: "checkmark") }
                         }
                     }
                     ForEach(sp.subtitleTracks, id: \.trackId) { track in
@@ -302,7 +356,7 @@ extension PlayerOverlayView {
 
                     if model.isMpvActiveOnPrimarySlot {
                         Button {
-                            showTracksSheet = false
+                            panel = nil
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 showSubSyncBar = true
                             }
@@ -335,12 +389,25 @@ extension PlayerOverlayView {
                 }
 
                 Section(model.loc("player_sleep_timer")) {
-                    HStack {
-                        ForEach([0, 15, 30, 60, 90], id: \.self) { mins in
-                            Button(mins == 0 ? model.loc("common_off") : "\(mins)m") {
-                                model.store.setSleepTimerMinutes(minutes: mins == 0 ? nil : KotlinInt(value: Int32(mins)))
+                    DialbirdShelf {
+                        HStack(spacing: 8) {
+                            ForEach([0, 15, 30, 60, 90], id: \.self) { mins in
+                                Button(mins == 0 ? model.loc("common_off") : model.loc("common_minutes_short", Int64(mins))) {
+                                    model.store.setSleepTimerMinutes(minutes: mins == 0 ? nil : KotlinInt(value: Int32(mins)))
+                                    sleepTimerSelection = mins
+                                }
+                                .buttonStyle(.dialbirdChoice(sleepTimerSelection == mins))
+                                .accessibilityAddTraits(sleepTimerSelection == mins ? .isSelected : [])
                             }
-                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .task {
+                        for await deadline in model.store.sleepTimerEndsAtMs {
+                            guard !Task.isCancelled else { break }
+                            sleepTimerSelection = PlayerSleepTimer.selection(
+                                isRunning: deadline != nil,
+                                chosen: sleepTimerSelection
+                            )
                         }
                     }
                 }
@@ -348,7 +415,7 @@ extension PlayerOverlayView {
             .navigationTitle(model.loc("common_options"))
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(model.loc("common_done")) { showTracksSheet = false }
+                    Button(model.loc("common_done")) { panel = nil }
                 }
             }
         }
@@ -371,11 +438,10 @@ extension PlayerOverlayView {
                                 let label = mins >= 60 ? "-\(mins / 60)h" : "-\(mins)m"
                                 Button(label) {
                                     let startSec = nowSec - Int64(mins) * 60
-                                    showManualCatchupSheet = false
+                                    panel = nil
                                     model.playManualCatchup(channel: channel, startEpochSec: startSec, durationMinutes: 120)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(theme.darkOverlayTheme.accent)
+                                .buttonStyle(.dialbirdPrimary)
                             }
                         }
                     }
@@ -407,23 +473,23 @@ extension PlayerOverlayView {
                         .buttonStyle(.bordered)
                     }
                     Button(model.loc("catchup_play_selected_btn")) {
-                        showManualCatchupSheet = false
+                        panel = nil
                         model.playManualCatchup(channel: channel, startEpochSec: targetEpochSec, durationMinutes: 120)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                 }
 
                 Section(model.loc("catchup_diagnostics_section")) {
                     Button(model.loc("catchup_test_btn")) {
-                        showManualCatchupSheet = false
-                        model.runCatchupDiagnostics(channel: channel)
+                        panel = nil
+                        pendingDiagnostics = channel
                     }
                 }
             }
             .navigationTitle(model.loc("catchup_go_back_to_title"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { showManualCatchupSheet = false }
+                    Button(model.loc("common_close")) { panel = nil }
                 }
             }
         }
@@ -477,7 +543,7 @@ extension PlayerOverlayView {
                 } else if let err = diag.error {
                     Section(diag.channelTitle) {
                         Text(err)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
                 }
             }
@@ -524,7 +590,7 @@ extension PlayerOverlayView {
                 set: { if !$0 { pendingDefaultAgent = nil } }
             ), presenting: pendingDefaultAgent) { agent in
                 Button(model.loc("common_confirm")) {
-                    showUserAgentPicker = false
+                    panel = nil
                     guard !model.currentState.isMutationRestricted else {
                         model.store.showToast(msg: model.loc("parental_access_required"), action: nil)
                         return
@@ -536,7 +602,7 @@ extension PlayerOverlayView {
             } message: { agent in Text(agent) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { showUserAgentPicker = false }
+                    Button(model.loc("common_close")) { panel = nil }
                 }
             }
         }
@@ -560,7 +626,7 @@ extension PlayerOverlayView {
                     let isCurrent = variant.variantId == sp.activeStreamVariantId || variant.channelId == sp.activeChannelId
                     Button {
                         _ = model.store.switchActiveChannelStreamVariant(variantKeyOrUrl: variant.variantId)
-                        showVariantsSheet = false
+                        panel = nil
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -584,41 +650,7 @@ extension PlayerOverlayView {
             .navigationTitle(model.loc("player_stream_variants"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { showVariantsSheet = false }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    func episodesSwitcherSheet(_ sp: ActivePlaybackState) -> some View {
-        let episodes = sp.adjacentEpisodes.isEmpty ? model.store.getAdjacentSeriesEpisodes() : sp.adjacentEpisodes
-        NavigationStack {
-            List {
-                ForEach(episodes, id: \.episodeId) { ep in
-                    let isCur = ep.isCurrent || ep.episodeId == sp.activeEpisodeId
-                    Button {
-                        _ = model.store.switchActiveSeriesEpisode(episodeId: ep.episodeId)
-                        showEpisodesSheet = false
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("S\(ep.seasonNumber)E\(ep.episodeNumber) · \(ep.title)")
-                                    .font(DialbirdTheme.font(14, weight: .semibold))
-                            }
-                            Spacer()
-                            if isCur {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(theme.accentText)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle(model.loc("player_episodes"))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { showEpisodesSheet = false }
+                    Button(model.loc("common_close")) { panel = nil }
                 }
             }
         }
@@ -632,7 +664,7 @@ extension PlayerOverlayView {
                     Button {
                         currentPosMs = ch.startMs
                         model.store.seekToSinglePlayer(positionMs: ch.startMs)
-                        showChaptersSheet = false
+                        panel = nil
                     } label: {
                         HStack {
                             Text(ch.name.isEmpty ? model.loc("player_chapter_number", Int64(ch.index + 1)) : ch.name)
@@ -648,7 +680,7 @@ extension PlayerOverlayView {
             .navigationTitle(model.loc("player_chapters"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { showChaptersSheet = false }
+                    Button(model.loc("common_close")) { panel = nil }
                 }
             }
         }

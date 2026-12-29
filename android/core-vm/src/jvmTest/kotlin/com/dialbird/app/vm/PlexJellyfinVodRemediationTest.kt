@@ -1360,9 +1360,10 @@ class PlexJellyfinVodRemediationTest {
                 val body = when (action) {
                     "handshake" -> """{"js":{"token":"tok-1"}}"""
                     "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                    "get_categories" -> """{"js":[{"id":"c1","title":"Movies","censored":"0"}]}"""
                     "get_ordered_list" -> {
                         searchQueriesSent.add(req.url.queryParameter("search").orEmpty())
-                        """{"js":{"data":[{"id":"m1","name":"Matrix","cmd":"ffmpeg https://vod.example.invalid/m1.mp4"}],"total_items":"1","max_page_items":"10"}}"""
+                        """{"js":{"data":[{"id":"m1","category_id":"c1","name":"Matrix","cmd":"ffmpeg https://vod.example.invalid/m1.mp4"}],"total_items":"1","max_page_items":"10"}}"""
                     }
                     else -> """{"js":{}}"""
                 }

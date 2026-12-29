@@ -115,8 +115,8 @@ object DispatcharrChannelMatcher {
         private val byDeterministicId = HashMap<String, Int>(serverChannels.size * 2)
         private val byId = HashMap<Int, Int>(serverChannels.size)
         private val byUuidLower = HashMap<String, Int>(serverChannels.size)
-        private val byNumAndName = HashMap<Pair<String, String>, Int>(serverChannels.size)
-        private val byTvgLower = HashMap<String, Int>(serverChannels.size)
+        private val byNumAndName = HashMap<Pair<String, String>, Int?>(serverChannels.size)
+        private val byTvgLower = HashMap<String, Int?>(serverChannels.size)
         private val uniqueByNum = HashMap<String, Int?>(serverChannels.size)
         private val uniqueByName = HashMap<String, Int?>(serverChannels.size)
 
@@ -137,10 +137,10 @@ object DispatcharrChannelMatcher {
                 val name = srv.name.trim().lowercase()
                 if (num.isNotEmpty() && name.isNotEmpty()) {
                     val pair = num to name
-                    if (pair !in byNumAndName) byNumAndName[pair] = srv.id
+                    byNumAndName[pair] = if (pair in byNumAndName && byNumAndName[pair] != srv.id) null else srv.id
                 }
                 val tvg = srv.tvgId.trim().lowercase()
-                if (tvg.isNotEmpty() && tvg !in byTvgLower) byTvgLower[tvg] = srv.id
+                if (tvg.isNotEmpty()) byTvgLower[tvg] = if (tvg in byTvgLower && byTvgLower[tvg] != srv.id) null else srv.id
                 if (num.isNotEmpty()) {
                     uniqueByNum[num] = if (num in uniqueByNum) null else srv.id
                 }
@@ -169,10 +169,10 @@ object DispatcharrChannelMatcher {
             val normNum = channel.channelNumber?.toString()?.trim().orEmpty()
 
             if (normNum.isNotEmpty() && normTitle.isNotEmpty()) {
-                byNumAndName[normNum to normTitle]?.let { return it }
+                if ((normNum to normTitle) in byNumAndName) return byNumAndName[normNum to normTitle]
             }
             if (normTvg.isNotEmpty()) {
-                byTvgLower[normTvg]?.let { return it }
+                if (normTvg in byTvgLower) return byTvgLower[normTvg]
             }
             if (normNum.isNotEmpty()) {
                 uniqueByNum[normNum]?.let { return it }
@@ -434,7 +434,9 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             onTokenRefreshed = onTokenRefreshed,
             tokenSession = tokenSession,
         ) { body ->
-            out.addAll(parseChannels(body))
+            val rows = parseChannelRows(body)
+            if (rows.size != body.size) throw IOException("Invalid Dispatcharr channel")
+            out.addAll(rows)
         }
         val snapshot: List<DispatcharrServerChannel> = ImmutableServerChannelList(out.toList())
         kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
@@ -547,7 +549,9 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             userAgent = userAgent,
             onTokenRefreshed = onTokenRefreshed,
         ) { body ->
-            out.addAll(parseRecordings(cfg, body, sourceId = sourceId, sourceName = sourceName))
+            val rows = parseRecordingRows(cfg, body, sourceId, sourceName)
+            if (rows.size != body.size) throw IOException("Invalid Dispatcharr recording")
+            out.addAll(rows)
         }
         return enrichMissingChannelNames(
             cfg = cfg,
@@ -566,14 +570,14 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         userAgent: String,
         onTokenRefreshed: suspend (String) -> Unit,
         tokenSession: TokenSession = TokenSession(secrets.dispatcharrApiToken),
-        onPageBody: (String) -> Unit,
+        onPageBody: (JsonArray) -> Unit,
     ) {
         var nextUrl: String? = initialUrl
         val seen = HashSet<String>(4)
         var page = 0
         while (nextUrl != null && page < MAX_PAGINATION_PAGES) {
             val cur = nextUrl
-            if (!seen.add(cur)) break
+            if (!seen.add(cur)) throw IOException("Repeated Dispatcharr page")
             page++
             val body = executeWithAuthRetry(
                 cfg = cfg,
@@ -585,8 +589,16 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 onTokenRefreshed = onTokenRefreshed,
                 tokenSession = tokenSession,
             )
-            onPageBody(body)
-            val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+            val pageJson = runCatching { json.parseToJsonElement(body) }.getOrNull()
+                ?: throw IOException("Invalid Dispatcharr response")
+            val items = extractItemsArray(pageJson) ?: throw IOException("Missing Dispatcharr results")
+            onPageBody(items)
+            val obj = pageJson as? JsonObject
+            val link = obj?.get("next")
+            if (link != null && link !is kotlinx.serialization.json.JsonNull &&
+                (link !is JsonPrimitive || !link.isString || link.content.isBlank())) {
+                throw IOException("Invalid Dispatcharr pagination link")
+            }
             val rawNext = obj?.stringOrNull("next")
             val resolvedNext = if (!rawNext.isNullOrBlank()) {
                 cur.toParsedHttpUrlOrNull()?.resolve(rawNext)?.toString()
@@ -601,6 +613,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 null
             }
         }
+        if (nextUrl != null) throw IOException("Incomplete Dispatcharr pagination")
     }
 
     suspend fun scheduleRecording(
@@ -634,7 +647,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         } catch (_: Exception) {
             null
         }
-        findExistingSafe()?.let { return it }
+        findExisting()?.let { return it }
 
         val payload = buildJsonObject {
             put("channel", channelId)
@@ -828,6 +841,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             HttpRequestSpec(
                 url = parsed.toString(),
                 method = methodUpper,
+                rejectMethodRewrite = methodUpper != "GET",
                 headers = hdrs,
                 userAgent = userAgent,
                 rawBody = bodyBytes,
@@ -838,12 +852,20 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             ),
         )
         if (resp.code !in 200..299) throw DispatcharrHttpException(resp.code)
+        // A proxy serving an interactive login page did not acknowledge the mutation.
+        if (methodUpper != "GET" && resp.bodyText.trimStart().startsWith("<")) {
+            throw IOException("Unexpected response to Dispatcharr operation")
+        }
         return resp.bodyText
     }
 
     fun parseChannels(rawJson: String): List<DispatcharrServerChannel> {
         val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
         val array = extractItemsArray(elem) ?: return emptyList()
+        return parseChannelRows(array)
+    }
+
+    private fun parseChannelRows(array: JsonArray): List<DispatcharrServerChannel> {
         return array.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
             val id = obj.intOrNull("id") ?: return@mapNotNull null
@@ -867,6 +889,10 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
     ): List<DispatcharrServerRecording> {
         val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
         val array = extractItemsArray(elem) ?: return emptyList()
+        return parseRecordingRows(cfg, array, sourceId, sourceName)
+    }
+
+    private fun parseRecordingRows(cfg: DispatcharrConfig, array: JsonArray, sourceId: String, sourceName: String): List<DispatcharrServerRecording> {
         return array.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
             parseRecordingObject(cfg, obj, sourceId = sourceId, sourceName = sourceName)
@@ -894,8 +920,9 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             ?: (customProps?.get("program") as? JsonObject)?.stringOrNull("title")
             ?: obj.stringOrNull("name")
             ?: channelName.ifBlank { "Recording #$id" }
-        val startEpoch = parseIsoEpochSec(obj.stringOrNull("start_time"))
-        val endEpoch = parseIsoEpochSec(obj.stringOrNull("end_time"))
+        // The API can return ISO text or numeric epochs. Preserve either form for exact retry matching.
+        val startEpoch = parseIsoEpochSec(obj.stringOrNull("start_time") ?: obj.longOrNull("start_time")?.toString())
+        val endEpoch = parseIsoEpochSec(obj.stringOrNull("end_time") ?: obj.longOrNull("end_time")?.toString())
         val statusStr = obj.stringOrNull("status") ?: obj.stringOrNull("state")
             ?: customProps?.stringOrNull("status")
         // Dispatcharr creates the task before its worker writes the first status.

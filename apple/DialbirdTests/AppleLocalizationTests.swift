@@ -134,6 +134,30 @@ final class AppleLocalizationTests: XCTestCase {
         XCTAssertEqual(AppleStringsBridge.cldrPluralCategory(for: 1, languageTag: "ko"), "other")
     }
 
+    func testCatalogFallbackDirectionAndPluralRulesMatchTheRenderedLanguage() {
+        XCTAssertEqual(DialbirdLocales.normalizedTag("zh_Hans_CN"), "zh-Hans")
+        XCTAssertEqual(DialbirdLocales.normalizedTag("pt-PT"), "pt-BR")
+        XCTAssertNotEqual(DialbirdLocales.normalizedTag("zh-Hant-TW"), "zh-Hans")
+        let preferences = ["he-IL", "ar-EG", "fr"]
+        XCTAssertEqual(DialbirdLocales.resolvedTag("", preferredLanguages: preferences), "ar")
+        XCTAssertEqual(AppleStringsBridge.resolveLocaleKeys(
+            languageTag: "", availableKeys: ["fr", "en", "ar"], preferredLanguages: preferences
+        ).first, "ar")
+        XCTAssertEqual(AppleStringsBridge.resolveLocaleKeys(
+            languageTag: "xx", availableKeys: ["ar", "fr", "en"]
+        ).first, "en")
+        let bridge = AppleStringsBridge(loctableOverride: [
+            "fr": [:],
+            "en": ["items": [
+                "NSStringLocalizedFormatKey": "%#@count@",
+                "count": ["one": "%1$lld item", "other": "%1$lld items"]
+            ]]
+        ])
+        bridge.setLanguageTag("fr")
+        XCTAssertEqual(bridge.pluralString(forKey: "items", count: 0), "0 items")
+        XCTAssertEqual(AppleStringsBridge.cldrPluralCategory(for: .min, languageTag: "en"), "other")
+    }
+
     func testAppleStringsBridgeRuntimeLocaleSwitchingAndPlurals() throws {
         XCTAssertEqual(DialbirdLocales.supported.count, 18)
         XCTAssertEqual(DialbirdLocales.normalizedTag("zh-CN"), "zh-Hans")

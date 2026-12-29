@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,7 @@ import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.resolveOnboardingSteps
+import com.dialbird.app.ui.DialbirdPlayGlyph
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
@@ -103,24 +105,31 @@ fun OnboardingScreen(
     var showJellyfinModal by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val primaryFocus = remember { FocusRequester() }
+    val demoFocus = remember { FocusRequester() }
     val stepContentFocus = remember { FocusRequester() }
     val privacyFocus = remember { FocusRequester() }
     val focusRestoreScope = rememberTvFocusRestoreScope()
 
     // UI-P0-13: Restore TV focus after dismissing Privacy, Source Editor, TV Clone, Jellyfin, or LAN Setup modals.
     val anyModalOpen = showPrivacy || editorTarget != null || showTvCloneImport || showJellyfinModal || state.lanSetup.isActive
+    val overlayVisible by androidx.compose.runtime.rememberUpdatedState(anyModalOpen)
     val canDemo = currentStepKind == OnboardingStepKind.WELCOME && !anyModalOpen &&
         !state.isProfileSelectionRequired && !state.isProfilePickerVisible && !state.isMutationRestricted &&
         !state.singlePlayer.isSinglePlayerOpen && state.multiView.tileChannels.isEmpty() &&
         !state.cast.isConnectingOrConnected && !state.isInPictureInPictureMode
     var showDemo by remember(state.activeProfile.id, canDemo) { mutableStateOf(false) }
+    var restoreDemoFocus by remember(state.activeProfile.id, canDemo) { mutableStateOf(false) }
     if (showDemo) {
-        LocalTvDemo(onExit = { showDemo = false })
+        LocalTvDemo(onExit = {
+            restoreDemoFocus = state.isTvDevice
+            showDemo = false
+        })
         return
     }
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestoreScope.lastFocused ?: stepContentFocus },
+        fallbackTarget = primaryFocus,
         enabled = state.isTvDevice,
     )
 
@@ -135,19 +144,24 @@ fun OnboardingScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
         val shortWindow = maxHeight < 420.dp
         val density = LocalDensity.current
+        val compactModules = currentStepKind == OnboardingStepKind.MODULES &&
+            (shortWindow || (maxHeight < 560.dp && density.fontScale > 1.2f))
         val imeInsets = WindowInsets.ime
         val editingShortWindow by remember(shortWindow, density, imeInsets) {
             derivedStateOf { shortWindow && imeInsets.getBottom(density) > 0 }
         }
         val safeX = if (state.isTvDevice) maxWidth * 0.05f else 14.dp
+        val maxSkipWidth = (maxWidth - safeX * 2).coerceAtLeast(0.dp) * 0.48f
         val safeY = if (state.isTvDevice) maxHeight * 0.05f else if (shortWindow) 2.dp else 12.dp
         val activeLocale = rememberActiveDialbirdLocale()
         val displayTitleFont = rememberDialbirdDisplayFontFamily(activeLocale)
 
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = safeX, vertical = safeY),
+                .align(Alignment.TopCenter)
+                .padding(horizontal = safeX, vertical = safeY)
+                .widthIn(max = 864.dp)
+                .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(if (shortWindow) 2.dp else 10.dp),
         ) {
             if (!editingShortWindow) Row(
@@ -159,14 +173,14 @@ fun OnboardingScreen(
                     Text(
                         text = stringResource(Res.string.onboarding_step_indicator, safeStepIndex + 1, steps.size),
                         color = DialbirdAccentText,
-                        fontSize = 11.sp,
+                        fontSize = if (shortWindow) 11.sp else 12.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
                         text = stringResource(
                             when (currentStepKind) {
                                 OnboardingStepKind.WELCOME -> Res.string.onboarding_title_welcome
-                                OnboardingStepKind.MODULES -> Res.string.onboarding_title_modules
+                                OnboardingStepKind.MODULES -> if (compactModules) Res.string.settings_cat_modules else Res.string.onboarding_title_modules
                                 OnboardingStepKind.MARKETS -> Res.string.onboarding_title_local_stations
                                 OnboardingStepKind.LEAGUES -> Res.string.onboarding_title_sports_leagues
                                 OnboardingStepKind.TEAMS -> Res.string.onboarding_title_favorite_teams
@@ -177,14 +191,21 @@ fun OnboardingScreen(
                         ),
                         fontFamily = displayTitleFont,
                         color = DialbirdWhite,
-                        fontSize = if (state.isTvDevice) 26.sp else if (shortWindow) 17.sp else 22.sp,
+                        fontSize = if (state.isTvDevice) 26.sp else if (shortWindow || compactModules) 17.sp else 22.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
                 }
 
                 if (state.onboardingCanDismiss || safeStepIndex > 0) {
-                    DialbirdActionPill(stringResource(Res.string.onboarding_skip_setup), selected = false) {
+                    // An unconstrained translation can consume the entire header width,
+                    // wrapping the step counter down the page and hiding the module list.
+                    val skipSetup = stringResource(Res.string.onboarding_skip_setup)
+                    DialbirdActionPill(
+                        label = if (compactModules) stringResource(Res.string.onboarding_skip_compact) else skipSetup,
+                        contentDescription = skipSetup.takeIf { compactModules },
+                        modifier = if (compactModules) Modifier.widthIn(max = maxSkipWidth) else Modifier,
+                    ) {
                         if (draftModules.iptvLive || draftModules.hasAnyVod) {
                             viewModel.setEnabledAppModules(draftModules)
                         }
@@ -207,7 +228,7 @@ fun OnboardingScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(if (i == safeStepIndex) 5.dp else 3.dp)
+                            .height(if (i == safeStepIndex) 4.dp else 3.dp)
                             .clip(OnboardingProgressShape)
                             .background(segColor),
                     )
@@ -229,6 +250,7 @@ fun OnboardingScreen(
                         firstFocus = stepContentFocus,
                         modules = draftModules,
                         showValidationError = modulesValidationError,
+                        compact = compactModules,
                         validationErrorSeq = modulesValidationSeq,
                         onUpdateModules = { updated ->
                             draftModules = updated
@@ -298,14 +320,19 @@ fun OnboardingScreen(
             LaunchedEffect(
                 currentStepKind,
                 state.isTvDevice,
-                anyModalOpen,
+                // Modal dismissal belongs to RestoreFocusOnOverlayDismiss, not initial step focus.
                 state.sources.isNotEmpty(),
                 state.plex.isConfigured,
                 state.jellyfin.isConfigured,
             ) {
-                if (!state.isTvDevice || anyModalOpen) return@LaunchedEffect
+                if (!state.isTvDevice || overlayVisible) return@LaunchedEffect
                 withFrameNanos { }
+                if (overlayVisible) return@LaunchedEffect
                 val target = when {
+                    canDemo && restoreDemoFocus -> {
+                        restoreDemoFocus = false
+                        demoFocus
+                    }
                     currentStepKind == OnboardingStepKind.WELCOME -> primaryFocus
                     currentStepKind == OnboardingStepKind.PLAYLIST && state.sources.isNotEmpty() -> primaryFocus
                     currentStepKind == OnboardingStepKind.PLEX_SIGN_IN && state.plex.isConfigured -> primaryFocus
@@ -335,6 +362,8 @@ fun OnboardingScreen(
                     DialbirdActionPill(
                         stringResource(Res.string.demo_try),
                         modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+                        focusRequester = demoFocus,
+                        leadingIcon = { DialbirdPlayGlyph(tint = it, size = 16.dp) },
                         maxLines = 2,
                     ) { showDemo = true }
                 } else {
@@ -350,7 +379,7 @@ fun OnboardingScreen(
                     label = nextLabel,
                     selected = true,
                     accentTint = DialbirdGold,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f, fill = false).widthIn(min = 136.dp),
                     maxLines = 2,
                     focusRequester = primaryFocus,
                 ) {
@@ -371,7 +400,7 @@ fun OnboardingScreen(
             }
         }
 
-        if (showPrivacy) PrivacyPolicyDialog { showPrivacy = false }
+        if (showPrivacy) PrivacyPolicyDialog(state) { showPrivacy = false }
         if (showJellyfinModal) {
             JellyfinConfigDialog(
                 jellyfinState = state.jellyfin,

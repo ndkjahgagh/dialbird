@@ -7,6 +7,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -102,44 +106,42 @@ internal class GuideWindowSliceCache(
     private val maxEntries: Int = 180,
 ) {
     private val maxSlotEntries: Int = maxEntries.coerceAtLeast(1) * 2
-    private val slots = LinkedHashMap<String, MutableState<LoadedGuideSlice?>>(256, 0.75f, true)
-    private val statusSlots = LinkedHashMap<String, MutableState<GuideSliceLoadStatus>>(256, 0.75f, true)
+    private val slots = mutableStateMapOf<String, LoadedGuideSlice>()
+    private val statusSlots = mutableStateMapOf<String, GuideSliceLoadStatus>()
+    private val statusOrder = LinkedHashSet<String>()
     private var nextRevision: Int = 0
-    private val lru = object : LinkedHashMap<String, LoadedGuideSlice>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LoadedGuideSlice>?): Boolean {
-            val evict = size > maxEntries
-            if (evict && eldest != null) {
-                slots.remove(eldest.key)?.value = null
-                statusSlots.remove(eldest.key)?.value = GuideSliceLoadStatus.IDLE
+    private val lru = LinkedHashMap<String, LoadedGuideSlice>(256, 0.75f, true)
+
+    // Readers must continue observing the same key across eviction and refetch.
+    // Reads during composition never allocate entries or reorder the load cache.
+    fun slot(channelId: String): State<LoadedGuideSlice?> =
+        derivedStateOf(structuralEqualityPolicy()) { slots[channelId] }
+
+    fun loadStatusSlot(channelId: String): State<GuideSliceLoadStatus> =
+        derivedStateOf(structuralEqualityPolicy()) { statusSlots[channelId] ?: GuideSliceLoadStatus.IDLE }
+
+    private fun setStatus(id: String, next: GuideSliceLoadStatus) {
+        statusOrder.remove(id)
+        if (next == GuideSliceLoadStatus.IDLE) {
+            statusSlots.remove(id)
+        } else {
+            statusSlots[id] = next
+            statusOrder.add(id)
+        }
+        if (statusOrder.size <= maxSlotEntries) return
+        val iter = statusOrder.iterator()
+        while (statusOrder.size > maxSlotEntries && iter.hasNext()) {
+            val key = iter.next()
+            if (key != id && key !in lru && statusSlots[key]?.pendingWindowStart == Long.MIN_VALUE) {
+                iter.remove()
+                statusSlots.remove(key)
             }
-            return evict
         }
-    }
-
-    fun slot(channelId: String): MutableState<LoadedGuideSlice?> {
-        slots[channelId]?.let { return it }
-        val created = mutableStateOf<LoadedGuideSlice?>(null)
-        slots[channelId] = created
-        if (slots.size > maxSlotEntries) {
-            pruneUnloadedSlots(preserveKey = channelId)
-        }
-        return created
-    }
-
-    fun loadStatusSlot(channelId: String): MutableState<GuideSliceLoadStatus> {
-        statusSlots[channelId]?.let { return it }
-        val created = mutableStateOf(GuideSliceLoadStatus.IDLE)
-        statusSlots[channelId] = created
-        if (statusSlots.size > maxSlotEntries) {
-            pruneUnloadedSlots(preserveKey = channelId)
-        }
-        return created
     }
 
     fun markPending(channelIds: Set<String>, windowStartSec: Long, windowEndSec: Long, pending: Boolean) {
         for (id in channelIds) {
-            val st = loadStatusSlot(id)
-            val cur = st.value
+            val cur = statusSlots[id] ?: GuideSliceLoadStatus.IDLE
             val next = if (pending) {
                 cur.copy(pendingWindowStart = windowStartSec, pendingWindowEnd = windowEndSec)
             } else if (cur.isPendingFor(windowStartSec, windowEndSec)) {
@@ -147,14 +149,13 @@ internal class GuideWindowSliceCache(
             } else {
                 cur
             }
-            if (next != cur) st.value = next
+            if (next != cur) setStatus(id, next)
         }
     }
 
     fun markFailed(channelIds: Set<String>, windowStartSec: Long, windowEndSec: Long, failed: Boolean) {
         for (id in channelIds) {
-            val st = loadStatusSlot(id)
-            val cur = st.value
+            val cur = statusSlots[id] ?: GuideSliceLoadStatus.IDLE
             val next = if (failed) {
                 cur.copy(failedWindowStart = windowStartSec, failedWindowEnd = windowEndSec)
             } else if (cur.isFailedFor(windowStartSec, windowEndSec)) {
@@ -162,27 +163,11 @@ internal class GuideWindowSliceCache(
             } else {
                 cur
             }
-            if (next != cur) st.value = next
+            if (next != cur) setStatus(id, next)
         }
     }
 
-    private fun pruneUnloadedSlots(preserveKey: String) {
-        val iter = slots.entries.iterator()
-        while (slots.size > maxSlotEntries && iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.key != preserveKey && entry.value.value == null && entry.key !in lru) {
-                iter.remove()
-            }
-        }
-        val statusIter = statusSlots.entries.iterator()
-        while (statusSlots.size > maxSlotEntries && statusIter.hasNext()) {
-            val entry = statusIter.next()
-            if (entry.key != preserveKey && entry.key !in lru && entry.value.value == GuideSliceLoadStatus.IDLE) {
-                statusIter.remove()
-            }
-        }
-    }
-
+    internal fun statusCountForTesting(): Int = statusSlots.size
     internal fun slotCountForTesting(): Int = slots.size
 
     fun isCovered(channelId: String, windowStartSec: Long, windowEndSec: Long): Boolean {
@@ -197,7 +182,16 @@ internal class GuideWindowSliceCache(
             revision = ++nextRevision,
         )
         lru[channelId] = slice
-        slot(channelId).value = slice
+        slots[channelId] = slice
+        if (lru.size > maxEntries) {
+            val oldest = lru.keys.first()
+            lru.remove(oldest)
+            slots.remove(oldest)
+            // A replacement page may still be in flight for the evicted channel.
+            if (statusSlots[oldest]?.pendingWindowStart == Long.MIN_VALUE) {
+                setStatus(oldest, GuideSliceLoadStatus.IDLE)
+            }
+        }
         return slice
     }
 }

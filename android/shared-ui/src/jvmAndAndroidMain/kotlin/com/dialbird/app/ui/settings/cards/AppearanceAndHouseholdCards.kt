@@ -358,6 +358,9 @@ internal fun DvrSettingsCard(
                 )
             }
         }
+        // Keep folder access and the category anchor for existing recordings.
+        // The indexed recording options share the same effective DVR gate as search.
+        if (!state.enabledModules.effectiveDvr) return@SettingsCard
         val smb = state.smbDvr
         val smbActive = smb.enabled && smb.host.isNotBlank() && smb.share.isNotBlank()
         val smbDisplayPath = remember(smb.host, smb.share, smb.subdir) {

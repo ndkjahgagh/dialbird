@@ -11,11 +11,17 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import com.dialbird.app.ui.theme.dialbirdSliderColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.getValue
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -92,13 +98,28 @@ import com.dialbird.shared.ui.generated.resources.settings_plex_play_mode_title
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
-import kotlin.math.round
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.i18n.LocaleFormatters
 
 private val PLAYER_SLEEP_MINUTES = listOf(15, 30, 45, 60, 90, 120)
 private val PLAYER_SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 private val PLAYER_AUDIO_SYNC_OPTIONS = listOf(-200, -100, -50, 0, 50, 100, 200)
 private val PLAYER_AUDIO_GAIN_OPTIONS = listOf(100, 120, 140, 160, 180, 200)
 private val PLAYER_PGS_HDR_BRIGHTNESS_OPTIONS = listOf(30, 50, 70, 85, 100)
+
+@Composable
+private fun SleepCountdown(viewModel: DialbirdStore) {
+    val remainingSec = rememberSleepRemainingSec(viewModel, pollIntervalMs = 1_000L)
+    remainingSec?.let {
+        Text(
+            stringResource(Res.string.player_sleep_auto_stop, it / 60, it % 60),
+            color = DialbirdAccentText,
+            style = TabularTextStyle,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -108,7 +129,7 @@ internal fun SleepTimerDialog(
     onDismiss: () -> Unit,
 ) {
     // UI-P0-10: Migrated onto AdaptiveDialogScaffold with guaranteed initial TV focus and theme-aware tokens.
-    val remainingSec = rememberSleepRemainingSec(viewModel, pollIntervalMs = 1_000L)
+    val endsAtMs by viewModel.sleepTimerEndsAtMs.collectAsStateMultiplatform()
     val firstFocus = remember { FocusRequester() }
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.player_sleep_timer),
@@ -122,15 +143,7 @@ internal fun SleepTimerDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            remainingSec?.let {
-                Text(
-                    stringResource(Res.string.player_sleep_auto_stop, it / 60, it % 60),
-                    color = DialbirdAccentText,
-                    style = TabularTextStyle,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            SleepCountdown(viewModel)
             FlowRow(
                 modifier = Modifier.selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -138,13 +151,14 @@ internal fun SleepTimerDialog(
             ) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_off),
-                    selected = remainingSec == null,
+                    selected = endsAtMs == null,
                     selectable = true,
                     focusRequester = firstFocus,
                 ) { onSelectMinutes(null) }
                 PLAYER_SLEEP_MINUTES.forEach { m ->
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_minutes_label, m),
+                        selectable = true,
                         accentTint = DialbirdGold,
                     ) { onSelectMinutes(m) }
                 }
@@ -316,6 +330,7 @@ internal fun PlayerQuickOptionsDialog(
                     PLAYER_AUDIO_SYNC_OPTIONS.forEach { v ->
                         DialbirdActionPill(
                             formatSignedMsLabel(v),
+                            enabled = audioSyncState.canEdit,
                             selected = displayedAudioOffsetMs == v,
                             selectable = true,
                             accentTint = DialbirdGold,
@@ -483,6 +498,7 @@ internal fun PlayerQuickOptionsDialog(
                     PlaybackEnginePreference.entries.forEach { pref ->
                         DialbirdActionPill(
                             label = stringResource(pref.labelRes()),
+                            enabled = audioSyncState.canEdit,
                             selected = enginePreference == pref,
                             accentTint = DialbirdGold,
                             selectable = true,
@@ -575,6 +591,13 @@ internal fun PlayerQuickOptionsDialog(
                             }
                         }
                     }
+                    val pictureLocale = rememberActiveDialbirdLocale()
+                    val numberFormat = remember(pictureLocale) {
+                        java.text.NumberFormat.getNumberInstance(LocaleFormatters.westernDigitLocale(pictureLocale)).apply {
+                            maximumFractionDigits = 2
+                            isGroupingUsed = false
+                        }
+                    }
                     val intRows = listOf<Triple<StringResource, Int, (Int) -> Unit>>(
                         Triple(
                             Res.string.player_picture_contrast,
@@ -598,13 +621,14 @@ internal fun PlayerQuickOptionsDialog(
                         ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(hue = v)) },
                     )
                     intRows.forEach { (labelRes, value, onChange) ->
+                        val label = stringResource(labelRes)
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("${stringResource(labelRes)}: $value", color = DialbirdWhite, fontSize = 12.sp)
+                                Text("$label: ${numberFormat.format(value)}", color = DialbirdWhite, style = TabularTextStyle, fontSize = 12.sp)
                                 if (isTv) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         DialbirdActionPill("-10") { onChange((value - 10).coerceIn(-100, 100)) }
@@ -615,6 +639,11 @@ internal fun PlayerQuickOptionsDialog(
                             }
                             if (!isTv) {
                                 Slider(
+                                    modifier = Modifier.semantics {
+                                        contentDescription = label
+                                        stateDescription = numberFormat.format(value)
+                                    },
+                                    colors = dialbirdSliderColors(),
                                     value = value.toFloat(),
                                     onValueChange = { onChange(it.toInt().coerceIn(-100, 100)) },
                                     valueRange = -100f..100f,
@@ -622,23 +651,24 @@ internal fun PlayerQuickOptionsDialog(
                             }
                         }
                     }
-                    val sharpLabel = "${round(pictureAdjustments.sharpen * 100f) / 100f}"
+                    val sharpTitle = stringResource(Res.string.player_picture_sharpen)
+                    val sharpLabel = numberFormat.format(pictureAdjustments.sharpen)
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("${stringResource(Res.string.player_picture_sharpen)}: $sharpLabel", color = DialbirdWhite, fontSize = 12.sp)
+                            Text("$sharpTitle: $sharpLabel", color = DialbirdWhite, style = TabularTextStyle, fontSize = 12.sp)
                             if (isTv) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    DialbirdActionPill("-0.25") {
+                                    DialbirdActionPill(numberFormat.format(-0.25)) {
                                         onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = (pictureAdjustments.sharpen - 0.25f).coerceIn(0f, 2f)))
                                     }
                                     DialbirdActionPill("0") {
                                         onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = 0f))
                                     }
-                                    DialbirdActionPill("+0.25") {
+                                    DialbirdActionPill("+" + numberFormat.format(0.25)) {
                                         onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = (pictureAdjustments.sharpen + 0.25f).coerceIn(0f, 2f)))
                                     }
                                 }
@@ -646,6 +676,11 @@ internal fun PlayerQuickOptionsDialog(
                         }
                         if (!isTv) {
                             Slider(
+                                modifier = Modifier.semantics {
+                                    contentDescription = sharpTitle
+                                    stateDescription = sharpLabel
+                                },
+                                colors = dialbirdSliderColors(),
                                 value = pictureAdjustments.sharpen,
                                 onValueChange = {
                                     onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = it.coerceIn(0f, 2f)))

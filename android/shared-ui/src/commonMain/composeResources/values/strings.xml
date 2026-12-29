@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="family_exit_library">Family library</string>
+    <string name="family_support_offline">Family library plays the included demo and private copies of videos an adult selects on this device. These copies stay offline. Remove them in Manage family library. The originals stay in place. Dialbird checks the birth year or family PIN on the device. It stores only a protected PIN verifier and retry limits. It never saves or sends the year.</string>
+    <string name="family_support_parent_help">Ask a parent or guardian to complete the adult check and open Settings → Help in a profile with Kids Mode off.</string>
+    <string name="family_support_data">Cloudflare processes support requests and stores them privately in D1. To limit spam, we use a code derived from your IP address that changes every hour. The support database never stores your IP address. FormSubmit alerts contain only the request type and a random case reference.</string>
     <!-- Brand, Endpoints & Untranslatable Technical Nouns -->
     <string name="app_name" translatable="false">Dialbird</string>
-    <string name="privacy_policy_url" translatable="false">https://dialbird.app/privacy</string>
-    <string name="feedback_endpoint_url" translatable="false">https://dialbird.app/api/feedback</string>
+    <string name="privacy_policy_url" translatable="false">https://dialbird.pages.dev/privacy</string>
+    <string name="feedback_endpoint_url" translatable="false">https://dialbird.pages.dev/api/feedback</string>
     <string name="player_aspect_16_9" translatable="false">16:9</string>
     <string name="player_aspect_4_3" translatable="false">4:3</string>
     <string name="source_mac_placeholder" translatable="false">00:1A:79:00:00:00</string>
@@ -226,6 +230,7 @@
     <string name="onboarding_title_favorite_teams">Favorite teams</string>
     <string name="onboarding_title_connect_provider">Connect a provider</string>
     <string name="onboarding_skip_setup">Skip Setup</string>
+    <string name="onboarding_skip_compact">Skip</string>
     <string name="onboarding_get_started">Get Started</string>
     <string name="onboarding_finish_setup">Finish setup</string>
     <string name="onboarding_welcome_heading">Set up your TV guide</string>
@@ -308,7 +313,7 @@
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">Launch External Player?</string>
     <string name="guide_ext_warning_body">The app you pick will receive this stream's full address, which for most IPTV providers includes your provider username and password, along with request headers that may contain access tokens. Only continue with a player you trust. This notice is shown only once.</string>
-    <string name="guide_ctx_remove_favorite">★ Remove Favorite</string>
+    <string name="guide_ctx_remove_favorite">★︎ Remove Favorite</string>
     <string name="guide_ctx_add_favorite">☆ Add to Favorites</string>
     <string name="guide_ctx_open_external">Open in External Player</string>
     <string name="guide_ctx_unhide_channel">Unhide Channel</string>
@@ -570,6 +575,11 @@
     <string name="recordings_status_partial">Partial</string>
     <string name="recordings_status_failed">Failed</string>
     <string name="recordings_status_skipped">Skipped</string>
+    <string name="recordings_status_deleting">Deleting</string>
+    <string name="sports_espn_period_fmt">Period %1$s</string>
+    <string name="sports_espn_half_fmt">Half %1$s</string>
+    <string name="sports_espn_inning_fmt">Inning %1$s</string>
+    <string name="vod_downloads_quota_summary">%1$s: %2$s / %3$s</string>
     <string name="recordings_status_waiting_resume">Waiting to resume</string>
     <string name="recordings_detail_after_boot">Open Dialbird to resume this recording after the device restart.</string>
     <string name="recordings_detail_stopped_by_user">Stopped by user.</string>
@@ -1114,6 +1124,8 @@
     <string name="a11y_voice_search_channels">Voice search channels and shows</string>
     <string name="a11y_reorder_channels_in">Reorder channels in %1$s</string>
     <string name="a11y_show_group">Show %1$s</string>
+    <string name="a11y_expanded">Expanded</string>
+    <string name="a11y_collapsed">Collapsed</string>
     <string name="a11y_voice_search_replays">Voice search replays</string>
     <string name="a11y_multiview_tile">Tile %1$d, %2$s</string>
     <string name="a11y_open_fullscreen">Open %1$s fullscreen</string>
@@ -1559,7 +1571,6 @@
     <string name="sports_espn_halftime">Halftime</string>
     <string name="sports_espn_mid">Mid</string>
     <string name="sports_espn_ot">OT</string>
-    <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">Top</string>
     <string name="tv_clone_confirm_sas">Check Code</string>
     <string name="tv_clone_hide_manual_fp">Hide Manual Fingerprint</string>
@@ -1593,6 +1604,7 @@
     <string name="err_backup_invalid_smb_subdir">Invalid SMB subfolder in backup.</string>
     <string name="err_backup_unsafe_hdhr_host">Backup HDHomeRun host must be a private LAN address or local hostname.</string>
     <string name="err_backup_id_collision">Backup contains colliding playlist and extra EPG source IDs.</string>
+    <string name="err_backup_partial_restore">Only part of the backup was restored. Some settings could not be saved. Check available storage and try again.</string>
     <string name="err_backup_plaintext_creds_blocked">Unencrypted credential backups are not allowed. Use an encrypted backup with a passphrase.</string>
     <string name="err_backup_invalid_json">Backup file is not valid JSON or uses an unsupported version.</string>
     <string name="err_backup_restore_generic">Could not restore backup. Check the file and try again.</string>
@@ -1940,7 +1952,7 @@
     <string name="vod_download_status_completed">Downloaded</string>
     <string name="vod_download_status_failed">Failed</string>
     <string name="vod_download_status_cancelled">Cancelled</string>
-    <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
+    <string name="vod_tmdb_rating_badge">TMDB ★︎ %1$s</string>
     <string name="vod_cast_label">Cast</string>
     <string name="vod_director_label">Director</string>
     <string name="vod_person_filter_active">Indexed titles featuring %1$s</string>
@@ -2125,7 +2137,7 @@
     <string name="multiview_layout_pip">Picture-in-Picture</string>
     <string name="multiview_pick_live_match">Pick Live Match</string>
     <string name="multiview_zoom_tile">Zoom Tile</string>
-    <string name="guide_now_playing_badge">▶ Playing</string>
+    <string name="guide_now_playing_badge">▶︎ Playing</string>
     <string name="guide_keypad_hint">Dial 1–6 digits</string>
     <string name="guide_synthetic_catchup">Watch Catch-up</string>
     <string name="guide_follow_programme">Follow Program</string>
@@ -2280,6 +2292,9 @@
     <string name="tv_clone_err_invalid_port">Port must be between 1 and 65535.</string>
     <string name="tv_clone_err_probe_failed">Could not connect to the sharing TV.</string>
     <string name="tv_clone_err_import_failed">Could not import settings from the sharing TV.</string>
+    <string name="settings_picker_year_label">Year</string>
+    <string name="settings_picker_month_label">Month</string>
+    <string name="settings_picker_day_label">Day</string>
     <string name="settings_picker_hour_label">Hour</string>
     <string name="settings_picker_minute_label">Minute</string>
     <string name="settings_picker_decrease_a11y">Decrease %1$s</string>
@@ -2396,4 +2411,9 @@
     <string name="guide_all_sources_disabled_body">Turn on a provider in Settings to show channels and guide listings.</string>
     <string name="settings_hidden_channels_label">Hidden Channels</string>
     <string name="player_live_rewind_unavailable">Live rewind is not available on this channel.</string>
+    <string name="settings_backup_trim_legacy">Spaces are preserved. Trim for an older backup</string>
+    <string name="profiles_group_search">Search groups</string>
+    <string name="settings_network_diagnostics_title">Network diagnostics</string>
+    <string name="settings_network_diagnostics_subtitle">Check your provider, DNS settings, connection speed and channel stability.</string>
+    <string name="settings_title_optimizer_reset_confirm">Replace your custom list of words and tags with the defaults? Your changes will be lost.</string>
 </resources>

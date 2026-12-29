@@ -3,7 +3,10 @@ package com.dialbird.app.ui.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -25,7 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.runtime.withFrameNanos
+import com.dialbird.app.ui.requestFocusSafely
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -44,7 +50,6 @@ import com.dialbird.app.data.config.SasEntryResult
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.normalizedPinOrNull
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -72,7 +77,10 @@ fun TvCloneImportDialog(
 ) {
     val scope = rememberCoroutineScope()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val scanBtnFocus = remember { FocusRequester() }
+    val cancelFocus = remember { FocusRequester() }
+    val feedback = remember { BringIntoViewRequester() }
+    val isTv = LocalIsTvDevice.current
+    var wasPulling by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var probing by remember { mutableStateOf(false) }
     var probeSeq by remember { mutableIntStateOf(0) }
@@ -160,6 +168,20 @@ fun TvCloneImportDialog(
         }
     }
 
+    LaunchedEffect(pulling) {
+        if (wasPulling && !pulling && isTv) {
+            withFrameNanos { }
+            cancelFocus.requestFocusSafely()
+        }
+        wasPulling = pulling
+    }
+    LaunchedEffect(errorText, statusText) {
+        if (errorText != null || statusText != null) {
+            withFrameNanos { }
+            feedback.bringIntoView()
+        }
+    }
+
     LaunchedEffect(Unit) {
         scanning = true
         discovered = runSuspendCatching { onDiscoverTvs() }.getOrDefault(emptyList())
@@ -176,18 +198,23 @@ fun TvCloneImportDialog(
     }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.tv_clone_import_title),
         onDismissRequest = onDismiss,
         maxWidth = 580.dp,
         dismissEnabled = !pulling,
-        initialFocusRequester = scanBtnFocus,
+        // Discovery disables Scan before the first frame. Cancel remains available throughout discovery.
+        initialFocusRequester = cancelFocus,
         footer = {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !pulling, onClick = onDismiss)
+                DialbirdActionPill(
+                    stringResource(Res.string.common_cancel), enabled = !pulling,
+                    focusRequester = cancelFocus, onClick = onDismiss,
+                )
                 DialbirdActionPill(
                     label = stringResource(if (pulling) Res.string.tv_clone_importing else Res.string.tv_clone_import_confirm),
                     selected = true,
@@ -236,7 +263,6 @@ fun TvCloneImportDialog(
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -248,9 +274,10 @@ fun TvCloneImportDialog(
                     selected = discovered.isEmpty(),
                     accentTint = DialbirdGold,
                     enabled = !scanning && !pulling,
-                    focusRequester = scanBtnFocus,
+
                 ) {
                     if (scanning || pulling) return@DialbirdActionPill
+                    if (isTv) cancelFocus.requestFocusSafely()
                     scanning = true
                     errorText = null
                     scope.launch {
@@ -269,6 +296,7 @@ fun TvCloneImportDialog(
                         if (parsedPort == null) {
                             errorText = invalidPortErr
                         } else {
+                            if (isTv) cancelFocus.requestFocusSafely()
                             launchCertProbe(host, parsedPort)
                         }
                     }
@@ -357,11 +385,12 @@ fun TvCloneImportDialog(
                     }
                 }
             }
-            val isTvClone = LocalIsTvDevice.current
+
             TvCloneHostPortFields(
                 host = host,
                 port = port,
-                isTv = isTvClone,
+                isTv = isTv,
+                invalidPort = errorText == invalidPortErr,
                 enabled = !pulling,
                 onHostChange = {
                     host = it
@@ -392,6 +421,7 @@ fun TvCloneImportDialog(
                         errorText = null
                     },
                     enabled = !pulling,
+                    isError = errorText == sasRequiredErr,
                     label = { Text(stringResource(Res.string.tv_clone_fp_label)) },
                     placeholder = { Text("AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99") },
                     singleLine = true,
@@ -415,22 +445,15 @@ fun TvCloneImportDialog(
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
-            statusText?.let {
+            val feedbackText = errorText ?: statusText
+            feedbackText?.let {
                 Text(
                     it,
-                    color = DialbirdLiveGreen,
+                    color = if (errorText == null) DialbirdLiveGreen else DialbirdRose,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-            errorText?.let {
-                Text(
-                    it,
-                    color = DialbirdRose,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    modifier = Modifier.bringIntoViewRequester(feedback)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
@@ -443,6 +466,7 @@ private fun TvCloneHostPortFields(
     host: String,
     port: String,
     isTv: Boolean,
+    invalidPort: Boolean,
     enabled: Boolean,
     onHostChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
@@ -465,6 +489,7 @@ private fun TvCloneHostPortFields(
             value = port,
             onValueChange = onPortChange,
             enabled = enabled,
+            isError = invalidPort,
             label = { Text(stringResource(Res.string.tv_clone_port_label)) },
             singleLine = true,
             forceLtr = true,
@@ -472,16 +497,17 @@ private fun TvCloneHostPortFields(
             modifier = mod,
         )
     }
-    if (isTv) {
-        hostField(Modifier.fillMaxWidth())
-        portField(Modifier.fillMaxWidth())
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            hostField(Modifier.weight(0.68f))
-            portField(Modifier.weight(0.32f))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (isTv || maxWidth < 440.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                hostField(Modifier.fillMaxWidth())
+                portField(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                hostField(Modifier.weight(.68f))
+                portField(Modifier.weight(.32f))
+            }
         }
     }
 }

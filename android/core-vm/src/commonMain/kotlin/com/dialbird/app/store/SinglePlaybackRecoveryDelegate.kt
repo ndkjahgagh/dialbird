@@ -1010,7 +1010,7 @@ internal class SinglePlaybackRecoveryDelegate(
                             channelPrograms = store.uiStateHolder.value.epgByChannelId[finishedTarget.channel.channelId].orEmpty(),
                             current = finishedTarget.program,
                             nowEpochSec = nowEpochSec,
-                            isCatchupAvailable = { StreamUrlResolver.isCatchupAvailable(finishedTarget.channel, it, nowEpochSec) },
+                            isCatchupAvailable = { playback.canOfferCatchup(finishedTarget.channel, it, nowEpochSec) },
                         )
                         if (nextCu != null && finishedTarget.nextProgram == null) {
                             val updated = finishedTarget.copy(nextProgram = nextCu)

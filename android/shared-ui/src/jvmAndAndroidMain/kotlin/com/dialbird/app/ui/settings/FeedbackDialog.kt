@@ -1,6 +1,7 @@
 package com.dialbird.app.ui.settings
 
 import com.dialbird.app.DialbirdBuildConstants
+import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -32,8 +33,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdCheckGlyph
+import com.dialbird.app.ui.LocalAdultSession
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.readBoundedDocumentText
 import com.dialbird.app.ui.theme.ClubhouseFocus
@@ -48,6 +49,7 @@ import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
@@ -269,12 +271,39 @@ internal suspend fun submitFeedbackPayload(
     }
 }
 
+// Read the live session at the dialog boundary so a profile change also closes an open form.
 @Composable
-fun FeedbackDialog(onDismiss: () -> Unit) {
-    FeedbackDialogContent(
-        onDismiss = onDismiss,
-        onSubmit = { endpointUrl, snapshot -> submitFeedbackPayload(endpointUrl, snapshot) },
-    )
+internal fun canContactSupport(state: MainUiState): Boolean =
+    PlatformSystemInfo.sdkInt <= 0 || (
+        LocalAdultSession.current && !state.activeProfile.isKidsProfile &&
+            !state.isProfileSelectionRequired && !state.isProfilePickerVisible
+        )
+
+@Composable
+fun FeedbackDialog(state: MainUiState, onDismiss: () -> Unit) {
+    if (!canContactSupport(state)) {
+        AdaptiveDialogScaffold(
+            title = stringResource(Res.string.common_send_feedback),
+            onDismissRequest = onDismiss,
+            maxWidth = 540.dp,
+            autoFocusCloseOnTv = true,
+        ) {
+            Text(
+                text = stringResource(Res.string.family_support_parent_help),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                color = DialbirdTextMuted,
+                fontSize = 15.sp,
+                lineHeight = 23.sp,
+            )
+        }
+        return
+    }
+    key(if (PlatformSystemInfo.sdkInt > 0) state.activeProfile.id else null) {
+        FeedbackDialogContent(
+            onDismiss = onDismiss,
+            onSubmit = { endpointUrl, snapshot -> submitFeedbackPayload(endpointUrl, snapshot) },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -306,6 +335,7 @@ internal fun FeedbackDialogContent(
 
     // UI-P1-18: AdaptiveDialogScaffold (border, heading, initial TV focus, single scroll container).
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(if (caseId.isEmpty()) Res.string.common_send_feedback else Res.string.feedback_received_title),
         onDismissRequest = { if (!sending) onDismiss() },
         maxWidth = 540.dp,
@@ -357,7 +387,6 @@ internal fun FeedbackDialogContent(
             }
         } else null,
     ) {
-        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -403,7 +432,7 @@ internal fun FeedbackDialogContent(
                             Text(
                                 text = "${message.length} / 2000",
                                 color = if (message.length >= 1900) DialbirdRose else DialbirdTextSubtle,
-                                fontSize = 11.sp,
+                                fontSize = if (LocalIsTvDevice.current) 13.sp else 11.sp,
                                 style = TabularTextStyle,
                             )
                         }

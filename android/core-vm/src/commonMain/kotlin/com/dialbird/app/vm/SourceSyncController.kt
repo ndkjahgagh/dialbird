@@ -305,7 +305,9 @@ class SourceSyncController(
                             guideOnlyPlaylistIds = remainingGuides,
                         ),
                     )
-                } else if (remainingGuides.isNotEmpty() || doneGuides.isEmpty()) {
+                } else if (remainingGuides.isEmpty() && doneGuides.isNotEmpty()) {
+                    syncExtraEpgSourcesNow()
+                } else {
                     if (doneGuides.isEmpty()) {
                         syncEpgOnlyNow()
                     } else {
@@ -364,7 +366,7 @@ class SourceSyncController(
         }
     }
 
-    private fun syncSources(ids: Set<String>) {
+    internal fun syncSources(ids: Set<String>) {
         when {
             ids.size == 1 -> syncSingleSource(ids.first())
             ids.size > 1 -> syncDueSources(
@@ -866,16 +868,16 @@ class SourceSyncController(
                     configMutex.withLock {
                         SyncRepository.globalSyncMutex.withLock {
                             val playlists = db.playlistSourceDao().getAll()
-                                .filter { SourceType.fromString(it.sourceType) == SourceType.M3U_PLAYLIST }
+                                .filter {
+                                    SourceType.fromString(it.sourceType) == SourceType.M3U_PLAYLIST &&
+                                        StreamUrlResolver.isSourceConfiguredOnPrivateLan(
+                                            SourceType.M3U_PLAYLIST, secretStore.getSecrets(it.id),
+                                        )
+                                }
                             playlists.forEach {
                                 db.playlistSourceDao().upsert(it.copy(playlistEtag = "", playlistLastModified = ""))
                             }
-                            playlists.filter {
-                                it.enabled && StreamUrlResolver.isSourceConfiguredOnPrivateLan(
-                                    SourceType.M3U_PLAYLIST,
-                                    secretStore.getSecrets(it.id),
-                                )
-                            }.mapTo(mutableSetOf()) { it.id }
+                            playlists.filter { it.enabled }.mapTo(mutableSetOf()) { it.id }
                         }
                     }
                 }
@@ -1015,6 +1017,7 @@ class SourceSyncController(
             val syncedErr = syncExtraEpgSourcesLocked(listOf(entity))
             withContext(mainImmediate) {
                 host.rebuildEpgAndSportsIndex()
+                if (syncedErr == null) runPostSyncHooks(refreshSports = false, forceSports = false)
                 if (syncedErr != null) showToast(str(VmStringKey.ERR_EXTRA_EPG_WARNING, syncedErr))
             }
         }
@@ -1055,6 +1058,7 @@ class SourceSyncController(
         }
         withContext(mainImmediate) {
             host.rebuildEpgAndSportsIndex()
+            runPostSyncHooks(refreshSports = false, forceSports = false)
         }
     }
 
@@ -2544,7 +2548,7 @@ class SourceSyncController(
         dispatcharrCheckFailing = failed
         if (result != null && (result.refreshedSourceIds.isNotEmpty() || result.epgRefreshedSourceIds.isNotEmpty())) {
             host.reloadCatalogFromDb()
-            host.refreshSportsData(force = false)
+            runPostSyncHooks(refreshSports = true, forceSports = false)
         }
         host.onGuideHealthUpdated()
     }

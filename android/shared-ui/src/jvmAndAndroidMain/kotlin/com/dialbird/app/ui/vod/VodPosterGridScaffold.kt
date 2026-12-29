@@ -36,14 +36,17 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.watchlistKind
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.shared.ui.generated.resources.*
+import kotlin.math.ceil
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -197,14 +200,28 @@ internal fun <T> VodPosterGridScaffold(
         withFrameNanos { }
         focusRestore.rememberRequester(itemFocusKey(items[target])).requestFocusSafely()
     }
-    val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
+    val tvBottomClearance = 24.dp
+    val tvBottomClearancePx = with(LocalDensity.current) { tvBottomClearance.toPx() }
     val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
     val gridBringIntoViewSpec = remember(isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
         if (isTvDevice) TvPosterGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
     }
     BoxWithConstraints(modifier = modifier) {
         val gridSpacing = 10.dp
-        val columns = (((maxWidth - 8.dp + gridSpacing) / (minCellWidth + gridSpacing)).toInt()).coerceAtLeast(1)
+        val gridWidth = maxWidth - 8.dp
+        val preferredColumns = ((gridWidth + gridSpacing) / (minCellWidth + gridSpacing)).toInt().coerceAtLeast(1)
+        // A short TV viewport cannot bring an oversized focused card fully into view.
+        // Reserve the two title lines, metadata and padding in VodPosterCardBase,
+        // then fit a 2:3 poster at the focused scale. Keep the wider cells on tall TVs.
+        val columns = if (isTvDevice && constraints.hasBoundedHeight) {
+            val caption = with(LocalDensity.current) { 18.sp.toDp() * 2 + 15.sp.toDp() } + 14.dp
+            val cardHeight = (maxHeight - tvBottomClearance) / CinemaTokens.FOCUS_SCALE_ARTWORK
+            val maxPosterWidth = ((cardHeight - caption) * (2f / 3f)).coerceAtLeast(64.dp)
+            val fittingColumns = ceil((gridWidth + gridSpacing) / (maxPosterWidth + gridSpacing)).toInt()
+            maxOf(preferredColumns, fittingColumns)
+        } else {
+            preferredColumns
+        }
         CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
             LazyVerticalGrid(
                 state = gridState,

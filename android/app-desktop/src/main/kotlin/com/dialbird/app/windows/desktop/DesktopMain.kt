@@ -45,6 +45,12 @@ private fun resolveCliDataDir(args: Array<String>): Pair<File?, String?> {
 }
 
 fun main(args: Array<String>) {
+    // AWT reads these options once during toolkit initialization. Respect explicit launch flags.
+    System.getProperties().putIfAbsent("sun.awt.noerasebackground", "true")
+    if (System.getProperty("os.name").startsWith("Mac", ignoreCase = true)) {
+        System.getProperties().putIfAbsent("apple.awt.application.appearance", "system")
+        System.getProperties().putIfAbsent("apple.awt.enableTemplateImages", "true")
+    }
     // H21: Force LC_NUMERIC=C before AWT/Compose initialization so libmpv mpv_create() succeeds on Linux/macOS.
     LibMpvNative.ensureCLocaleNumeric()
     if (args.firstOrNull() == "--dvr-agent") {

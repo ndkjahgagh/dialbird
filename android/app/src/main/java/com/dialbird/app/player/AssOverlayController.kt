@@ -30,6 +30,32 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+
+internal data class AssViewport(
+    val width: Int,
+    val height: Int,
+    val scale: Float,
+    val left: Float,
+    val top: Float,
+)
+
+/** Rasterize at up to HD resolution and composite with one uniform scale, including Fill crop. */
+internal fun assViewport(width: Int, height: Int, displayRatio: Float, fill: Boolean): AssViewport {
+    val w = width.coerceAtLeast(1).toFloat()
+    val h = height.coerceAtLeast(1).toFloat()
+    val ratio = if (fill && displayRatio in 0.4f..3.2f) displayRatio else w / h
+    val contentWidth = maxOf(w, h * ratio)
+    val contentHeight = maxOf(h, w / ratio)
+    val scale = maxOf(1f, maxOf(contentWidth, contentHeight) / 1920f, minOf(contentWidth, contentHeight) / 1080f)
+    return AssViewport(
+        (contentWidth / scale).roundToInt().coerceAtLeast(1),
+        (contentHeight / scale).roundToInt().coerceAtLeast(1),
+        scale,
+        (w - contentWidth) / 2f,
+        (h - contentHeight) / 2f,
+    )
+}
 
 /**
  * Isolated `libass-android` ([Ass] / [AssRender] / [AssTrack]) and `ass-media:0.5.1`
@@ -45,6 +71,22 @@ import java.util.concurrent.atomic.AtomicLong
 class AssOverlayController {
 
     private val lock = Any()
+    private val nativeLock = Any()
+    private var renderEpoch = 0L
+    private var paintedEpoch = -1L
+    private var sizeDirty = true
+    private var displayRatio = 0f
+    private var fill = false
+
+    private fun invalidateFrameLocked() {
+        renderEpoch++
+        pendingVideoTimeMs.set(Long.MIN_VALUE)
+    }
+
+    private fun invalidateSizesLocked() {
+        sizeDirty = true
+        invalidateFrameLocked()
+    }
     private var ass: Ass? = null
     private var assRender: AssRender? = null
     private var assTrack: AssTrack? = null
@@ -66,10 +108,11 @@ class AssOverlayController {
         synchronized(lock) {
             if (captionOffsetMs == value) return
             captionOffsetMs = value
+            invalidateFrameLocked()
         }
         _renderRevision.update { it + 1 }
     }
-    private var released: Boolean = false
+    @Volatile private var released: Boolean = false
     private var hdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
     private var drawPaint: Paint? = null
     private var drawPaintDirty: Boolean = true
@@ -99,6 +142,21 @@ class AssOverlayController {
         }
     }
 
+    fun requestFallbackFrame(timeMs: Long, playing: Boolean) = synchronized(lock) {
+        if (!released && surfaceReady && (!playing || !isDrivenByNativeVideoTimeCallback)) {
+            enqueueVideoTimeRender(timeMs)
+        }
+    }
+
+    fun onSeek() {
+        synchronized(lock) {
+            invalidateFrameLocked()
+            if (hasDrawnFrame) surfaceView?.holder?.let(::clearCanvasLocked)
+            hasDrawnFrame = false
+        }
+        _renderRevision.update { it + 1 }
+    }
+
     private fun enqueueVideoTimeRender(timeMs: Long) {
         pendingVideoTimeMs.set(timeMs)
         if (renderScheduled.compareAndSet(false, true)) {
@@ -118,11 +176,13 @@ class AssOverlayController {
     private fun drainPendingVideoTimeRender() {
         try {
             while (!released) {
-                val timeMs = pendingVideoTimeMs.getAndSet(Long.MIN_VALUE)
-                if (timeMs == Long.MIN_VALUE) break
-                if (surfaceReady) {
-                    renderAtTimeMs(timeMs)
+                val epoch: Long
+                val timeMs = synchronized(lock) {
+                    epoch = renderEpoch
+                    pendingVideoTimeMs.getAndSet(Long.MIN_VALUE)
                 }
+                if (timeMs == Long.MIN_VALUE) break
+                if (surfaceReady) renderAtTimeMs(timeMs, epoch)
             }
         } finally {
             renderScheduled.set(false)
@@ -144,7 +204,9 @@ class AssOverlayController {
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
             synchronized(lock) {
+                if (surfaceView?.holder !== holder || released) return
                 surfaceReady = true
+                invalidateSizesLocked()
                 hasDrawnFrame = false
                 clearCanvasLocked(holder)
             }
@@ -153,17 +215,20 @@ class AssOverlayController {
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             synchronized(lock) {
+                if (surfaceView?.holder !== holder || released) return
                 surfaceWidth = width
                 surfaceHeight = height
                 surfaceReady = width > 0 && height > 0
                 hasDrawnFrame = false
-                applyRenderSizesLocked()
+                invalidateSizesLocked()
             }
             _renderRevision.update { it + 1 }
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             synchronized(lock) {
+                if (surfaceView?.holder !== holder) return
+                invalidateFrameLocked()
                 surfaceReady = false
                 hasDrawnFrame = false
             }
@@ -202,60 +267,60 @@ class AssOverlayController {
      * and external ASS/SSA subtitle tracks render on the isolated overlay [SurfaceView].
      */
     fun bindAssHandler(handler: AssHandler?) {
-        synchronized(lock) {
-            if (released) return
-            if (boundAssHandler === handler) return
-            boundAssHandler?.let { prev ->
-                runCatching {
-                    prev.renderCallback = null
-                    prev.videoTimeCallback = null
+        synchronized(nativeLock) {
+            synchronized(lock) {
+                if (released) return
+                if (boundAssHandler === handler) return
+                boundAssHandler?.let { prev ->
+                    runCatching {
+                        prev.renderCallback = null
+                        prev.videoTimeCallback = null
+                    }
                 }
-            }
-            boundAssHandler = handler
-            boundAssRender = handler?.render
-            hasReceivedNativeVideoTimeCallback = false
-            hasDrawnFrame = false
-            pendingVideoTimeMs.set(Long.MIN_VALUE)
-            if (handler != null) {
-                handler.renderCallback = { render ->
-                    synchronized(lock) {
-                        if (boundAssHandler === handler && !released) {
-                            boundAssRender = render
-                            hasDrawnFrame = false
-                            applyRenderSizesLocked()
-                            if (render == null) {
-                                surfaceView?.holder?.let { h ->
-                                    if (surfaceReady && h.surface?.isValid == true) {
-                                        clearCanvasLocked(h)
+                boundAssHandler = handler
+                boundAssRender = handler?.render
+                hasReceivedNativeVideoTimeCallback = false
+                hasDrawnFrame = false
+                invalidateSizesLocked()
+                if (handler != null) {
+                    handler.renderCallback = { render ->
+                        synchronized(lock) {
+                            if (boundAssHandler === handler && !released) {
+                                boundAssRender = render
+                                hasDrawnFrame = false
+                                invalidateSizesLocked()
+                                if (render == null) {
+                                    surfaceView?.holder?.let { h ->
+                                        if (surfaceReady && h.surface?.isValid == true) {
+                                            clearCanvasLocked(h)
+                                        }
                                     }
                                 }
                             }
                         }
+                        _renderRevision.update { it + 1 }
                     }
-                    _renderRevision.update { it + 1 }
-                }
-                // H23/P59: ass-media:0.5.1 delivers videoTimeCallback in microseconds; convert to ms for libass,
-                // ignore negative sentinels, and offload CPU rasterization onto the conflated render executor.
-                handler.videoTimeCallback = { timeUs ->
-                    val timeMs = nativeVideoTimeUsToMs(timeUs)
-                    if (timeMs != null) {
-                        if (!hasReceivedNativeVideoTimeCallback) {
-                            hasReceivedNativeVideoTimeCallback = true
-                        }
-                        if (surfaceReady && !released) {
-                            enqueueVideoTimeRender(timeMs)
+                    // H23/P59: ass-media:0.5.1 delivers videoTimeCallback in microseconds; convert to ms for libass,
+                    // ignore negative sentinels, and offload CPU rasterization onto the conflated render executor.
+                    handler.videoTimeCallback = { timeUs ->
+                        val timeMs = nativeVideoTimeUsToMs(timeUs)
+                        if (timeMs != null) synchronized(lock) {
+                            if (boundAssHandler === handler && !released && assTrack == null) {
+                                hasReceivedNativeVideoTimeCallback = true
+                                if (surfaceReady) enqueueVideoTimeRender(timeMs)
+                            }
                         }
                     }
-                }
-                applyRenderSizesLocked()
-            } else if (assTrack == null) {
-                surfaceView?.holder?.let { h ->
-                    if (surfaceReady && h.surface?.isValid == true) {
-                        clearCanvasLocked(h)
+                    invalidateSizesLocked()
+                } else if (assTrack == null) {
+                    surfaceView?.holder?.let { h ->
+                        if (surfaceReady && h.surface?.isValid == true) {
+                            clearCanvasLocked(h)
+                        }
                     }
                 }
+                _renderRevision.update { it + 1 }
             }
-            _renderRevision.update { it + 1 }
         }
     }
 
@@ -270,26 +335,28 @@ class AssOverlayController {
             detachSurfaceViewLocked()
             view.setZOrderMediaOverlay(true)
             view.holder.setFormat(PixelFormat.TRANSLUCENT)
-            view.holder.addCallback(surfaceCallback)
             surfaceView = view
+            view.holder.addCallback(surfaceCallback)
             val frame = view.holder.surfaceFrame
             if (frame != null && frame.width() > 0 && frame.height() > 0) {
                 surfaceWidth = frame.width()
                 surfaceHeight = frame.height()
                 surfaceReady = view.holder.surface?.isValid == true
-                applyRenderSizesLocked()
+                invalidateSizesLocked()
             }
         }
         _renderRevision.update { it + 1 }
     }
 
-    fun detachSurfaceView() {
-        synchronized(lock) {
-            detachSurfaceViewLocked()
-        }
+    /** A delayed release from the old composition must not clear a replacement overlay. */
+    fun detachSurfaceView(view: SurfaceView): Boolean = synchronized(lock) {
+        if (surfaceView !== view) return@synchronized false
+        detachSurfaceViewLocked()
+        true
     }
 
     private fun detachSurfaceViewLocked() {
+        invalidateFrameLocked()
         surfaceView?.holder?.removeCallback(surfaceCallback)
         surfaceView = null
         surfaceReady = false
@@ -299,13 +366,18 @@ class AssOverlayController {
     }
 
     /** Updates the video storage dimensions used by libass layout scaling. */
-    fun setVideoSize(width: Int, height: Int) {
+    fun setVideoSize(width: Int, height: Int, ratio: Float = 0f, cropToFill: Boolean = false) {
         synchronized(lock) {
             if (released || width <= 0 || height <= 0) return
+            val dar = ratio.takeIf { it in 0.4f..3.2f } ?: (width.toFloat() / height)
+            if (videoWidth == width && videoHeight == height && displayRatio == dar && fill == cropToFill) return
             videoWidth = width
             videoHeight = height
-            applyRenderSizesLocked()
+            displayRatio = dar
+            fill = cropToFill
+            invalidateSizesLocked()
         }
+        _renderRevision.update { it + 1 }
     }
 
     /** Optional HDR SDR-white dimming (`30..100`) applied when compositing ASS bitmaps over HDR video. */
@@ -315,8 +387,9 @@ class AssOverlayController {
             if (clamped == hdrBrightnessPercent) return
             hdrBrightnessPercent = clamped
             drawPaintDirty = true
-            hasDrawnFrame = false
+            invalidateFrameLocked()
         }
+        _renderRevision.update { it + 1 }
     }
 
     private fun ensureDrawPaintLocked(): Paint {
@@ -343,28 +416,30 @@ class AssOverlayController {
     }
 
     /** Loads a full ASS/SSA subtitle script from raw UTF-8/UTF-16 bytes. */
-    fun loadAssTrack(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (released || bytes.isEmpty()) return false
-        val engine = ensureNativeEngineLocked() ?: return false
-        val render = assRender ?: return false
-        return try {
-            val nextTrack = engine.createTrack()
-            try {
-                nextTrack.readBuffer(bytes, 0, bytes.size)
-            } catch (t: Throwable) {
-                runCatching { nextTrack.release() }
-                throw t
+    fun loadAssTrack(bytes: ByteArray): Boolean = synchronized(nativeLock) {
+        synchronized(lock) {
+            if (released || bytes.isEmpty()) return false
+            val engine = ensureNativeEngineLocked() ?: return false
+            val render = assRender ?: return false
+            return try {
+                val nextTrack = engine.createTrack()
+                try {
+                    nextTrack.readBuffer(bytes, 0, bytes.size)
+                } catch (t: Throwable) {
+                    runCatching { nextTrack.release() }
+                    throw t
+                }
+                val prevTrack = assTrack
+                assTrack = nextTrack
+                render.setTrack(nextTrack)
+                invalidateSizesLocked()
+                hasDrawnFrame = false
+                runCatching { prevTrack?.release() }
+                _renderRevision.update { it + 1 }
+                true
+            } catch (_: Throwable) {
+                false
             }
-            val prevTrack = assTrack
-            assTrack = nextTrack
-            render.setTrack(nextTrack)
-            applyRenderSizesLocked()
-            hasDrawnFrame = false
-            runCatching { prevTrack?.release() }
-            _renderRevision.update { it + 1 }
-            true
-        } catch (_: Throwable) {
-            false
         }
     }
 
@@ -383,73 +458,98 @@ class AssOverlayController {
         return loadAssTrack(text.toByteArray(Charsets.UTF_8))
     }
 
-    /**
-     * Renders the active ASS/SSA track at [timeMs] onto the attached translucent [SurfaceView].
-     * Returns `true` if a frame was rendered or preserved cleanly, or `false` if unavailable.
-     */
-    fun renderAtTimeMs(timeMs: Long): Boolean = synchronized(lock) {
-        if (released || !surfaceReady || surfaceWidth <= 0 || surfaceHeight <= 0) return false
-        val hasDirectTrack = assTrack != null
-        val handlerTrack = boundAssHandler?.track
-        if (!hasDirectTrack && handlerTrack == null) {
-            // M165: Clear any previously drawn ASS subtitle frame when the ASS track is turned off.
-            if (hasDrawnFrame) {
-                surfaceView?.holder?.takeIf { it.surface?.isValid == true }?.let { clearCanvasLocked(it) }
-                hasDrawnFrame = false
-            }
-            return false
+    private data class RenderTarget(
+        val holder: SurfaceHolder,
+        val renderer: AssRender,
+        val viewport: AssViewport,
+        val epoch: Long,
+        val timeMs: Long,
+        val paint: Paint,
+        val alreadyDrawn: Boolean,
+    )
+
+    private fun renderTarget(timeMs: Long, expectedEpoch: Long): RenderTarget? = synchronized(lock) {
+        if (released || !surfaceReady || expectedEpoch != renderEpoch || surfaceWidth <= 0 || surfaceHeight <= 0) {
+            return@synchronized null
         }
-        val render = if (hasDirectTrack) {
-            assRender
-        } else {
+        val holder = surfaceView?.holder ?: return@synchronized null
+        if (holder.surface?.isValid != true) return@synchronized null
+        val renderer = if (assTrack != null) assRender else {
+            if (boundAssHandler?.track == null) return@synchronized null
             boundAssRender ?: boundAssHandler?.render
-        } ?: return false
-        val holder = surfaceView?.holder ?: return false
-        if (holder.surface?.isValid != true) return false
-
-        val subtitleTime = subtitleTimeMs(timeMs, captionOffsetMs)
-        if (subtitleTime == null) {
-            if (hasDrawnFrame) clearCanvasLocked(holder)
-            hasDrawnFrame = false
-            return true
+        } ?: return@synchronized null
+        val viewport = assViewport(surfaceWidth, surfaceHeight, displayRatio, fill)
+        if (sizeDirty) {
+            sizeDirty = false
+            applyRenderSizesLocked(viewport)
         }
-        val frame = try {
-            render.renderFrame(subtitleTime, AssTexType.BITMAP_RGBA)
-        } catch (_: Throwable) {
-            return false
-        }
+        RenderTarget(
+            holder, renderer, viewport, renderEpoch, timeMs,
+            ensureDrawPaintLocked(), hasDrawnFrame && paintedEpoch == renderEpoch,
+        )
+    }
 
+    private fun owns(target: RenderTarget): Boolean = synchronized(lock) {
+        !released && surfaceReady && renderEpoch == target.epoch && surfaceView?.holder === target.holder
+    }
+
+    /** Serialize native track access separately from UI state and never hold a lock for a canvas wait. */
+    fun renderAtTimeMs(timeMs: Long): Boolean = renderAtTimeMs(timeMs, synchronized(lock) { renderEpoch })
+
+    private fun renderAtTimeMs(timeMs: Long, epoch: Long): Boolean {
+        val target: RenderTarget
+        val frame = synchronized(nativeLock) {
+            val adjusted = synchronized(lock) { subtitleTimeMs(timeMs, captionOffsetMs) }
+            if (adjusted == null) {
+                synchronized(lock) {
+                    if (epoch == renderEpoch && hasDrawnFrame) {
+                        surfaceView?.holder?.let(::clearCanvasLocked)
+                        hasDrawnFrame = false
+                    }
+                }
+                return true
+            }
+            target = renderTarget(adjusted, epoch) ?: return false
+            try {
+                target.renderer.renderFrame(target.timeMs, AssTexType.BITMAP_RGBA)
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        if (!owns(target)) return false
         if (frame == null) {
-            if (hasDrawnFrame) {
-                clearCanvasLocked(holder)
-                hasDrawnFrame = false
+            synchronized(lock) {
+                if (epoch == renderEpoch && hasDrawnFrame) {
+                    clearCanvasLocked(target.holder)
+                    hasDrawnFrame = false
+                }
             }
             return true
         }
-        if (frame.changed == 0 && hasDrawnFrame) {
-            return true
-        }
-
-        val canvas = try {
-            holder.lockCanvas()
-        } catch (_: Throwable) {
-            null
-        } ?: return false
+        if (frame.changed == 0 && target.alreadyDrawn) return true
+        val holder = target.holder
+        val canvas = acquireCanvas(holder) ?: return false
         try {
-            val paint = ensureDrawPaintLocked()
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            val images = frame.images
-            if (images != null) {
+            if (!owns(target)) return false
+            canvas.translate(target.viewport.left, target.viewport.top)
+            canvas.scale(target.viewport.scale, target.viewport.scale)
+            frame.images?.let { images ->
                 for (tex in images) {
-                    val bmp = tex.bitmap ?: continue
-                    if (!bmp.isRecycled) {
-                        canvas.drawBitmap(bmp, tex.x.toFloat(), tex.y.toFloat(), paint)
+                    val bitmap = tex.bitmap ?: continue
+                    if (!bitmap.isRecycled) {
+                        canvas.drawBitmap(bitmap, tex.x.toFloat(), tex.y.toFloat(), target.paint)
                     }
                 }
             }
-            hasDrawnFrame = true
         } finally {
             runCatching { holder.unlockCanvasAndPost(canvas) }
+        }
+        synchronized(lock) {
+            if (epoch == renderEpoch) {
+                hasDrawnFrame = true
+                paintedEpoch = epoch
+            }
         }
         return true
     }
@@ -457,15 +557,18 @@ class AssOverlayController {
     /** Clears the currently loaded ASS track and wipes the transparent overlay canvas. */
     fun clear() {
         pendingVideoTimeMs.set(Long.MIN_VALUE)
-        synchronized(lock) {
-            val prevTrack = assTrack
-            assTrack = null
-            runCatching { assRender?.setTrack(null) }
-            runCatching { prevTrack?.release() }
-            hasDrawnFrame = false
-            surfaceView?.holder?.let { holder ->
-                if (surfaceReady && holder.surface?.isValid == true) {
-                    clearCanvasLocked(holder)
+        synchronized(nativeLock) {
+            synchronized(lock) {
+                invalidateFrameLocked()
+                val prevTrack = assTrack
+                assTrack = null
+                runCatching { assRender?.setTrack(null) }
+                runCatching { prevTrack?.release() }
+                hasDrawnFrame = false
+                surfaceView?.holder?.let { holder ->
+                    if (surfaceReady && holder.surface?.isValid == true) {
+                        clearCanvasLocked(holder)
+                    }
                 }
             }
         }
@@ -475,32 +578,34 @@ class AssOverlayController {
     fun release() {
         pendingVideoTimeMs.set(Long.MIN_VALUE)
         val execToShutdown = synchronized(renderExecutorLock) {
+            if (released) return
+            released = true
             val prev = renderExecutorRef
             renderExecutorRef = null
             prev
         }
-        synchronized(lock) {
-            if (released) return
-            released = true
-            val track = assTrack
-            val render = assRender
-            val engine = ass
-            val handler = boundAssHandler
-            assTrack = null
-            assRender = null
-            ass = null
-            boundAssHandler = null
-            boundAssRender = null
-            hasReceivedNativeVideoTimeCallback = false
-            runCatching {
-                handler?.renderCallback = null
-                handler?.videoTimeCallback = null
+        synchronized(nativeLock) {
+            synchronized(lock) {
+                val track = assTrack
+                val render = assRender
+                val engine = ass
+                val handler = boundAssHandler
+                assTrack = null
+                assRender = null
+                ass = null
+                boundAssHandler = null
+                boundAssRender = null
+                hasReceivedNativeVideoTimeCallback = false
+                runCatching {
+                    handler?.renderCallback = null
+                    handler?.videoTimeCallback = null
+                }
+                detachSurfaceViewLocked()
+                runCatching { render?.setTrack(null) }
+                runCatching { track?.release() }
+                runCatching { render?.release() }
+                runCatching { engine?.release() }
             }
-            detachSurfaceViewLocked()
-            runCatching { render?.setTrack(null) }
-            runCatching { track?.release() }
-            runCatching { render?.release() }
-            runCatching { engine?.release() }
         }
         runCatching { execToShutdown?.shutdownNow() }
     }
@@ -523,7 +628,7 @@ class AssOverlayController {
             }
             ass = createdAss
             assRender = createdRender
-            applyRenderSizesLocked()
+            invalidateSizesLocked()
             createdAss
         } catch (_: UnsatisfiedLinkError) {
             null
@@ -532,32 +637,43 @@ class AssOverlayController {
         }
     }
 
-    private fun applyRenderSizesLocked() {
-        if (surfaceWidth <= 0 || surfaceHeight <= 0) return
-        val storageW = if (videoWidth > 0) videoWidth else surfaceWidth
-        val storageH = if (videoHeight > 0) videoHeight else surfaceHeight
-        assRender?.let { render ->
-            runCatching { render.setFrameSize(surfaceWidth, surfaceHeight) }
-            runCatching { render.setStorageSize(storageW, storageH) }
-        }
-        (boundAssRender ?: boundAssHandler?.render)?.let { render ->
-            runCatching { render.setFrameSize(surfaceWidth, surfaceHeight) }
-            runCatching { render.setStorageSize(storageW, storageH) }
-        }
+    private fun applyRenderSizesLocked(viewport: AssViewport) {
+        val storageH = videoHeight.takeIf { it > 0 } ?: viewport.height
+        val storageW = if (displayRatio > 0f) (displayRatio * storageH).roundToInt() else viewport.width
         boundAssHandler?.let { handler ->
-            runCatching { handler.onSurfaceSizeChanged(surfaceWidth, surfaceHeight) }
-            if (videoWidth > 0 && videoHeight > 0) {
-                runCatching { handler.setVideoSize(videoWidth, videoHeight) }
-            }
+            runCatching { handler.onSurfaceSizeChanged(viewport.width, viewport.height) }
+            runCatching { handler.setVideoSize(storageW, storageH) }
+        }
+        val render = if (assTrack != null) assRender else boundAssRender ?: boundAssHandler?.render
+        render?.let {
+            runCatching { it.setFrameSize(viewport.width, viewport.height) }
+            runCatching { it.setStorageSize(storageW, storageH) }
         }
     }
 
+    private fun acquireCanvas(holder: SurfaceHolder) =
+        runCatching { holder.lockHardwareCanvas() }.getOrNull()
+            ?: runCatching { holder.lockCanvas() }.getOrNull()
+
     private fun clearCanvasLocked(holder: SurfaceHolder) {
-        val canvas = runCatching { holder.lockCanvas() }.getOrNull() ?: return
+        val epoch = renderEpoch
+        val executor = getOrCreateRenderExecutor() ?: return
         try {
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        } finally {
-            runCatching { holder.unlockCanvasAndPost(canvas) }
+            executor.execute {
+                val current = synchronized(lock) {
+                    !released && surfaceReady && surfaceView?.holder === holder && renderEpoch == epoch &&
+                        !(hasDrawnFrame && paintedEpoch == epoch)
+                }
+                if (!current || holder.surface?.isValid != true) return@execute
+                val canvas = acquireCanvas(holder) ?: return@execute
+                try {
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                } finally {
+                    runCatching { holder.unlockCanvasAndPost(canvas) }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Controller release already shut down the render queue.
         }
     }
 

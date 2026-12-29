@@ -33,7 +33,9 @@ internal fun backupChannelLabel(channel: ChannelEntity, providers: Map<String, S
     return buildList {
         providers[channel.sourceId]?.let { add(it) }
         add(title)
-        if (channel.heightPx > 0) add(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier))
+        if (channel.heightPx > 0) {
+            add(ChannelDirectoryPolicy.formatChannelHint(channel.heightPx, safeName(channel.title), safeName(channel.tvgName)))
+        }
     }.joinToString(" · ") { LocaleFormatters.bidiWrap(it, isRtl) }
 }
 

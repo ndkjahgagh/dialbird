@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fam_year">Quelle est votre année de naissance ?</string>
+    <string name="fam_year_help">Votre réponse permet d’adapter le visionnage. Elle reste sur cet appareil et n’est jamais enregistrée.</string>
+    <string name="fam_digits">Année de naissance</string>
+    <string name="fam_invalid">Saisissez une année valide à quatre chiffres.</string>
+    <string name="fam_continue">Continuer</string>
+    <string name="fam_library">Bibliothèque familiale</string>
+    <string name="fam_open">Ouvrir Dialbird</string>
+    <string name="fam_manage">Gérer la bibliothèque familiale</string>
+    <string name="fam_demo">Essayer</string>
+    <string name="fam_privacy">Politique de confidentialité</string>
+    <string name="fam_cancel">Annuler</string>
+    <string name="fam_setup">Créer un code PIN familial</string>
+    <string name="fam_confirm">Confirmez votre code PIN familial</string>
+    <string name="fam_unlock">Saisissez votre code PIN familial</string>
+    <string name="fam_pin">Code PIN familial</string>
+    <string name="fam_pin_help">Utilisez 4 à 8 chiffres. Une fois défini, ce code est requis pour gérer la bibliothèque familiale ou ouvrir le lecteur standard.</string>
+    <string name="fam_mismatch">Les codes ne correspondent pas. Saisissez à nouveau le premier code.</string>
+    <string name="fam_retry">Vérifiez le code et réessayez.</string>
+    <string name="fam_locked">Trop de tentatives. Réessayez dans une minute.</string>
+    <string name="fam_error">Impossible de vérifier le code. Réessayez.</string>
+    <string name="fam_backspace">Effacer</string>
+    <string name="fam_parent_failed">La vérification parentale a échoué. Retournez à la bibliothèque familiale pour réessayer.</string>
+</resources>

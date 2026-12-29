@@ -308,7 +308,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                         testedAtEpochMs = ctx.nowMs(),
                         targetLabel = label,
                         downloadMbps = (round(mbps * 100.0) / 100.0),
-                        latencyMs = ttfbLatencyMs ?: downloadElapsed,
+                        latencyMs = ttfbLatencyMs ?: (firstByteAt - getStartAt).coerceAtLeast(1L),
                         protocol = if (url.startsWith("https://", ignoreCase = true)) "HTTPS" else "HTTP",
                         detail = "HTTP ${resp.code} · ${bytes}B · ${downloadElapsed}ms",
                     )

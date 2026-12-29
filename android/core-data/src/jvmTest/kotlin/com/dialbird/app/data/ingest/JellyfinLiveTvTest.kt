@@ -181,6 +181,11 @@ class JellyfinLiveTvTest {
         programs = rows("""{"ChannelId":"a1","Name":"News","StartDate":"$start","EndDate":"${start.plusSeconds(600)}"}""")
         assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(source.id)).syncedSources)
         assertEquals(listOf("News"), guide(db).map { it.title })
+        val goodSync = db.playlistSourceDao().getById(source.id)?.lastSyncEpochSec
+        programs = rows()
+        assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(source.id)).failedSources)
+        assertEquals(goodSync, db.playlistSourceDao().getById(source.id)?.lastSyncEpochSec)
+        assertEquals(listOf("News"), guide(db).map { it.title })
         programs = "<html>"
         assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(source.id)).failedSources)
         assertEquals(listOf("News"), guide(db).map { it.title })
@@ -228,6 +233,18 @@ class JellyfinLiveTvTest {
             "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"},{"Type":"Audio","Index":1,"Codec":"aac"}]}]}"""
 
     @Test
+    fun theSelectedTunerAndAdditionalOpenedTunersAreTrackedOnce() = runBlocking {
+        playbackInfo = mediaSource(""""SupportsDirectPlay":true,""").replace(
+            """"MediaSources":[""",
+            """"MediaSources":[{"Id":"a","LiveStreamId":"other","SupportsDirectPlay":false,"SupportsDirectStream":false},""",
+        )
+        val opened = mutableListOf<String>()
+        val plan = open(opened = opened)
+        assertEquals(listOf("other", "live/1"), opened)
+        assertTrue("liveStreamId=live%2F1" in plan.effectiveStreamUrl())
+    }
+
+    @Test
     fun openingAsksForATunerAndUsesItsIdInTheAddress() = runBlocking {
         playbackInfo = mediaSource(""""SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,""")
         val opened = mutableListOf<String>()
@@ -272,8 +289,10 @@ class JellyfinLiveTvTest {
         assertTrue("token-a" in call.token)
         status = 404
         assertTrue(client.closeLiveStreamAsync(config, "live/1"))
-        status = 503
-        assertFalse(client.closeLiveStreamAsync(config, "live/1"))
+        for (error in listOf(401, 403, 408, 429, 503)) {
+            status = error
+            assertFalse(client.closeLiveStreamAsync(config, "live/1"))
+        }
         offline = true
         assertFalse(client.closeLiveStreamAsync(config, "live/1"))
     }

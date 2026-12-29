@@ -24,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -182,7 +184,7 @@ internal fun CountryFilterDialog(
                         color = DialbirdWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(top = 4.dp),
+                        modifier = Modifier.padding(top = 4.dp).semantics { heading() },
                     )
                 }
                 items(
@@ -213,7 +215,7 @@ internal fun CountryFilterDialog(
                         color = DialbirdWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(top = 4.dp),
+                        modifier = Modifier.padding(top = 4.dp).semantics { heading() },
                     )
                 }
                 items(
@@ -325,7 +327,7 @@ internal fun TitleOptimizerWordsDialog(
     if (confirmReset) {
         DialbirdConfirmDialog(
             title = stringResource(Res.string.settings_title_optimizer_reset_btn),
-            body = stringResource(Res.string.settings_title_optimizer_dialog_subtitle),
+            body = stringResource(Res.string.settings_title_optimizer_reset_confirm),
             confirmLabel = stringResource(Res.string.settings_title_optimizer_reset_btn),
             cancelLabel = stringResource(Res.string.common_cancel),
             destructive = true,

@@ -161,7 +161,10 @@ object VodTrackMatcher {
             }
             // Fall back to global preferred subtitle language when the saved descriptor is absent in this item.
             val fallbackLang = normalizeLanguageCode(globalPreferredSubtitleLang)
-            if (fallbackLang.isNotEmpty() && fallbackLang != PREF_LANG_OFF && options.isNotEmpty()) {
+            if (fallbackLang == PREF_LANG_OFF) {
+                return if (options.any { it.isSelected }) SubtitleApplyDecision.TurnOff else SubtitleApplyDecision.NoAction
+            }
+            if (fallbackLang.isNotEmpty() && options.isNotEmpty()) {
                 if (options.any { it.isSelected && normalizeLanguageCode(it.language) == fallbackLang }) {
                     return SubtitleApplyDecision.NoAction
                 }
@@ -196,7 +199,8 @@ object VodTrackMatcher {
             val match = bestDescriptorMatch(options, savedPref.subtitle)
             if (match != null) return match.isSelected
             val fallbackLang = normalizeLanguageCode(globalPreferredSubtitleLang)
-            if (fallbackLang.isNotEmpty() && fallbackLang != PREF_LANG_OFF) {
+            if (fallbackLang == PREF_LANG_OFF) return options.none { it.isSelected }
+            if (fallbackLang.isNotEmpty()) {
                 return options.any { it.isSelected && normalizeLanguageCode(it.language) == fallbackLang }
             }
             return false

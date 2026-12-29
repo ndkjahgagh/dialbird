@@ -43,6 +43,7 @@ object DeviceMediaCapabilities {
         val videoLimits: Map<String, VideoLimits> = emptyMap(),
         val supportsXheAacCodec: Boolean = false,
         val supportsIamfCodec: Boolean = false,
+        val decoderVideoLimits: Map<String, List<VideoLimits>> = emptyMap(),
     )
 
     internal const val DYNAMIC_SNAPSHOT_TTL_MS: Long = 3_000L
@@ -210,7 +211,7 @@ object DeviceMediaCapabilities {
             var supportsVc1Hw = false
             var hasMtkVc1Quirk = false
             var supportsHi10pHw = false
-            val videoLimits = HashMap<String, VideoLimits>()
+            val decoders = HashMap<String, MutableList<VideoLimits>>()
             var supportsXheAac = false
             var supportsIamfCodec = false
 
@@ -223,8 +224,13 @@ object DeviceMediaCapabilities {
                     if (limitedCodec != null) {
                         val (codec, tenBitProfiles) = limitedCodec
                         val limits = decoderLimits(info, rawType, tenBitProfiles)
-                        // Software decoders count too, so only what no decoder can play is limited.
-                        videoLimits[codec] = videoLimits[codec]?.orBetter(limits) ?: limits
+                        val eligible = isHw || when (codec) {
+                            "h264" -> true
+                            "hevc" -> allowSwAdvancedCodecs
+                            "vp9" -> tier != DeviceMemoryTier.LOW
+                            else -> false
+                        }
+                        if (eligible) decoders.getOrPut(codec) { mutableListOf() }.add(limits)
                         if (isHw && codec == "h264" && limits.maxBitDepth == 10) supportsHi10pHw = true
                     }
                     when {
@@ -299,6 +305,9 @@ object DeviceMediaCapabilities {
                 }
             }
 
+            val usable = decoders.mapValues { (_, options) ->
+                options.filterNot { it == UNKNOWN_LIMITS }.ifEmpty { options }.distinct()
+            }
             val report = StaticCodecProbeReport(
                 videoCodecs = videoCodecs,
                 hasHardwareDolbyVisionDecoder = hasHwDv,
@@ -307,7 +316,8 @@ object DeviceMediaCapabilities {
                 supportsVc1Hardware = supportsVc1Hw,
                 hasMediaTekVc1Quirk = hasMtkVc1Quirk,
                 supportsH264Hi10pHardware = supportsHi10pHw,
-                videoLimits = videoLimits,
+                videoLimits = usable.mapValues { (_, limits) -> limits.reduce(VideoLimits::orBetter) },
+                decoderVideoLimits = usable,
                 supportsXheAacCodec = supportsXheAac,
                 supportsIamfCodec = supportsIamfCodec,
             )
@@ -418,6 +428,7 @@ object DeviceMediaCapabilities {
             supportsDvProfile10 = report.supportsDvProfile10,
             bluetoothAudioActive = btActive,
             videoLimits = report.videoLimits,
+            decoderVideoLimits = report.decoderVideoLimits,
         )
     }
 

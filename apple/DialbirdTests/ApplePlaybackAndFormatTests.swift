@@ -3,11 +3,159 @@ import AVFoundation
 import CoreMedia
 import Metal
 import QuartzCore
+import UIKit
 import Security
 import DialbirdCore
 @testable import Dialbird
 
 final class ApplePlaybackAndFormatTests: XCTestCase {
+    func testAnamorphicTrickplaySheetsUseTheDecodedBudgetWithoutStretchingSquareSheets() {
+        XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 3520, height: 1980, columns: 10, rows: 10), 2730)
+        XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 1980, height: 3520, columns: 10, rows: 10), 2730)
+        XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 320, height: 180, columns: 1, rows: 1), 320)
+    }
+
+    func testPictureInPictureOnlyBelongsToTheSinglePrimaryPlayer() {
+        XCTAssertTrue(ApplePlayerSlotHandle.primaryPipEligible(slotId: 0, isMultiView: false))
+        XCTAssertFalse(ApplePlayerSlotHandle.primaryPipEligible(slotId: 0, isMultiView: true))
+        XCTAssertFalse(ApplePlayerSlotHandle.primaryPipEligible(slotId: 1, isMultiView: false))
+        XCTAssertFalse(ApplePlayerSlotHandle.primaryPipEligible(slotId: 0, isMultiView: nil))
+    }
+
+    func testRemoteSeekClampsVodAndRejectsLiveUnknownAndInvalidPositions() {
+        func seek(_ seconds: Double, duration: Int64? = 90_000, live: Bool = false) -> Int64? {
+            ApplePlayerSlotHandle.remoteSeekPositionMs(seconds: seconds, durationMs: duration, isLive: live)
+        }
+        XCTAssertEqual(seek(-15), 0)
+        XCTAssertEqual(seek(42.375), 42_375)
+        XCTAssertEqual(seek(130), 90_000)
+        XCTAssertEqual(seek(.greatestFiniteMagnitude), 90_000)
+        XCTAssertNil(seek(.infinity))
+        XCTAssertNil(seek(.nan))
+        XCTAssertNil(seek(12, duration: nil))
+        XCTAssertNil(seek(12, duration: 0))
+        XCTAssertNil(seek(12, live: true))
+    }
+
+    func testSeekAcrossDiscontinuousAvBuffersNeverReportsAnEarlierRange() {
+        func seconds(_ value: Int64) -> CMTime { CMTime(value: value, timescale: 1) }
+        let ranges = [NSValue(timeRange: CMTimeRange(start: seconds(0), duration: seconds(10))),
+                      NSValue(timeRange: CMTimeRange(start: seconds(80), duration: seconds(15)))]
+        XCTAssertEqual(ApplePlayerSlotHandle.avBufferedPositionMs(position: seconds(85), loadedRanges: ranges), 95_000)
+        XCTAssertEqual(ApplePlayerSlotHandle.avBufferedPositionMs(position: seconds(75), loadedRanges: ranges), 75_000)
+        XCTAssertEqual(ApplePlayerSlotHandle.avBufferedPositionMs(position: .invalid, loadedRanges: ranges), 0)
+    }
+
+    func testAdjustedHlsOnlyUsesSoftwareStackWhenItIsLinked() {
+        func backend(linked: Bool, adjusted: Bool) -> String {
+            ApplePlayerSlotHandle.resolveBackendName(forUrlString: "https://example.invalid/live.m3u8",
+                preference: .auto, hasLibmpv: linked, requiresPictureAdjustments: adjusted)
+        }
+        XCTAssertEqual(backend(linked: true, adjusted: true), "libmpv")
+        XCTAssertEqual(backend(linked: true, adjusted: false), "AVPlayer")
+        XCTAssertEqual(backend(linked: false, adjusted: true), "AVPlayer")
+    }
+
+    func testThermalDiagnosticsReflectSeriousAndCriticalPressure() {
+        XCTAssertEqual(ApplePlayerSlotHandle.thermalSeverity(.nominal), 0)
+        XCTAssertEqual(ApplePlayerSlotHandle.thermalSeverity(.fair), 1)
+        XCTAssertEqual(ApplePlayerSlotHandle.thermalSeverity(.serious), 3)
+        XCTAssertEqual(ApplePlayerSlotHandle.thermalSeverity(.critical), 4)
+    }
+
+    func testVideoCodecAndColorPrimariesAloneDoNotInventHdrOrImax() {
+        let sample = AppleStreamFormatClassifier.classify(primaries: "bt.2020", videoCodec: "hvc1",
+            audioCodec: "dts", audioTrackTitle: "p2", mediaTitle: "Climax")
+        XCTAssertEqual(sample.videoCodec, "hvc1")
+        XCTAssertEqual(sample.hdrFormat, "SDR")
+        XCTAssertFalse(sample.isImaxEnhanced)
+    }
+
+    func testSheetBoundsAndCaptionOptions() {
+        XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 8192, height: 8192, columns: 10, rows: 10), 2048)
+        XCTAssertNil(TrickplaySpriteCache.sheetPixelLimit(width: 8193, height: 8192, columns: 10, rows: 10))
+        XCTAssertNil(TrickplaySpriteCache.sheetPixelLimit(width: 120, height: 140, columns: 0, rows: 10))
+        let opts = AppleMpvOptionBuilder.captionOptions(scale: 200, background: 0, edge: 1)
+        XCTAssertEqual(opts["sub-scale"], "2.0")
+        XCTAssertEqual(opts["sub-back-color"], "#00000000")
+        XCTAssertEqual(opts["sub-border-size"], "2")
+        XCTAssertEqual(opts["sub-shadow-offset"], "0")
+    }
+
+    func testAvCaptionsUseTheSameOpacityScaleAndShadowAsMpv() throws {
+        let style = AppleCaptionStyle(scale: 130, background: 50, edge: 2)
+        let attributes = try XCTUnwrap(style.textStyleRule()).textMarkupAttributes
+        let color = try XCTUnwrap(attributes[kCMTextMarkupAttribute_BackgroundColorARGB as String] as? [Double])
+        XCTAssertEqual(color, [0.5, 0, 0, 0])
+        XCTAssertEqual(attributes[kCMTextMarkupAttribute_RelativeFontSize as String] as? Int, 130)
+        XCTAssertEqual(attributes[kCMTextMarkupAttribute_CharacterEdgeStyle as String] as? String,
+                       kCMTextMarkupCharacterEdgeStyle_DropShadow as String)
+    }
+
+    func testCaptionOpacityIsAlphaFirstAndShadowCanStandAlone() {
+        for (percent, expected) in [(-1, "#00000000"), (0, "#00000000"), (50, "#80000000"),
+                                    (100, "#FF000000"), (101, "#FF000000")] {
+            let options = AppleMpvOptionBuilder.captionOptions(scale: 100, background: percent, edge: 0)
+            XCTAssertEqual(options["sub-back-color"], expected)
+            XCTAssertEqual(options["sub-border-style"], percent > 0 ? "background-box" : "outline-and-shadow")
+        }
+        let shadow = AppleMpvOptionBuilder.captionOptions(scale: 100, background: 0, edge: 2)
+        XCTAssertEqual(shadow["sub-back-color"], "#FF000000")
+        XCTAssertEqual(shadow["sub-border-style"], "outline-and-shadow")
+        XCTAssertEqual(shadow["sub-shadow-offset"], "2")
+    }
+
+    @MainActor
+    func testDetachedOrEmptyHostDoesNotResizeDrawable() {
+        let view = AppleSlotRenderView(frame: CGRect(x: 0, y: 0, width: 101.25, height: 52.5))
+        let size = CGSize(width: 200, height: 100)
+        view.metalLayer.drawableSize = size
+        view.layoutSubviews()
+        XCTAssertEqual(view.metalLayer.drawableSize, size)
+        let window = UIWindow(frame: view.bounds)
+        window.addSubview(view)
+        view.layoutSubviews()
+        let scale = window.screen.scale
+        let pixels = CGSize(width: (101.25 * scale).rounded(), height: (52.5 * scale).rounded())
+        XCTAssertEqual(view.metalLayer.drawableSize, pixels)
+        view.frame = .zero
+        view.layoutSubviews()
+        XCTAssertEqual(view.metalLayer.drawableSize, pixels)
+    }
+
+    @MainActor
+    func testStackedSurfacesRestorePreviousOwnerAndSkipDismissedHosts() {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let preview = AppleVideoSurfaceView(frame: .zero)
+        let full = AppleVideoSurfaceView(frame: .zero)
+        let sheet = AppleVideoSurfaceView(frame: .zero)
+        let render = engine.slotRenderViewOnMain(forSlotId: 0)
+        engine.attachSurface(preview, forSlotId: 0, aspectMode: .fit)
+        engine.attachSurface(full, forSlotId: 0, aspectMode: .fill)
+        engine.attachSurface(sheet, forSlotId: 0, aspectMode: .ratio43)
+        engine.attachSurface(preview, forSlotId: 0, aspectMode: .ratio169)
+        XCTAssertTrue(render.superview === sheet)
+        engine.detachSurface(full, forSlotId: 0)
+        XCTAssertTrue(render.superview === sheet)
+        engine.detachSurface(sheet, forSlotId: 0)
+        XCTAssertTrue(render.superview === preview)
+        XCTAssertEqual(preview.attachedAspectMode, .ratio169)
+        engine.detachSurface(preview, forSlotId: 0)
+        XCTAssertNil(render.superview)
+    }
+
+    @MainActor
+    func testNewMpvBindingDoesNotOverwriteSwapchainFormat() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        slot.backend = .mpv
+        let view = AppleSlotRenderView(frame: .zero)
+        view.metalLayer.pixelFormat = .bgra8Unorm
+        slot.bindRenderView(view, aspectMode: .fit)
+        XCTAssertEqual(view.metalLayer.pixelFormat, .bgra8Unorm)
+    }
 
     override func setUp() {
         super.setUp()
@@ -107,7 +255,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let view = engine.slotRenderViewOnMain(forSlotId: 0)
         slot.backend = .mpv
         slot.boundRenderView = view
-        view.configureMetalLayerForHdr(enabled: false)
+        view.metalLayer.pixelFormat = .bgra8Unorm
         let sdrFormat = view.metalLayer.pixelFormat
         slot.bindRenderView(view, aspectMode: .fit)
         XCTAssertEqual(view.metalLayer.pixelFormat, sdrFormat)
@@ -706,6 +854,52 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertNil(unsafeResult)
     }
 
+    @MainActor
+    func testMpvVisibilityRespectsBothSceneAndAudioOnlyState() {
+        let engine = ApplePlaybackEngine()
+        XCTAssertFalse(engine.mpvVideoSuspended)
+        engine.setMpvSceneSuspended(true)
+        XCTAssertTrue(engine.mpvVideoSuspended)
+        engine.setBackgroundAudioOnly(enabled: true)
+        engine.setMpvSceneSuspended(false)
+        XCTAssertTrue(engine.mpvVideoSuspended)
+        engine.setBackgroundAudioOnly(enabled: false)
+        XCTAssertFalse(engine.mpvVideoSuspended)
+        engine.setMpvSceneSuspended(true)
+        engine.setBackgroundAudioOnly(enabled: false)
+        XCTAssertTrue(engine.mpvVideoSuspended)
+    }
+
+    @MainActor
+    func testUiMpvUpdatesRejectStaleGenerationsAndRunOffMain() async throws {
+        let engine = ApplePlaybackEngine()
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let lifecycle = AppleMpvLifecycleCoordinator()
+        let fake = try XCTUnwrap(OpaquePointer(bitPattern: 0x1234))
+        let generation = slot.currentOpenGeneration()
+        _ = lifecycle.attach(
+            resources: .init(handle: fake, wakeupHandle: { _ in }, destroyHandle: { _ in }),
+            openGeneration: generation
+        )
+        slot.backend = .mpv
+        slot.mpvLifecycle = lifecycle
+        defer {
+            slot.mpvLifecycle = nil
+            lifecycle.teardown(waitForCompletion: true)
+            engine.releaseSlot(slotId: 0)
+        }
+        let delivered = expectation(description: "Only the current command reaches the native handle")
+        slot.updateMpv(lifecycle, generation: generation &+ 1) { _ in
+            XCTFail("A stale command reached a reused player")
+        }
+        slot.updateMpv(lifecycle, generation: generation) { ptr in
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(ptr, fake)
+            delivered.fulfill()
+        }
+        await fulfillment(of: [delivered], timeout: 2)
+    }
+
     func testAppleMpvLifecycleCoordinatorSerializedTeardownAndDrain() throws {
         let coordinator = AppleMpvLifecycleCoordinator(labelSuffix: "test.\(UUID().uuidString)")
         let fakeHandle = try XCTUnwrap(OpaquePointer(bitPattern: 0x1001))
@@ -844,6 +1038,10 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(profile.options["demuxer-lavf-analyzeduration"], "1.2")
         XCTAssertEqual(profile.options["demuxer-lavf-probesize"], "1048576")
         XCTAssertNotNil(profile.options["demuxer-max-back-bytes"])
+        let tile = AppleMpvOptionBuilder.build(
+            url: tsUrl, engineConfig: cfg, isHdmiOutput: false, isMultiView: true
+        )
+        XCTAssertEqual(tile.options["demuxer-max-back-bytes"], String(16 * 1024 * 1024))
 
         let engine = ApplePlaybackEngine()
         engine.setSubUseMargins(true)
@@ -1288,6 +1486,26 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertNil(slot.durationMs())
     }
 
+    @MainActor
+    func testFirstOutputOnlyAppliesToCurrentOpenAndDoesNotEndRebuffering() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        _ = engine.acquireSlot(slotId: 0)
+        let config = livePlaybackConfig()
+        let url = "https://cdn.example.invalid/live.ts"
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: url)
+        let old = try XCTUnwrap(engine.slotState(slotId: 0))
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: url)
+        engine.reportFirstOutput(slotId: 0, generation: old.prepGen, streamUrl: url)
+        let fresh = try XCTUnwrap(engine.slotState(slotId: 0))
+        XCTAssertFalse(fresh.firstFrameRendered)
+        engine.reportFirstOutput(slotId: 0, generation: fresh.prepGen, streamUrl: url)
+        engine.updateSlotPlaybackStatus(slotId: 0, status: .buffering, isPlaying: false, isBuffering: true, isConnecting: false)
+        engine.reportFirstOutput(slotId: 0, generation: fresh.prepGen, streamUrl: url)
+        let stalled = try XCTUnwrap(engine.slotState(slotId: 0))
+        XCTAssertTrue(stalled.firstFrameRendered)
+        XCTAssertTrue(stalled.isBuffering)
+    }
     @MainActor
     func testFrozenVideoIsReportedOnlyWhileAPictureShouldBeMoving() throws {
         let engine = ApplePlaybackEngine()

@@ -32,7 +32,12 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.assertIsSelected
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -133,6 +138,25 @@ class AdaptiveUiTest {
         compose.onNodeWithText("Continue").assertIsFocused()
     }
 
+    // The upgrade suite leaves its profiles and sources installed. Navigate the real
+    // picker before driving the underlying page, without changing any profile locks.
+    private fun enterRetainedFixtureIfNeeded() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences("dialbird_prefs", 0)
+        if (prefs.getInt("upgrade_fixture_origin", -1) != 394) return
+        val ordinary = hasText("Ordinary") and hasClickAction() and hasAnyAncestor(isDialog())
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodes(ordinary).fetchSemanticsNodes().isNotEmpty() ||
+                compose.onAllNodesWithText("Guide").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (compose.onAllNodes(ordinary).fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNode(ordinary).performScrollTo().performClick()
+            compose.waitUntil(timeoutMillis = 5_000) {
+                compose.onAllNodes(ordinary).fetchSemanticsNodes().isEmpty()
+            }
+        }
+    }
+
     @Test fun sourceDraftSurvivesCompactAndExpandedBreakpoints() {
         val width = mutableStateOf(900)
         compose.setContent {
@@ -146,6 +170,7 @@ class AdaptiveUiTest {
                 Box(Modifier.requiredSize(width.value.dp, 700.dp)) { DialbirdRootApp(model) }
             }
         }
+        enterRetainedFixtureIfNeeded()
         compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
@@ -153,9 +178,14 @@ class AdaptiveUiTest {
         compose.onNodeWithText("Paste or import M3U").performScrollTo().performClick()
         val field = compose.onNode(hasSetTextAction() and hasText("Source Display Name"))
         field.performScrollTo().performTextReplacement("My stadium playlist")
-        compose.onNodeWithText("Xtream Codes").performScrollTo().performClick()
+        fun chooseType(name: String) {
+            val option = compose.onNode(hasText(name) and hasClickAction() and hasAnyAncestor(isDialog()))
+            option.performScrollTo().performClick()
+            option.assertIsSelected()
+        }
+        chooseType("Xtream Codes")
         field.assertTextContains("My stadium playlist")
-        compose.onNodeWithText("M3U playlist").performScrollTo().performClick()
+        chooseType("M3U playlist")
         for (step in listOf(700, 599, 840)) {
             compose.runOnIdle { width.value = step }
             field.assertTextContains("My stadium playlist")
@@ -216,6 +246,7 @@ class AdaptiveUiTest {
             }
         }
         try {
+            enterRetainedFixtureIfNeeded()
             compose.waitUntil(timeoutMillis = 5_000) {
                 compose.onAllNodesWithText("Guide").fetchSemanticsNodes().isNotEmpty()
             }

@@ -1,6 +1,8 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.ReminderBannerState
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.vm.core.DomainController
@@ -48,6 +50,8 @@ interface ReminderHost {
     fun allowsChannelId(channelId: String): Boolean
     /** The same rules for a channel read from the database, for use before the catalog is in memory. */
     fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean = false
+    suspend fun allowsProgramme(reminder: ReminderEntity, rules: ParentRules): Boolean =
+        !ReminderProgrammePolicy.needsRating(reminder, rules)
     /** openChannelInSinglePlayer(channel, gameId) */
     fun tune(channel: ChannelEntity, gameId: String?)
 
@@ -139,10 +143,18 @@ class ReminderController(
                             (!onTimeOnly || !isMissed) &&
                             (!isMissed || reminder.reminderId !in autoDismissedMissedIds) &&
                             (!restrictionActive || host.hasEnabledChannel(reminder.channelId)) &&
-                            host.allowsChannelId(reminder.channelId)
+                            visibleChannel(reminder) && host.allowsChannelId(reminder.channelId)
                     }
-                    val due = eligible.firstOrNull { !isMissed(it.triggerEpochSec, now) } ?: eligible.firstOrNull()
-                    if (due != null) {
+                    val due = eligible.sortedBy { isMissed(it.triggerEpochSec, now) }.firstOrNull {
+                        !ReminderProgrammePolicy.needsRating(it, effRules) ||
+                            withContext(ioDispatcher) { host.allowsProgramme(it, effRules) }
+                    }
+                    val current = ui.value
+                    if (due != null && current.activeProfile == state.activeProfile &&
+                        current.effectiveParentRules == effRules && due in current.reminders &&
+                        visibleChannel(due) && host.allowsChannelId(due.channelId) &&
+                        current.activeReminderBanner == activeBanner && hidden == hostWindowHidden &&
+                        (hidden || (canPresentInApp && !current.isReminderPresentationBlocked))) {
                         if (hidden) {
                             postNotificationIfStillPending(due)
                         } else {
@@ -186,10 +198,17 @@ class ReminderController(
         return ui.value.followedProgrammes.any { it.id == id && !it.deleted && it.notifyEnabled }
     }
 
+    private fun visibleChannel(reminder: ReminderEntity): Boolean =
+        ui.value.channelPrefs[reminder.channelId]?.hidden != true &&
+            host.enabledChannel(reminder.channelId)?.visibility != "hidden"
+
     internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
         if (!canPresentInApp || !hasActiveFollow(reminder)) return false
         val st = ui.value
-        if (st.isReminderPresentationBlocked) return false
+        if (st.isReminderPresentationBlocked || !visibleChannel(reminder)) return false
+        // Do not perform a Room lookup in the synchronous alarm callback. The watcher
+        // and OS receiver both perform the programme check on their IO dispatchers.
+        if (ReminderProgrammePolicy.needsRating(reminder, st.effectiveParentRules)) return false
         if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
         if (reminder.fired || !host.allowsChannelId(reminder.channelId)) return false
         val restricted = st.effectiveParentRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
@@ -221,10 +240,10 @@ class ReminderController(
         scope.launch(ioDispatcher) {
             val current = store.getById(reminder.reminderId) ?: return@launch
             if (!current.fired && current == reminder && hasActiveFollow(current) && ui.value.enabledModules.iptvLive) {
-                val rules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
-                    alarms.parentRules(),
-                    ui.value.activeProfile,
-                )
+                val profile = ui.value.activeProfile
+                val rules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(alarms.parentRules(), profile))
+                if (!visibleChannel(current) || !host.allowsProgramme(current, rules) ||
+                    ui.value.activeProfile != profile) return@launch
                 if (rules.restricted && current.channelId.isNotBlank()) {
                     val channel = store.channelById(current.channelId)
                     val customGroup = store.customGroupFor(current.channelId)

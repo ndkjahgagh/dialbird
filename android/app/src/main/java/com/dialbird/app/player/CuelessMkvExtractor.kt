@@ -368,10 +368,11 @@ internal class CuelessMkvExtractor(
                     }
                 }
                 is ClusterScanResult.Missed -> {
-                    alignBytesScanned += scan.bytesScanned.toLong()
+                    val advance = (scan.bytesScanned - CLUSTER_HEADER_PEEK_BYTES).coerceAtLeast(0)
+                    alignBytesScanned += advance.toLong()
                     val reachedEnd = len > 0L && (input.position + scan.bytesScanned.toLong()) >= len
-                    if (!reachedEnd && scan.bytesScanned > 3 && alignBytesScanned < MAX_TOTAL_ALIGN_SCAN_BYTES) {
-                        val nextPos = input.position + (scan.bytesScanned - 3).toLong()
+                    if (!reachedEnd && advance > 0 && alignBytesScanned < MAX_TOTAL_ALIGN_SCAN_BYTES) {
+                        val nextPos = input.position + advance.toLong()
                         pendingAlignPosition = nextPos
                         seekPosition.position = nextPos
                         return Extractor.RESULT_SEEK

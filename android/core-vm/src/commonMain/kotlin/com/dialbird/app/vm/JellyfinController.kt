@@ -272,6 +272,7 @@ class JellyfinController(
         authDelegate.setJellyfinMaxBitrateBps(bitrateBps)
 
     fun cancelPendingJellyfinPlaybackPlan() = playbackDelegate.cancelPendingJellyfinPlaybackPlan()
+    internal fun cancelPlanOnly() = playbackDelegate.cancelPlanOnly()
 
     fun cancelPendingEpisodeQueue() = playbackDelegate.cancelPendingEpisodeQueue()
 
@@ -452,21 +453,11 @@ class JellyfinController(
         val client = ctx.getOrCreateJellyfinClient()
         val ok = try {
             kotlinx.coroutines.withContext(ioDispatcher) {
-                if (!isCurrent()) return@withContext false
-                if (watched) {
-                    client.markPlayedAsync(cfg, id)
-                } else {
-                    client.markUnplayedAsync(cfg, id)
+                playbackDelegate.setWatchedAndRetireProgress(cfg, entryProfileId, item, loadedChildIds) {
+                    if (!isCurrent()) return@setWatchedAndRetireProgress false
+                    if (watched) client.markPlayedAsync(cfg, id) else client.markUnplayedAsync(cfg, id)
+                    true
                 }
-                if (!isCurrent()) return@withContext false
-                val dao = dbProvider?.invoke()?.playbackProgressDao()
-                if (dao != null) {
-                    dao.deleteByKey("jellyfin:$id", entryProfileId)
-                    for (childId in loadedChildIds) {
-                        dao.deleteByKey("jellyfin:$childId", entryProfileId)
-                    }
-                }
-                true
             }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel

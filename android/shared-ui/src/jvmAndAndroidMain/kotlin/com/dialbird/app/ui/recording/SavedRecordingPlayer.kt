@@ -4,7 +4,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -29,11 +36,15 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.ui.rememberPlatformFoldingState
 import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.player.TrackType
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.recording.AdBreakMarker
 import com.dialbird.app.recording.CommercialSkipMarkers
@@ -79,6 +90,8 @@ private data class SavedPlayerPrefs(
     val commercialSkipMode: CommercialSkipMode,
     val commercialJumpSec: Int,
     val parentalUnlocked: Boolean,
+    val inPip: Boolean,
+    val allowPip: Boolean,
 )
 
 @Immutable
@@ -86,6 +99,11 @@ private data class SavedPlayerLifecycleFlags(
     val isPlaying: Boolean = false,
     val hasError: Boolean = false,
 )
+
+// Saved playback never inherits the live player's target or parental unlock.
+fun MainUiState.allowsSavedRecordingPip(): Boolean =
+    !isTvDevice && !parent.enabled && !activeProfile.isKidsProfile && !isReminderPresentationBlocked &&
+        !cast.isConnectingOrConnected && !singlePlayer.isSinglePlayerOpen && enabledModules.effectiveDvr
 
 @Composable
 internal fun SavedPlayer(
@@ -108,6 +126,8 @@ internal fun SavedPlayer(
             commercialSkipMode = s.commercialSkipMode,
             commercialJumpSec = s.commercialJumpSec,
             parentalUnlocked = s.parent.enabled && s.parent.unlocked,
+            inPip = s.isInPictureInPictureMode,
+            allowPip = s.allowsSavedRecordingPip(),
         )
     }
     val prefsFlow = remember(viewModel) {
@@ -118,6 +138,8 @@ internal fun SavedPlayer(
                     commercialSkipMode = s.commercialSkipMode,
                     commercialJumpSec = s.commercialJumpSec,
                     parentalUnlocked = s.parent.enabled && s.parent.unlocked,
+                    inPip = s.isInPictureInPictureMode,
+                    allowPip = s.allowsSavedRecordingPip(),
                 )
             }
             .distinctUntilChanged()
@@ -139,6 +161,14 @@ internal fun SavedPlayer(
         LocalDialbirdColors provides playbackPalette,
         LocalVideoOverlaySurface provides true,
     ) {
+        PlatformDialogDecorEffect()
+        if (uris.isNullOrEmpty()) {
+            PlatformDialogWindowEffect(
+                secure = prefs.parentalUnlocked,
+                keepScreenOn = false,
+                immersiveBars = true,
+            )
+        }
         when {
             uris == null -> SavedPlayerOpeningOverlay(overlayTextColor = playbackPalette.overlayText)
             uris.isEmpty() -> SavedPlayerUnavailableOverlay(isTvDevice = prefs.isTvDevice, onClose = onClose)
@@ -152,6 +182,19 @@ internal fun SavedPlayer(
                     if (restart || overrideUris != null) null else viewModel.getSavedWatchProgress("recording", item.id)
                 }
                 val multipartTimeline = remember(sessionKey) { MultipartTimeline(uris.size) }
+                // A paused player may never publish a new position after the asynchronous probe.
+                // Observe probe changes only in the timeline, leaving the video surface alone.
+                val probedStarts = remember(sessionKey) { mutableStateOf(multipartTimeline.partStartsMs()) }
+                suspend fun prefill(snapshot: List<String>, lastOnly: Boolean = false) {
+                    withContext(Dispatchers.IO) {
+                        if (lastOnly) {
+                            com.dialbird.app.ui.prefillLocalRecordingParts(multipartTimeline, snapshot, lastPartOnly = true)
+                        } else {
+                            platformUi.prefillMultipartTimeline(multipartTimeline, snapshot)
+                        }
+                    }
+                    probedStarts.value = multipartTimeline.partStartsMs()
+                }
                 var trackedUris by remember(sessionKey) { mutableStateOf(uris) }
                 val committedUris = remember(sessionKey) { ArrayList(uris) }
                 val latestTrackedUris = rememberUpdatedState(trackedUris)
@@ -186,6 +229,7 @@ internal fun SavedPlayer(
 
                 var playbackSpeed by remember(sessionKey) { mutableFloatStateOf(1.0f) }
                 var showSpeedPicker by remember(sessionKey) { mutableStateOf(false) }
+                var trackMenu by remember(sessionKey) { mutableStateOf<TrackType?>(null) }
                 var topBarFocused by remember(sessionKey) { mutableStateOf(false) }
                 var bottomControlsFocused by remember(sessionKey) { mutableStateOf(false) }
                 var isScrubbing by remember(sessionKey) { mutableStateOf(false) }
@@ -225,6 +269,14 @@ internal fun SavedPlayer(
                 )
                 val isPlaying = lifecycleFlags.isPlaying
                 val playbackError = lifecycleFlags.hasError
+                val savedPipAvailable = prefs.allowPip && platformUi.supportsSavedPip && !playbackError
+                DisposableEffect(platformUi, player, savedPipAvailable, isPlaying) {
+                    if (savedPipAvailable) platformUi.setSavedPipPlayer(player, true)
+                    onDispose {
+                        if (savedPipAvailable) platformUi.setSavedPipPlayer(player, false)
+                    }
+                }
+                val foldingState = rememberPlatformFoldingState()
 
                 suspend fun appendNewlyResolvedParts(): Int = partAppendMutex.withLock {
                     if (overrideUris != null) return@withLock -1
@@ -232,12 +284,12 @@ internal fun SavedPlayer(
                     val added = computeAppendedParts(committedUris, refreshed)
                     if (added.isNotEmpty()) {
                         val oldSize = committedUris.size
-                        committedUris.addAll(added)
-                        val snapshot = committedUris.toList()
-                        multipartTimeline.expandTo(snapshot.size)
-                        withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
+                        val snapshot = committedUris + added
                         player.appendMediaItems(added)
+                        committedUris.addAll(added)
+                        multipartTimeline.expandTo(snapshot.size)
                         trackedUris = snapshot
+                        prefill(snapshot)
                         oldSize
                     } else {
                         -1
@@ -248,16 +300,16 @@ internal fun SavedPlayer(
                     partAppendMutex.withLock {
                         val added = computeAppendedParts(committedUris, uris)
                         if (added.isNotEmpty()) {
-                            committedUris.addAll(added)
-                            val snapshot = committedUris.toList()
-                            multipartTimeline.expandTo(snapshot.size)
-                            withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
+                            val snapshot = committedUris + added
                             player.appendMediaItems(added)
+                            committedUris.addAll(added)
+                            multipartTimeline.expandTo(snapshot.size)
                             trackedUris = snapshot
+                            prefill(snapshot)
                         } else {
                             val snapshot = committedUris.toList()
                             multipartTimeline.expandTo(snapshot.size)
-                            withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
+                            prefill(snapshot)
                         }
                     }
                 }
@@ -273,16 +325,14 @@ internal fun SavedPlayer(
                             val appendedAt = appendNewlyResolvedParts()
                             if (appendedAt < 0) {
                                 val snapshot = partAppendMutex.withLock { committedUris.toList() }
-                                withContext(Dispatchers.IO) {
-                                    com.dialbird.app.ui.prefillLocalRecordingParts(multipartTimeline, snapshot, lastPartOnly = true)
-                                }
+                                prefill(snapshot, lastOnly = true)
                             }
                         }
                     } else if (wasEverGrowing) {
                         val appendedAtIndex = appendNewlyResolvedParts()
                         if (appendedAtIndex < 0) {
                             val snapshot = partAppendMutex.withLock { committedUris.toList() }
-                            withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
+                            prefill(snapshot)
                         }
                         if (appendedAtIndex >= 0 && player.state.value.isEnded) {
                             player.seekTo(appendedAtIndex, 0L)
@@ -487,8 +537,10 @@ internal fun SavedPlayer(
 
                 // Only suspend auto-hide for active modal/scrubbing/pause/error — never merely because
                 // default TV focus sits on playPauseFocus inside the bottom controls.
-                val suspendAutoHide = showSpeedPicker || isScrubbing || coalescedSeekTargetCumMs != null || !isPlaying || playbackError
-                val showControls = controlsVisible || showSpeedPicker || isScrubbing || coalescedSeekTargetCumMs != null
+                val suspendAutoHide = showSpeedPicker || trackMenu != null || isScrubbing ||
+                    coalescedSeekTargetCumMs != null || !isPlaying || playbackError
+                val showControls = controlsVisible || showSpeedPicker || trackMenu != null || isScrubbing ||
+                    coalescedSeekTargetCumMs != null || foldingState?.isHalfOpenedHorizontal == true
                 val osdTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(4_000)
                 LaunchedEffect(controlsVisible, suspendAutoHide, osdTimeoutMs) {
                     if (controlsVisible && !suspendAutoHide) {
@@ -508,6 +560,7 @@ internal fun SavedPlayer(
 
                 fun handleSavedPlayerBack() {
                     when {
+                        trackMenu != null -> trackMenu = null
                         showSpeedPicker -> showSpeedPicker = false
                         prefs.isTvDevice && (topBarFocused || bottomControlsFocused || controlsVisible) && !playbackError -> {
                             topBarFocused = false
@@ -520,7 +573,7 @@ internal fun SavedPlayer(
                 PlatformBackHandler {
                     handleSavedPlayerBack()
                 }
-                PlatformDialogDecorEffect()
+
                 PlatformDialogWindowEffect(
                     secure = prefs.parentalUnlocked,
                     keepScreenOn = isPlaying && !playbackError,
@@ -553,6 +606,7 @@ internal fun SavedPlayer(
                                 onBack = ::handleSavedPlayerBack,
                                 onStepCoalescedSeek = ::stepCoalescedSeek,
                                 onFlushCoalescedSeek = ::flushCoalescedSeek,
+                                desktopSeekKeys = com.dialbird.app.ui.PlatformSystemInfo.sdkInt == 0 && !prefs.isTvDevice,
                             )
                         },
                 ) {
@@ -567,15 +621,32 @@ internal fun SavedPlayer(
                             modifier = Modifier.align(Alignment.Center),
                         )
                     } else {
+                        val density = LocalDensity.current
+                        val split = foldingState?.let { fold ->
+                            PlayQualityPolicies.computeTabletopSplitPx(
+                                windowHeightPx = constraints.maxHeight,
+                                hingeTopPx = fold.boundsTop,
+                                hingeBottomPx = fold.boundsBottom,
+                                isHalfOpenedHorizontal = fold.isHalfOpenedHorizontal,
+                                isTvDevice = prefs.isTvDevice,
+                                isInPip = prefs.inPip,
+                            )
+                        }
+                        val controlsTop = with(density) {
+                            split?.let { (it.videoHeightPx + it.hingeHeightPx).toDp() } ?: 0.dp
+                        }
+                        val videoHeight = with(density) { split?.videoHeightPx?.toDp() ?: maxHeight }
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
+                                .fillMaxWidth().height(videoHeight)
                                 .focusRequester(surfaceFocusRequester)
                                 .focusable(!showControls && activeAdBreak == null)
-                                .pointerInput(controlsVisible, showSpeedPicker, isScrubbing) {
+                                .pointerInput(controlsVisible, showSpeedPicker, isScrubbing, trackMenu) {
                                     detectTapGestures(
                                         onTap = {
-                                            if (controlsVisible && !showSpeedPicker && !isScrubbing) {
+                                            if (trackMenu != null) {
+                                                trackMenu = null
+                                            } else if (controlsVisible && !showSpeedPicker && !isScrubbing) {
                                                 topBarFocused = false
                                                 bottomControlsFocused = false
                                                 controlsVisible = false
@@ -612,97 +683,122 @@ internal fun SavedPlayer(
                                 modifier = Modifier.align(Alignment.Center),
                             )
                         }
-                        if (showControls) {
-                            SavedPlayerTopBar(
-                                item = item,
-                                isTvDevice = prefs.isTvDevice,
-                                commercialJumpSec = prefs.commercialJumpSec,
-                                playbackSpeed = playbackSpeed,
-                                showSpeedPicker = showSpeedPicker,
-                                speedToggleFocus = speedToggleFocus,
-                                tvSafeX = tvSafeX,
-                                tvSafeY = tvSafeY,
-                                osdKeepAlive = osdKeepAlive,
-                                modifier = Modifier.align(Alignment.TopCenter),
-                                onFocusChanged = { topBarFocused = it },
-                                onClose = onClose,
-                                onStartOver = {
-                                    completed = false
-                                    bookmarkTracker?.markExplicitSeek()
-                                    if (serverSession != null) {
-                                        viewModel.dvr.saveDispatcharrProgress(serverSession, 0L, 0L, ended = false, restart = true)
-                                    }
-                                    localRestartCleared = true
-                                    clearLocalProgress()
-                                    player.seekTo(0, 0L)
-                                    player.setPlayWhenReady(true)
-                                    bumpOsd()
-                                },
-                                onAdJump = { jumpSec ->
-                                    seekRelativeCumulativeMs(jumpSec * 1_000L)
-                                    bumpOsd()
-                                },
-                                onToggleSpeedPicker = {
-                                    showSpeedPicker = !showSpeedPicker
-                                    bumpOsd()
-                                },
-                                onSelectSpeed = { sp ->
-                                    playbackSpeed = sp
-                                    showSpeedPicker = false
-                                    bumpOsd()
-                                },
-                            )
-
-                            SavedPlayerTransportBar(
-                                player = player,
-                                sessionKey = sessionKey,
-                                multipartTimeline = multipartTimeline,
-                                trackedPartCount = trackedUris.size,
-                                isTvDevice = prefs.isTvDevice,
-                                isRtl = isRtl,
-                                playbackPalette = playbackPalette,
-                                playPauseFocus = playPauseFocus,
-                                tvTimelineFocusRequester = tvTimelineFocusRequester,
-                                coalescedSeekTargetCumMs = coalescedSeekTargetCumMs,
-                                tvSafeX = tvSafeX,
-                                tvSafeY = tvSafeY,
-                                osdKeepAlive = osdKeepAlive,
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                                onFocusChanged = { bottomControlsFocused = it },
-                                onScrubbingChanged = { isScrubbing = it },
-                                onSeekToCumulativeMs = ::seekToCumulativeMs,
-                                onSeekRelativeCumulativeMs = ::seekRelativeCumulativeMs,
-                                onCoalescedSeekStep = ::stepCoalescedSeek,
-                                onCoalescedSeekFlush = ::flushCoalescedSeek,
-                                onSeekToPartStart = { partIdx ->
-                                    flushCoalescedSeek()
-                                    bookmarkTracker?.markExplicitSeek()
-                                    player.seekTo(partIdx, 0L)
-                                    bumpOsd()
-                                },
-                                onTogglePlayPause = { currentPlayWhenReady ->
-                                    player.setPlayWhenReady(!currentPlayWhenReady)
-                                    bumpOsd()
-                                },
-                                onBumpOsd = ::bumpOsd,
-                            )
-                        }
-                        activeAdBreak?.let { adBreak ->
-                            SavedPlayerSkipAdOverlay(
-                                showControls = showControls,
-                                tvSafeX = tvSafeX,
-                                tvSafeY = tvSafeY,
-                                skipAdFocus = skipAdFocus,
-                                onSkip = { skipActiveAdBreak(adBreak) },
-                                modifier = Modifier.align(Alignment.BottomEnd),
-                            )
-                        }
-                        if (adSkippedBannerVisible) {
-                            SavedPlayerAdSkippedBanner(
-                                tvSafeX = tvSafeX,
-                                tvSafeY = tvSafeY,
-                                modifier = Modifier.align(Alignment.TopCenter),
-                            )
+                        if (!prefs.inPip) {
+                            // Reserve separate measured areas for the two control groups. Each
+                            // scrolls independently when a large font or folded display is short.
+                            val paneHeight = (maxHeight - controlsTop).coerceAtLeast(0.dp)
+                            val groupLimit = if (showControls) paneHeight / 2 else paneHeight
+                            Column(
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = controlsTop)
+                                    .heightIn(max = groupLimit).verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (showControls) {
+                                    SavedPlayerTopBar(
+                                        item = item,
+                                        player = player,
+                                        onEnterPip = if (savedPipAvailable) platformUi::enterSavedPip else null,
+                                        trackMenu = trackMenu,
+                                        onTrackMenuChange = {
+                                            showSpeedPicker = false
+                                            trackMenu = it
+                                            bumpOsd()
+                                        },
+                                        isTvDevice = prefs.isTvDevice,
+                                        commercialJumpSec = prefs.commercialJumpSec,
+                                        playbackSpeed = playbackSpeed,
+                                        showSpeedPicker = showSpeedPicker,
+                                        speedToggleFocus = speedToggleFocus,
+                                        tvSafeX = tvSafeX,
+                                        tvSafeY = tvSafeY,
+                                        osdKeepAlive = osdKeepAlive,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onFocusChanged = { topBarFocused = it },
+                                        onClose = onClose,
+                                        onStartOver = {
+                                            completed = false
+                                            bookmarkTracker?.markExplicitSeek()
+                                            if (serverSession != null) {
+                                                viewModel.dvr.saveDispatcharrProgress(serverSession, 0L, 0L, ended = false, restart = true)
+                                            }
+                                            localRestartCleared = true
+                                            clearLocalProgress()
+                                            player.seekTo(0, 0L)
+                                            player.setPlayWhenReady(true)
+                                            bumpOsd()
+                                        },
+                                        onAdJump = { jumpSec ->
+                                            seekRelativeCumulativeMs(jumpSec * 1_000L)
+                                            bumpOsd()
+                                        },
+                                        onToggleSpeedPicker = {
+                                            trackMenu = null
+                                            showSpeedPicker = !showSpeedPicker
+                                            bumpOsd()
+                                        },
+                                        onSelectSpeed = { sp ->
+                                            playbackSpeed = sp
+                                            showSpeedPicker = false
+                                            bumpOsd()
+                                        },
+                                    )
+                                }
+                                if (adSkippedBannerVisible) {
+                                    SavedPlayerAdSkippedBanner(tvSafeX = tvSafeX, tvSafeY = tvSafeY)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.align(Alignment.BottomCenter)
+                                    .heightIn(max = groupLimit).verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.End,
+                            ) {
+                                activeAdBreak?.let { adBreak ->
+                                    SavedPlayerSkipAdOverlay(
+                                        showControls = showControls,
+                                        tvSafeX = tvSafeX,
+                                        tvSafeY = tvSafeY,
+                                        skipAdFocus = skipAdFocus,
+                                        onSkip = { skipActiveAdBreak(adBreak) },
+                                    )
+                                }
+                                if (showControls) {
+                                    SavedPlayerTransportBar(
+                                        player = player,
+                                        sessionKey = sessionKey,
+                                        multipartTimeline = multipartTimeline,
+                                        probedStarts = probedStarts,
+                                        adMarkers = adMarkers,
+                                        trackedPartCount = trackedUris.size,
+                                        isTvDevice = prefs.isTvDevice,
+                                        isRtl = isRtl,
+                                        playbackPalette = playbackPalette,
+                                        playPauseFocus = playPauseFocus,
+                                        tvTimelineFocusRequester = tvTimelineFocusRequester,
+                                        coalescedSeekTargetCumMs = coalescedSeekTargetCumMs,
+                                        tvSafeX = tvSafeX,
+                                        tvSafeY = tvSafeY,
+                                        osdKeepAlive = osdKeepAlive,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onFocusChanged = { bottomControlsFocused = it },
+                                        onScrubbingChanged = { isScrubbing = it },
+                                        onSeekToCumulativeMs = ::seekToCumulativeMs,
+                                        onSeekRelativeCumulativeMs = ::seekRelativeCumulativeMs,
+                                        onCoalescedSeekStep = ::stepCoalescedSeek,
+                                        onCoalescedSeekFlush = ::flushCoalescedSeek,
+                                        onSeekToPartStart = { partIdx ->
+                                            flushCoalescedSeek()
+                                            bookmarkTracker?.markExplicitSeek()
+                                            player.seekTo(partIdx, 0L)
+                                            bumpOsd()
+                                        },
+                                        onTogglePlayPause = { currentPlayWhenReady ->
+                                            player.setPlayWhenReady(!currentPlayWhenReady)
+                                            bumpOsd()
+                                        },
+                                        onBumpOsd = ::bumpOsd,
+                                    )
+                                }
+                            }
                         }
                     }
 

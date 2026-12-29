@@ -348,6 +348,19 @@ class WaveP33B1AndroidPlayerTest {
         assertEquals(Extractor.RESULT_SEEK, r2)
         assertEquals(0L, holder.position)
         assertTrue("delegate.read must not be called on unaligned EOF fallback", delegateReadPositions.isEmpty())
+
+        // The complete marker fits the first window but its size and timestamp do not.
+        val boundary = 4096 + 2 * 1024 * 1024 - 4
+        byteArrayOf(0x1f, 0x43, 0xb6.toByte(), 0x75, 0x83.toByte(), 0xe7.toByte(), 0x81.toByte(), 1)
+            .copyInto(payload, boundary)
+        pos = 4096L
+        peekPos = pos
+        extractor.seek(pos, 30_000_000L)
+        assertEquals(Extractor.RESULT_SEEK, extractor.read(fakeInput, holder))
+        pos = holder.position
+        peekPos = pos
+        assertEquals(Extractor.RESULT_SEEK, extractor.read(fakeInput, holder))
+        assertEquals(boundary.toLong(), holder.position)
     }
 
     // ---- M123: KODIPROP manifest_type persistence & DASH mapping ----

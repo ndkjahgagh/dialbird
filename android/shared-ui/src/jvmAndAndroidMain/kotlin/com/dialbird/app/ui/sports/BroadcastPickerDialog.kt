@@ -155,7 +155,10 @@ fun BroadcastPickerDialog(
                                 if (isCurrent) DialbirdMetadataTag(stringResource(Res.string.sports_active_check), DialbirdLiveGreen)
                                 else if (isRec) DialbirdMetadataTag(stringResource(Res.string.sports_recommended_badge), DialbirdAccentText)
                                 DialbirdMetadataTag(DialbirdStringMappers.localizedFeedBadgeLabel(feed), confidenceColor(feed.carriageConfidence))
-                                DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(feed.heightPx, feed.fpsTier), DialbirdTextMuted)
+                                val hint = remember(feed.heightPx, feed.title) {
+                                    ChannelDirectoryPolicy.formatChannelHint(feed.heightPx, feed.title, "")
+                                }
+                                if (hint.isNotEmpty()) DialbirdMetadataTag(hint, DialbirdTextMuted)
                             }
                         }
                         if (!isCurrent && !isOffline) {

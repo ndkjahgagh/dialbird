@@ -18,7 +18,7 @@ private val INLINE_SEMICOLON_SPLIT_RE = Regex(
     """;(?=\s*(?:account|username|user|login|password|pass|host\s*/\s*url|host\s+url|host|server\s+url|server|url|dns|private\s+domain\s+url|alternate\s+(?:private\s+domain\s+)?url|m3u\s+url|m3u|backup\s+(?:dns|url|server)|additional\s+information)\*?\s*:)""",
     RegexOption.IGNORE_CASE,
 )
-private val TRAILING_PAREN_NOTE_RE = Regex("""\s*\([^)]*\)\s*$""")
+private val TRAILING_PAREN_NOTE_RE = Regex("""\s+\([^)]*\)\s*$""")
 private val MULTI_SPACE_RE = Regex("""\s+""")
 private val NUMBERED_LINK_LABEL_RE = Regex("""^link\s*\d+$""")
 private val HEADER_PLACEHOLDER_RE = Regex("""^(?:xtrem[e]?\s*codes?\s*:?|premium\s+urls?)$""", RegexOption.IGNORE_CASE)

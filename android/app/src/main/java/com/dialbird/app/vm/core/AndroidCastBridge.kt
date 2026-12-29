@@ -572,13 +572,49 @@ class AndroidCastBridge(
     override fun playCastTargetLocally() {
         val prevCastTarget = controller.activeCastTarget
         val pending = controller.pendingResumedCastRef
-        if (prevCastTarget == null && pending != null && (pending.type == "catchup" || pending.type == "plex")) {
+        if (prevCastTarget == null && pending != null && (pending.type == "catchup" || pending.type == "plex" || pending.type == "vod")) {
             // No verified local clock yet. Leave the receiver playing.
             val key = if (pending.type == "catchup") VmStringKey.ERR_ARCHIVE_UNAVAILABLE else VmStringKey.CAST_ERR_LOAD_FAILED
             ops.toasts.showToast(ops.strings.str(key))
             return
         }
         val target = prevCastTarget ?: ops.activeTarget
+        if (target is ActivePlaybackTarget.IptvVodItem) {
+            val state = ops.ui.value
+            val sessionId = castDevice.currentSessionId()
+            val id = target.episode?.id ?: target.item.id
+            val resident = ops.findResidentIptvVodMatch(state, id)?.takeIf { (item, episode) ->
+                item.sourceId == target.item.sourceId && item.id == target.item.id && episode?.id == target.episode?.id
+            }
+            val candidate = resident?.let { target.copy(item = it.first, episode = it.second) } ?: target
+            val episode = candidate.episode
+            val playable = if (episode != null) episode.streamRef.isNotBlank() || episode.stalkerCmd.isNotBlank()
+                else candidate.item.streamRef.isNotBlank() || candidate.item.stalkerCmd.isNotBlank()
+            if (!playable || !isTargetAllowedByRules(candidate, state.parent)) {
+                ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_ERR_LOAD_FAILED))
+                return
+            }
+            controller.castToLocalHandoffJob?.cancel()
+            controller.castToLocalHandoffJob = ops.scope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    runSuspendCatching {
+                        ops.iptvVodRequest(candidate.item, candidate.episode)?.materializeAsync()?.url
+                    }.getOrNull()
+                }
+                val current = ops.ui.value
+                if (!castDevice.state.value.isConnected || castDevice.currentSessionId() != sessionId ||
+                    current.activeProfile.id != state.activeProfile.id || controller.activeCastTarget !== prevCastTarget ||
+                    (prevCastTarget == null && ops.activeTarget !== target)
+                ) return@launch
+                if (resolved.isNullOrBlank() || !isTargetAllowedByRules(candidate, current.parent)) {
+                    ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_ERR_LOAD_FAILED))
+                    return@launch
+                }
+                controller.castToLocalHandoffJob = null
+                handOffVerifiedTarget(prevCastTarget, candidate)
+            }
+            return
+        }
         if (target is ActivePlaybackTarget.CatchupProgram) {
             val sessionId = castDevice.currentSessionId()
             val profileId = ops.ui.value.activeProfile.id

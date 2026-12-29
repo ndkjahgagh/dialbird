@@ -18,6 +18,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.font.FontWeight
@@ -258,6 +262,10 @@ internal fun PlayerRecoveryCard(
         ) {
             Text(
                 text = sp.errorMessage ?: stringResource(Res.string.player_stall_prompt),
+                modifier = Modifier.semantics {
+                    heading()
+                    liveRegion = LiveRegionMode.Polite
+                },
                 color = PlayerWhite,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
@@ -271,6 +279,7 @@ internal fun PlayerRecoveryCard(
             }
         }
         FlowRow(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

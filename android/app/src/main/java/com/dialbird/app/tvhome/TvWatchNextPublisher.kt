@@ -96,9 +96,7 @@ internal object TvWatchNextPublisher {
         vodDownloadsById: Map<String, VodDownloadEntity> = emptyMap(),
     ): List<PlaybackProgressEntity> {
         if (activeProfile == null) return emptyList()
-        val isRestricted = rules.restricted ||
-            activeProfile.isKidsProfile ||
-            !activeProfile.allowedGroupsJson.isNullOrBlank()
+        val isRestricted = !TvHomeChannelPublisher.mayKeepUnresolvedCard(activeProfile, rules)
         return items.filter { item ->
             if (item.itemType.equals("offline_vod", ignoreCase = true)) {
                 val dl = vodDownloadsById[item.itemId]
@@ -431,9 +429,7 @@ internal object TvWatchNextPublisher {
                             allSucceeded = false
                         } else {
                             nextItemHashes[providerId] = itemHash
-                            if (insertedId > 0L) {
-                                watchNextIdUpdates[insertedId.toString()] = providerId
-                            }
+                            watchNextIdUpdates[insertedId.toString()] = providerId
                         }
                     }
                 }
@@ -453,7 +449,7 @@ internal object TvWatchNextPublisher {
         }
     }
 
-    private fun clearPlexWatchNextLocked(resolver: ContentResolver) {
+    private suspend fun clearPlexWatchNextLocked(resolver: ContentResolver) {
         val existing = queryWatchNextPrograms(resolver)
         for ((providerId, rowIds) in existing) {
             if (providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX)) {
@@ -780,7 +776,7 @@ internal object TvWatchNextPublisher {
                             )
                             if (insertedId == null) {
                                 allSucceeded = false
-                            } else if (insertedId > 0L) {
+                            } else {
                                 watchNextIdUpdates[insertedId.toString()] = providerId
                             }
                         }
@@ -915,9 +911,7 @@ internal object TvWatchNextPublisher {
         if (!iptvLiveEnabled || activeProfile == null) return false
         val channel = userAddedChannelId(row)?.let { channelsById[it] }
         if (channel == null) {
-            return !rules.restricted &&
-                !activeProfile.isKidsProfile &&
-                activeProfile.allowedGroupsJson.isNullOrBlank()
+            return TvHomeChannelPublisher.mayKeepUnresolvedCard(activeProfile, rules)
         }
         val customGroup = channelPrefs[channel.channelId]?.customGroup
         return ParentalGate.allowsChannel(channel, rules, customGroup) &&
@@ -931,10 +925,23 @@ internal object TvWatchNextPublisher {
     private fun groupByProviderId(rows: List<WatchNextRow>): Map<String, List<Long>> =
         rows.filter { it.providerId.isNotBlank() }.groupBy({ it.providerId }, { it.rowId })
 
-    private fun queryWatchNextPrograms(resolver: ContentResolver): Map<String, List<Long>> =
+    private suspend fun queryWatchNextPrograms(resolver: ContentResolver): Map<String, List<Long>> =
         groupByProviderId(queryWatchNextRows(resolver))
 
-    private fun queryWatchNextRows(resolver: ContentResolver): List<WatchNextRow> {
+    internal suspend fun <T> readCompleteShelf(query: () -> T): T {
+        try {
+            return query()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Discard even a partially read cursor. No provider writes have begun.
+            invalidateWatchNextHashes()
+            kotlinx.coroutines.delay(200L)
+            return query()
+        }
+    }
+
+    private suspend fun queryWatchNextRows(resolver: ContentResolver): List<WatchNextRow> = readCompleteShelf {
         val result = ArrayList<WatchNextRow>()
         val projection = arrayOf(
             TvContractCompat.WatchNextPrograms._ID,
@@ -942,22 +949,20 @@ internal object TvWatchNextPublisher {
             TvContractCompat.WatchNextPrograms.COLUMN_WATCH_NEXT_TYPE,
             TvContractCompat.WatchNextPrograms.COLUMN_INTENT_URI,
         )
-        runCatching {
-            resolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, projection, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.isNull(0)) continue
-                    val intentUri = if (cursor.isNull(3)) "" else cursor.getString(3).orEmpty()
-                    result.add(
-                        WatchNextRow(
-                            rowId = cursor.getLong(0),
-                            providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty(),
-                            watchNextType = if (cursor.isNull(2)) null else cursor.getInt(2),
-                            target = intentUri.takeIf { it.isNotBlank() }?.let { TvDeepLinkParser.parseDeepLink(it.toUri()) },
-                        ),
-                    )
-                }
+        checkNotNull(resolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, projection, null, null, null)).use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.isNull(0)) continue
+                val intentUri = if (cursor.isNull(3)) "" else cursor.getString(3).orEmpty()
+                result.add(
+                    WatchNextRow(
+                        rowId = cursor.getLong(0),
+                        providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty(),
+                        watchNextType = if (cursor.isNull(2)) null else cursor.getInt(2),
+                        target = intentUri.takeIf { it.isNotBlank() }?.let { TvDeepLinkParser.parseDeepLink(it.toUri()) },
+                    ),
+                )
             }
         }
-        return result
+        result
     }
 }

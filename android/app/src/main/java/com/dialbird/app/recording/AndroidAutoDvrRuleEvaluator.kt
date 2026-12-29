@@ -49,7 +49,9 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
         }
     },
     effectiveGuideIds: Map<String, String> = emptyMap(),
+    guideDb: com.dialbird.app.data.db.DialbirdDatabase? = null,
 ): AutoDvrEvaluationResult = evaluateAndSchedule(
+    guideDb = guideDb,
     rules = rules,
     upcomingPrograms = upcomingPrograms,
     channels = channels,

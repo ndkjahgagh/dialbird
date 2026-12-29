@@ -35,6 +35,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -98,6 +100,15 @@ fun rememberChannelGuideRowLabels(): ChannelGuideRowLabels {
 }
 
 @Composable
+internal fun Modifier.guideChannelState(isFavorite: Boolean, isPreviewing: Boolean): Modifier {
+    if (!isFavorite && !isPreviewing) return this
+    val favorite = if (isFavorite) stringResource(Res.string.a11y_favorite_channel) else null
+    val preview = if (isPreviewing) stringResource(Res.string.player_segment_preview) else null
+    val status = listOfNotNull(favorite, preview).joinToString(" · ")
+    return semantics { stateDescription = status }
+}
+
+@Composable
 fun ChannelGuideRow(
     channel: ChannelEntity,
     modifier: Modifier = Modifier,
@@ -114,6 +125,7 @@ fun ChannelGuideRow(
     isNowPlaying: Boolean = false,
     verifiedBadge: String? = null,
     labels: ChannelGuideRowLabels? = null,
+    replayList: Boolean = false,
     cardFocusRequester: FocusRequester? = null,
     onFocused: () -> Unit = {},
     onPointerEnter: (() -> Unit)? = null,
@@ -131,9 +143,11 @@ fun ChannelGuideRow(
     } else {
         remember { System.currentTimeMillis() / 1000L }
     }
-    val programPair by remember(programs, nowSecState, effectiveNowSec) {
+    val programPair by remember(programs, nowSecState, effectiveNowSec, replayList) {
         derivedStateOf {
-            EpgSelectionPolicy.selectCurrentAndNext(programs, nowSecState?.value ?: effectiveNowSec)
+            // ReplayGuideFilterPolicy already sorted eligible events by ascending start.
+            if (replayList) programs.lastOrNull() to null
+            else EpgSelectionPolicy.selectCurrentAndNext(programs, nowSecState?.value ?: effectiveNowSec)
         }
     }
     val (nowProg, nextProg) = programPair
@@ -190,13 +204,13 @@ fun ChannelGuideRow(
         val resolvedLabels = labels ?: rememberChannelGuideRowLabels()
         val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: resolvedLabels.noScheduleInfo
         val nowTitleColor = if (nowProg != null) DialbirdWhite else DialbirdTextMuted
-        val timedProg = nowProg?.takeIf { it.endEpochSec > it.startEpochSec }
-        val nextLabel = nextProg?.let {
+        val timedProg = nowProg?.takeIf { !replayList && it.endEpochSec > it.startEpochSec }
+        val nextLabel = if (replayList) timeRangeLabel else nextProg?.let {
             stringResource(Res.string.guide_next_program, formatEpochClock(it.startEpochSec, activeTimeZone, use24Hour, activeLocale), it.title)
         }
         val channelOptionsLabel = resolvedLabels.channelOptions
         DialbirdDoubleRingCard(
-            modifier = cardMod,
+            modifier = cardMod.guideChannelState(isFavorite, isPreviewing),
             onFocused = onFocused,
             onLongClick = onLongClick,
             longClickLabel = channelOptionsLabel,
@@ -274,7 +288,7 @@ fun ChannelGuideRow(
                         titleWeight = FontWeight.SemiBold,
                         starSize = 14.dp,
                         badgeSpacing = 6.dp,
-                        modifier = Modifier.weight(0.36f).widthIn(min = 160.dp, max = 270.dp),
+                        modifier = Modifier.weight(0.36f).widthIn(max = 270.dp),
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Spacer(modifier = Modifier.width(1.dp).height(36.dp).background(DialbirdCardDivider.copy(alpha = 0.65f)))
@@ -297,7 +311,7 @@ fun ChannelGuideRow(
                                 fallbackNowSec = effectiveNowSec,
                                 isRtl = isRtl,
                                 spacing = 10.dp,
-                                modifier = Modifier.fillMaxWidth(0.88f),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                         }
@@ -384,7 +398,12 @@ private fun ChannelIdentity(
             Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (isNowPlaying) DialbirdMetadataTag(labels.nowPlayingBadge, DialbirdLiveGreen)
             if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
-            else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), DialbirdAccentText)
+            else if (channel.heightPx > 0) {
+                val hint = remember(channel.heightPx, channel.title, channel.tvgName) {
+                    ChannelDirectoryPolicy.formatChannelHint(channel.heightPx, channel.title, channel.tvgName)
+                }
+                DialbirdMetadataTag(hint, DialbirdAccentText)
+            }
             if (channel.hasCatchup) DialbirdMetadataTag(labels.catchupBadge, DialbirdLiveGreen)
             if (isUnhealthy) DialbirdMetadataTag(labels.offlineBadge, DialbirdRose)
         }
@@ -433,6 +452,7 @@ private fun ProgramProgress(
                 style = TabularTextStyle,
                 fontSize = 11.sp,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

@@ -194,7 +194,12 @@ internal fun IptvPlayerPool.ext_setFocusedAudioSlot(focusedSlotIndex: Int) {
 @OptIn(UnstableApi::class)
 internal fun IptvPlayerPool.ext_getAvailableTracks(slotIndex: Int, trackType: Int): List<MediaTrackOption> {
     val player = slots[slotIndex]?.player ?: return emptyList()
-    val tracks: Tracks = player.currentTracks
+    return player.currentTracks.mediaTrackOptions(context, trackType)
+}
+
+@OptIn(UnstableApi::class)
+internal fun Tracks.mediaTrackOptions(context: android.content.Context, trackType: Int): List<MediaTrackOption> {
+    val tracks = this
     val out = mutableListOf<MediaTrackOption>()
     for ((groupIdx, group) in tracks.groups.withIndex()) {
         if (group.type != trackType) continue

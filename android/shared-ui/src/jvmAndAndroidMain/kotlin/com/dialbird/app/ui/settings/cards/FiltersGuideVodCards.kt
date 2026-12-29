@@ -41,6 +41,8 @@ import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.mapping.TitleOptimizerConfig
 import com.dialbird.app.i18n.LocaleFormatters
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.settings.LocalSettingRequesters
@@ -99,19 +101,20 @@ internal fun ChannelFiltersSettingsCard(
     onOpenTitleOptimizerWords: () -> Unit,
 ) {
     val activeCountriesSorted = remember(state.allowedCountries) { state.allowedCountries.sorted() }
+    val countryCodes = LocaleFormatters.isolateLtr(activeCountriesSorted.joinToString(", "), LocalLayoutDirection.current == LayoutDirection.Rtl)
     val countrySummary = when {
         activeCountriesSorted.isEmpty() -> stringResource(Res.string.settings_country_filter_all)
         state.countryFilterMode == CountryFilterMode.EXCLUDE_SELECTED -> stringResource(
             Res.string.settings_country_filter_excluded,
-            activeCountriesSorted.joinToString(", "),
+            countryCodes,
         )
         state.countryFilterIncludeUntagged -> stringResource(
             Res.string.settings_country_filter_active_with_untagged,
-            activeCountriesSorted.joinToString(", "),
+            countryCodes,
         )
         else -> stringResource(
             Res.string.settings_country_filter_active,
-            activeCountriesSorted.joinToString(", "),
+            countryCodes,
         )
     }
     val sampleRaw = "US| ESPN HD (HEVC) [VIP]"
@@ -241,41 +244,43 @@ internal fun GuideAndMultiViewSettingsCard(
     isRtl: Boolean,
     cardModifier: Modifier = Modifier,
 ) {
-    val mvBudget = state.multiViewBudget
-    val recCap = viewModel.recommendedMultiViewDecoderCap
     SettingsCard(
         title = stringResource(Res.string.settings_guide_tz_mv_title),
         subtitle = stringResource(Res.string.settings_guide_tz_mv_subtitle),
         modifier = cardModifier,
     ) {
-        var showPlaceholderPrograms by remember(viewModel, state.activeProfile.id) {
-            mutableStateOf(viewModel.settings.isDummyEpgFallbackEnabled())
+        if (SettingTarget.Preview.available(state.enabledModules)) {
+            var showPlaceholderPrograms by remember(
+                viewModel, state.activeProfile.id, state.catalogRevision, state.userSyncStatus, state.isHostForeground,
+            ) {
+                mutableStateOf(viewModel.settings.isDummyEpgFallbackEnabled())
+            }
+            SettingToggleRow(
+                title = stringResource(Res.string.settings_epg_fallback_title),
+                subtitle = stringResource(Res.string.settings_epg_fallback_summary),
+                checked = showPlaceholderPrograms,
+                enabled = !state.isMutationRestricted,
+                onCheckedChange = {
+                    viewModel.settings.setDummyEpgFallbackEnabled(it)
+                    showPlaceholderPrograms = viewModel.settings.isDummyEpgFallbackEnabled()
+                },
+            )
+            SettingToggleRow(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.Preview],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.Preview),
+                title = stringResource(Res.string.settings_preview_in_guide_title),
+                subtitle = stringResource(Res.string.settings_preview_in_guide_subtitle),
+                checked = state.previewInGuide,
+                onCheckedChange = viewModel.settings::setPreviewInGuide,
+            )
+            SettingToggleRow(
+                title = stringResource(Res.string.settings_auto_preview_guide_title),
+                subtitle = stringResource(Res.string.settings_auto_preview_guide_subtitle),
+                checked = state.autoPreviewInGuide,
+                enabled = state.previewInGuide,
+                onCheckedChange = viewModel.settings::setAutoPreviewInGuide,
+            )
         }
-        SettingToggleRow(
-            title = stringResource(Res.string.settings_epg_fallback_title),
-            subtitle = stringResource(Res.string.settings_epg_fallback_summary),
-            checked = showPlaceholderPrograms,
-            enabled = !state.isMutationRestricted,
-            onCheckedChange = {
-                viewModel.settings.setDummyEpgFallbackEnabled(it)
-                showPlaceholderPrograms = viewModel.settings.isDummyEpgFallbackEnabled()
-            },
-        )
-        SettingToggleRow(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.Preview],
-            modifier = Modifier.settingTargetAnchor(SettingTarget.Preview),
-            title = stringResource(Res.string.settings_preview_in_guide_title),
-            subtitle = stringResource(Res.string.settings_preview_in_guide_subtitle),
-            checked = state.previewInGuide,
-            onCheckedChange = viewModel.settings::setPreviewInGuide,
-        )
-        SettingToggleRow(
-            title = stringResource(Res.string.settings_auto_preview_guide_title),
-            subtitle = stringResource(Res.string.settings_auto_preview_guide_subtitle),
-            checked = state.autoPreviewInGuide,
-            enabled = state.previewInGuide,
-            onCheckedChange = viewModel.settings::setAutoPreviewInGuide,
-        )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Clock],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Clock),
@@ -284,7 +289,7 @@ internal fun GuideAndMultiViewSettingsCard(
             checked = state.showCornerClock,
             onCheckedChange = viewModel.settings::setShowCornerClock,
         )
-        SettingToggleRow(
+        if (SettingTarget.Zap.available(state.enabledModules)) SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Zap],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Zap),
             title = stringResource(Res.string.settings_invert_zap_title),
@@ -324,7 +329,7 @@ internal fun GuideAndMultiViewSettingsCard(
                 }
             }
         }
-        SettingToggleRow(
+        if (SettingTarget.Resume.available(state.enabledModules)) SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Resume],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Resume),
             title = stringResource(Res.string.settings_auto_resume_title),
@@ -332,7 +337,7 @@ internal fun GuideAndMultiViewSettingsCard(
             checked = state.autoResumeLastChannel,
             onCheckedChange = viewModel.settings::setAutoResumeLastChannel,
         )
-        SettingToggleRow(
+        if (SettingTarget.Offline.available(state.enabledModules)) SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Offline],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Offline),
             title = stringResource(Res.string.settings_show_offline_title),
@@ -341,6 +346,9 @@ internal fun GuideAndMultiViewSettingsCard(
             onCheckedChange = viewModel::setShowUnhealthyFeeds,
         )
 
+        if (!SettingTarget.Scaling.available(state.enabledModules)) return@SettingsCard
+        val mvBudget = state.multiViewBudget
+        val recCap = viewModel.recommendedMultiViewDecoderCap
         val tilesPlural = pluralStringResource(
             Res.plurals.settings_mv_cap_tiles_plural,
             mvBudget.maxConcurrentTiles,
@@ -390,6 +398,7 @@ internal fun OnDemandSettingsCard(
     onSaveTmdbToken: (String) -> Unit,
 ) {
     val jf = state.jellyfin
+    val canConnect = SettingTarget.JellyfinConnect.available(state.enabledModules)
     SettingsCard(
         title = stringResource(Res.string.settings_on_demand_title),
         subtitle = stringResource(Res.string.settings_on_demand_subtitle),
@@ -407,13 +416,14 @@ internal fun OnDemandSettingsCard(
             modifier = Modifier
                 .settingTargetAnchor(SettingTarget.Vod)
                 .focusProperties {
-                    down = focusRestore.rememberRequester("jellyfin_cfg")
+                    if (canConnect) down = focusRestore.rememberRequester("jellyfin_cfg")
                 },
         )
 
-        OptionChipGroup(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.JellyfinConnect],
-            modifier = Modifier.settingTargetAnchor(SettingTarget.JellyfinConnect),
+        // A saved account can still be disconnected with the module off.
+        if (canConnect || jf.isConfigured) OptionChipGroup(
+            focusRequester = if (canConnect) LocalSettingRequesters.current[SettingTarget.JellyfinConnect] else null,
+            modifier = if (canConnect) Modifier.settingTargetAnchor(SettingTarget.JellyfinConnect) else Modifier,
             title = if (jf.isConfigured) {
                 stringResource(
                     Res.string.settings_jellyfin_status_on,
@@ -426,7 +436,7 @@ internal fun OnDemandSettingsCard(
             subtitle = stringResource(Res.string.settings_jellyfin_subtitle),
             isRadioGroup = false,
         ) {
-            DialbirdActionPill(
+            if (canConnect) DialbirdActionPill(
                 label = stringResource(if (jf.isConfigured) Res.string.settings_jellyfin_reconnect else Res.string.settings_jellyfin_connect_btn),
                 selected = jf.isConfigured,
                 accentTint = DialbirdGold,
@@ -447,7 +457,7 @@ internal fun OnDemandSettingsCard(
             }
         }
 
-        if (jf.isConfigured) {
+        if (canConnect && jf.isConfigured) {
             val activePreset = JellyfinQualityPreset.fromBitrateBps(jf.maxStreamingBitrateBps)
             OptionChipGroup(
                 title = stringResource(Res.string.settings_jellyfin_quality_title),
@@ -469,24 +479,22 @@ internal fun OnDemandSettingsCard(
                 checked = state.jellyfinLiveTvEnabled,
                 onCheckedChange = viewModel::setJellyfinLiveTvEnabled,
             )
-            if (state.enabledModules.jellyfin) {
-                OptionChipGroup(
-                    title = stringResource(Res.string.settings_jellyfin_skip_mode_title),
-                ) {
-                    JellyfinSkipSegmentMode.entries.forEach { mode ->
-                        val modeLabelRes = when (mode) {
-                            JellyfinSkipSegmentMode.OFF -> Res.string.settings_jellyfin_skip_off
-                            JellyfinSkipSegmentMode.PROMPT -> Res.string.settings_jellyfin_skip_prompt
-                            JellyfinSkipSegmentMode.AUTO_SKIP -> Res.string.settings_jellyfin_skip_auto
-                        }
-                        DialbirdActionPill(
-                            label = stringResource(modeLabelRes),
-                            selected = state.jellyfinSkipMode == mode,
-                            accentTint = DialbirdGold,
-                            selectable = true,
-                            onClick = { viewModel.jellyfin.setSkipSegmentMode(mode) },
-                        )
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_jellyfin_skip_mode_title),
+            ) {
+                JellyfinSkipSegmentMode.entries.forEach { mode ->
+                    val modeLabelRes = when (mode) {
+                        JellyfinSkipSegmentMode.OFF -> Res.string.settings_jellyfin_skip_off
+                        JellyfinSkipSegmentMode.PROMPT -> Res.string.settings_jellyfin_skip_prompt
+                        JellyfinSkipSegmentMode.AUTO_SKIP -> Res.string.settings_jellyfin_skip_auto
                     }
+                    DialbirdActionPill(
+                        label = stringResource(modeLabelRes),
+                        selected = state.jellyfinSkipMode == mode,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                        onClick = { viewModel.jellyfin.setSkipSegmentMode(mode) },
+                    )
                 }
             }
         }

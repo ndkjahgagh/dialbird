@@ -71,6 +71,7 @@ final class AppModel {
     /// Non-tracked snapshot for views that subscribe exclusively to a domain slice (`A-PERF-1`).
     @ObservationIgnored private var _latestUiState: MainUiState
     var currentState: MainUiState { _latestUiState }
+    private(set) var downloadsByItem: [String: [VodDownloadEntity]] = [:]
     private(set) var appLanguageTag: String
     private(set) var shellSlice: AppleShellSlice
     private(set) var catalogSlice: AppleCatalogSlice
@@ -80,11 +81,29 @@ final class AppModel {
     private(set) var plexSlice: ApplePlexSlice
     private(set) var jellyfinSlice: AppleJellyfinSlice
     private(set) var settingsSlice: AppleSettingsSlice
+    private(set) var profilePickerRevision: UInt64 = 0
+    private(set) var multiViewRevision: UInt64 = 0
+    private(set) var onboardingRevision: UInt64 = 0
+    private(set) var sportsRevision: UInt64 = 0
+    private(set) var homePlexRevision: UInt64 = 0
+    private var recordingRevision: UInt64 = 0
+    private var sourceSettingsRevision: UInt64 = 0
+
+    var recordingsState: MainUiState {
+        _ = recordingRevision
+        return currentState
+    }
+
+    var sourceSettingsState: MainUiState {
+        _ = sourceSettingsRevision
+        return currentState
+    }
 
     private(set) var toastState: ToastState?
     private(set) var syncStatusText: String
     private(set) var subtitleCues: [TextCue] = []
     private(set) var providerHealthBySource: [String: ProviderHealth] = [:]
+    private(set) var upNextCountdownSec = 0
     private(set) var offlineStorageCapGb: Int = 0
     /// The guide's chosen time window, kept while the player replaces the guide. Nil follows the current time.
     var guideWindowStartSec: Int64?
@@ -103,12 +122,18 @@ final class AppModel {
         playbackEngine.isMpvBackendActive(slotId: 0)
     }
 
+    private var pipRevision: UInt64 = 0
+    var isPictureInPictureAvailable: Bool {
+        _ = pipRevision
+        return playbackEngine.canStartPictureInPicture(slotId: 0)
+    }
+
     var isPictureInPictureActive: Bool {
         playbackEngine.isPictureInPictureActive(slotId: 0)
     }
 
     var canUseSavedGuideSearches: Bool {
-        container.savedGuideSearches.allowed(owner: uiState.activeProfile.id)
+        container.savedGuideSearches.allowed(owner: catalogSlice.activeProfileId)
     }
 
     var isCompanionPaired: Bool {
@@ -125,7 +150,7 @@ final class AppModel {
     }
 
     var isCompanionReplayLocked: Bool {
-        let rules = uiState.effectiveParentRules
+        let rules = recordingsState.effectiveParentRules
         return rules.restricted && rules.lockReplays
     }
 
@@ -156,7 +181,8 @@ final class AppModel {
             failoverCount: Int32(clamping: item.failoverCount ?? 0),
             originDevice: nil,
             smbTargetId: nil,
-            contentRating: item.contentRating ?? ""
+            contentRating: item.contentRating ?? "",
+            autoRuleId: nil
         )
     }
 
@@ -165,12 +191,15 @@ final class AppModel {
     @ObservationIgnored nonisolated(unsafe) private var syncStatusTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var subtitleCuesTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var providerHealthTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var upNextTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var companionRefreshTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var toastDismissWork: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var topShelfPersistWork: Task<Void, Never>?
     private var lastAppliedLanguageTag: String?
     private var lastPlexArtworkAuthSignature: String?
-    private var lastTopShelfKey: String = ""
+    private var lastTopShelfKey: TopShelfSnapshot?
+    private var lastJellyfinArtworkSignature: String?
+    private var lastShelfChannels: AppleTopShelfChannels?
 
     var store: DialbirdStore { container.store }
 
@@ -256,7 +285,7 @@ final class AppModel {
                 }
             },
             onClearJellyfinArtworkCache: {
-                URLCache.shared.removeAllCachedResponses()
+                ApplePlexArtworkAuthStore.shared.invalidatePrivateImages()
             },
             onClearPlexArtworkCache: {
                 ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
@@ -314,8 +343,10 @@ final class AppModel {
         }
         syncBridge.attach(container: builtContainer)
         let initialState = builtContainer.uiState.value
+        engine.setCaptionStyle(initialState.captionStyle)
         self.uiState = initialState
         self._latestUiState = initialState
+        self.downloadsByItem = Dictionary(grouping: initialState.vodDownloads, by: \.itemId)
         self.appLanguageTag = initialState.appLanguageTag
         self.shellSlice = AppleShellSlice(state: initialState)
         self.catalogSlice = AppleCatalogSlice(state: initialState)
@@ -337,6 +368,9 @@ final class AppModel {
         showCatalogRecovery = missingCatalog
         #endif
         AppleReminderBridge.shared.configure(container: builtContainer, strings: strings)
+        engine.onPipAvailabilityChanged = { [weak self] in
+            Task { @MainActor [weak self] in self?.pipRevision &+= 1 }
+        }
         engine.onSlot0PipEnded = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppBackgrounded else { return }
@@ -401,6 +435,7 @@ final class AppModel {
         syncStatusTask?.cancel()
         subtitleCuesTask?.cancel()
         providerHealthTask?.cancel()
+        upNextTask?.cancel()
         companionRefreshTask?.cancel()
         toastDismissWork?.cancel()
         topShelfPersistWork?.cancel()
@@ -412,10 +447,8 @@ final class AppModel {
     }
 
     var activeLayoutDirection: LayoutDirection {
-        let clean = appLanguageTag.trimmingCharacters(in: .whitespacesAndNewlines)
-        let langCode = clean.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init)
-            ?? Locale.autoupdatingCurrent.languageCode
-            ?? "en"
+        let resolved = DialbirdLocales.resolvedTag(appLanguageTag)
+        let langCode = resolved.split(separator: "-").first.map(String.init) ?? "en"
         return Locale.characterDirection(forLanguage: langCode) == .rightToLeft ? .rightToLeft : .leftToRight
     }
 
@@ -430,7 +463,25 @@ final class AppModel {
         return stringsBridge.pluralString(forKey: key, count: count, args: args)
     }
 
+    static func foregroundDownloadsToPause(_ rows: [VodDownloadEntity], profileId: String) -> Set<String> {
+        Set(rows.compactMap { row in
+            guard row.profileId == profileId,
+                  row.status == VodDownloadEntity.companion.STATUS_DOWNLOADING ||
+                    row.status == VodDownloadEntity.companion.STATUS_QUEUED else { return nil }
+            return row.downloadId
+        })
+    }
+
+    func pauseForegroundDownloads() {
+        guard isAppBackgrounded else { return }
+        let state = currentState
+        for id in Self.foregroundDownloadsToPause(state.vodDownloads, profileId: state.activeProfile.id) {
+            pauseVodDownload(downloadId: id)
+        }
+    }
+
     func handleScenePhase(_ phase: ScenePhase) {
+        playbackEngine.setMpvSceneSuspended(phase != .active)
         switch phase {
         case .active:
             isAppBackgrounded = false
@@ -439,6 +490,11 @@ final class AppModel {
             refreshCompanionStatus()
         case .background:
             isAppBackgrounded = true
+            #if !os(tvOS)
+            // The shared downloader checkpoints asynchronously. Start while iOS still grants
+            // background time and before parental relock can remove rows from the visible list.
+            pauseForegroundDownloads()
+            #endif
             let keepLiveAudio = uiState.bgAudioEnabled && uiState.singlePlayer.isSinglePlayerOpen && uiState.singlePlayer.isLiveStream && !uiState.singlePlayer.isPaused
             let keepPipAlive = playbackEngine.isPictureInPictureActive(slotId: 0)
             if !keepLiveAudio && !keepPipAlive {
@@ -527,7 +583,7 @@ final class AppModel {
     func refreshCompanionStatus() {
         companionRefreshTask?.cancel()
         companionRefreshTask = nil
-        guard companionClient.currentServer != nil else {
+        guard let server = companionClient.currentServer else {
             companionStatus = nil
             companionRecordingsRaw = []
             return
@@ -536,10 +592,10 @@ final class AppModel {
         companionRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let status = try? await self.companionClient.fetchStatus()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.companionClient.currentServer == server else { return }
             self.companionStatus = status
-            let recs = try? await self.companionClient.fetchRecordings()
-            guard !Task.isCancelled else { return }
+            let recs = try? await self.companionClient.fetchRecordings(server: server)
+            guard !Task.isCancelled, self.companionClient.currentServer == server else { return }
             if let recs, self._latestUiState.activeProfile.id == requestedProfileId {
                 self.companionRecordingsRaw = recs
                 // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
@@ -1172,25 +1228,40 @@ final class AppModel {
     }
 
     private func startObservers() {
+        // Keep the flows alive, but release this model between emissions so deinit can cancel the tasks.
         stateTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for await state in self.container.uiState {
+            guard let flow = self?.container.uiState else { return }
+            for await state in flow {
+                guard !Task.isCancelled, let self else { break }
+                let changes = AppleScreenChanges(previous: self._latestUiState, current: state)
                 self._latestUiState = state
                 self.uiState = state
+                if changes.profilePicker { self.profilePickerRevision &+= 1 }
+                if changes.multiView { self.multiViewRevision &+= 1 }
+                if changes.onboarding { self.onboardingRevision &+= 1 }
+                if changes.sports { self.sportsRevision &+= 1 }
+                if changes.homePlex { self.homePlexRevision &+= 1 }
+                if changes.recordings { self.recordingRevision &+= 1 }
+                if changes.sourceSettings { self.sourceSettingsRevision &+= 1 }
                 if state.appLanguageTag != self.appLanguageTag {
                     self.appLanguageTag = state.appLanguageTag
                 }
                 let nextShell = AppleShellSlice(state: state)
                 if nextShell != self.shellSlice { self.shellSlice = nextShell }
+                let previousCatalog = self.catalogSlice
                 let nextCatalog = AppleCatalogSlice(state: state)
                 if nextCatalog != self.catalogSlice { self.catalogSlice = nextCatalog }
                 let nextEpg = AppleEpgSlice(state: state)
                 if nextEpg != self.epgSlice { self.epgSlice = nextEpg }
                 let nextPlayer = ApplePlayerSlice(state: state)
+                if nextPlayer.captionStyle != self.playerSlice.captionStyle { self.playbackEngine.setCaptionStyle(nextPlayer.captionStyle) }
                 if nextPlayer != self.playerSlice { self.playerSlice = nextPlayer }
                 let nextSync = AppleSyncSlice(state: state)
                 if nextSync != self.syncSlice { self.syncSlice = nextSync }
                 let nextPlex = ApplePlexSlice(state: state)
+                if nextPlex.vodDownloads != self.plexSlice.vodDownloads {
+                    self.downloadsByItem = Dictionary(grouping: nextPlex.vodDownloads, by: \.itemId)
+                }
                 if nextPlex != self.plexSlice { self.plexSlice = nextPlex }
                 let nextJellyfin = AppleJellyfinSlice(state: state)
                 if nextJellyfin != self.jellyfinSlice { self.jellyfinSlice = nextJellyfin }
@@ -1223,6 +1294,12 @@ final class AppModel {
                     self.lastAppliedLanguageTag = state.appLanguageTag
                     self.stringsBridge.setLanguageTag(state.appLanguageTag)
                 }
+                let jf = state.jellyfin
+                let jfSignature = "\(state.activeProfile.id)|\(state.enabledModules.jellyfin)|\(jf.isConfigured)|\(jf.serverUrl)|\(jf.userId)|\(jf.sessionRevision)"
+                if self.lastJellyfinArtworkSignature != jfSignature {
+                    self.lastJellyfinArtworkSignature = jfSignature
+                    ApplePlexArtworkAuthStore.shared.invalidatePrivateImages()
+                }
                 let plexState = state.plex
                 let plexAuthSig = "\(state.enabledModules.plex)|\(plexState.isConfigured)|\(plexState.homeSessionLocked)|\(plexState.activeBaseUrl)|\(plexState.activeHomeUserUuid)|\(plexState.sessionRevision)"
                 if plexAuthSig != self.lastPlexArtworkAuthSignature {
@@ -1243,13 +1320,21 @@ final class AppModel {
                 }
                 #if os(tvOS)
                 // P36: Top Shelf extension only exists on tvOS; skip snapshot building on iOS/iPadOS.
+                let shelfChanged = previousCatalog.catalogRevision != nextCatalog.catalogRevision ||
+                    previousCatalog.favoriteOrderIds != nextCatalog.favoriteOrderIds ||
+                    previousCatalog.hiddenUnhealthy != nextCatalog.hiddenUnhealthy ||
+                    previousCatalog.activeProfileId != nextCatalog.activeProfileId ||
+                    previousCatalog.enabledModules != nextCatalog.enabledModules ||
+                    previousCatalog.effectiveParentRules != nextCatalog.effectiveParentRules
+                if shelfChanged { self.lastShelfChannels = nil }
                 self.scheduleTopShelfSnapshotUpdate(from: state)
                 #endif
             }
         }
         toastTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for await toast in self.container.toastState {
+            guard let flow = self?.container.toastState else { return }
+            for await toast in flow {
+                guard !Task.isCancelled, let self else { break }
                 self.toastState = toast
                 self.toastDismissWork?.cancel()
                 if toast != nil {
@@ -1262,20 +1347,30 @@ final class AppModel {
             }
         }
         syncStatusTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for await status in self.container.syncStatusText {
+            guard let flow = self?.container.syncStatusText else { return }
+            for await status in flow {
+                guard !Task.isCancelled, let self else { break }
                 self.syncStatusText = status
             }
         }
         subtitleCuesTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for await cues in self.container.store.subtitleCues {
+            guard let flow = self?.container.store.subtitleCues else { return }
+            for await cues in flow {
+                guard !Task.isCancelled, let self else { break }
                 self.subtitleCues = cues
             }
         }
+        upNextTask = Task { @MainActor [weak self] in
+            guard let flow = self?.container.upNextCountdownSec else { return }
+            for await _ in flow {
+                guard !Task.isCancelled, let self else { break }
+                self.upNextCountdownSec = Int(self.container.currentUpNextCountdownSec)
+            }
+        }
         providerHealthTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for await healthMap in self.container.providerHealth {
+            guard let flow = self?.container.providerHealth else { return }
+            for await healthMap in flow {
+                guard !Task.isCancelled, let self else { break }
                 self.providerHealthBySource = healthMap
             }
         }
@@ -1290,13 +1385,13 @@ final class AppModel {
         // A-PERF-2 & A-BUG-4: Resolve Top Shelf channels in one bounded Kotlin pass (zero 40k bridging,
         // zero wasted EPG bridge, zero epgRevision snapshot churn).
         let shelfChannels: AppleTopShelfChannels = (!restricted && mods.iptvLive)
-            ? AppleModelBuilders.shared.topShelfChannels(state: state, limit: 8)
+            ? lastShelfChannels ?? container.shelfChannels(state: state, limit: 8)
             : AppleTopShelfChannels(channels: [], hasFavorites: false)
-        let chSig = shelfChannels.channels.map(\.channelId).joined(separator: ",")
+        lastShelfChannels = restricted || !mods.iptvLive ? nil : shelfChannels
 
         let plexMachineId = state.plex.serverMachineId.trimmingCharacters(in: .whitespacesAndNewlines)
         let supportedUnified: [(itemKey: String, item: UnifiedContinueWatchingItem)] = restricted ? [] : Array(
-            state.unifiedContinueWatching.compactMap { cw -> (String, UnifiedContinueWatchingItem)? in
+            state.unifiedContinueWatching.lazy.compactMap { cw -> (String, UnifiedContinueWatchingItem)? in
                 let routeKey: String
                 if cw.source == .plex, let pItem = cw.plexItem, !pItem.ratingKey.isEmpty {
                     routeKey = plexMachineId.isEmpty
@@ -1309,10 +1404,6 @@ final class AppModel {
                 return (routeKey, cw)
             }.prefix(6)
         )
-        let cwSig = supportedUnified.map { "\($0.itemKey):\($0.item.positionMs)" }.joined(separator: ",")
-        let sig = "\(restricted)|\(mods.iptvLive)|\(shelfChannels.hasFavorites)|\(chSig)|\(cwSig)"
-        guard sig != lastTopShelfKey else { return }
-        lastTopShelfKey = sig
 
         var favEntries: [TopShelfChannelEntry] = []
         var resumeEntries: [TopShelfResumeEntry] = []
@@ -1324,7 +1415,7 @@ final class AppModel {
                         channelId: ch.channelId,
                         title: ch.title,
                         programTitle: "",
-                        badge: ChannelDirectoryPolicy.shared.formatQualityBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier),
+                        badge: ChannelDirectoryPolicy.shared.formatChannelHint(heightPx: ch.heightPx, title: ch.title, tvgName: ch.tvgName),
                         logoUrl: safeLogo
                     )
                 }
@@ -1344,20 +1435,21 @@ final class AppModel {
             }
         }
 
-        let favSnapshot = favEntries
-        let resumeSnapshot = resumeEntries
-        let hasFavsSnapshot = shelfChannels.hasFavorites
+        let content = TopShelfSnapshot(
+            parentalRestricted: restricted,
+            favoriteChannels: favEntries,
+            continueWatching: resumeEntries,
+            updatedAtEpochSec: 0,
+            hasFavorites: shelfChannels.hasFavorites
+        )
+        guard lastTopShelfKey != content else { return }
+        lastTopShelfKey = content
         topShelfPersistWork?.cancel()
-        topShelfPersistWork = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 350_000_000)
+        topShelfPersistWork = Task { @MainActor in
+            if !restricted { try? await Task.sleep(nanoseconds: 350_000_000) }
             guard !Task.isCancelled else { return }
-            let snapshot = TopShelfSnapshot(
-                parentalRestricted: restricted,
-                favoriteChannels: favSnapshot,
-                continueWatching: resumeSnapshot,
-                updatedAtEpochSec: Int64(Date().timeIntervalSince1970),
-                hasFavorites: hasFavsSnapshot
-            )
+            var snapshot = content
+            snapshot.updatedAtEpochSec = Int64(Date().timeIntervalSince1970)
             if let defaults = UserDefaults(suiteName: Self.appGroupId),
                let data = try? JSONEncoder().encode(snapshot) {
                 defaults.set(data, forKey: Self.topShelfDefaultsKey)

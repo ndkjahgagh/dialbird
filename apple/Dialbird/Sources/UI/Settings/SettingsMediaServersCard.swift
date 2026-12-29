@@ -155,7 +155,7 @@ extension SettingsView {
                 #if os(tvOS)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach([40, 55, 70, 85, 100], id: \.self) { pct in
+                        ForEach(DialbirdTheme.pgsBrightnessPresets, id: \.self) { pct in
                             Button {
                                 model.store.setPgsHdrBrightnessPercent(percent: Int32(pct))
                             } label: {
@@ -316,7 +316,7 @@ extension SettingsView {
                     Button(model.loc("common_sync_now")) {
                         model.syncNowWithUserRemote()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                     .disabled(st.userSyncStatus.isSyncing)
 

@@ -3,10 +3,10 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.DialbirdStore
 import com.sun.jna.CallbackReference
 import com.sun.jna.Function
-import com.sun.jna.Library
+
 import com.sun.jna.Memory
 import com.sun.jna.Native
-import com.sun.jna.NativeLibrary
+
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.WString
@@ -119,12 +119,13 @@ class WindowsSystemMediaControls(
                     disabled = true
                     return
                 }
+                backend = created // own the backend before attach, including a partially registered native callback
                 if (!created.attach(hwnd) { raw -> onButton(buttonFor(raw)) }) {
                     runCatching { created.close() }
+                    backend = null
                     disabled = true
                     return
                 }
-                backend = created
                 attachedHwnd = hwnd
                 backendAttached = true
             }
@@ -161,11 +162,11 @@ class WindowsSystemMediaControls(
     companion object {
         const val PROP_ENABLED = "dialbird.smtc"
 
-        internal fun defaultBackendForCurrentOs(): Backend? {
+        internal fun defaultBackendForCurrentOs(onRaise: (() -> Unit)? = null): Backend? {
             if (System.getProperty(PROP_ENABLED, "true") == "false") return null
             return when {
                 Platform.isWindows() -> WinRtSmtcBackend()
-                Platform.isLinux() -> MprisDbusBackend()
+                Platform.isLinux() -> MprisDbusBackend(onRaise = onRaise)
                 Platform.isMac() -> MacOsNowPlayingBackend()
                 else -> null
             }
@@ -303,6 +304,7 @@ internal class WinRtSmtcBackend(
     override fun apply(state: WindowsSystemMediaControls.MediaState) {
         val controls = smtc ?: return
         val enabled = if (state.active) 1 else 0
+        check(vcall(controls, VT_SMTC_PUT_IS_ENABLED, enabled), "put_IsEnabled")
         check(vcall(controls, VT_SMTC_PUT_IS_PLAY_ENABLED, enabled), "put_IsPlayEnabled")
         check(vcall(controls, VT_SMTC_PUT_IS_PAUSE_ENABLED, enabled), "put_IsPauseEnabled")
         check(vcall(controls, VT_SMTC_PUT_IS_STOP_ENABLED, enabled), "put_IsStopEnabled")
@@ -538,6 +540,7 @@ internal class MprisDbusBackend(
     },
     private val readyTimeoutMs: Long = 2_000L,
     private val graceExitTimeoutMs: Long = 300L,
+    private val onRaise: (() -> Unit)? = null,
 ) : WindowsSystemMediaControls.Backend {
 
     private val closed = AtomicBoolean(false)
@@ -551,7 +554,8 @@ internal class MprisDbusBackend(
     override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean {
         if (closed.get()) return false
         val proc = runCatching {
-            processStarter(listOf("python3", "-u", "-c", MPRIS_PYTHON_SCRIPT))
+            val command = listOf("python3", "-u", "-c", MPRIS_PYTHON_SCRIPT)
+            processStarter(if (onRaise != null) command + "--allow-raise" else command)
         }.getOrNull() ?: return false
         val readyLatch = CountDownLatch(1)
         val readySucceeded = AtomicBoolean(false)
@@ -567,6 +571,10 @@ internal class MprisDbusBackend(
                             continue
                         }
                         if (!readySucceeded.get()) continue
+                        if (trimmed == "RAISE") {
+                            if (!closed.get()) runCatching { onRaise?.invoke() }
+                            continue
+                        }
                         val buttonCode = parseMprisEventLine(trimmed, currentlyPlaying = lastIsPlaying)
                         if (buttonCode != null && !closed.get()) {
                             runCatching { onButton(buttonCode) }
@@ -679,6 +687,7 @@ internal class MprisDbusBackend(
 
         private val MPRIS_PYTHON_SCRIPT = """
             import json, os, sys, threading
+            can_raise = '--allow-raise' in sys.argv[1:]
             try:
                 import gi
                 gi.require_version('Gio', '2.0')
@@ -736,6 +745,9 @@ internal class MprisDbusBackend(
                 return meta
 
             def on_method_call(conn, sender, obj_path, iface, method, params, invocation):
+                if iface == 'org.mpris.MediaPlayer2' and method == 'Raise' and can_raise:
+                    sys.stdout.write('RAISE\n')
+                    sys.stdout.flush()
                 if iface == 'org.mpris.MediaPlayer2.Player' and method in ('Play', 'Pause', 'PlayPause', 'Stop', 'Next', 'Previous'):
                     sys.stdout.write('BTN:' + method.upper() + '\n')
                     sys.stdout.flush()
@@ -745,7 +757,8 @@ internal class MprisDbusBackend(
                 if iface == 'org.mpris.MediaPlayer2':
                     if prop == 'Identity': return GLib.Variant('s', 'Dialbird')
                     if prop == 'DesktopEntry': return GLib.Variant('s', '$DESKTOP_ENTRY_NAME')
-                    if prop in ('CanQuit', 'CanRaise', 'HasTrackList'): return GLib.Variant('b', False)
+                    if prop == 'CanRaise': return GLib.Variant('b', can_raise)
+                    if prop in ('CanQuit', 'HasTrackList'): return GLib.Variant('b', False)
                     if prop in ('SupportedUriSchemes', 'SupportedMimeTypes'): return GLib.Variant('as', [])
                 if iface == 'org.mpris.MediaPlayer2.Player':
                     with lock:
@@ -850,6 +863,8 @@ internal class MacOsNowPlayingBackend(
     }
 
     internal interface ObjcNowPlayingBridge : Closeable {
+        fun registerCommands(handler: (MacRemoteCommand) -> Boolean): Closeable? = null
+
         fun updateNowPlaying(
             active: Boolean,
             title: String,
@@ -860,15 +875,45 @@ internal class MacOsNowPlayingBackend(
     }
 
     private var bridge: ObjcNowPlayingBridge? = null
+    private var commands: Closeable? = null
+    private var onCommand: ((Int) -> Unit)? = null
+    @Volatile private var commandState = WindowsSystemMediaControls.MediaState(active = false)
+    @Volatile private var registration: Any? = null
+
+    private fun stopCommands() {
+        registration = null
+        val previous = commands
+        commands = null
+        runCatching { previous?.close() }
+    }
 
     override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean {
+        if (bridge != null) return false
         val created = runCatching { bridgeFactory() }.getOrNull() ?: return false
+        onCommand = onButton
         bridge = created
         return true
     }
 
     override fun apply(state: WindowsSystemMediaControls.MediaState) {
         val activeBridge = bridge ?: return
+        commandState = state
+        if (!state.active) {
+            stopCommands()
+        } else if (registration == null) {
+            val token = Any()
+            registration = token
+            commands = runCatching {
+                activeBridge.registerCommands { command ->
+                    val button = command.resolve(commandState)
+                    val listener = onCommand
+                    if (registration === token && button != null && listener != null) {
+                        listener(button)
+                        true
+                    } else false
+                }
+            }.getOrNull()
+        }
         val pbState = when {
             !state.active -> PlaybackState.STOPPED
             state.isPlaying -> PlaybackState.PLAYING
@@ -889,6 +934,9 @@ internal class MacOsNowPlayingBackend(
     override fun close() {
         val activeBridge = bridge
         bridge = null
+        commandState = WindowsSystemMediaControls.MediaState(active = false)
+        stopCommands()
+        onCommand = null
         if (activeBridge != null) {
             runCatching {
                 activeBridge.updateNowPlaying(
@@ -903,13 +951,10 @@ internal class MacOsNowPlayingBackend(
         }
     }
 
-    private interface ObjcRuntime : Library {
-        fun objc_getClass(name: String): Pointer?
-        fun sel_registerName(name: String): Pointer?
-    }
+
 
     private class JnaMacOsNowPlayingBridge(
-        private val objc: ObjcRuntime,
+        private val objc: MacMediaRuntime.Objc,
         private val msgSendFn: Function,
         private val defaultCenter: Pointer,
         private val clsNsMutableDict: Pointer,
@@ -929,32 +974,38 @@ internal class MacOsNowPlayingBackend(
         private fun nsNumber(value: Double): Pointer? =
             msgSendFn.invokePointer(arrayOf<Any?>(clsNsNumber, selNumberWithDouble, value))
 
+        override fun registerCommands(handler: (MacRemoteCommand) -> Boolean): Closeable =
+            MacMediaRuntime.register(handler)
+
+        private fun mediaKey(name: String): Pointer? =
+            MacMediaRuntime.media.getGlobalVariableAddress(name).getPointer(0)
+
         override fun updateNowPlaying(
             active: Boolean,
             title: String,
             subtitle: String,
             playbackRate: Double,
             playbackState: PlaybackState,
-        ) {
+        ) = MacMediaRuntime.pooled {
             if (!active) {
                 msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetNowPlayingInfo, null))
                 msgSendFn.invokeVoid(arrayOf<Any?>(defaultCenter, selSetPlaybackState, playbackState.nativeValue))
-                return
+                return@pooled
             }
-            val dict = msgSendFn.invokePointer(arrayOf<Any?>(clsNsMutableDict, selDictionary)) ?: return
-            val titleKey = nsString("title")
+            val dict = msgSendFn.invokePointer(arrayOf<Any?>(clsNsMutableDict, selDictionary)) ?: return@pooled
+            val titleKey = mediaKey("MPMediaItemPropertyTitle")
             val titleVal = nsString(title.ifBlank { "Dialbird" })
             if (titleKey != null && titleVal != null) {
                 msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, titleVal, titleKey))
             }
             if (subtitle.isNotBlank()) {
-                val artistKey = nsString("artist")
+                val artistKey = mediaKey("MPMediaItemPropertyArtist")
                 val artistVal = nsString(subtitle)
                 if (artistKey != null && artistVal != null) {
                     msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, artistVal, artistKey))
                 }
             }
-            val rateKey = nsString("MPNowPlayingInfoPropertyPlaybackRate")
+            val rateKey = mediaKey("MPNowPlayingInfoPropertyPlaybackRate")
             val rateVal = nsNumber(playbackRate)
             if (rateKey != null && rateVal != null) {
                 msgSendFn.invokeVoid(arrayOf<Any?>(dict, selSetObjectForKey, rateVal, rateKey))
@@ -969,18 +1020,18 @@ internal class MacOsNowPlayingBackend(
             fun create(): ObjcNowPlayingBridge? {
                 if (!Platform.isMac()) return null
                 return runCatching {
-                    NativeLibrary.getInstance("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
-                    val objcLib = NativeLibrary.getInstance("objc")
-                    val objc = Native.load("objc", ObjcRuntime::class.java)
-                    val msgSend = objcLib.getFunction("objc_msgSend")
-                    val clsCenter = objc.objc_getClass("MPNowPlayingInfoCenter") ?: return@runCatching null
-                    val clsDict = objc.objc_getClass("NSMutableDictionary") ?: return@runCatching null
-                    val clsStr = objc.objc_getClass("NSString") ?: return@runCatching null
-                    val clsNum = objc.objc_getClass("NSNumber") ?: return@runCatching null
-                    val selDefaultCenter = objc.sel_registerName("defaultCenter") ?: return@runCatching null
-                    val center = msgSend.invokePointer(arrayOf<Any?>(clsCenter, selDefaultCenter))
-                        ?: return@runCatching null
-                    JnaMacOsNowPlayingBridge(objc, msgSend, center, clsDict, clsStr, clsNum)
+                    MacMediaRuntime.pooled {
+                        val objc = MacMediaRuntime.objc
+                        val msgSend = MacMediaRuntime.send
+                        val clsCenter = objc.objc_getClass("MPNowPlayingInfoCenter") ?: return@pooled null
+                        val clsDict = objc.objc_getClass("NSMutableDictionary") ?: return@pooled null
+                        val clsStr = objc.objc_getClass("NSString") ?: return@pooled null
+                        val clsNum = objc.objc_getClass("NSNumber") ?: return@pooled null
+                        val selDefaultCenter = objc.sel_registerName("defaultCenter") ?: return@pooled null
+                        val center = msgSend.invokePointer(arrayOf<Any?>(clsCenter, selDefaultCenter))
+                            ?: return@pooled null
+                        JnaMacOsNowPlayingBridge(objc, msgSend, center, clsDict, clsStr, clsNum)
+                    }
                 }.getOrNull()
             }
         }

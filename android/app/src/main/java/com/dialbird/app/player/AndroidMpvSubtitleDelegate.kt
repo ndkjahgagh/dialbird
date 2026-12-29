@@ -18,6 +18,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal fun validMpvFps(value: Double?): Float? = value?.toFloat()?.takeIf { it.isFinite() && it > 0f }
+
 /**
  * Manages Android `libmpv` track parsing/selection, external subtitle validation & loading,
  * video/HDR format metrics, DV P5/P10 `gpu-next` upgrade, picture controls, video filters,
@@ -30,7 +32,6 @@ internal class AndroidMpvSubtitleDelegate(
     private val isBackgroundAudioOnly: () -> Boolean,
     private val runOnMain: (() -> Unit) -> Unit,
     private val publishSlotState: (AndroidMpvSlotHolder) -> Unit,
-    private val maybeApplySeamlessSurfaceFrameRate: (AndroidMpvSlotHolder) -> Unit,
 ) {
     fun applyPictureControlsOnNativeThread(mpv: MPVLib, controls: PictureAdjustments) {
         val c = controls.clamped()
@@ -88,16 +89,33 @@ internal class AndroidMpvSubtitleDelegate(
         }
     }
 
-    fun validateExternalSubtitlesOffMain(
-        subtitles: List<ExternalSubtitleConfig>,
+    // Called on IO. Keep the dispatcher private to the probe so cancellation can
+    // interrupt a blocking redirect hop without touching video or other slots.
+    suspend fun validateSidecar(
+        subtitle: ExternalSubtitleConfig,
         mainRequest: ResolvedPlaybackRequest,
         mainIsVerifiedLocal: Boolean,
-    ): List<ExternalSubtitleConfig> = MpvOptionsBuilder.validateExternalSubtitles(
-        subtitles = subtitles,
-        mainRequest = mainRequest,
-        mainIsVerifiedLocal = mainIsVerifiedLocal,
-        isVerifiedLocalFile = { url -> MpvStreamSecurity.isVerifiedLocalFileUrl(appContext, url) },
-    )
+    ): List<ExternalSubtitleConfig> = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+        val client = MpvStreamSecurity.defaultRedirectProbeClient.newBuilder()
+            .dispatcher(okhttp3.Dispatcher())
+            .callTimeout(3L, java.util.concurrent.TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                if (!continuation.isActive) throw java.io.IOException("Subtitle probe cancelled")
+                chain.proceed(chain.request())
+            }
+            .build()
+        continuation.invokeOnCancellation { client.dispatcher.cancelAll() }
+        val result = runCatching {
+            MpvOptionsBuilder.validateExternalSubtitles(
+                subtitles = listOf(subtitle),
+                mainRequest = mainRequest,
+                mainIsVerifiedLocal = mainIsVerifiedLocal,
+                isVerifiedLocalFile = { url -> MpvStreamSecurity.isVerifiedLocalFileUrl(appContext, url) },
+                subtitleHttpClient = client,
+            )
+        }
+        continuation.resumeWith(result)
+    }
 
     fun readVideoMetricsNative(holder: AndroidMpvSlotHolder): AndroidMpvVideoMetricsSnapshot? {
         val mpv = holder.mpv
@@ -108,9 +126,9 @@ internal class AndroidMpvSubtitleDelegate(
             ?: runCatching { mpv.getPropertyInt("height") }.getOrNull()
             ?: 0
         if (w <= 0 || h <= 0) return null
-        val rawFps = (runCatching { mpv.getPropertyDouble("estimated-vf-fps") }.getOrNull()
-            ?: runCatching { mpv.getPropertyDouble("container-fps") }.getOrNull()
-            ?: 0.0).toFloat()
+        val rawFps = validMpvFps(runCatching { mpv.getPropertyDouble("estimated-vf-fps") }.getOrNull())
+            ?: validMpvFps(runCatching { mpv.getPropertyDouble("container-fps") }.getOrNull())
+            ?: 0f
         val snappedFps = IptvPlayerPool.snapStandardRefreshRate(rawFps).takeIf { it > 0f } ?: rawFps
         val aspect = runCatching { mpv.getPropertyDouble("video-params/aspect") }.getOrNull()?.toFloat()
             ?.takeIf { it in 0.4f..3.2f }
@@ -171,7 +189,7 @@ internal class AndroidMpvSubtitleDelegate(
         val changed = metrics.width != holder.videoWidth ||
             metrics.height != holder.videoHeight ||
             abs(metrics.aspect - holder.displayAspectRatio) > 0.001f ||
-            metrics.snappedFps.roundToInt() != holder.videoFps ||
+            abs(metrics.snappedFps - holder.videoFpsFloat) >= 0.01f ||
             metrics.hdrFormat != holder.hdrFormat ||
             metrics.dolbyVisionProfile != holder.dolbyVisionProfile ||
             metrics.hdr10PlusPresent != holder.hdr10PlusPresent
@@ -185,7 +203,8 @@ internal class AndroidMpvSubtitleDelegate(
         holder.hdr10PlusPresent = metrics.hdr10PlusPresent
 
         // Upgrade to gpu-next dynamically for Dolby Vision P5 / P10 if not already active or fallen back.
-        if ((metrics.dolbyVisionProfile == 5 || metrics.dolbyVisionProfile == 10) &&
+        if (holder.allowGpuNext &&
+            (metrics.dolbyVisionProfile == 5 || metrics.dolbyVisionProfile == 10) &&
             holder.engineConfig.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
             holder.activeVo != "gpu-next" &&
             !holder.voFallbackAttempted &&
@@ -199,8 +218,6 @@ internal class AndroidMpvSubtitleDelegate(
                 runCatching { holder.mpv.setPropertyString("target-colorspace-hint", "yes") }
             }
         }
-
-        maybeApplySeamlessSurfaceFrameRate(holder)
 
         if (!changed) return false
 

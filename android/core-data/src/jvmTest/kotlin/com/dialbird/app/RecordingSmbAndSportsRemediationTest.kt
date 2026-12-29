@@ -288,7 +288,7 @@ class RecordingSmbAndSportsRemediationTest {
     }
 
     @Test
-    fun liveCapture_safSingleTrackHls_doesNotWritePhantomIndexM3u8_andAligns188Bytes() {
+    fun liveCapture_safSingleTrackHls_rejectsPartialPacketBeforeWriting() {
         var fakeWallMs = 1_700_000_000_000L
         var fakeElapsedMs = 10_000L
         val playlist = """
@@ -324,12 +324,22 @@ class RecordingSmbAndSportsRemediationTest {
             sleepFn = { ms -> fakeElapsedMs += ms; fakeWallMs += ms }
         }
 
-        capture.run()
-        // Must NOT create a 0-segment phantom index.m3u8 in internal dir
+        assertFailsWith<IOException> { capture.run() }
         assertFalse(outDir.resolve("index.m3u8").exists())
-        // External output must be strictly 188-byte aligned (564 bytes, trailing 55 bytes trimmed)
-        assertEquals(188 * 3, extBuffer.size())
-        assertEquals(0, extBuffer.size() % 188)
+        assertEquals(0, extBuffer.size())
+    }
+
+    @Test
+    fun segmentRangesAndPacketBoundariesAreValidated() {
+        val request = "bytes=188-375"
+        assertTrue(com.dialbird.app.recording.matchesSegmentRange(request, "bytes 188-375/376"))
+        for (invalid in listOf(null, "bytes 0-187/376", "bytes 188-375/375", "bytes 188-374/*")) {
+            assertFalse(com.dialbird.app.recording.matchesSegmentRange(request, invalid))
+        }
+        val media = validTs(3)
+        com.dialbird.app.recording.checkTransportPackets(media.copyOfRange(37, media.size), media.size - 37, 37)
+        media[188] = 0
+        assertFailsWith<IOException> { com.dialbird.app.recording.checkTransportPackets(media, media.size, 0) }
     }
 
     @Test
@@ -372,7 +382,8 @@ class RecordingSmbAndSportsRemediationTest {
                         // Force REOPEN_ORIGIN after seg0 and seg1 have been captured!
                         okResponse(req, ByteArray(0), 503)
                     } else {
-                        okResponse(req, combined.copyOfRange(start, end + 1), 206)
+                        okResponse(req, combined.copyOfRange(start, end + 1), 206).newBuilder()
+                                .header("Content-Range", "bytes $start-$end/${combined.size}").build()
                     }
                 }
                 else -> okResponse(req, ByteArray(0), 404)

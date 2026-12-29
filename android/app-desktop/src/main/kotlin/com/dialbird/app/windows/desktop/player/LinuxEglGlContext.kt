@@ -33,6 +33,8 @@ internal object LinuxEglGlContext {
     private const val EGL_ALPHA_SIZE = 0x3021
     private const val EGL_RENDERABLE_TYPE = 0x3040
     private const val EGL_OPENGL_BIT = 0x0008
+    private const val EGL_DRAW = 0x3059
+    private const val EGL_READ = 0x305A
     private const val EGL_WIDTH = 0x3057
     private const val EGL_HEIGHT = 0x3056
     private const val EGL_NONE = 0x3038
@@ -60,11 +62,18 @@ internal object LinuxEglGlContext {
         fun eglQueryString(dpy: Pointer?, name: Int): String?
     }
 
-    private fun loadEglLib(): EglLib? = listOf("EGL", "libEGL.so.1").firstNotNullOfOrNull { name ->
-        runCatching { Native.load(name, EglLib::class.java) }.getOrNull()
+    internal interface NativeEglLib : EglLib {
+        fun eglGetCurrentContext(): Pointer?
+        fun eglGetCurrentDisplay(): Pointer?
+        fun eglGetCurrentSurface(which: Int): Pointer?
+        fun eglReleaseThread(): Boolean
     }
 
-    private fun loadGlNativeLib(): NativeLibrary? = listOf("GL", "libGL.so.1").firstNotNullOfOrNull { name ->
+    private fun loadEglLib(): EglLib? = listOf("EGL", "libEGL.so.1").firstNotNullOfOrNull { name ->
+        runCatching { Native.load(name, NativeEglLib::class.java) }.getOrNull()
+    }
+
+    private fun loadGlNativeLib(): NativeLibrary? = listOf("OpenGL", "libOpenGL.so.0", "GL", "libGL.so.1").firstNotNullOfOrNull { name ->
         runCatching { NativeLibrary.getInstance(name) }.getOrNull()
     }
 
@@ -78,6 +87,7 @@ internal object LinuxEglGlContext {
         internal val isDefaultDisplay: Boolean = !isSurfaceless,
         private val onReleaseTargets: (() -> Unit)? = null,
     ) : DesktopGlContext {
+        private val ownerThread = Thread.currentThread()
         private val closed = AtomicBoolean(false)
         private val pipeline: GlFboPboPipeline? = glLib?.let {
             GlFboPboPipeline(
@@ -92,7 +102,7 @@ internal object LinuxEglGlContext {
         override val sharedContextHandle: Pointer get() = eglContext
 
         override fun makeCurrent(): Boolean =
-            !closed.get() && egl.eglMakeCurrent(display, surface, surface, eglContext)
+            Thread.currentThread() === ownerThread && !closed.get() && egl.eglMakeCurrent(display, surface, surface, eglContext)
 
         override fun getProcAddress(name: String): Pointer? {
             val ptr = runCatching { egl.eglGetProcAddress(name) }.getOrNull()
@@ -115,11 +125,26 @@ internal object LinuxEglGlContext {
         }
 
         override fun releaseTargets() {
-            if (closed.get()) return
-            runCatching {
-                if (makeCurrent()) {
-                    pipeline?.releaseTargets()
-                    onReleaseTargets?.invoke()
+            if (closed.get() || Thread.currentThread() !== ownerThread) return
+            runCatching { releaseOnOwner(closing = false) }
+        }
+
+        private fun releaseOnOwner(closing: Boolean) {
+            val native = egl as? NativeEglLib
+            val previous = native?.eglGetCurrentContext()
+            val other = native?.takeIf { previous != null && previous != eglContext }
+            val previousDisplay = other?.eglGetCurrentDisplay()
+            val previousDraw = other?.eglGetCurrentSurface(EGL_DRAW)
+            val previousRead = other?.eglGetCurrentSurface(EGL_READ)
+            if (other != null && previousDisplay == null) return
+            if (previous != eglContext && !egl.eglMakeCurrent(display, surface, surface, eglContext)) return
+            try {
+                pipeline?.releaseTargets()
+                onReleaseTargets?.invoke()
+            } finally {
+                when {
+                    previousDisplay != null -> egl.eglMakeCurrent(previousDisplay, previousDraw, previousRead, previous)
+                    closing || previous == null -> egl.eglMakeCurrent(display, null, null, null)
                 }
             }
         }
@@ -133,15 +158,16 @@ internal object LinuxEglGlContext {
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            runCatching {
-                egl.eglMakeCurrent(display, surface, surface, eglContext)
-                pipeline?.releaseTargets()
-                onReleaseTargets?.invoke()
-                egl.eglMakeCurrent(display, null, null, null)
-            }
+            val owner = Thread.currentThread() === ownerThread
+            if (owner) runCatching { releaseOnOwner(closing = true) }
             runCatching { egl.eglDestroyContext(display, eglContext) }
             surface?.let { s ->
                 runCatching { egl.eglDestroySurface(display, s) }
+            }
+            val native = egl as? NativeEglLib
+            if (owner && native != null) runCatching {
+                // eglReleaseThread would also detach any unrelated context just restored above.
+                if (native.eglGetCurrentContext() == null) native.eglReleaseThread()
             }
         }
     }
@@ -225,7 +251,7 @@ internal object LinuxEglGlContext {
                 return null
             }
             val cfgAttribs = intArrayOf(
-                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                EGL_SURFACE_TYPE, 0, // A surfaceless context needs no window or pbuffer capability.
                 EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
                 EGL_RED_SIZE, 8,
                 EGL_GREEN_SIZE, 8,
@@ -329,18 +355,6 @@ internal object LinuxEglGlContext {
             }
         }
     }.getOrNull()
-
-    private fun isSoftwareGlRenderer(offscreen: EglOffscreenSurface): Boolean {
-        if (java.lang.Boolean.getBoolean("dialbird.mpv.allowSoftwareGlPbo")) return false
-        val renderer = runCatching {
-            val fnPtr = offscreen.getProcAddress("glGetString") ?: return@runCatching null
-            val fn = Function.getFunction(fnPtr, Function.C_CONVENTION)
-            val strPtr = fn.invokePointer(arrayOf<Any?>(0x1F01 /* GL_RENDERER */)) ?: return@runCatching null
-            strPtr.getString(0L)
-        }.getOrNull()?.lowercase().orEmpty()
-        if (renderer.isEmpty()) return false
-        return "llvmpipe" in renderer || "softpipe" in renderer || "swrast" in renderer || "lavapipe" in renderer
-    }
 
     private fun createOpenGlContext(
         egl: EglLib,

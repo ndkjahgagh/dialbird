@@ -54,9 +54,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.key
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import coil3.ImageLoader
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -81,12 +93,12 @@ import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.LocalVectorBadge
 import com.dialbird.app.ui.configureSoftwareArgb8888
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.runtime.mutableFloatStateOf
+
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.onFocusChanged
@@ -121,6 +133,62 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
+internal val CastSessionUiState.allowsCastSeeking: Boolean
+    get() = isConnected && !isLive && canSeek
+
+internal fun shouldCollapseCast(dx: Float, dy: Float, speed: Float, density: Float, released: Boolean): Boolean =
+    released && dy > abs(dx) && (dy > 140f * density || (dy > 48f * density && speed > 900f * density))
+
+// The remote always uses CinemaGlassDark. Blend once so the inactive rail separates from both
+// the deck and the brighter active rails, including with reduced motion enabled.
+internal val castInactiveTrack = CinemaGlassDarkPalette.fieldOutline.copy(alpha = 0.85f)
+    .compositeOver(CinemaGlassDarkPalette.card)
+
+internal class CastSliderDraft {
+    val interactions = MutableInteractionSource()
+    var fraction by mutableStateOf<Float?>(null)
+        private set
+    var dragging by mutableStateOf(false)
+        private set
+
+    fun update(value: Float) {
+        if (!value.isFinite()) return
+        dragging = true
+        fraction = value.coerceIn(0f, 1f)
+    }
+
+    fun commit(): Float? {
+        if (!dragging) return null
+        dragging = false
+        return fraction
+    }
+
+    fun cancel() {
+        dragging = false
+        fraction = null
+    }
+}
+
+@Composable
+private fun rememberCastSliderDraft(receiver: Float, tolerance: Float, vararg keys: Any?): CastSliderDraft {
+    val draft = remember(*keys) { CastSliderDraft() }
+    val current by rememberUpdatedState(receiver)
+    LaunchedEffect(draft) {
+        draft.interactions.interactions.collect { if (it is DragInteraction.Cancel) draft.cancel() }
+    }
+    // Keep the thumb at the requested position until the receiver confirms it. A rejected
+    // command or a stalled receiver must eventually return the slider to reported progress.
+    LaunchedEffect(draft, draft.fraction, draft.dragging) {
+        val target = draft.fraction ?: return@LaunchedEffect
+        if (draft.dragging) return@LaunchedEffect
+        withTimeoutOrNull(2_000L) {
+            snapshotFlow { abs(current - target) <= tolerance }.first { it }
+        }
+        draft.cancel()
+    }
+    return draft
+}
+
 private val CAST_TALL_SCRIPT_LANGS = setOf("hi", "ar", "fa", "ur", "th")
 private val CastButtonShape = RoundedCornerShape(10.dp)
 private val CastMiniBarShape = RoundedCornerShape(10.dp)
@@ -139,8 +207,8 @@ fun CastGlyph(
     connected: Boolean,
     connecting: Boolean,
     tint: Color,
-    size: Dp = 20.dp,
     modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
 ) {
     val motionEnabled = LocalMotionEnabled.current
     val pulseState = if (connecting && motionEnabled) {
@@ -219,7 +287,7 @@ fun CastGlyph(
                         style = stroke,
                     )
                     drawArc(
-                        color = tint.copy(alpha = if (connecting) (1.3f - pulseAlpha).coerceIn(0f, 1f) else 1f),
+                        color = tint.copy(alpha = if (pulseState != null) (1.3f - pulseAlpha).coerceIn(0f, 1f) else 1f),
                         startAngle = -90f,
                         sweepAngle = 90f,
                         useCenter = false,
@@ -236,8 +304,8 @@ fun CastGlyph(
 private fun CastChevronGlyph(
     tint: Color,
     pointUp: Boolean,
-    size: Dp = 12.dp,
     modifier: Modifier = Modifier,
+    size: Dp = 12.dp,
 ) {
     Box(
         modifier = modifier
@@ -312,6 +380,10 @@ fun DialbirdCastButton(
             .clip(CastButtonShape)
             .background(bg)
             .border(if (focused) 2.5.dp else 1.dp, border, CastButtonShape)
+            .then(
+                if (focused && connected) Modifier.border(4.5.dp, effectivePalette.onAccent, CastButtonShape)
+                else Modifier,
+            )
             .onFocusChanged { focused = it.hasFocus }
             .semantics { contentDescription = desc }
             .clickable(role = Role.Button, onClick = onClick),
@@ -373,7 +445,11 @@ fun CastMiniControllerBar(
                         DialbirdShapeControl,
                     )
                     .onFocusChanged { remoteFocused = it.hasFocus }
-                    .clickable(role = Role.Button, onClick = onOpenRemote)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = stringResource(R.string.cast_manage_device),
+                        onClick = onOpenRemote,
+                    )
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -446,6 +522,10 @@ fun CastMiniControllerBar(
                                 if (playPauseFocused) 2.5.dp else 0.dp,
                                 if (playPauseFocused) ClubhouseFocus else Color.Transparent,
                                 DialbirdShapeControl,
+                            )
+                            .then(
+                                if (playPauseFocused) Modifier.border(4.5.dp, palette.onAccent, DialbirdShapeControl)
+                                else Modifier,
                             )
                             .onFocusChanged { playPauseFocused = it.hasFocus }
                             .semantics { contentDescription = playPauseDesc }
@@ -523,7 +603,7 @@ fun CastRemotePlayerOverlay(
     channelTitle: String,
     channelSubtitle: String,
     logoUrl: String,
-    isLive: Boolean,
+    artworkLoader: ImageLoader?,
     hasFeedOptions: Boolean,
     feedOptionsCount: Int,
     onOpenRoutePicker: () -> Unit,
@@ -555,13 +635,14 @@ fun CastRemotePlayerOverlay(
     val effectiveTitle = channelTitle.ifBlank { castState.activeTitle }.ifBlank { stringResource(R.string.cast_ready_to_cast) }
     val effectiveSubtitle = channelSubtitle.ifBlank { castState.activeSubtitle }
 
-    // Interactive touch scrubbing state (UI-P0-06)
-    var isScrubbingVolume by remember { mutableStateOf(false) }
-    var volumeDraft by remember { mutableFloatStateOf(if (castState.isMuted) 0f else safeVolume.toFloat()) }
+    val isLive = castState.isLive
+    val canSeek = castState.allowsCastSeeking
     val currentClose = rememberUpdatedState(onCloseToMiniController)
-    val swipeDragAccum = remember { FloatArray(1) }
-
-    val displayedVolumeFraction = if (isScrubbingVolume) volumeDraft else (if (castState.isMuted) 0f else safeVolume.toFloat())
+    val reportedVolume = if (castState.isMuted) 0f else safeVolume.toFloat()
+    val volumeDraft = rememberCastSliderDraft(
+        reportedVolume, 0.005f, castState.deviceId, castState.connectionState, castState.isMuted,
+    )
+    val displayedVolumeFraction = volumeDraft.fraction ?: reportedVolume
     val displayedVolumePercent = (displayedVolumeFraction * 100f).roundToInt().coerceIn(0, 100)
     val seekTimelineDesc = stringResource(R.string.a11y_playback_timeline_slider)
     val volumeSliderDesc = stringResource(R.string.cast_tv_volume, displayedVolumePercent)
@@ -573,64 +654,35 @@ fun CastRemotePlayerOverlay(
         LocalVideoOverlaySurface provides false,
     ) {
         val scrollState = rememberScrollState()
-        val collapseNestedScroll = remember(scrollState, haptic) {
-            object : NestedScrollConnection {
-                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                    if (available.y < 0f && swipeDragAccum[0] > 0f) {
-                        swipeDragAccum[0] = (swipeDragAccum[0] + available.y).coerceAtLeast(0f)
-                    }
-                    return Offset.Zero
-                }
-
-                override fun onPostScroll(
-                    consumed: Offset,
-                    available: Offset,
-                    source: NestedScrollSource,
-                ): Offset {
-                    if (source == NestedScrollSource.UserInput && scrollState.value == 0 && available.y > 0f) {
-                        swipeDragAccum[0] += available.y
-                    } else if (scrollState.value > 0) {
-                        swipeDragAccum[0] = 0f
-                    }
-                    return Offset.Zero
-                }
-
-                override suspend fun onPreFling(available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
-                    if (scrollState.value == 0 && (swipeDragAccum[0] > 140f || (swipeDragAccum[0] > 48f && available.y > 900f))) {
-                        swipeDragAccum[0] = 0f
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        currentClose.value()
-                    } else {
-                        swipeDragAccum[0] = 0f
-                    }
-                    return androidx.compose.ui.unit.Velocity.Zero
-                }
-            }
-        }
+        var handleFocused by remember { mutableStateOf(false) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
-                .nestedScroll(collapseNestedScroll)
-                // Fallback drag detector when content does not overflow verticalScroll.
-                .pointerInput(scrollState) {
-                    detectVerticalDragGestures(
-                        onDragStart = { swipeDragAccum[0] = 0f },
-                        onDragEnd = {
-                            if (swipeDragAccum[0] > 140f && scrollState.value == 0) {
+                // Observe one uninterrupted touch from the top. The Column owns scrolling, so
+                // this works for both fitting and overflowing content without consuming its drag.
+                .pointerInput(scrollState, haptic) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        if (scrollState.value != 0) return@awaitEachGesture
+                        val tracker = VelocityTracker()
+                        tracker.addPosition(down.uptimeMillis, down.position)
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.singleOrNull() ?: break
+                            if (change.id != down.id || scrollState.value != 0) break
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            if (change.pressed) continue
+                            val delta = change.position - down.position
+                            val released = event.type == PointerEventType.Release && change.changedToUp()
+                            if (shouldCollapseCast(delta.x, delta.y, tracker.calculateVelocity().y, density, released)) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 currentClose.value()
                             }
-                            swipeDragAccum[0] = 0f
-                        },
-                        onDragCancel = { swipeDragAccum[0] = 0f },
-                        onVerticalDrag = { _, dragAmount ->
-                            if (scrollState.value == 0 && dragAmount > 0f) {
-                                swipeDragAccum[0] += dragAmount
-                            }
-                        },
-                    )
+                            break
+                        }
+                    }
                 },
         ) {
             Column(
@@ -641,15 +693,22 @@ fun CastRemotePlayerOverlay(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Drag handle for swipe-down collapse affordance (UI-P3-05)
                 Box(
                     modifier = Modifier
-                        .width(40.dp)
-                        .height(4.dp)
-                        .clip(CastDragHandleShape)
-                        .background(DialbirdBorderSubtle)
-                        .semantics { contentDescription = collapseSwipeDesc },
-                )
+                        .size(width = 64.dp, height = 48.dp)
+                        .clip(DialbirdShapeControl)
+                        .border(2.dp, if (handleFocused) ClubhouseFocus else Color.Transparent, DialbirdShapeControl)
+                        .onFocusChanged { handleFocused = it.hasFocus }
+                        .semantics { contentDescription = collapseSwipeDesc }
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = stringResource(R.string.common_close),
+                            onClick = onCloseToMiniController,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.width(40.dp).height(4.dp).clip(CastDragHandleShape).background(DialbirdTextMuted))
+                }
 
                 // Header row: Cast device picker (48dp min touch target, bounded width) + Close pill
                 Row(
@@ -715,7 +774,8 @@ fun CastRemotePlayerOverlay(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     CastHeroArtwork(
-                        logoUrl = logoUrl.ifBlank { castState.activeArtworkUrl },
+                        logoUrl = logoUrl,
+                        imageLoader = artworkLoader,
                         code = extractBadgeCode(effectiveTitle, maxGraphemes = 4, fallback = "TV"),
                         size = 76.dp,
                     )
@@ -756,14 +816,16 @@ fun CastRemotePlayerOverlay(
 
                     // UI-P0-06: Isolated leaf timeline slider so 1s progress ticks never recompose the entire remote overlay
                     if (!isLive) {
-                        CastTimelineScrubSection(
-                            fallbackProgress = progress,
-                            progressFlow = progressFlow,
-                            canSeek = castState.canSeek,
-                            isRtl = isRtl,
-                            seekTimelineDesc = seekTimelineDesc,
-                            onSeekTo = onSeekTo,
-                        )
+                        key(castState.deviceId, castState.activeTitle, canSeek) {
+                            CastTimelineScrubSection(
+                                fallbackProgress = progress,
+                                progressFlow = progressFlow,
+                                canSeek = canSeek,
+                                isRtl = isRtl,
+                                seekTimelineDesc = seekTimelineDesc,
+                                onSeekTo = onSeekTo,
+                            )
+                        }
                     }
 
                     Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
@@ -774,7 +836,7 @@ fun CastRemotePlayerOverlay(
                             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (castState.canSeek) {
+                            if (canSeek) {
                                 DialbirdActionPill(seekMinus15Label) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSeekRelative(-15_000L)
@@ -793,7 +855,7 @@ fun CastRemotePlayerOverlay(
                                     onTogglePlayPause()
                                 },
                             )
-                            if (castState.canSeek) {
+                            if (canSeek) {
                                 DialbirdActionPill(seekPlus15Label) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSeekRelative(15_000L)
@@ -838,45 +900,42 @@ fun CastRemotePlayerOverlay(
                                 )
                             }
                         }
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Slider(
-                                    value = displayedVolumeFraction,
-                                    onValueChange = { next ->
-                                        isScrubbingVolume = true
-                                        volumeDraft = next.coerceIn(0f, 1f)
-                                    },
-                                    onValueChangeFinished = {
-                                        val target = volumeDraft.toDouble().coerceIn(0.0, 1.0)
-                                        isScrubbingVolume = false
+                        key(volumeDraft) {
+                            Slider(
+                                value = displayedVolumeFraction,
+                                interactionSource = volumeDraft.interactions,
+                                onValueChange = volumeDraft::update,
+                                onValueChangeFinished = {
+                                    volumeDraft.commit()?.let { target ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSetVolume(target)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .semantics { contentDescription = volumeSliderDesc },
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = DialbirdLiveGreen,
-                                        activeTrackColor = DialbirdLiveGreen,
-                                        inactiveTrackColor = DialbirdBorderSubtle.copy(alpha = 0.45f),
-                                    ),
-                                )
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    DialbirdActionPill(stringResource(R.string.cast_vol_down)) { onAdjustVolume(-0.10) }
-                                    DialbirdActionPill(
-                                        label = stringResource(if (castState.isMuted) R.string.cast_unmute else R.string.cast_mute),
-                                        selected = castState.isMuted,
-                                        accentTint = if (castState.isMuted) DialbirdRose else null,
-                                        onClick = onToggleMute,
-                                    )
-                                    DialbirdActionPill(stringResource(R.string.cast_vol_up)) { onAdjustVolume(0.10) }
-                                }
-                            }
+                                        onSetVolume(target.toDouble())
+                                    }
+                                },
+                                enabled = castState.isConnected,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = volumeSliderDesc },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = DialbirdLiveGreen,
+                                    activeTrackColor = DialbirdLiveGreen,
+                                    inactiveTrackColor = castInactiveTrack,
+                                ),
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            DialbirdActionPill(stringResource(R.string.cast_vol_down)) { onAdjustVolume(-0.10) }
+                            DialbirdActionPill(
+                                label = stringResource(if (castState.isMuted) R.string.cast_unmute else R.string.cast_mute),
+                                selected = castState.isMuted,
+                                accentTint = if (castState.isMuted) DialbirdRose else null,
+                                onClick = onToggleMute,
+                            )
+                            DialbirdActionPill(stringResource(R.string.cast_vol_up)) { onAdjustVolume(0.10) }
                         }
                     }
 
@@ -951,40 +1010,38 @@ private fun CastTimelineScrubSection(
     val progress = progressFlow?.collectAsStateWithLifecycle()?.value ?: fallbackProgress
     if (progress.durationMs <= 0L) return
     val haptic = LocalHapticFeedback.current
-    var isScrubbingTimeline by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
     val liveFraction = (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
-    val activeFraction = if (isScrubbingTimeline) scrubFraction else liveFraction
-    val displayedPosMs = if (isScrubbingTimeline) {
-        (scrubFraction * progress.durationMs).toLong().coerceIn(0L, progress.durationMs)
-    } else {
-        progress.positionMs
-    }
+    val draft = rememberCastSliderDraft(liveFraction, 1_500f / progress.durationMs, canSeek, progress.durationMs)
+    val activeFraction = draft.fraction ?: liveFraction
+    val isScrubbingTimeline = draft.dragging
+    val displayedPosMs = draft.fraction?.let {
+        (it * progress.durationMs).toLong().coerceIn(0L, progress.durationMs)
+    } ?: progress.positionMs
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Slider(
-                value = activeFraction,
-                onValueChange = { next ->
-                    isScrubbingTimeline = true
-                    scrubFraction = next.coerceIn(0f, 1f)
-                },
-                onValueChangeFinished = {
-                    val targetMs = (scrubFraction * progress.durationMs).toLong().coerceIn(0L, progress.durationMs)
-                    isScrubbingTimeline = false
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSeekTo(targetMs)
-                },
-                enabled = canSeek,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .semantics { contentDescription = seekTimelineDesc },
-                colors = SliderDefaults.colors(
-                    thumbColor = DialbirdAccentText,
-                    activeTrackColor = DialbirdGold,
-                    inactiveTrackColor = DialbirdBorderSubtle.copy(alpha = 0.45f),
-                ),
-            )
+            key(draft) {
+                Slider(
+                    value = activeFraction,
+                    interactionSource = draft.interactions,
+                    onValueChange = draft::update,
+                    onValueChangeFinished = {
+                        draft.commit()?.let { target ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSeekTo((target * progress.durationMs).toLong().coerceIn(0L, progress.durationMs))
+                        }
+                    },
+                    enabled = canSeek,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = seekTimelineDesc },
+                    colors = SliderDefaults.colors(
+                        thumbColor = DialbirdAccentText,
+                        activeTrackColor = DialbirdGold,
+                        inactiveTrackColor = castInactiveTrack,
+                    ),
+                )
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(
                     text = LocaleFormatters.formatDuration(displayedPosMs, isRtl = isRtl),
@@ -1007,46 +1064,45 @@ private fun CastTimelineScrubSection(
 @Composable
 private fun CastHeroArtwork(
     logoUrl: String,
+    imageLoader: ImageLoader?,
     code: String,
     size: Dp,
 ) {
     val cleanUrl = logoUrl.trim()
-    if (cleanUrl.isEmpty()) {
+    if (cleanUrl.isEmpty() || imageLoader == null) {
         LocalVectorBadge(code = code, size = size)
         return
     }
     val ctx = LocalContext.current
-    val req = remember(ctx, cleanUrl) {
+    val sizePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
+    val req = remember(ctx, cleanUrl, sizePx) {
         ImageRequest.Builder(ctx)
             .data(cleanUrl)
-            .size(192, 192)
+            .size(sizePx, sizePx)
             .configureSoftwareArgb8888()
             .crossfade(false)
             .build()
     }
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(CastArtworkShape)
-            .background(Color(0xFF101923))
-            .border(1.dp, DialbirdCardDivider, CastArtworkShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        val painter = rememberAsyncImagePainter(req, contentScale = ContentScale.Fit)
-        val painterState by painter.state.collectAsStateWithLifecycle()
-        if (painterState is AsyncImagePainter.State.Success) {
-            Image(
-                painter = painter,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().padding(6.dp),
-            )
-        } else {
-            LocalVectorBadge(code = code, size = size)
-        }
+    val painter = rememberAsyncImagePainter(req, imageLoader = imageLoader, contentScale = ContentScale.Fit)
+    val painterState by painter.state.collectAsStateWithLifecycle()
+    if (painterState is AsyncImagePainter.State.Success) {
+        Image(
+            painter = painter,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .size(size)
+                .clip(CastArtworkShape)
+                .background(LocalDialbirdColors.current.overlayLogoPlate)
+                .border(1.dp, DialbirdCardDivider, CastArtworkShape)
+                .padding(6.dp),
+        )
+    } else {
+        LocalVectorBadge(code = code, size = size)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CastCredentialWarningDialog(
     onCancel: () -> Unit,
@@ -1089,9 +1145,10 @@ fun CastCredentialWarningDialog(
                     lineHeight = bodyLineHeight,
                 )
                 Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     DialbirdActionPill(
                         label = stringResource(R.string.common_cancel),

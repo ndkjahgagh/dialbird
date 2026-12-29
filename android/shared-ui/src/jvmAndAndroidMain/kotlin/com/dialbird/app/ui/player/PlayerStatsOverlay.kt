@@ -9,13 +9,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -26,14 +24,9 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.ui.PlatformRepeatWhileStarted
-import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -43,30 +36,10 @@ internal fun StatsForNerdsOverlay(
     sp: ActivePlaybackState,
     pgsHdrBrightnessPercent: Int,
     useLibassForAss: Boolean,
-    playerPoolRevision: Int,
+    memorySample: ProcessMemorySample?,
     modifier: Modifier = Modifier,
 ) {
     val isTv = LocalIsTvDevice.current
-    var memorySample by remember(sp.activeChannelId) { mutableStateOf<ProcessMemorySample?>(null) }
-    PlatformRepeatWhileStarted(key1 = sp.activeChannelId, key2 = playerPoolRevision) {
-        var hasSampledPss = false
-        var cachedPssMb: Int? = null
-        var lastPssSampleAtMs = 0L
-        while (true) {
-            val nowMs = PlatformSystemInfo.elapsedRealtimeMs()
-            val shouldSamplePss = !hasSampledPss || (nowMs - lastPssSampleAtMs) >= 10_000L
-            memorySample = withContext(Dispatchers.IO) {
-                val sample = sampleProcessMemory(includePss = shouldSamplePss, fallbackPssMb = cachedPssMb)
-                if (shouldSamplePss) {
-                    hasSampledPss = true
-                    cachedPssMb = sample.pssMb
-                    lastPssSampleAtMs = nowMs
-                }
-                sample
-            }
-            delay(1_000L)
-        }
-    }
     val snap = diag
     val engineName = sp.activeEngineBackend.ifBlank { "—" }
     val memoryLabel = memorySample?.let { sample ->
@@ -82,7 +55,8 @@ internal fun StatsForNerdsOverlay(
             modifier = modifier
                 .widthIn(max = 360.dp)
                 .clip(PlayerClockPillShape)
-                .background(Color(0xCC070C0A))
+                .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.9f))
+                .verticalScroll(rememberScrollState())
                 .border(1.dp, PlayerBorderSubtle, PlayerClockPillShape)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -166,9 +140,10 @@ internal fun StatsForNerdsOverlay(
                 val aCh = if (snap.audioChannels > 0) "${snap.audioChannels}ch" else ""
                 val aRate = if (snap.audioSampleRateHz > 0) String.format(Locale.US, "%.1fkHz", snap.audioSampleRateHz / 1000f) else ""
                 Text(
-                    text = listOf(stringResource(Res.string.player_stats_input_line, friendlyAudio), aCh, aRate)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" · "),
+                    text = stringResource(
+                        Res.string.player_stats_input_line,
+                        listOf(friendlyAudio, aCh, aRate).filter { it.isNotBlank() }.joinToString(" · "),
+                    ),
                     color = PlayerTextMuted,
                     style = TabularTextStyle,
                     fontSize = 11.sp,
@@ -179,6 +154,7 @@ internal fun StatsForNerdsOverlay(
                     text = stringResource(Res.string.player_stats_output_line,
                         snap.audioOutput?.label ?: stringResource(Res.string.player_stats_unknown_output)),
                     color = PlayerAccent, style = TabularTextStyle, fontSize = 11.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 val subRenderer = resolveStatsSubtitleRendererLabel(
                     engineBackend = engineName,
@@ -260,7 +236,8 @@ internal fun resolveStatsSubtitleRendererLabel(
     }
 }
 
-private data class ProcessMemorySample(
+internal data class ProcessMemorySample(
+    val pssTimeMs: Long,
     val pssMb: Int?,
     val heapUsedMb: Int,
 )
@@ -271,14 +248,15 @@ private val androidDebugGetPssMethod: java.lang.reflect.Method? by lazy(LazyThre
     }.getOrNull()
 }
 
-private fun sampleProcessMemory(
+internal fun sampleProcessMemory(
+    pssTimeMs: Long,
     includePss: Boolean = true,
     fallbackPssMb: Int? = null,
 ): ProcessMemorySample {
     val rt = Runtime.getRuntime()
     val heapUsedMb = ((rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L) / (1024L * 1024L)).toInt()
     val pssMb = if (includePss) readProcessPssMb() else fallbackPssMb
-    return ProcessMemorySample(pssMb = pssMb, heapUsedMb = heapUsedMb)
+    return ProcessMemorySample(pssTimeMs = pssTimeMs, pssMb = pssMb, heapUsedMb = heapUsedMb)
 }
 
 private fun readProcessPssMb(): Int? {

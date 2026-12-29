@@ -25,6 +25,7 @@ import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.store.EpgGuideCoordinator
 import com.dialbird.app.store.SinglePlaybackCoordinator
 import com.dialbird.app.store.StoreBootstrapCoordinator
+import com.dialbird.app.store.VisibleIndex
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.SourceSyncController
 import com.dialbird.app.vm.SourceSyncHost
@@ -643,6 +644,62 @@ class WaveV359CoreVmPerfTest {
         assertEquals(positions, catalog.visiblePositions(first))
         assertEquals("a1", catalog.visibleChannel("a1", before)?.channelId)
         assertNull(catalog.visibleChannel("a1", store.uiState.value))
+    }
+
+    @Test
+    fun favoriteNavigationReadsOnlyVisibleMatchesInFavoriteOrder() {
+        var reads = 0
+        val repeated = testChannel("dup", title = "first")
+        val last = testChannel("last")
+        val other = testChannel("other")
+        val rows = object : AbstractList<ChannelEntity>() {
+            override val size = 100_000
+            override fun get(index: Int): ChannelEntity {
+                reads++
+                return when (index) {
+                    1 -> repeated
+                    size - 2 -> testChannel("dup", title = "second")
+                    size - 1 -> last
+                    else -> other
+                }
+            }
+        }
+        val index = VisibleIndex(rows)
+        reads = 0
+        val ids = linkedSetOf("last", "hidden", "dup")
+        val matches = index.favorites(ids)
+        assertEquals(listOf(last, repeated), matches)
+        assertSame(matches, index.favorites(ids))
+        assertEquals(2, reads)
+        assertEquals(listOf(repeated, last), index.favorites(linkedSetOf("dup", "last", "hidden")))
+    }
+
+    @Test
+    fun refreshedCatalogOwnsItsOwnNavigationSlices() = runDeterministicStoreTest { store, _, _, _ ->
+        val catalog = store.catalogProjection
+        val ids = setOf("one")
+        store.publishCatalog(listOf(testChannel("one", title = "Original"), testChannel("two", bucket = "Sport")))
+        val before = store.uiState.value.copy(selectedBucket = "News", favoriteChannelIds = ids)
+        val oldBucket = catalog.bucketNavigationChannelsFor(before)
+        val oldFavorites = catalog.favoriteNavigationChannelsFor(before)
+        assertSame(oldBucket, catalog.bucketNavigationChannelsFor(before))
+        assertSame(oldFavorites, catalog.favoriteNavigationChannelsFor(before))
+        store.publishCatalog(listOf(testChannel("one", title = "Updated"), testChannel("two", bucket = "Sport")))
+        val after = store.uiState.value.copy(selectedBucket = "News", favoriteChannelIds = ids)
+        val bucket = catalog.bucketNavigationChannelsFor(after)
+        val favorites = catalog.favoriteNavigationChannelsFor(after)
+        assertEquals("Updated", bucket.single().title)
+        assertSame(bucket.single(), favorites.single())
+        // A late read from an old UI snapshot must not replace the current projection's cache.
+        assertEquals("Original", catalog.bucketNavigationChannelsFor(before).single().title)
+        assertEquals("Original", catalog.favoriteNavigationChannelsFor(before).single().title)
+        assertSame(bucket, catalog.bucketNavigationChannelsFor(after))
+        assertSame(favorites, catalog.favoriteNavigationChannelsFor(after))
+        catalog.clearProfileIndexes()
+        assertTrue(catalog.enabledChannelsById.isEmpty())
+        assertTrue(catalog.manualFeedGroups.isEmpty())
+        assertTrue(catalog.bucketNavigationChannelsFor(after) !== bucket)
+        assertTrue(catalog.favoriteNavigationChannelsFor(after) !== favorites)
     }
 
     @Test

@@ -9,6 +9,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -26,12 +29,19 @@ private object PlayGeometry {
 
 @Composable
 internal fun PlayBird(modifier: Modifier, description: String? = null) {
-    val tint = LocalDialbirdColors.current.accent
-    Canvas(if (description == null) modifier else modifier.semantics { contentDescription = description }) {
-        scale(size.minDimension / 112f, pivot = Offset.Zero) {
-            drawPath(PlayGeometry.body, tint)
-            drawPath(PlayGeometry.antenna, tint, style = PlayGeometry.antennaStroke)
-            drawPath(PlayGeometry.feet, tint, style = PlayGeometry.feetStroke)
+    val tint = if (LocalVideoOverlaySurface.current) CinemaGlassDarkPalette.accent else LocalDialbirdColors.current.accent
+    val labeled = if (description == null) modifier else modifier.semantics {
+        role = Role.Image
+        contentDescription = description
+    }
+    Canvas(labeled) {
+        val side = size.minDimension
+        translate((size.width - side) / 2f, (size.height - side) / 2f) {
+            scale(side / 112f, pivot = Offset.Zero) {
+                drawPath(PlayGeometry.body, tint)
+                drawPath(PlayGeometry.antenna, tint, style = PlayGeometry.antennaStroke)
+                drawPath(PlayGeometry.feet, tint, style = PlayGeometry.feetStroke)
+            }
         }
     }
 }

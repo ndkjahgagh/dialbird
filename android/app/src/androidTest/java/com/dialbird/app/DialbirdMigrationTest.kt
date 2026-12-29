@@ -441,8 +441,8 @@ class DialbirdMigrationTest {
     }
 
     @Test
-    fun migrateAll_1To20_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
-        val dbName = "dialbird_migration_v1_to_v20_e2e.db"
+    fun migrateAll_1To21_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
+        val dbName = "dialbird_migration_v1_to_v21_e2e.db"
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.deleteDatabase(dbName)
         try {
@@ -479,7 +479,7 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                20,
+                21,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->
@@ -505,7 +505,7 @@ class DialbirdMigrationTest {
                 }
             }
 
-            // Open the fully migrated v20 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
+            // Open the fully migrated v21 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
             val roomDb = Room.databaseBuilder(context, DialbirdDatabase::class.java, dbName)
                 .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
                 .build()
@@ -515,7 +515,7 @@ class DialbirdMigrationTest {
                     assertTrue(sources.any { it.id == "src_e2e" && it.rawLineupDigest == "" })
                     val defaultProfile = roomDb.userProfileDao().getById("default")
                     assertEquals("default", defaultProfile?.id)
-                    // Insert a new v20 EPG row and verify FTS index triggers index it cleanly.
+                    // Insert a new v21 EPG row and verify FTS index triggers index it cleanly.
                     roomDb.epgProgramDao().insertBatch(
                         listOf(
                             com.dialbird.app.data.db.EpgProgramEntity(
@@ -535,7 +535,7 @@ class DialbirdMigrationTest {
                         windowEndSec = 1700010000L,
                         limit = 10,
                     )
-                    assertTrue("Expected FTS trigger to index newly inserted v20 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
+                    assertTrue("Expected FTS trigger to index newly inserted v21 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
                 }
             } finally {
                 roomDb.close()

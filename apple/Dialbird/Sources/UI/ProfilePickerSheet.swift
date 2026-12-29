@@ -6,6 +6,7 @@ struct ProfilePickerSheet: View {
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
+    @Environment(\.scenePhase) private var scenePhase
     var initialManageMode: Bool = false
 
     @State private var manageMode: Bool = false
@@ -42,7 +43,8 @@ struct ProfilePickerSheet: View {
     ]
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.profilePickerRevision
+        let st = model.currentState
         NavigationStack {
             Group {
                 if let target = pendingPinProfile {
@@ -120,6 +122,36 @@ struct ProfilePickerSheet: View {
             }
         }
         .interactiveDismissDisabled(st.isProfileSelectionRequired)
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background else { return }
+            switchPinInput = ""
+            editorAuthPinInput = ""
+            unlockKidsPinInput = ""
+            deleteAuthPinInput = ""
+            profilePinInput = ""
+            capturedKidsExitPin = nil
+        }
+        #if os(tvOS)
+        .onExitCommand {
+            guard !isSaving else { return }
+            if pendingPinProfile != nil {
+                pendingPinProfile = nil
+                switchPinInput = ""
+                switchPinError = ""
+                capturedKidsExitPin = nil
+            } else if pendingDeleteProfile != nil {
+                pendingDeleteProfile = nil
+                deleteAuthPinInput = ""
+                deleteAuthPinError = ""
+            } else if manageMode {
+                resetEditor()
+                manageMode = false
+            } else if !st.isProfileSelectionRequired {
+                model.dismissProfilePicker()
+                dismiss()
+            }
+        }
+        #endif
     }
 
     // MARK: - Who's Watching Grid
@@ -194,10 +226,13 @@ struct ProfilePickerSheet: View {
                 }
 
                 SecureField(model.loc("parental_pin_label"), text: $switchPinInput)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
                 if !switchPinError.isEmpty {
                     Text(switchPinError)
                         .font(DialbirdTheme.font(12))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(theme.error)
                 }
 
                 HStack(spacing: 12) {
@@ -239,7 +274,7 @@ struct ProfilePickerSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
 
                     Button(model.loc("common_cancel")) {
                         pendingPinProfile = nil
@@ -264,10 +299,13 @@ struct ProfilePickerSheet: View {
                         .font(DialbirdTheme.font(13))
                         .foregroundStyle(.secondary)
                     SecureField(model.loc("parental_pin_label"), text: $unlockKidsPinInput)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
                     if !unlockKidsPinError.isEmpty {
                         Text(unlockKidsPinError)
                             .font(DialbirdTheme.font(12))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
                     Button(model.loc("parental_unlock")) {
                         Task {
@@ -280,7 +318,7 @@ struct ProfilePickerSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                 }
             }
         } else {
@@ -325,7 +363,7 @@ struct ProfilePickerSheet: View {
                     TextField(model.loc("profile_name_placeholder"), text: $nameInput)
                         .dialbirdTextFieldStyle()
 
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    DialbirdShelf {
                         HStack(spacing: 10) {
                             ForEach(avatarPalette, id: \.self) { hex in
                                 Button {
@@ -336,7 +374,8 @@ struct ProfilePickerSheet: View {
                                         .frame(width: 28, height: 28)
                                         .overlay(
                                             Circle()
-                                                .strokeBorder(.white, lineWidth: avatarColor.uppercased() == hex ? 3 : 0)
+                                                .strokeBorder(DialbirdTheme.usesDarkForeground(hex: hex) ? Color.black : Color.white,
+                                                              lineWidth: avatarColor.uppercased() == hex ? 3 : 0)
                                         )
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 999, focusedScale: 1.12))
@@ -349,14 +388,24 @@ struct ProfilePickerSheet: View {
                     Toggle(model.loc("profile_kids_mode_toggle"), isOn: $isKidsProfile)
 
                     SecureField(model.loc("profile_pin_optional_placeholder"), text: $profilePinInput)
-                    if editingProfileId != nil {
-                        Toggle(model.loc("profile_clear_pin_toggle"), isOn: $clearPin)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .onChange(of: profilePinInput) { _, newPin in
+                        if !newPin.isEmpty { clearPin = false }
+                    }
+                if editingProfileId != nil {
+                    Toggle(model.loc("profile_clear_pin_toggle"), isOn: $clearPin)
+                        .disabled(!profilePinInput.isEmpty)
                     }
                     if editorNeedsAuthPin(st) {
                         Text(model.loc("profile_auth_pin_hint"))
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(.secondary)
                         SecureField(model.loc("parental_pin_label"), text: $editorAuthPinInput)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
                     }
 
                     let groups = (st.buckets + st.availableCustomGroups + selectedGroups.sorted()).reduce(into: [String]()) {
@@ -365,7 +414,7 @@ struct ProfilePickerSheet: View {
                     if isKidsProfile && !groups.isEmpty {
                         Text(model.loc("profile_allowed_groups_label"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        DialbirdShelf {
                             HStack(spacing: 8) {
                                 ForEach(groups, id: \.self) { grp in
                                     let chosen = selectedGroups.contains(grp)
@@ -384,7 +433,7 @@ struct ProfilePickerSheet: View {
                     if isKidsProfile {
                         Text(model.loc("profile_allowed_countries_label"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        DialbirdShelf {
                             HStack(spacing: 8) {
                                 ForEach(CountryChannelFilter.shared.POPULAR_COUNTRIES, id: \.code) { preset in
                                     let chosen = selectedCountries.contains(preset.code)
@@ -392,7 +441,7 @@ struct ProfilePickerSheet: View {
                                         if chosen { selectedCountries.remove(preset.code) } else { selectedCountries.insert(preset.code) }
                                         countriesModified = true
                                     } label: {
-                                        DialbirdPill(title: preset.code, isSelected: chosen)
+                                        DialbirdPill(title: model.activeLocale.localizedString(forRegionCode: preset.code) ?? preset.code, isSelected: chosen)
                                     }
                                     .buttonStyle(.dialbirdPillFocus)
                                 }
@@ -403,14 +452,14 @@ struct ProfilePickerSheet: View {
                     if !editorError.isEmpty {
                         Text(editorError)
                             .font(DialbirdTheme.font(12))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
 
                     HStack(spacing: 12) {
                         Button(model.loc("common_save")) {
                             saveProfile()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .disabled(isSaving)
 
                         if editingProfileId != nil {
@@ -433,7 +482,7 @@ struct ProfilePickerSheet: View {
                 .fill(DialbirdTheme.color(hex: profile.avatarColor))
             Text(initial.isEmpty ? "D" : initial)
                 .font(DialbirdTheme.font(size * 0.42, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: profile.avatarColor) ? Color.black : Color.white)
         }
         .frame(width: size, height: size)
     }
@@ -525,10 +574,13 @@ struct ProfilePickerSheet: View {
                 }
 
                 SecureField(model.loc("parental_pin_label"), text: $deleteAuthPinInput)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
                 if !deleteAuthPinError.isEmpty {
                     Text(deleteAuthPinError)
                         .font(DialbirdTheme.font(12))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(theme.error)
                 }
 
                 HStack(spacing: 12) {
@@ -544,7 +596,7 @@ struct ProfilePickerSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
 
                     Button(model.loc("common_cancel")) {
                         pendingDeleteProfile = nil
@@ -618,7 +670,7 @@ struct ProfilePickerSheet: View {
                         allowedGroupsJson: groupsModified ? groupsJson : nil,
                         countryFilterJson: countriesModified ? countriesJson : nil,
                         pin: cleanPin.isEmpty ? nil : cleanPin,
-                        clearPin: clearPin,
+                        clearPin: clearPin && cleanPin.isEmpty,
                         clearAllowedGroups: groupsModified && groupsJson == nil,
                         clearCountryFilter: countriesModified && countriesJson == nil,
                         authPin: editorAuthPinInput.isEmpty ? nil : editorAuthPinInput

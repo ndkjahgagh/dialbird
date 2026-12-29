@@ -156,14 +156,14 @@ object PlexOfflineOutboxSyncer {
         if (serverScoped.isEmpty()) return 0
 
         // Deduplicate per (plexUserUuid, serverMachineId, ratingKey) keeping the newest monotonic revision
-        // while preserving sticky watched completion across profiles/revisions.
+        // A newer partial rewatch supersedes any older completion.
         val deduplicatedGroups = serverScoped
             .groupBy { OutboxTargetKey(it.plexUserUuid.trim(), it.serverMachineId.trim(), it.ratingKey.trim()) }
             .values
             .map { group ->
                 val ordered = group.sortedBy { it.updatedAtEpochMs }
                 val latest = ordered.last()
-                val mergedWatched = ordered.any { it.markedWatched }
+                val mergedWatched = ordered.any { it.updatedAtEpochMs == latest.updatedAtEpochMs && it.markedWatched }
                 ordered to latest.copy(markedWatched = mergedWatched)
             }
             .sortedWith(compareBy<Pair<List<PlexOfflineProgressOutboxEntity>, PlexOfflineProgressOutboxEntity>> { it.second.updatedAtEpochMs }.thenBy { it.second.ratingKey })
@@ -186,17 +186,21 @@ object PlexOfflineOutboxSyncer {
             val failure = runSuspendCatching {
                 // Transient network/5xx errors must not look like missing state and overwrite newer server progress.
                 val server = fetch(entry, token)
-                // Conflict-safe: never clear an existing watched state or overwrite newer server progress.
-                val serverWins = server == null || (!entry.markedWatched && (
-                    server.watched ||
-                        if (server.lastPlayedMs > 0L) {
-                            server.lastPlayedMs / 1000L >= entry.updatedAtEpochMs / 1000L
-                        } else {
-                            server.positionMs > entry.positionMs
-                        }
-                    ))
+                val serverWins = server == null || when {
+                    // Both services can round playback activity to whole seconds.
+                    server.lastPlayedMs > 0L -> server.lastPlayedMs / 1000L >= entry.updatedAtEpochMs / 1000L
+                    entry.markedWatched -> false
+                    else -> server.watched || server.positionMs > entry.positionMs
+                }
                 if (!serverWins) send(entry, token)
-                dao.markSynced(groupMembers, nowEpochMs())
+                val stillWatched = if (serverWins) server?.watched == true else entry.markedWatched
+                if (!stillWatched && groupMembers.any { it.markedWatched }) {
+                    // Suppress stale completion markers used by smart-download pruning.
+                    dao.retireAllForItem(entry.plexUserUuid, entry.serverMachineId, entry.ratingKey,
+                        entry.updatedAtEpochMs, nowEpochMs())
+                } else {
+                    dao.markSynced(groupMembers, nowEpochMs())
+                }
                 flushedCount++
             }.exceptionOrNull() ?: continue
             when {

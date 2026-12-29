@@ -49,6 +49,14 @@ import kotlin.math.sin
 
 @OptIn(UnstableApi::class)
 class PlayerUtilitiesRemediationTest {
+    @Test
+    fun unsupportedVideoTimestampsAreNotPolledAsAnAudioClockFallback() {
+        assertFalse(advertisesVideoPts(null))
+        assertFalse(advertisesVideoPts("vo-passes,estimated-frame-number,playback-time,time-pos"))
+        assertFalse(advertisesVideoPts("some-video-pts,video-pts-other"))
+        assertTrue(advertisesVideoPts("vo-passes, video-pts,playback-time"))
+    }
+
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -836,7 +844,8 @@ class PlayerUtilitiesRemediationTest {
             durationRaw = 1_000_000L,
         )
         assertNotNull(vlcCanceledPositive)
-        assertTrue(vlcCanceledPositive!!.completed)
+        assertFalse(vlcCanceledPositive!!.completed)
+        assertEquals(960_000L, vlcCanceledPositive.positionMs)
     }
 
     @Test

@@ -50,6 +50,7 @@ data class HlsMultivariantPlaylist(
     val subtitles: List<HlsMediaRendition> = emptyList(),
     val closedCaptions: List<HlsMediaRendition> = emptyList(),
     val sessionKeys: List<HlsEncryptionKey> = emptyList(),
+    val definitions: Map<String, String> = emptyMap(),
 ) : HlsPlaylist
 
 data class HlsSegment(
@@ -100,14 +101,40 @@ object HlsManifestParser {
     private val SCHEME_RE = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
     private val VAR_REF_RE = Regex("""\{\$([A-Za-z0-9_-]+)\}""")
 
-    fun parse(baseUri: String, manifestText: String): HlsPlaylist {
+    private class Variables(val inherited: Map<String, String>) {
+        val values = linkedMapOf<String, String>()
+        private var remaining = 8 * 1024 * 1024
+
+        fun charge(length: Int) {
+            if (length > remaining) throw HlsManifestParseException("Expanded playlist too large")
+            remaining -= length
+        }
+
+        fun define(name: String, value: String) {
+            if (name.length > 256 || value.length > 64 * 1024 || values.size >= 512) {
+                throw HlsManifestParseException("HLS definition limit exceeded")
+            }
+            charge(value.length)
+            values[name] = value
+        }
+
+        fun uri(base: String, raw: String): String {
+            val resolved = resolveUri(base, raw)
+            if (resolved.length > 128 * 1024) throw HlsManifestParseException("HLS address too long")
+            charge(resolved.length)
+            return resolved
+        }
+    }
+
+    fun parse(baseUri: String, manifestText: String, inherited: Map<String, String> = emptyMap()): HlsPlaylist {
+        if (manifestText.length > 4 * 1024 * 1024) throw HlsManifestParseException("Playlist too large")
         val rawLines = normalizeLines(manifestText)
         val firstNonEmptyIdx = rawLines.indexOfFirst { it.isNotEmpty() }
         if (firstNonEmptyIdx < 0 || !rawLines[firstNonEmptyIdx].startsWith(TAG_EXTM3U)) {
             throw HlsManifestParseException("Input does not start with the #EXTM3U header.")
         }
 
-        val variables = LinkedHashMap<String, String>()
+        val variables = Variables(inherited)
         var isMaster = false
         for (i in (firstNonEmptyIdx + 1) until rawLines.size) {
             val line = rawLines[i]
@@ -159,7 +186,7 @@ object HlsManifestParser {
         baseUri: String,
         lines: List<String>,
         startIdx: Int,
-        variables: MutableMap<String, String>,
+        variables: Variables,
     ): HlsMultivariantPlaylist {
         val variants = ArrayList<HlsVariant>()
         val audios = ArrayList<HlsMediaRendition>()
@@ -179,14 +206,14 @@ object HlsManifestParser {
                 }
                 line.startsWith(TAG_SESSION_KEY) -> {
                     val attrs = parseAttributes(line.removePrefix(TAG_SESSION_KEY))
-                    parseKeyAttributes(attrs, baseUri)?.let { sessionKeys.add(it) }
+                    parseKeyAttributes(attrs, baseUri, variables)?.let { sessionKeys.add(it) }
                 }
                 line.startsWith(TAG_MEDIA) -> {
                     val attrs = parseAttributes(line.removePrefix(TAG_MEDIA))
                     val type = attrs["TYPE"]?.uppercase().orEmpty()
                     val groupId = attrs["GROUP-ID"].orEmpty()
                     val name = attrs["NAME"].orEmpty()
-                    val uri = attrs["URI"]?.takeIf { it.isNotEmpty() }?.let { resolveUri(baseUri, it) }
+                    val uri = attrs["URI"]?.takeIf { it.isNotEmpty() }?.let { variables.uri(baseUri, it) }
                     val rendition = HlsMediaRendition(
                         type = type,
                         groupId = groupId,
@@ -209,7 +236,7 @@ object HlsManifestParser {
                     val bw = attrs["BANDWIDTH"]?.toLongOrNull() ?: 0L
                     variants.add(
                         HlsVariant(
-                            url = resolveUri(baseUri, rawUri),
+                            url = variables.uri(baseUri, rawUri),
                             bandwidth = bw,
                             codecs = attrs["CODECS"],
                             resolution = attrs["RESOLUTION"],
@@ -230,7 +257,7 @@ object HlsManifestParser {
                         val bw = attrs["BANDWIDTH"]?.toLongOrNull() ?: 0L
                         variants.add(
                             HlsVariant(
-                                url = resolveUri(baseUri, line),
+                                url = variables.uri(baseUri, line),
                                 bandwidth = bw,
                                 codecs = attrs["CODECS"],
                                 resolution = attrs["RESOLUTION"],
@@ -252,6 +279,7 @@ object HlsManifestParser {
             subtitles = subtitles,
             closedCaptions = closedCaptions,
             sessionKeys = sessionKeys,
+            definitions = variables.values.toMap(),
         )
     }
 
@@ -259,7 +287,7 @@ object HlsManifestParser {
         baseUri: String,
         lines: List<String>,
         startIdx: Int,
-        variables: MutableMap<String, String>,
+        variables: Variables,
     ): HlsMediaPlaylist {
         var targetDurationUs = 0L
         var mediaSequence = 0L
@@ -324,7 +352,7 @@ object HlsManifestParser {
                         activeKeysByFormat.clear()
                         refreshCurrentKeyAndProtection()
                     } else {
-                        val parsed = parseKeyAttributes(attrs, baseUri)
+                        val parsed = parseKeyAttributes(attrs, baseUri, variables)
                         if (parsed != null) {
                             val fmtKey = parsed.keyFormat?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "identity"
                             activeKeysByFormat[fmtKey] = parsed
@@ -336,7 +364,7 @@ object HlsManifestParser {
                     val attrs = parseAttributes(line.removePrefix(TAG_MAP))
                     val rawUri = attrs["URI"]?.takeIf { it.isNotEmpty() }
                         ?: throw HlsManifestParseException("Missing URI in #EXT-X-MAP: $line")
-                    val resolvedMapUri = resolveUri(baseUri, rawUri)
+                    val resolvedMapUri = variables.uri(baseUri, rawUri)
                     val byteRange = attrs["BYTERANGE"]?.let { parseByteRangeSpec(it) }
                     currentInitSegment = HlsInitSegment(
                         url = resolvedMapUri,
@@ -369,7 +397,7 @@ object HlsManifestParser {
                 }
                 else -> {
                     val durationUs = pendingDurationUs ?: continue
-                    val resolvedUrl = resolveUri(baseUri, line)
+                    val resolvedUrl = variables.uri(baseUri, line)
                     val br = pendingByteRange
                     val byteRangeOffset: Long
                     val byteRangeLength: Long
@@ -435,37 +463,48 @@ object HlsManifestParser {
     private fun parseDefine(
         rawAttrs: String,
         baseUri: String,
-        variables: MutableMap<String, String>,
+        variables: Variables,
     ) {
         val attrs = parseAttributes(rawAttrs)
+        attrs["IMPORT"]?.let { name ->
+            val value = variables.inherited[name] ?: throw HlsManifestParseException("Unresolved imported variable")
+            variables.define(name, value)
+            return
+        }
         val name = attrs["NAME"]?.takeIf { it.isNotEmpty() }
         val value = attrs["VALUE"]
         if (name != null && value != null) {
-            variables[name] = value
+            variables.define(name, value)
             return
         }
         val queryParam = attrs["QUERYPARAM"]?.takeIf { it.isNotEmpty() } ?: return
-        extractQueryParam(baseUri, queryParam)?.let { variables[queryParam] = it }
+        extractQueryParam(baseUri, queryParam)?.let { variables.define(queryParam, it) }
     }
 
     private fun substituteVariables(
         line: String,
-        variables: Map<String, String>,
+        variables: Variables,
     ): String {
-        if (variables.isEmpty() || "{\$" !in line) return line
+        if ("{\$" !in line) return line
+        var expanded = line.length
         return VAR_REF_RE.replace(line) { match ->
-            val key = match.groupValues[1]
-            variables[key] ?: match.value
+            val replacement = variables.values[match.groupValues[1]]
+                ?: throw HlsManifestParseException("Unresolved playlist variable")
+            variables.charge(replacement.length)
+            expanded += replacement.length - match.value.length
+            if (expanded > 128 * 1024) throw HlsManifestParseException("Expanded playlist line too long")
+            replacement
         }
     }
 
     private fun parseKeyAttributes(
         attrs: Map<String, String>,
         baseUri: String,
+        variables: Variables,
     ): HlsEncryptionKey? {
         val method = attrs["METHOD"]?.trim()?.uppercase().orEmpty()
         if (method.isEmpty() || method == "NONE") return null
-        val uri = attrs["URI"]?.takeIf { it.isNotEmpty() }?.let { resolveUri(baseUri, it) }
+        val uri = attrs["URI"]?.takeIf { it.isNotEmpty() }?.let { variables.uri(baseUri, it) }
         return HlsEncryptionKey(
             method = method,
             uri = uri,

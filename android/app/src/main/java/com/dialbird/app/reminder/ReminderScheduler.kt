@@ -72,7 +72,7 @@ object ReminderScheduler {
     internal const val UNIQUE_RESCHEDULE_WORK_NAME = "dialbird_reminder_reschedule"
     internal const val PREFS_NAME = "dialbird_prefs"
     internal const val PREF_REMINDER_OWNER_PREFIX = "reminder_owner_profile_"
-    private const val MAX_LATE_WINDOW_SEC = 3600L
+    internal const val MAX_LATE_WINDOW_SEC = 3600L
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
@@ -113,6 +113,21 @@ object ReminderScheduler {
 
     internal fun shouldUseExpeditedReschedule(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
         sdkInt >= Build.VERSION_CODES.S
+
+    internal fun enqueueDelivery(context: Context, id: String) {
+        // One durable claim per reminder. A redelivery after a process restart uses
+        // the same notification tag and ID, and rechecks the pending database row.
+        val request = OneTimeWorkRequestBuilder<ReminderDeliveryWorker>()
+            .setInputData(androidx.work.workDataOf(EXTRA_REMINDER_ID to id))
+            .apply {
+                if (shouldUseExpeditedReschedule()) {
+                    setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
+            }
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork("dialbird_reminder_delivery_$id", ExistingWorkPolicy.KEEP, request)
+    }
 
     fun enqueueReschedule(context: Context) {
         val request = OneTimeWorkRequestBuilder<ReminderRescheduleWorker>()
@@ -254,6 +269,25 @@ object ReminderScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+    }
+}
+
+class ReminderDeliveryWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val id = inputData.getString(ReminderScheduler.EXTRA_REMINDER_ID) ?: return@withContext Result.failure()
+        runSuspendCatching {
+            val prefs = applicationContext.getSharedPreferences(ReminderScheduler.PREFS_NAME, Context.MODE_PRIVATE)
+            if (ReminderAlarmReceiver.isIptvLiveModuleEnabled(prefs)) {
+                ReminderAlarmReceiver.handleReminderFired(applicationContext, id)
+            }
+            Result.success()
+        }.getOrElse {
+            // Intentional deletions are evaluated successfully. Only failed I/O retries.
+            if (runAttemptCount < 6) Result.retry() else Result.failure()
+        }
     }
 }
 

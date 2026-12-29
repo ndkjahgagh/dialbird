@@ -169,12 +169,13 @@ class LanOnboardingServerRemediationTest {
         val deadline = System.nanoTime() + 10_000_000_000L
         var capturedJfUrl: String? = null
         var throwSensitive = false
+        var smbSaved = false
 
         val dispatcher = LanRouteDispatcher(
             json = Json { ignoreUnknownKeys = true; coerceInputValues = true },
             onAddSource = { _, _ -> "added" },
             onImportBackupJson = { "imported" },
-            onExportBackupJson = null,
+            onExportBackupJson = { "complete payload" },
             onImportBackupJsonWithPassphrase = null,
             zoneIdProvider = { ZoneId.of("UTC") },
             onConfigureJellyfin = { url, _, _ ->
@@ -182,7 +183,7 @@ class LanOnboardingServerRemediationTest {
                 capturedJfUrl = url
                 "saved"
             },
-            onConfigureSmb = null,
+            onConfigureSmb = { smbSaved = true; "saved" },
             editorHandler = null,
             resolveEditorHtml = { null },
             buildSetupHtml = { "<html>setup</html>" },
@@ -195,6 +196,35 @@ class LanOnboardingServerRemediationTest {
         )
 
         val session = LanRouteDispatcher.SessionSnapshot(cloneExportMode = false, cloneIncludeCredentials = false)
+
+        for (body in listOf("""{"enabled":true}""", """{"enabled":true,"host":"192.168.1.2","share":"  "}""")) {
+            val out = ByteArrayOutputStream()
+            dispatcher.dispatch(
+                socket = StubSocket(), input = BufferedInputStream(ByteArrayInputStream(body.toByteArray())), out = out,
+                head = LanHttpFrameParser.ParsedHttpHead(
+                    method = "POST", path = "/api/smb",
+                    headers = mapOf("x-setup-pin" to "123456", "content-length" to body.length.toString()),
+                    contentLength = body.length.toLong(),
+                ),
+                peerKey = "192.168.1.50", lang = "en", deadlineNanos = deadline, session = session,
+            )
+            assertTrue(out.toString("UTF-8").startsWith("HTTP/1.1 400"))
+            assertFalse(smbSaved)
+        }
+        val cloneOut = ByteArrayOutputStream()
+        var transferFinished = false
+        dispatcher.dispatch(
+            socket = StubSocket(), input = BufferedInputStream(ByteArrayInputStream("{}".toByteArray())), out = cloneOut,
+            head = LanHttpFrameParser.ParsedHttpHead(
+                method = "POST", path = "/api/clone-export",
+                headers = mapOf("x-setup-pin" to "123456", "content-length" to "2"), contentLength = 2L,
+            ),
+            peerKey = "192.168.1.50", lang = "en", deadlineNanos = deadline,
+            session = LanRouteDispatcher.SessionSnapshot(true, false) {
+                transferFinished = cloneOut.toString("UTF-8").endsWith("""{"ok":true,"backupJson":"complete payload"}""")
+            },
+        )
+        assertTrue(transferFinished, cloneOut.toString("UTF-8"))
 
         // 1. Bad PIN with oversized Content-Length must reject with 403 BEFORE consuming body bytes.
         val bodyBytes = ByteArray(1024) { 'A'.code.toByte() }

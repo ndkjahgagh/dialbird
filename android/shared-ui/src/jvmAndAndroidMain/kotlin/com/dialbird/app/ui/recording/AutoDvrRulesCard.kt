@@ -10,16 +10,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -29,12 +27,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -165,74 +160,70 @@ internal fun AutoDvrRulesCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = rule.label,
-                                        color = if (rule.enabled) DialbirdWhite else DialbirdTextMuted,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    DialbirdMetadataTag(
-                                        text = stringResource(typeLabelRes),
-                                        tint = if (rule.enabled) DialbirdAccentText else DialbirdTextMuted,
-                                    )
-                                }
-                                if (metaText.isNotBlank()) {
-                                    Text(
-                                        text = metaText,
-                                        color = DialbirdTextMuted,
-                                        fontSize = 12.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = rule.label,
+                                    color = if (rule.enabled) DialbirdWhite else DialbirdTextMuted,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                DialbirdMetadataTag(
+                                    text = stringResource(typeLabelRes),
+                                    tint = if (rule.enabled) DialbirdAccentText else DialbirdTextMuted,
+                                )
                             }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            if (metaText.isNotBlank()) {
+                                Text(
+                                    text = metaText,
+                                    color = DialbirdTextMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .border(
+                                        2.dp,
+                                        if (switchFocused) ClubhouseFocus else Color.Transparent,
+                                        AutoDvrSwitchRingShape,
+                                    )
+                                    .padding(2.dp),
                             ) {
-                                Box(
+                                Switch(
+                                    checked = rule.enabled,
+                                    onCheckedChange = { onToggleRule(rule.id, it) },
                                     modifier = Modifier
-                                        .border(
-                                            2.dp,
-                                            if (switchFocused) ClubhouseFocus else Color.Transparent,
-                                            AutoDvrSwitchRingShape,
-                                        )
-                                        .padding(2.dp),
-                                ) {
-                                    Switch(
-                                        checked = rule.enabled,
-                                        onCheckedChange = { onToggleRule(rule.id, it) },
-                                        modifier = Modifier
-                                            .onFocusChanged { switchFocused = it.isFocused }
-                                            .semantics { contentDescription = toggleDesc },
-                                        colors = dialbirdSwitchColors(),
-                                    )
-                                }
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.common_edit),
-                                    onClick = { onEditRule(rule) },
-                                )
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.common_delete),
-                                    accentTint = DialbirdRose,
-                                    onClick = { onDeleteRule(rule.id) },
+                                        .onFocusChanged { switchFocused = it.isFocused }
+                                        .semantics { contentDescription = toggleDesc },
+                                    colors = dialbirdSwitchColors(),
                                 )
                             }
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_edit),
+                                contentDescription = "${stringResource(Res.string.common_edit)} · ${rule.label}",
+                                onClick = { onEditRule(rule) },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_delete),
+                                contentDescription = "${stringResource(Res.string.common_delete)} · ${rule.label}",
+                                accentTint = DialbirdRose,
+                                onClick = { onDeleteRule(rule.id) },
+                            )
                         }
                     }
                 }
@@ -323,6 +314,7 @@ internal fun FollowedProgrammesCard(
                     }
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_delete),
+                        contentDescription = "${stringResource(Res.string.common_delete)} · ${rule.titleQuery}",
                         accentTint = DialbirdRose,
                         onClick = { onRemoveRule(rule.id) },
                     )
@@ -401,6 +393,7 @@ internal fun AddAutoDvrRuleDialog(
     var pickingTime by remember(initialRule?.id) { mutableStateOf<FocusRequester?>(null) }
     var returnFocus by remember(initialRule?.id) { mutableStateOf<FocusRequester?>(null) }
     val formScroll = rememberScrollState()
+    var validationAttempt by remember(initialRule?.id) { mutableIntStateOf(0) }
 
     val errRecurringChannel = stringResource(Res.string.recurring_err_channel)
     val errRecurringDays = stringResource(Res.string.recurring_err_days)
@@ -452,7 +445,81 @@ internal fun AddAutoDvrRuleDialog(
         return
     }
 
-    // UI-P0-10: Single AdaptiveDialogScaffold switching inline between form and channel picker (no nested dialog!).
+    val inlineActions = useInlineRecordingActions()
+    val controls: @Composable () -> Unit = {
+        RecordingFooter(validationError, inlineActions, validationAttempt) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DialbirdActionPill(stringResource(Res.string.common_cancel), onClick = onDismiss)
+                DialbirdActionPill(
+                    label = stringResource(Res.string.recordings_auto_dvr_save_rule),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                ) {
+                    validationAttempt++
+                    if (ruleType == AutoDvrRuleTypes.RECURRING) {
+                        val channelId = selectedChannelId?.trim().orEmpty()
+                        val duration = RecurringSchedule.durationBetween(startMinutes, endMinutes)
+                        validationError = when {
+                            channelId.isEmpty() -> errRecurringChannel
+                            recurringDays.isEmpty() && monthlyDay == 0 -> errRecurringDays
+                            !RecurringSchedule.isValidDuration(duration) -> errRecurringTime
+                            overlappingRule != null -> errRecurringOverlap
+                            else -> null
+                        }
+                        if (validationError != null) return@DialbirdActionPill
+                        onSaveRecurring(
+                            label.trim(),
+                            channelId,
+                            if (recurringDays.isEmpty()) {
+                                listOf("MONTHLY:$monthlyDay")
+                            } else {
+                                RecurringSchedule.rulesForDays(recurringDays, initialRecurring?.recurrenceRule.orEmpty())
+                            },
+                            startMinutes,
+                            duration,
+                            prePad,
+                            postPad,
+                        )
+                        onDismiss()
+                        return@DialbirdActionPill
+                    }
+                    val cleanQuery = matchQuery.trim()
+                    if (cleanQuery.isEmpty()) {
+                        validationError = errQuery
+                        return@DialbirdActionPill
+                    }
+                    val chosenChId = when {
+                        // A channel that is no longer listed may only carry over from a rule of the same type.
+                        ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannelId.takeIf {
+                            selectedChannelTitle != null ||
+                                initialRule?.let { rule -> AutoDvrRuleTypes.normalize(rule.ruleType) } == ruleType
+                        }
+                        initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
+                        else -> null
+                    }
+                    if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW && chosenChId.isNullOrBlank()) {
+                        validationError = errChannel
+                        return@DialbirdActionPill
+                    }
+                    onSave(
+                        label.trim().ifBlank { cleanQuery },
+                        ruleType,
+                        cleanQuery,
+                        chosenChId,
+                        prePad,
+                        postPad,
+                    )
+                    onDismiss()
+                }
+            }
+        }
+    }
+
+    // Keep the channel picker in this scaffold so platforms have only one active dialog.
     AdaptiveDialogScaffold(
         title = stringResource(
             when {
@@ -464,107 +531,24 @@ internal fun AddAutoDvrRuleDialog(
         onDismissRequest = { if (pickingChannel) pickingChannel = false else onDismiss() },
         maxWidth = 560.dp,
         initialFocusRequester = if (pickingChannel) channelSearchFocus else returnFocus ?: typeFocus.first(),
-        footer = if (pickingChannel) {
+        headerAction = if (pickingChannel) {
             {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    DialbirdActionPill(stringResource(Res.string.common_back)) { pickingChannel = false }
-                }
+                DialbirdActionPill(stringResource(Res.string.common_back)) { pickingChannel = false }
             }
-        } else {
-            {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    DialbirdActionPill(stringResource(Res.string.common_cancel), onClick = onDismiss)
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.recordings_auto_dvr_save_rule),
-                        selected = true,
-                        accentTint = DialbirdGold,
-                    ) {
-                        if (ruleType == AutoDvrRuleTypes.RECURRING) {
-                            val channelId = selectedChannelId?.trim().orEmpty()
-                            val duration = RecurringSchedule.durationBetween(startMinutes, endMinutes)
-                            validationError = when {
-                                channelId.isEmpty() -> errRecurringChannel
-                                recurringDays.isEmpty() && monthlyDay == 0 -> errRecurringDays
-                                !RecurringSchedule.isValidDuration(duration) -> errRecurringTime
-                                overlappingRule != null -> errRecurringOverlap
-                                else -> null
-                            }
-                            if (validationError != null) return@DialbirdActionPill
-                            onSaveRecurring(
-                                label.trim(),
-                                channelId,
-                                if (recurringDays.isEmpty()) {
-                                    listOf("MONTHLY:$monthlyDay")
-                                } else {
-                                    RecurringSchedule.rulesForDays(recurringDays, initialRecurring?.recurrenceRule.orEmpty())
-                                },
-                                startMinutes,
-                                duration,
-                                prePad,
-                                postPad,
-                            )
-                            onDismiss()
-                            return@DialbirdActionPill
-                        }
-                        val cleanQuery = matchQuery.trim()
-                        if (cleanQuery.isEmpty()) {
-                            validationError = errQuery
-                            return@DialbirdActionPill
-                        }
-                        val chosenChId = when {
-                            // A channel that is no longer listed may only carry over from a rule of the same type.
-                            ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannelId.takeIf {
-                                selectedChannelTitle != null ||
-                                    initialRule?.let { rule -> AutoDvrRuleTypes.normalize(rule.ruleType) } == ruleType
-                            }
-                            initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
-                            else -> null
-                        }
-                        if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW && chosenChId.isNullOrBlank()) {
-                            validationError = errChannel
-                            return@DialbirdActionPill
-                        }
-                        onSave(
-                            label.trim().ifBlank { cleanQuery },
-                            ruleType,
-                            cleanQuery,
-                            chosenChId,
-                            prePad,
-                            postPad,
-                        )
-                        onDismiss()
-                    }
-                }
-            }
-        },
+        } else null,
+        footer = if (pickingChannel || inlineActions) null else controls,
     ) {
         if (pickingChannel) {
-            ClubhouseTextField(
-                value = channelSearch,
-                onValueChange = { channelSearch = it },
-                label = { Text(stringResource(Res.string.recordings_search_channels)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().focusRequester(channelSearchFocus),
-            )
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 360.dp).weight(1f, fill = false),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(filteredChannels, key = { it.channelId }, contentType = { "rule_picker_ch" }) { ch ->
-                    DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) {
-                        selectedChannelId = ch.channelId
-                        pickedChannelTitle = ch.title
-                        validationError = null
-                        pickingChannel = false
-                    }
-                }
+            RecordingChannelChoices(
+                channels = filteredChannels,
+                query = channelSearch,
+                onQueryChange = { channelSearch = it },
+                searchFocus = channelSearchFocus,
+            ) { ch ->
+                selectedChannelId = ch.channelId
+                pickedChannelTitle = ch.title
+                validationError = null
+                pickingChannel = false
             }
         } else {
             Column(
@@ -667,48 +651,47 @@ internal fun AddAutoDvrRuleDialog(
                     )
                 }
 
+                val prePaddingLabel = stringResource(Res.string.recordings_pre_padding_label)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(Res.string.recordings_pre_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
+                    Text(prePaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
+                            val lbl = stringResource(Res.string.common_minutes_label, mins)
                             DialbirdActionPill(
-                                label = stringResource(Res.string.common_minutes_label, mins),
+                                label = lbl,
                                 selected = prePad == mins,
                                 selectable = true,
                                 accentTint = DialbirdGold,
+                                contentDescription = "$prePaddingLabel: $lbl",
                             ) { prePad = mins }
                         }
                     }
                 }
+                val postPaddingLabel = stringResource(Res.string.recordings_post_padding_label)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(Res.string.recordings_post_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
+                    Text(postPaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
+                            val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
                             DialbirdActionPill(
-                                label = stringResource(Res.string.common_minutes_plus_label, mins),
+                                label = lbl,
                                 selected = postPad == mins,
                                 selectable = true,
                                 accentTint = DialbirdGold,
+                                contentDescription = "$postPaddingLabel: $lbl",
                             ) { postPad = mins }
                         }
                     }
                 }
-                validationError?.let { err ->
-                    Text(
-                        err,
-                        color = DialbirdRose,
-                        fontSize = 13.sp,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                }
+                if (inlineActions) controls()
             }
         }
     }

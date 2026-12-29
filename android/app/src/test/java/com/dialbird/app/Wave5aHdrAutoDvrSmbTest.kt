@@ -34,6 +34,21 @@ class Wave5aHdrAutoDvrSmbTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun api28FireTvOmitsOnlyStaticMetadataFromHev1CodecInput() {
+        val color = ColorInfo.Builder().setHdrStaticInfo(byteArrayOf(1, 2, 3))
+            .setColorTransfer(C.COLOR_TRANSFER_ST2084).build()
+        val format = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H265)
+            .setCodecs("hev1.2.4.L150.B0").setColorInfo(color).build()
+        val rewriter = com.dialbird.app.player.HdrBitstreamRewriters
+        val adapted = rewriter.formatForCodec(format, "AFTKA", 28)
+        assertNull(adapted.colorInfo?.hdrStaticInfo)
+        assertEquals(C.COLOR_TRANSFER_ST2084, adapted.colorInfo?.colorTransfer)
+        assertNotNull(format.colorInfo?.hdrStaticInfo)
+        assertEquals(format, rewriter.formatForCodec(format, "other", 28))
+        assertEquals(format, rewriter.formatForCodec(format, "AFTKA", 29))
+    }
+
+    @Test
     fun detectHdrFormatIdentifiesDolbyVisionHdr10PlusHdr10HlgAndSdr() {
         assertEquals("SDR", IptvPlayerPool.detectHdrFormat(null))
 

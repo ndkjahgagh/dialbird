@@ -307,7 +307,7 @@ extension ApplePlayerSlotHandle {
         let channels = cfg.map { AppleMpvOptionBuilder.audioChannelsOption(engineConfig: $0, isHdmiOutput: isHdmi) }
             ?? (isHdmi ? "7.1,5.1,stereo" : "auto-safe")
         let downmix = cfg.map { AppleMpvOptionBuilder.audioDownmixOption(engineConfig: $0) } ?? "no"
-        lifecycle?.withActiveHandle { mpv in
+        updateMpv(lifecycle) { mpv in
             _ = mpv_set_property_string(mpv, "audio-channels", channels)
             _ = mpv_set_property_string(mpv, "ad-lavc-downmix", downmix)
         }
@@ -364,9 +364,7 @@ extension ApplePlayerSlotHandle {
         // Clear any SwiftUI text cues since libmpv renders subtitles natively into the Metal/Vulkan frame.
         engine?.updateSlotCues(slotId: slotId, cues: [])
 
-        renderView?.avPlayerLayer.isHidden = true
-        renderView?.avPlayerLayer.player = nil
-        renderView?.configureMetalLayerForHdr(enabled: !config.isMultiView)
+        renderView?.presentAvPlayer(nil, visible: false)
 
         // Capture the CAMetalLayer address on the Main Thread before handing off initialization to the
         // serial background mpvSessionQueue (ensuring prior mpv instances release the layer off-main).
@@ -533,7 +531,7 @@ extension ApplePlayerSlotHandle {
         let audioDelaySnapshot = currentAudioDelayMs
         let audioChoice = selectedAudioOverride.flatMap { $0.hasPrefix("av:") ? nil : $0 }
         let subtitleChoice = selectedSubtitleOverride.flatMap { $0.hasPrefix("av:") ? nil : $0 } ?? config.mpvSubtitleSelection
-        let bgAudioOnlySnapshot = (engine?.backgroundAudioOnly == true)
+        let bgAudioOnlySnapshot = (engine?.mpvVideoSuspended == true)
         stateLock.unlock()
 
         if let existingLifecycle, existingKey == structuralKey, existingLifecycle.isActive {
@@ -595,6 +593,7 @@ extension ApplePlayerSlotHandle {
                 engine?.updateSlotEngineBackend(slotId: slotId, backendName: "libmpv")
                 applyEffectiveVolume()
                 setLoudnessMode(mode: loudnessSnapshot)
+                applyCaptionOptions()
                 let status = existingLifecycle.withActiveHandle { handle in
                     mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"], replyUserdata: expectedGeneration)
                 } ?? -1
@@ -754,6 +753,7 @@ extension ApplePlayerSlotHandle {
         }
         applyEffectiveVolume()
         setLoudnessMode(mode: loudnessSnapshot)
+        applyCaptionOptions()
         // M233: Apply active global or per-channel A/V sync offset on every fresh mpv_create.
         if audioDelaySnapshot != 0 {
             setAudioDelayMs(delayMs: audioDelaySnapshot)
@@ -791,13 +791,9 @@ extension ApplePlayerSlotHandle {
 
     func applyMpvPgsHdrBrightness(_ mpv: OpaquePointer, percent: Int) {
         let clamped = max(30, min(100, percent))
-        let alpha = Double(clamped) / 100.0
-        let subColor = String(format: "%.2f/%.2f/%.2f/1.00", alpha, alpha, alpha)
-        let propRc = mpv_set_property_string(mpv, "sub-color", subColor)
-        if propRc < 0 {
-            let errMsg = String(cString: mpv_error_string(propRc))
-            Self.mpvLogger.error("mpv_set_property_string(sub-color) failed (\(propRc)): \(errMsg, privacy: .public)")
-        }
+        // Keep text at reference white. Applying the HDR peak and an RGB multiplier
+        // together also darkens SDR text on subsequent warm opens.
+        _ = mpv_set_property_string(mpv, "sub-color", "1.00/1.00/1.00/1.00")
         // Apply libplacebo HDR subtitle peak nits (203 nits = 100% SDR reference white in HDR)
         // when supported by the linked libmpv build, affecting PGS/VobSub bitmap overlays too.
         let peakNits = clamped >= 100 ? "auto" : "\(max(60, Int((Double(clamped) * 2.03).rounded())))"
@@ -827,9 +823,11 @@ extension ApplePlayerSlotHandle {
         stateLock.unlock()
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
-                applyMpvPictureAdjustments(mpv, adjustments: adjustments)
+            updateMpv(lifecycle) { mpv in
+                self.applyMpvPictureAdjustments(mpv, adjustments: adjustments)
             }
+        } else if !adjustments.isDefault && !isPictureInPictureActive() && currentAvPlayerRef()?.isExternalPlaybackActive != true {
+            handoffToMpvForAudioProcessing()
         }
         #endif
     }
@@ -1007,6 +1005,8 @@ extension ApplePlayerSlotHandle {
             mpv_observe_property(mpv, 15, "duration", MPV_FORMAT_DOUBLE)
             mpv_observe_property(mpv, 16, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
             mpv_observe_property(mpv, 17, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(mpv, 18, "container-fps", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(mpv, 19, "video-params/aspect", MPV_FORMAT_DOUBLE)
         }
 
         coordinator.runEventLoop(generation: lifecycleGeneration) { [weak self, weak coordinator] mpv, shouldContinue in
@@ -1061,7 +1061,6 @@ extension ApplePlayerSlotHandle {
                     guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
                           self.isCurrentGeneration(eventOpenGen) else { break }
                     self.attachExternalSubtitlesToMpv(mpv, expectedOpenGeneration: eventOpenGen)
-                    fallthrough
                 case MPV_EVENT_PLAYBACK_RESTART:
                     guard shouldContinue(),
                           let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
@@ -1072,15 +1071,10 @@ extension ApplePlayerSlotHandle {
                     self.mpvLoadedGeneration = eventOpenGen
                     let buffering = self.mpvBuffering
                     self.mpvStateLock.unlock()
-                    if id == MPV_EVENT_PLAYBACK_RESTART {
-                        self.observeBufferState(
-                            generation: eventOpenGen, playing: !paused && !buffering,
-                            buffering: false, playbackStarted: true
-                        )
-                    }
-                    self.stateLock.lock()
-                    let urlSnapshot = self.currentUrl
-                    self.stateLock.unlock()
+                self.observeBufferState(
+                    generation: eventOpenGen, playing: !paused && !buffering,
+                    buffering: buffering && !paused, playbackStarted: true
+                )
                     self.engine?.updateSlotPlaybackStatus(
                         slotId: self.slotId,
                         status: buffering ? .buffering : .ready,
@@ -1088,7 +1082,7 @@ extension ApplePlayerSlotHandle {
                         isBuffering: buffering,
                         isConnecting: false
                     )
-                    self.engine?.updateSlotFirstFrame(slotId: self.slotId, streamUrl: urlSnapshot)
+                self.sampleMpvFirstOutput(mpv, generation: eventOpenGen)
                     self.refreshMpvTracks(mpv)
                     self.refreshMpvFormatTelemetry(mpv, bumpRevision: true)
                     self.refreshCachedMpvDiagnosticsIfDue(mpv, generation: eventOpenGen, minIntervalSec: 0)
@@ -1218,47 +1212,26 @@ extension ApplePlayerSlotHandle {
                 data: prop.data,
                 generation: generation
             )
-        case "width", "height":
-            var w: Int64 = 0
-            var h: Int64 = 0
-            mpv_get_property(mpv, "width", MPV_FORMAT_INT64, &w)
-            mpv_get_property(mpv, "height", MPV_FORMAT_INT64, &h)
-            if w > 0 && h > 0 {
-                let estFps = mpvGetDouble(mpv, "estimated-vf-fps")
-                let containerFps = mpvGetDouble(mpv, "container-fps")
-                let rawFps = estFps > 0 ? estFps : (containerFps > 0 ? containerFps : 0)
-                let fpsFloat = Float(rawFps)
-                let fpsInt = Int32(rawFps.rounded())
-                let tel = refreshMpvFormatTelemetry(mpv, bumpRevision: true)
-                let hdr = tel.hdrFormat
-                engine?.updateSlotVideoFormat(
-                    slotId: slotId,
-                    width: Int32(w),
-                    height: Int32(h),
-                    fps: fpsInt,
-                    fpsFloat: fpsFloat,
-                    displayAspectRatio: Float(Double(w) / Double(h)),
-                    hdrFormat: hdr
-                )
-                stateLock.lock()
-                let allowHdr = (currentConfig?.isMultiView != true)
-                stateLock.unlock()
-                let shouldEnableHdr = allowHdr && hdr != "SDR"
-                DispatchQueue.main.async { [weak self] in
-                    self?.currentBoundRenderView()?.configureMetalLayerForHdr(enabled: shouldEnableHdr)
-                }
-                applyDisplayCriteriaAfrIfNeeded(fps: fpsFloat, hdrFormat: hdr, width: Int32(w), height: Int32(h))
-            }
-        case "video-params/colormatrix", "video-params/primaries", "video-params/gamma", "video-codec":
+        case "width", "height", "container-fps", "video-params/aspect",
+             "video-params/colormatrix", "video-params/primaries", "video-params/gamma", "video-codec":
+            // Format metadata can arrive after dimensions. Publish one coherent sample
+            // and let MoltenVK own layer negotiation for the entire swapchain lifetime.
             let tel = refreshMpvFormatTelemetry(mpv, bumpRevision: true)
-            let hdr = tel.hdrFormat
-            stateLock.lock()
-            let allowHdr = (currentConfig?.isMultiView != true)
-            stateLock.unlock()
-            let shouldEnableHdr = allowHdr && hdr != "SDR"
-            DispatchQueue.main.async { [weak self] in
-                self?.currentBoundRenderView()?.configureMetalLayerForHdr(enabled: shouldEnableHdr)
-            }
+            guard isCurrentGeneration(generation), tel.width > 0, tel.height > 0 else { return }
+            let aspect = Float(mpvGetDouble(mpv, "video-params/aspect"))
+            engine?.updateSlotVideoFormat(
+                slotId: slotId,
+                width: tel.width,
+                height: tel.height,
+                fps: Int32(tel.fps.rounded()),
+                fpsFloat: tel.fps,
+                displayAspectRatio: aspect.isFinite && aspect > 0 ? aspect : Float(tel.width) / Float(tel.height),
+                hdrFormat: tel.hdrFormat
+            )
+            applyDisplayCriteriaAfrIfNeeded(
+                fps: tel.fps, hdrFormat: tel.hdrFormat, width: tel.width, height: tel.height,
+                expectedGeneration: generation
+            )
         case "track-list/count":
             refreshMpvTracks(mpv)
         case "audio-codec-name", "aid":
@@ -1272,6 +1245,7 @@ extension ApplePlayerSlotHandle {
                 }
             }
             if name == "time-pos" {
+                sampleMpvFirstOutput(mpv, generation: generation)
                 refreshCachedMpvDiagnosticsIfDue(mpv, generation: generation, minIntervalSec: 0.75)
             }
         default:
@@ -1279,6 +1253,26 @@ extension ApplePlayerSlotHandle {
         }
     }
 
+    private func sampleMpvFirstOutput(_ mpv: OpaquePointer, generation: UInt64) {
+        stateLock.lock()
+        let pending = openGeneration == generation && firstMpvOutputGeneration != generation
+        stateLock.unlock()
+        guard pending else { return }
+        guard let engine, let state = engine.slotState(slotId: slotId), !state.firstFrameRendered,
+              state.isPlaying, !state.isBuffering, isCurrentGeneration(generation) else { return }
+        mpvStateLock.lock()
+        let started = mpvLoadedGeneration == generation
+        mpvStateLock.unlock()
+        guard started else { return }
+        var pts: Double = 0
+        let hasVideo = mpv_get_property(mpv, "video-pts", MPV_FORMAT_DOUBLE, &pts) >= 0 && pts.isFinite
+        let audioOnly = !hasVideo && mpvGetString(mpv, "vid") == "no" && mpvGetInt64(mpv, "aid") > 0
+        guard hasVideo || audioOnly else { return }
+        engine.reportFirstOutput(slotId: slotId, generation: state.prepGen, streamUrl: state.currentStreamUrl)
+        stateLock.lock()
+        if openGeneration == generation { firstMpvOutputGeneration = generation }
+        stateLock.unlock()
+    }
     private func refreshCachedMpvDiagnosticsIfDue(_ mpv: OpaquePointer, generation: UInt64, minIntervalSec: TimeInterval) {
         let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
@@ -1348,7 +1342,9 @@ extension ApplePlayerSlotHandle {
             mpvStateLock.lock()
             mpvBuffering = buffering
             let paused = mpvPaused
+            let started = mpvLoadedGeneration == generation
             mpvStateLock.unlock()
+            guard started else { return }
             observeBufferState(generation: generation, playing: !paused && !buffering, buffering: buffering && !paused)
             engine?.updateSlotPlaybackStatus(
                 slotId: slotId,
@@ -1372,7 +1368,7 @@ extension ApplePlayerSlotHandle {
         mpv_get_property(mpv, "height", MPV_FORMAT_INT64, &h)
         let estFps = mpvGetDouble(mpv, "estimated-vf-fps")
         let containerFps = mpvGetDouble(mpv, "container-fps")
-        let rawFps = estFps > 0 ? estFps : (containerFps > 0 ? containerFps : 0)
+        let rawFps = [containerFps, estFps].first { $0.isFinite && $0 > 0 && $0 < 1000 } ?? 0
         let colormatrix = mpvGetString(mpv, "video-params/colormatrix") ?? ""
         let primaries = mpvGetString(mpv, "video-params/primaries") ?? ""
         let gamma = mpvGetString(mpv, "video-params/gamma") ?? ""
@@ -1399,9 +1395,7 @@ extension ApplePlayerSlotHandle {
             }
         }
 
-        stateLock.lock()
-        let doviMode = currentConfig?.engineConfig.doviProfile7Mode.name ?? ""
-        stateLock.unlock()
+        // A requested mapping is not evidence of a completed DV bitstream conversion.
         let tel = AppleStreamFormatClassifier.classify(
             colormatrix: colormatrix,
             primaries: primaries,
@@ -1417,16 +1411,15 @@ extension ApplePlayerSlotHandle {
             audioSampleRateHz: audioSampleRate,
             mediaTitle: mediaTitle,
             aspectRatio: aspectVal > 0 ? aspectVal : ((w > 0 && h > 0) ? Float(Double(w) / Double(h)) : 0),
-            width: Int32(max(0, w)),
-            height: Int32(max(0, h)),
-            fps: Float(rawFps),
-            doviConversionMode: doviMode
+            width: Int32(clamping: max(0, w)),
+            height: Int32(clamping: max(0, h)),
+            fps: Float(rawFps)
         )
         engine?.updateFormatTelemetry(slotId: slotId, tel, bumpRevision: bumpRevision && w > 0 && h > 0)
         return tel
     }
 
-    func refreshMpvTracks(_ mpv: OpaquePointer) {
+    func refreshMpvTracks(_ mpv: OpaquePointer, expectedGeneration: UInt64? = nil) {
         var count: Int64 = 0
         guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0 else { return }
         var audioOpts: [MediaTrackOption] = []
@@ -1508,6 +1501,7 @@ extension ApplePlayerSlotHandle {
             attachedByExternalFilename: attachedByUrl,
             externalFilenamesByTrackId: externalFilenamesByTrackId
         )
+        if let expectedGeneration, !isCurrentGeneration(expectedGeneration) { return }
         engine?.updateSlotTracks(slotId: slotId, audioTracks: audioOpts, subtitleTracks: tagged)
     }
 

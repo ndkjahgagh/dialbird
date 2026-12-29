@@ -139,7 +139,7 @@ internal fun MarketsStep(
             val emptyText = if (metros.isEmpty()) Res.string.onboarding_sports_data_unavailable else Res.string.onboarding_markets_empty
             Text(stringResource(emptyText), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
-        items(filteredMetros, key = { it.key }) { metro ->
+        items(filteredMetros, key = { it.key }, contentType = { "metro_choice" }) { metro ->
             val isSelected = metro.key in selectedMetros
             SelectableChoiceTile(
                 title = metro.displayName,
@@ -152,6 +152,7 @@ internal fun MarketsStep(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LeaguesStep(
     firstFocus: FocusRequester,
@@ -161,30 +162,37 @@ internal fun LeaguesStep(
     onSelectAll: () -> Unit,
     onClearAll: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxSize(),
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 190.dp),
+        contentPadding = PaddingValues(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = pluralStringResource(Res.plurals.onboarding_leagues_prompt, enabledLeagues.size, enabledLeagues.size),
-                color = DialbirdTextMuted,
-                fontSize = 13.sp,
-                modifier = Modifier.weight(1f),
-            )
-            if (leagues.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DialbirdActionPill(stringResource(Res.string.onboarding_leagues_select_all), selected = false, onClick = onSelectAll)
-                    DialbirdActionPill(stringResource(Res.string.common_clear), selected = false, onClick = onClearAll)
+        // Keep the prompt and bulk actions scrollable. A fixed header can consume
+        // the entire viewport when large text and a short window are combined.
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = pluralStringResource(Res.plurals.onboarding_leagues_prompt, enabledLeagues.size, enabledLeagues.size),
+                    color = DialbirdTextMuted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
+                if (leagues.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DialbirdActionPill(stringResource(Res.string.onboarding_leagues_select_all), onClick = onSelectAll)
+                        DialbirdActionPill(stringResource(Res.string.common_clear), onClick = onClearAll)
+                    }
                 }
             }
         }
 
-        if (leagues.isEmpty()) {
+        if (leagues.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
                 text = stringResource(Res.string.onboarding_sports_data_unavailable),
                 color = DialbirdTextMuted,
@@ -192,25 +200,17 @@ internal fun LeaguesStep(
             )
         }
 
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 190.dp),
-            contentPadding = PaddingValues(vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f),
-        ) {
-            items(leagues.size, key = { leagues[it].key }) { idx ->
-                val lg = leagues[idx]
-                val localizedTitle = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label)
-                SelectableChoiceTile(
-                    title = localizedTitle,
-                    subtitle = "",
-                    selected = lg.key in enabledLeagues,
-                    accentColor = DialbirdLiveGreen,
-                    focusRequester = if (idx == 0) firstFocus else null,
-                    onClick = { onToggleLeague(lg.key) },
-                )
-            }
+        items(leagues.size, key = { leagues[it].key }, contentType = { "league_choice" }) { idx ->
+            val lg = leagues[idx]
+            val localizedTitle = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label)
+            SelectableChoiceTile(
+                title = localizedTitle,
+                subtitle = "",
+                selected = lg.key in enabledLeagues,
+                accentColor = DialbirdLiveGreen,
+                focusRequester = if (idx == 0) firstFocus else null,
+                onClick = { onToggleLeague(lg.key) },
+            )
         }
     }
 }
@@ -225,12 +225,16 @@ internal fun TeamsStep(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var filterLeague by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val teamLeaguesByKey = remember(state.myTeamEntities) {
-        state.myTeamEntities.associate { entity ->
-            val keys = runCatching {
-                OnboardingJson.decodeFromString<List<OnboardingLeagueSlugRef>>(entity.leaguesJson).map { it.league_key }.toSet()
+    // A checkbox changes the entity but not its membership. Reuse the parsed league index in that case.
+    val memberships = remember(state.myTeamEntities) {
+        state.myTeamEntities.associate { it.teamKey to it.leaguesJson }
+    }
+    val teamLeaguesByKey = remember(memberships) {
+        memberships.mapValues { (_, raw) ->
+            runCatching {
+                OnboardingJson.decodeFromString<List<OnboardingLeagueSlugRef>>(raw)
+                    .mapTo(HashSet()) { it.league_key }
             }.getOrDefault(emptySet())
-            entity.teamKey to keys
         }
     }
 
@@ -243,11 +247,9 @@ internal fun TeamsStep(
     }
 
     // Latch initial enabled state per league filter only after async team entities have loaded (P3-08).
-    var latchedInitialKeys by remember(filterLeague) { mutableStateOf<Set<String>?>(null) }
-    if (latchedInitialKeys == null && state.myTeamEntities.isNotEmpty()) {
-        latchedInitialKeys = state.myTeamEntities.filter { it.enabled }.mapTo(HashSet()) { it.teamKey }
+    val initialEnabledKeys = remember(filterLeague, state.activeProfile.id, state.myTeamEntities.isNotEmpty()) {
+        state.myTeamEntities.filter { it.enabled }.mapTo(HashSet()) { it.teamKey }
     }
-    val initialEnabledKeys = latchedInitialKeys.orEmpty()
     val filteredTeams = remember(state.myTeamEntities, searchQuery, filterLeague, teamLeaguesByKey, initialEnabledKeys) {
         val q = searchQuery.trim()
         state.myTeamEntities.filter { team ->

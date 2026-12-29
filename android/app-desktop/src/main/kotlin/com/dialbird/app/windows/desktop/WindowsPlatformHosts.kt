@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PreferencesStore
@@ -88,6 +89,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -101,18 +103,30 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.Locale
 
 class WindowsLocaleHost(
     private val prefs: PreferencesStore,
     private val onLanguageChanged: (String) -> Unit,
-) : LocaleHost {
+) : LocaleHost, AutoCloseable {
+    private class LanguageWrite(val tag: String)
+    private val pending = AtomicReference<LanguageWrite?>()
+    internal val preferenceWriter = DesktopPreferenceWriter()
+
+    override fun close() = preferenceWriter.close()
 
     override fun readStoredLanguageTag(): String =
-        prefs.getString(PREF_APP_LANGUAGE).orEmpty()
+        pending.get()?.tag ?: prefs.getString(PREF_APP_LANGUAGE).orEmpty()
 
     override fun writeStoredLanguageTag(normalizedTag: String) {
-        prefs.edit { putString(PREF_APP_LANGUAGE, normalizedTag) }
+        // Publish before scheduling I/O. The very next recomposition must see this tag even
+        // while the previous write is in flight or the preference file is locked.
+        val next = LanguageWrite(normalizedTag)
+        pending.set(next)
+        preferenceWriter.queue(PREF_APP_LANGUAGE) {
+            if (prefs.edit { putString(PREF_APP_LANGUAGE, next.tag) }) pending.compareAndSet(next, null)
+        }
         // D-07: switch the JVM default locale before recomposition so stringResource()/getString()
         // and locale-sensitive formatting resolve in the newly selected language.
         DesktopAppLocale.apply(normalizedTag)
@@ -559,8 +573,12 @@ class WindowsStorePlatformHost(
         StreamUrlResolver.hydrateStrictHttpsPref(prefs)
 
     override fun syncStrictHttpsPref(enabled: Boolean) {
-        prefs.edit { putBoolean(StreamUrlResolver.PREF_STRICT_HTTPS_CREDENTIALS, enabled) }
+        // SettingsCoordinator and BackupRestoreService already commit this flag before
+        // notifying us. Update the process policy immediately, including on a persistence failure.
         StreamUrlResolver.setStrictHttpsCredentialsEnabled(enabled)
+        if (prefs.getBoolean(StreamUrlResolver.PREF_STRICT_HTTPS_CREDENTIALS, !enabled) != enabled) {
+            prefs.edit { putBoolean(StreamUrlResolver.PREF_STRICT_HTTPS_CREDENTIALS, enabled) }
+        }
     }
 
     override fun clearLiveTimeshiftCache() {
@@ -572,11 +590,17 @@ class WindowsStorePlatformHost(
 
     override fun onEnabledAppModulesChanged(modules: EnabledAppModules) {
         lastEnabledModules = modules
-        prefs.edit {
-            putBoolean("module_iptv_live_enabled", modules.iptvLive)
-            putBoolean("module_sports_enabled", modules.effectiveSports)
-            putBoolean("module_dvr_enabled", modules.effectiveDvr)
-            putBoolean("module_plex_enabled", modules.plex)
+        // ModuleGatingPolicy.persistModules writes all aliases atomically. Repair only missing
+        // or stale legacy values for callers that predate that transaction.
+        val aliases = mapOf(
+            ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE to modules.iptvLive,
+            ModulePreferenceKeys.DESKTOP_MODULE_SPORTS to modules.effectiveSports,
+            ModulePreferenceKeys.DESKTOP_MODULE_DVR to modules.effectiveDvr,
+            ModulePreferenceKeys.DESKTOP_MODULE_PLEX to modules.plex,
+            ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN to modules.jellyfin,
+        )
+        if (aliases.any { (key, enabled) -> prefs.getBoolean(key, !enabled) != enabled }) {
+            prefs.edit { aliases.forEach { (key, enabled) -> putBoolean(key, enabled) } }
         }
         if (!modules.plex) {
             IptvHttpClient.clearPlexArtworkAuth()
@@ -1040,6 +1064,16 @@ class DesktopPlaybackEngine(
         delegate.releaseAll()
         // VP1-DSK-07: cancel children only so reusing the engine after releaseAll() never drops RECORDING_HANDOFF.
         capacityFailureScope.coroutineContext.cancelChildren()
+    }
+
+    /** Final application teardown. Unlike releaseAll, this engine cannot be reused. */
+    internal fun shutdown() {
+        capacityFailureScope.cancel()
+        try {
+            viewerLeases.releaseAll()
+        } finally {
+            delegate.shutdown()
+        }
     }
 
     fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> = delegate.frameFlow(slotId)

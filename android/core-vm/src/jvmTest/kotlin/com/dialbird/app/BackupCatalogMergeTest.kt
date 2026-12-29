@@ -2,13 +2,17 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.BackupPlaybackSettings
 import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.PreferencesEditor
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.recording.AutoDvrRuleTypes
+import com.dialbird.app.store.BackupRestoreService
 import com.dialbird.app.vm.core.VmStringKey
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -16,6 +20,31 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
 class BackupCatalogMergeTest {
+    @Test
+    fun restoreSubmitsASingleDurablePreferencesChangeAndReportsRejectedWrites() {
+        val backing = InMemoryPreferencesStore()
+        val commits = mutableListOf<Boolean>()
+        var writable = false
+        val storage = object : PreferencesStore by backing {
+            override fun edit(commit: Boolean, block: PreferencesEditor.() -> Unit): Boolean {
+                commits += commit
+                return writable && backing.edit(commit, block)
+            }
+        }
+        val staged = BackupRestoreService.RestorePreferences(storage)
+        staged.edit { putInt("offset", 15) }
+        staged.edit { putBoolean("enabled", true) }
+        assertEquals(0, commits.size)
+        assertFalse(staged.persist())
+        assertEquals(listOf(true), commits)
+        assertFalse(backing.contains("offset"))
+        writable = true
+        assertEquals(true, staged.persist())
+        assertEquals(listOf(true, true), commits)
+        assertEquals(15, backing.getInt("offset"))
+        assertEquals(true, backing.getBoolean("enabled"))
+    }
+
     @Test
     fun externalMetadataSurvivesTheStoreAndRedactsBothRelayUrls() = runIsolatedStoreTest { store, _, _, _, _, _ ->
         val incoming = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
@@ -79,7 +108,7 @@ class BackupCatalogMergeTest {
             includeCredentials = false, sourceFilters = filters,
         )
         suspend fun etag(index: Int) = db.playlistSourceDao().getById(source(index).id)?.playlistEtag
-        for (index in 1..3) db.playlistSourceDao().upsert(source(index).copy(playlistEtag = "etag-$index"))
+        for (index in 1..3) db.playlistSourceDao().upsert(source(index).copy(playlistEtag = "etag-$index", lastSyncEpochSec = 123L))
         prefs.edit { putString(key, """{"provider-2":"-old","provider-3":"kept"}""") }
 
         store.importBackupJson(backup(mapOf("provider-1" to "News, -Shopping")))
@@ -87,6 +116,9 @@ class BackupCatalogMergeTest {
         assertEquals("", store.getSourceFilterDsl("provider-2"))
         assertEquals("kept", store.getSourceFilterDsl("provider-3"))
         assertEquals("", etag(1), "a changed filter must read the playlist again")
+        assertEquals(0L, db.playlistSourceDao().getById("provider-1")?.lastSyncEpochSec)
+        assertEquals(0L, db.playlistSourceDao().getById("provider-2")?.lastSyncEpochSec)
+        assertEquals(123L, db.playlistSourceDao().getById("provider-3")?.lastSyncEpochSec)
         assertEquals("", etag(2), "a cleared filter must read the playlist again")
 
         val exported = ConfigBackupCodec.decodeJson(store.exportBackupJson(includeCredentials = false), allowPlaintextCredentials = false)

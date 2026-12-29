@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.theme.*
 import com.dialbird.app.vm.dvr.RecurringSchedule
 import com.dialbird.shared.ui.generated.resources.*
@@ -91,8 +92,16 @@ internal fun RecurringScheduleFields(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DialbirdActionPill(stringResource(Res.string.recurring_every_day)) { onDaysChange(RecurringSchedule.everyDay) }
-            DialbirdActionPill(stringResource(Res.string.recurring_weekdays)) { onDaysChange(RecurringSchedule.weekdays) }
+            DialbirdActionPill(
+                label = stringResource(Res.string.recurring_every_day),
+                selected = days == RecurringSchedule.everyDay,
+                selectable = true,
+            ) { onDaysChange(RecurringSchedule.everyDay) }
+            DialbirdActionPill(
+                label = stringResource(Res.string.recurring_weekdays),
+                selected = days == RecurringSchedule.weekdays,
+                selectable = true,
+            ) { onDaysChange(RecurringSchedule.weekdays) }
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -103,6 +112,7 @@ internal fun RecurringScheduleFields(
                 DialbirdActionPill(
                     label = remember(day, locale) { DayOfWeek.of(day).getDisplayName(TextStyle.FULL_STANDALONE, locale) },
                     selected = chosen,
+                    leadingIcon = if (chosen) { { tint -> DialbirdCheckGlyph(tint) } } else null,
                     accentTint = DialbirdGold,
                     role = Role.Checkbox,
                     modifier = Modifier.semantics { toggleableState = ToggleableState(chosen) },

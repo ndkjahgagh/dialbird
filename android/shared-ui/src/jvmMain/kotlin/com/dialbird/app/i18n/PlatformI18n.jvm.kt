@@ -9,35 +9,22 @@ private val DAY_FIRST_LANGS = setOf("ar", "es", "fr", "hi", "pt")
 private val DAY_FIRST_EN_REGIONS = setOf("AU", "GB", "IE", "IN", "NZ", "SG", "ZA")
 
 actual object PlatformI18n {
-    actual fun isRtlLocale(languageTag: String): Boolean {
-        val tag = languageTag.trim()
-        return if (tag.isEmpty()) {
-            DialbirdLocales.isRtlLocale(Locale.getDefault())
-        } else {
-            DialbirdLocales.normalizeTag(tag) == "ar"
-        }
-    }
+    actual fun isRtlLocale(languageTag: String): Boolean =
+        DialbirdLocales.isRtlLocale(DialbirdLocales.requestedLocale(languageTag))
 
     actual fun bestDateTimePattern(
         languageTag: String,
         skeleton: String,
         fallbackPattern: String,
     ): String {
-        val rawTag = languageTag.trim().replace('_', '-')
-        val requestedLocale = if (
-            rawTag.isEmpty() ||
-            rawTag.equals("system", ignoreCase = true) ||
-            rawTag.equals("default", ignoreCase = true)
-        ) {
-            Locale.getDefault()
-        } else {
-            Locale.forLanguageTag(rawTag)
-        }
+        val requestedLocale = DialbirdLocales.requestedLocale(languageTag)
         val cleanRequested = requestedLocale.stripExtensions()
         val locale = DialbirdLocales.resolveLocaleForTag(cleanRequested.toLanguageTag())
         val lang = locale.language.lowercase(Locale.ROOT)
         // Extract region before resolveLocaleForTag normalizes en-GB/en-AU/etc. to regionless "en".
-        val region = requestedLocale.country.ifBlank { Locale.getDefault().country }.uppercase(Locale.ROOT)
+        val region = requestedLocale.country.ifBlank {
+            Locale.getDefault().takeIf { it.language == lang }?.country.orEmpty()
+        }.uppercase(Locale.ROOT)
         val isDayFirst = lang in DAY_FIRST_LANGS || (lang == "en" && region in DAY_FIRST_EN_REGIONS)
         val patternLocale = if (region.isNotEmpty() && locale.country.isEmpty()) {
             runCatching {

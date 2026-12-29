@@ -58,6 +58,7 @@ class LanOnboardingServer(
     private val onConfigureSmb: (suspend (WebSmbSubmission) -> String)? = null,
     private val editorHandler: LanPlaylistEditorHandler? = null,
     private val editorHtmlProvider: (() -> String?)? = null,
+    private val onCloneTransferComplete: (Long) -> Unit = {},
 ) : LanOnboardingEndpoint {
     private val stateLock = Any()
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
@@ -202,6 +203,7 @@ class LanOnboardingServer(
             val sessionSnap = LanRouteDispatcher.SessionSnapshot(
                 cloneExportMode = this.cloneExportMode,
                 cloneIncludeCredentials = this.cloneIncludeCredentials,
+                onCloneTransferComplete = { onCloneTransferComplete(myGen) },
             )
             isRunning = true
 
@@ -259,6 +261,7 @@ class LanOnboardingServer(
                     discoveryResponder.runLoop(
                         expectedGeneration = myGen,
                         boundPort = listeningPort,
+                        listenerAddress = targetAddr,
                         isSessionActive = { gen -> isRunning && currentGeneration == gen && cloneExportMode },
                     )
                 }

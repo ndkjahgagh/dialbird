@@ -30,6 +30,86 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 class ComposeResourceStringsTest {
     @Test
+    fun switchingLanguageWarmsAllPluralBucketsAndParentalPrompts() = runBlocking {
+        var selected = "es"
+        val strings = ComposeResourceStrings { selected }
+        strings.prewarmLanguageSwitches()
+        for (locale in DialbirdLocales.SUPPORTED) {
+            selected = locale.tag
+            val buckets = ComposeTemplateFormatter.sampleCounts(selected)
+                .map { ComposeTemplateFormatter.pluralBucketFor(selected, it) }.toSet()
+            for (count in listOf(0, 1, 2, 3, 5, 10, 11, 90, 100, 101, 102, 1_000_000)) {
+                assertTrue(ComposeTemplateFormatter.pluralBucketFor(selected, count) in buckets)
+            }
+            val env = ComposeResourceStrings.environmentForTag(selected)
+            assertEquals(getString(env, Res.string.parental_already_enabled), strings.alreadyEnabled())
+            assertEquals(getString(env, Res.string.parental_pin_digit_requirement), strings.pinDigitRequirement())
+            assertEquals(getPluralString(env, Res.plurals.parental_try_again_seconds, 2, 2), strings.tryAgainSeconds(2))
+            strings.syncMessages.prewarm()
+            val key = SyncStringKey.ERR_SOURCE_NOT_FOUND
+            assertEquals(getString(env, Res.string.err_sync_source_not_found), strings.syncMessages.resolveString(key, "fallback"))
+        }
+    }
+
+    @Test
+    fun localeNormalizationPreservesSupportedRegionsAndFallsBackBeforeChoosingDirection() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+            for (tag in listOf("", "system", "default", "ar_EG")) assertTrue(PlatformI18n.isRtlLocale(tag))
+            for (tag in listOf("en", "fr_CA", "he-IL", "fa-IR", "ur_PK")) assertFalse(PlatformI18n.isRtlLocale(tag))
+            for (tag in listOf("zh", "zh-Hans-SG", "zh-SG")) assertEquals("zh-CN", DialbirdLocales.resourceLocale(Locale.forLanguageTag(tag)).toLanguageTag())
+            for (tag in listOf("pt", "pt-PT")) assertEquals("pt-BR", DialbirdLocales.resourceLocale(Locale.forLanguageTag(tag)).toLanguageTag())
+            assertEquals(Locale.UK, DialbirdLocales.resourceLocale(Locale.UK))
+            Locale.setDefault(Locale.forLanguageTag("hi-IN"))
+            assertEquals("EEE, MMM d", PlatformI18n.bestDateTimePattern("en", "EEEMMMd", ""))
+            assertEquals("EEE, d MMM", PlatformI18n.bestDateTimePattern("en_GB", "EEEMMMd", ""))
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun sportsTimeAndTechnicalTextUseTheChosenLocaleAcrossPlatforms() {
+        fun label(tag: String) = DialbirdStringMappers.scheduledGameLabel(
+            1_704_067_200L, true, java.util.TimeZone.getTimeZone("UTC"), true, Locale.forLanguageTag(tag),
+        )
+        assertTrue(label("pt-BR").contains(" de "))
+        assertTrue(label("zh-CN").contains("1月1日"))
+        assertTrue(label("ar").startsWith("\u2068"))
+        assertTrue(label("ar").endsWith("\u2069"))
+        assertEquals("\u2066-1:01\u2069", LocaleFormatters.formatBehindLive(61_000, true))
+        assertEquals("-1:01", LocaleFormatters.formatBehindLive(61_000, false))
+        val offset = LocaleFormatters.formatTimeWithZone(0, java.time.ZoneId.of("GMT+05:30"), true, Locale.forLanguageTag("ar"))
+        assertTrue(offset.contains("\u2066") && offset.contains("+05:30\u2069"))
+        assertEquals("Team Feed", DialbirdStringMappers.feedBadgeBase("Team Feed • Alt • Alt"))
+        assertEquals(DialbirdStringMappers.bucketLabel("Local TV"), DialbirdStringMappers.bucketLabel("Local News"))
+        assertEquals(DialbirdStringMappers.leagueLabel("cfb"), DialbirdStringMappers.leagueLabel("ncaaf"))
+    }
+
+    @Test
+    fun translatesExtraPeriodsHalvesAndInningsWithoutChangingTheScore() {
+        val detail = DialbirdStringMappers.translateEspnStatusTokens(
+            raw = "2nd Period · 1st Half · Bottom 7th · 3-1",
+            halftimeLabel = "Pausa", endOfLabel = "Fin", finalLabel = "Final", otLabel = "TE",
+            delayedLabel = "Retrasado", topLabel = "Alta", botLabel = "Baja", midLabel = "Mitad",
+            periodFormat = "Período %1\$s", halfFormat = "Tiempo %1\$s", inningFormat = "Entrada %1\$s",
+        )
+        assertEquals("Período 2 · Tiempo 1 · Baja Entrada 7 · 3-1", detail)
+    }
+
+    @Test
+    fun libraryMinutesUseLocalizedSingularAndPluralForms() = runBlocking {
+        suspend fun minutes(tag: String, n: Int): String =
+            getPluralString(ComposeResourceStrings.environmentForTag(tag), Res.plurals.library_minutes_left, n, n)
+        assertEquals("Queda 1 min", minutes("es", 1))
+        assertEquals("Quedan 2 min", minutes("es", 2))
+        assertEquals("Falta 1 min", minutes("pt-BR", 1))
+        assertEquals("Faltam 2 min", minutes("pt-BR", 2))
+        assertTrue(minutes("ar", 2).contains("2"))
+    }
+
+    @Test
     fun resolvesAllStringAndPluralKeysAcrossAllSupportedLocales() = runBlocking {
         val locales = DialbirdLocales.SUPPORTED.map { it.tag }
         assertEquals(7, locales.size)
@@ -426,7 +506,6 @@ class ComposeResourceStringsTest {
                 topLabel = getString(env, Res.string.sports_espn_top),
                 botLabel = getString(env, Res.string.sports_espn_bot),
                 midLabel = getString(env, Res.string.sports_espn_mid),
-                quarterPrefix = getString(env, Res.string.sports_espn_quarter_prefix),
                 quarterFormat = getString(env, Res.string.sports_espn_quarter_fmt),
                 otFormat = getString(env, Res.string.sports_espn_ot_fmt),
             )

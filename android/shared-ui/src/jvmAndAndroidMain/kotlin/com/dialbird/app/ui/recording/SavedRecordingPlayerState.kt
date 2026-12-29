@@ -213,6 +213,7 @@ internal fun handleSavedPlayerPreviewKeyEvent(
     onBack: () -> Unit,
     onStepCoalescedSeek: (deltaMs: Long, isRepeat: Boolean) -> Unit,
     onFlushCoalescedSeek: () -> Unit,
+    desktopSeekKeys: Boolean = false,
 ): Boolean {
     val isDown = ev.type == KeyEventType.KeyDown
     val isUp = ev.type == KeyEventType.KeyUp
@@ -262,7 +263,7 @@ internal fun handleSavedPlayerPreviewKeyEvent(
             }
             true
         }
-        ev.isMediaFastForwardKey() -> {
+        ev.isMediaFastForwardKey() || (desktopSeekKeys && ev.isDpadRightKey()) -> {
             if (!playbackError) {
                 when {
                     isDown -> onStepCoalescedSeek(15_000L, repeatCount > 0)
@@ -271,7 +272,7 @@ internal fun handleSavedPlayerPreviewKeyEvent(
             }
             true
         }
-        ev.isMediaRewindKey() -> {
+        ev.isMediaRewindKey() || (desktopSeekKeys && ev.isDpadLeftKey()) -> {
             if (!playbackError) {
                 when {
                     isDown -> onStepCoalescedSeek(-15_000L, repeatCount > 0)
@@ -446,6 +447,8 @@ internal fun SavedPlayerProgressTracker(
             latestAdBreak.value(null)
             return@LaunchedEffect
         }
+        var offsets = multipartTimeline.partStartsMs()
+        var resolvedMarkers = CommercialSkipMarkers.resolveForTimeline(adMarkers, offsets.dropLast(1))
         while (true) {
             val snap = player.state.value
             if (snap.isPlaying) {
@@ -456,8 +459,11 @@ internal fun SavedPlayerProgressTracker(
                 if (cumPos == null) {
                     latestAdBreak.value(null)
                 } else {
-                    val partStartOffsets = List(partCount) { idx -> multipartTimeline.cumulativePositionMsOrNull(idx, 0L) }
-                    val resolvedMarkers = CommercialSkipMarkers.resolveForTimeline(adMarkers, partStartOffsets)
+                    val currentOffsets = multipartTimeline.partStartsMs()
+                    if (currentOffsets !== offsets) {
+                        offsets = currentOffsets
+                        resolvedMarkers = CommercialSkipMarkers.resolveForTimeline(adMarkers, offsets.dropLast(1))
+                    }
                     val match = CommercialSkipMarkers.findActiveBreak(resolvedMarkers, cumPos)
                     if (match != null && commercialSkipMode == CommercialSkipMode.AUTO_SKIP && match.startMs !in skippedBreakStarts) {
                         val target = multipartTimeline.resolvePartAndOffset(match.endMs)

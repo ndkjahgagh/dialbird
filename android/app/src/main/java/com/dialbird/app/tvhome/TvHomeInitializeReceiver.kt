@@ -16,12 +16,20 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         val appCtx = context?.applicationContext ?: return
         val action = intent?.action ?: return
-        val targetPkg = intent.component?.packageName
+        if (action !in SUPPORTED_ACTIONS) return
+        val targetPkg = intent.component?.packageName ?: intent.`package`
         if (!TvHomeChannelPublisher.isTvHomeSupported(appCtx)) return
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val flags = PeriodicSyncWorker.readModuleFlags(prefs)
-        val watchNextProgramId = intent.getLongExtra(TvContractCompat.EXTRA_WATCH_NEXT_PROGRAM_ID, -1L)
-        val previewProgramId = intent.getLongExtra(TvContractCompat.EXTRA_PREVIEW_PROGRAM_ID, -1L)
+        val watchNextProgramId: Long
+        val previewProgramId: Long
+        try {
+            watchNextProgramId = intent.getLongExtra(TvContractCompat.EXTRA_WATCH_NEXT_PROGRAM_ID, -1L)
+            previewProgramId = intent.getLongExtra(TvContractCompat.EXTRA_PREVIEW_PROGRAM_ID, -1L)
+        } catch (_: RuntimeException) {
+            // An exported receiver may be sent a malformed extras bundle.
+            return
+        }
         val accepted = shouldDispatchBroadcast(
             action = action,
             targetPackage = targetPkg,
@@ -33,19 +41,16 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
             previewProgramId = previewProgramId,
         )
         if (!accepted) return
-        if (action == TvContractCompat.ACTION_INITIALIZE_PROGRAMS) {
-            val nowMs = System.currentTimeMillis()
-            if (TvPreviewChannelPublisher.shouldThrottleInitializePrograms(prefs, nowMs)) {
-                return
-            }
-            TvPreviewChannelPublisher.recordInitializeProgramsAttempt(prefs, nowMs)
-        }
-        TvHomeSyncWorker.enqueueAction(
+        val initializing = action == TvContractCompat.ACTION_INITIALIZE_PROGRAMS
+        val nowMs = System.currentTimeMillis()
+        if (initializing && TvPreviewChannelPublisher.shouldThrottleInitializePrograms(prefs, nowMs)) return
+        val queued = TvHomeSyncWorker.enqueueAction(
             context = appCtx,
             action = action,
             previewProgramId = previewProgramId,
             watchNextProgramId = watchNextProgramId,
         )
+        if (initializing && queued) TvPreviewChannelPublisher.recordInitializeProgramsAttempt(prefs, nowMs)
     }
 
     companion object {

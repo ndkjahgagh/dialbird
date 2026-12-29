@@ -42,7 +42,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -56,12 +58,14 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImagePainter
 import coil3.compose.LocalPlatformContext
 import coil3.compose.rememberAsyncImagePainter
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.LocalVectorBadge
+import com.dialbird.app.ui.configureVodPosterBitmapPolicy
 import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.rememberDialbirdLocale
 import com.dialbird.app.ui.rememberPlatformArtworkHost
@@ -108,7 +112,7 @@ val LocalShimmerProgress = compositionLocalOf<State<Float>?> { null }
 /** Share one infinite shimmer animation phase across a group of placeholders. Returns null under reduced motion. */
 @Composable
 fun rememberShimmerProgress(): State<Float>? {
-    if (!rememberMotionEnabled()) return null
+    if (!rememberMotionEnabled() || !LocalWindowInfo.current.isWindowFocused) return null
     val transition = rememberInfiniteTransition(label = "shimmer")
     return transition.animateFloat(
         initialValue = 0f,
@@ -173,7 +177,7 @@ fun DialbirdShimmerBox(
             .clip(shape)
             .drawWithCache {
                 val bandWidth = (size.width * 0.55f).coerceIn(120.dp.toPx(), 280.dp.toPx())
-                val bandSlope = 48.dp.toPx()
+                val bandSlope = if (isRtl) -48.dp.toPx() else 48.dp.toPx()
                 val shimmerBrush = Brush.linearGradient(
                     colors = listOf(Color.Transparent, highlight, Color.Transparent),
                     start = Offset.Zero,
@@ -265,7 +269,10 @@ fun buildDialbirdTypography(
         titleLarge = defaultType.titleLarge.adaptForScript(uiFont, FontWeight.Bold, lineHeightScale, isTallScript),
         titleMedium = defaultType.titleMedium.adaptForScript(uiFont, FontWeight.SemiBold, lineHeightScale, isTallScript),
         titleSmall = defaultType.titleSmall.adaptForScript(uiFont, FontWeight.SemiBold, lineHeightScale, isTallScript),
-        bodyLarge = defaultType.bodyLarge.adaptForScript(uiFont, FontWeight.Normal, lineHeightScale, isTallScript, preserveUnspecifiedLineHeight = true),
+        bodyLarge = defaultType.bodyLarge.adaptForScript(
+            uiFont, FontWeight.Normal, lineHeightScale, isTallScript,
+            preserveUnspecifiedLineHeight = !isTallScript,
+        ),
         bodyMedium = defaultType.bodyMedium.adaptForScript(uiFont, FontWeight.Normal, lineHeightScale, isTallScript),
         bodySmall = defaultType.bodySmall.adaptForScript(uiFont, FontWeight.Normal, lineHeightScale, isTallScript),
         labelLarge = defaultType.labelLarge.adaptForScript(uiFont, FontWeight.SemiBold, lineHeightScale, isTallScript),
@@ -339,12 +346,15 @@ fun isConfirmKey(key: Key): Boolean =
     com.dialbird.app.ui.isConfirmKey(key)
 
 @Composable
-fun confidenceColor(confidence: String): Color = when (confidence) {
-    "confirmed_xmltv" -> DialbirdLiveGreen
-    "inferred_home_dma", "inferred_team_feed" -> if (LocalDialbirdColors.current.isDark) Color(0xFF60A5FA) else Color(0xFF24617A)
-    "confirmed_national" -> if (LocalDialbirdColors.current.isDark) Color(0xFFA78BFA) else Color(0xFF494978)
-    "verified_event", "team_in_arena", "live_event" -> DialbirdAccentText
-    else -> DialbirdTextMuted
+fun confidenceColor(confidence: String): Color {
+    val colors = if (LocalVideoOverlaySurface.current) CinemaGlassDarkPalette else LocalDialbirdColors.current
+    return when (confidence) {
+        "confirmed_xmltv" -> colors.liveGreen
+        "inferred_home_dma", "inferred_team_feed" -> colors.inferredConfidence
+        "confirmed_national" -> colors.nationalConfidence
+        "verified_event", "team_in_arena", "live_event" -> colors.accentText
+        else -> colors.textMuted
+    }
 }
 
 fun formatEpochMsInZone(
@@ -405,29 +415,43 @@ fun ChannelBadgeOrLogo(
     channel: ChannelEntity,
     size: Dp = 44.dp,
 ) {
-    val code = channel.callSign.ifBlank { channel.network.ifBlank { channel.bucket } }.ifBlank { "TV" }
+    // A group often covers a whole lineup. Prefer the station's own initials for missing artwork.
+    val code = channel.callSign.ifBlank { channel.network }.ifBlank { channel.title }
+        .ifBlank { channel.bucket }.ifBlank { "TV" }
     val logoUrl = channel.logoUrl.trim()
     val colors = LocalDialbirdColors.current
-    val plate = resolveChannelLogoPlateColor(colors, LocalVideoOverlaySurface.current)
+    val onVideo = LocalVideoOverlaySurface.current
+    val plate = resolveChannelLogoPlateColor(colors, onVideo)
+    val border = if (onVideo) colors.overlayBorder else colors.cardDivider
+    // Keep the normal plate around an inset, neutral backing for white and dark logo ink.
+    val backing = if (!colors.isDark && !onVideo) colors.fieldOutline else plate
     if (logoUrl.isEmpty()) {
         LocalVectorBadge(code = code, size = size)
         return
     }
     val platformCtx = LocalPlatformContext.current
-    val artworkHost = rememberPlatformArtworkHost()
-    val req = remember(platformCtx, logoUrl) {
+    val loader = rememberPlatformArtworkHost().defaultImageLoader()
+    val pixels = with(LocalDensity.current) { (size - 8.dp).roundToPx().coerceIn(1, 1080) }
+    val req = remember(platformCtx, logoUrl, pixels) {
         ImageRequest.Builder(platformCtx)
             .data(logoUrl)
-            .size(128, 128)
+            .size(pixels, pixels)
+            .configureVodPosterBitmapPolicy()
+            .placeholderMemoryCacheKey(logoUrl)
             .crossfade(false)
             .build()
     }
-    var loaded by remember(logoUrl) { mutableStateOf(false) }
+    var loaded by remember(req, loader) {
+        mutableStateOf(loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
+    }
     val painter = rememberAsyncImagePainter(
         model = req,
-        imageLoader = artworkHost.defaultImageLoader(),
+        imageLoader = loader,
         contentScale = ContentScale.Fit,
-        onState = { state -> loaded = state is AsyncImagePainter.State.Success },
+        onState = { state ->
+            loaded = state is AsyncImagePainter.State.Success ||
+                (state is AsyncImagePainter.State.Loading && state.painter != null)
+        },
     )
     Box(
         modifier = Modifier.size(size),
@@ -442,7 +466,7 @@ fun ChannelBadgeOrLogo(
                     .fillMaxSize()
                     .clip(DialbirdShapeControl)
                     .background(plate)
-                    .border(1.dp, DialbirdCardDivider, DialbirdShapeControl)
+                    .border(1.dp, border, DialbirdShapeControl)
             } else {
                 Modifier.fillMaxSize()
             },
@@ -452,7 +476,8 @@ fun ChannelBadgeOrLogo(
                 painter = painter,
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().padding(4.dp),
+                modifier = Modifier.fillMaxSize().padding(4.dp)
+                    .then(if (loaded) Modifier.clip(DialbirdShapeBadge).background(backing) else Modifier),
             )
         }
     }

@@ -189,7 +189,7 @@ object RecordingScheduler {
         if (entry in cur) return
         while (cur.size >= 4096) cur.remove(cur.first())
         cur.add(entry)
-        prefs.edit { putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)) }
+        prefs.edit(commit = true) { putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)) }
     }
 
     @Synchronized
@@ -704,6 +704,21 @@ object RecordingScheduler {
         }
     }
 
+    internal suspend fun reconcileDeletedNasMedia(
+        queueRepair: () -> Unit,
+        removeIndex: () -> Boolean,
+        clearRepair: () -> Unit,
+    ) = withContext(NonCancellable) {
+        // The persisted DELETING claim protects the media operation. Once confirmed,
+        // index repair is independent of the local row and must survive cancellation.
+        queueRepair()
+        val complete = runCatching { removeIndex() }.getOrDefault(false) || run {
+            delay(400L)
+            runCatching { removeIndex() }.getOrDefault(false)
+        }
+        if (complete) clearRepair()
+    }
+
     suspend fun remove(
         context: Context,
         item: Recording,
@@ -758,22 +773,14 @@ object RecordingScheduler {
                                     is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
                                         val cleanRel = SmbRecordingStorage.sanitizeRelativeFilePath(smbRel)
                                         val origSubdir = cleanRel?.substringBeforeLast('\\', "").orEmpty()
-                                        var removedFromIndex = runCatching {
-                                            SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir)
-                                        }.getOrDefault(false)
-                                        if (!removedFromIndex) {
-                                            delay(400L)
-                                            removedFromIndex = runCatching {
-                                                SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir)
-                                            }.getOrDefault(false)
-                                        }
-                                        if (!removedFromIndex) {
-                                            val tid = current.smbTargetId ?: SmbRecordingStorage.computeTargetId(smbConfig).orEmpty()
-                                            if (tid.isNotEmpty()) {
-                                                recordPendingNasManifestRemoval(context, tid, origSubdir, current.id)
-                                            }
-                                            preDeleteError = RecordingRemoveResult.StorageDeleteFailed("SMB_INDEX", "index_cleanup_failed")
-                                        }
+                                        priorStatus = Recording.FAILED // Never restore a playable row after irreversible removal.
+                                        val tid = current.smbTargetId ?: SmbRecordingStorage.computeTargetId(smbConfig).orEmpty()
+                                        val repair = PendingNasManifestRemoval(tid, origSubdir, current.id)
+                                        reconcileDeletedNasMedia(
+                                            queueRepair = { recordPendingNasManifestRemoval(context, tid, origSubdir, current.id) },
+                                            removeIndex = { SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir) },
+                                            clearRepair = { clearPendingNasManifestRemoval(context, repair) },
+                                        )
                                     }
                                 }
                             }
@@ -800,7 +807,7 @@ object RecordingScheduler {
                             if (shouldDismiss) {
                                 dao.dismissClaimedScheduled(current.id) != 1
                             } else {
-                                dao.deleteIdle(current.id) != 1
+                                withContext(NonCancellable) { dao.deleteIdle(current.id) != 1 }
                             }
                         }
                     ) {

@@ -396,6 +396,19 @@ class JellyfinLiveTunerTest {
     }
 
     @Test
+    fun failedCloseIsRetriedAfterTheServerRecovers() = runTest {
+        val f = Fixture(this)
+        f.play(0, "a")
+        f.server.reachable = false
+        f.slots.value = emptyMap()
+        f.pass(3_000L)
+        assertEquals(1, f.saved().size)
+        f.server.reachable = true
+        f.pass(6_000L)
+        f.assertAllReturned()
+    }
+
+    @Test
     fun leftoversWaitForTheirServerButNotForever() = runTest {
         val f = Fixture(this)
         f.play(0, "a")

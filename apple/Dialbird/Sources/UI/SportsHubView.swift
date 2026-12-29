@@ -46,7 +46,8 @@ struct SportsHubView: View {
     @State private var boxScoreGame: GameEventItem?
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.sportsRevision
+        let st = model.currentState
         let liveGames = st.games.filter { $0.isLive }
         let spoilerSafe = st.scoreAlertsSpoilerSafe
         VStack(spacing: 0) {
@@ -64,6 +65,12 @@ struct SportsHubView: View {
         .task(id: "\(st.enabledModules.effectiveSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
             model.syncTopShelfSports(games: liveGames)
         }
+        .onChange(of: model.shellSlice.isSinglePlayerOpen) { _, playing in
+            if playing {
+                showStandingsSheet = false
+                showBoxScoreSheet = false
+            }
+        }
         .sheet(isPresented: $showStandingsSheet) {
             standingsSheet(st)
         }
@@ -75,7 +82,7 @@ struct SportsHubView: View {
     @ViewBuilder
     private func headerBar(_ st: MainUiState) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            let header = HStack {
                 Text(model.loc("nav_sports"))
                     .font(DialbirdTheme.font(22, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
@@ -98,6 +105,11 @@ struct SportsHubView: View {
                     DialbirdPill(title: model.loc("sports_refresh_events"), icon: "arrow.clockwise")
                 }
                 .buttonStyle(.dialbirdPillFocus)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                header
+                DialbirdShelf { header }
             }
 
             let replaysLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
@@ -125,7 +137,7 @@ struct SportsHubView: View {
             }
 
             if st.activeSportsTab == .gameHub {
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         Button {
                             model.store.selectLeague(leagueKey: "all")
@@ -171,7 +183,9 @@ struct SportsHubView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
                     ForEach(games, id: \.gameId) { game in
-                        gameCard(game, state: st, tz: tz)
+                        TimelineView(.everyMinute) { tick in
+                            gameCard(game, state: st, tz: tz, now: tick.date)
+                        }
                     }
                 }
                 .padding(18)
@@ -180,8 +194,8 @@ struct SportsHubView: View {
     }
 
     @ViewBuilder
-    private func gameCard(_ game: GameEventItem, state st: MainUiState, tz: TimeZone) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+    private func gameCard(_ game: GameEventItem, state st: MainUiState, tz: TimeZone, now: Date) -> some View {
+        let nowSec = Int64(now.timeIntervalSince1970)
         let spoilerSafe = st.scoreAlertsSpoilerSafe
         let category = GameScorecardPolicy.shared.classifyGameStatus(game: game)
         let isUpcoming = category == .scheduled && game.startTs > nowSec
@@ -201,6 +215,7 @@ struct SportsHubView: View {
                 }
 
                 Text(game.title)
+                    .multilineTextAlignment(.leading)
                     .font(DialbirdTheme.font(15, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(2)
@@ -224,7 +239,7 @@ struct SportsHubView: View {
                         .lineLimit(1)
                 }
 
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         let allowReplay = !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)
                         let hasReplay = game.matchedReplay != nil || (game.catchupChannelId != nil && game.catchupProgram != nil)
@@ -232,13 +247,15 @@ struct SportsHubView: View {
                             Button(model.loc("sports_action_watch_replay")) {
                                 model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
+                            .playbackLaunchFocus()
                             .tint(theme.accent)
                         } else if !game.feeds.isEmpty {
                             Button(game.isLive ? model.loc("sports_action_watch_live") : model.loc("sports_action_open_channel")) {
                                 model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
+                            .playbackLaunchFocus()
                             .tint(theme.accent)
 
                             Button(model.loc("sports_add_multiview")) {
@@ -315,7 +332,8 @@ struct SportsHubView: View {
                                     Button("\(model.loc("common_live")): \(live.title)") {
                                         model.store.openGameInSinglePlayer(game: live, feedIndex: 0, originTeamKey: card.key)
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.dialbirdPrimary)
+                                    .playbackLaunchFocus()
                                     .tint(theme.accent)
                                 } else if let next = card.nextGame {
                                     let nextDetail = gameStatusText(next, state: st, tz: tz, alwaysIncludeDate: true)
@@ -374,10 +392,12 @@ struct SportsHubView: View {
                         } label: {
                             DialbirdSurfaceCard {
                                 Label(game.title, systemImage: "play.circle")
+                                    .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                         .buttonStyle(.dialbirdFocus)
+                        .playbackLaunchFocus()
                     }
                     ForEach(filtered, id: \.replayId) { replay in
                         Button {
@@ -393,6 +413,7 @@ struct SportsHubView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(replay.title)
+                                            .multilineTextAlignment(.leading)
                                             .font(DialbirdTheme.font(14, weight: .semibold))
                                             .foregroundStyle(theme.textPrimary)
                                         Text(replay.categoryName)
@@ -407,6 +428,7 @@ struct SportsHubView: View {
                             }
                         }
                         .buttonStyle(.dialbirdFocus)
+                        .playbackLaunchFocus()
                     }
                 }
                 .padding(18)
@@ -425,7 +447,7 @@ struct SportsHubView: View {
         NavigationStack {
             VStack(spacing: 12) {
                 if !leagues.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    DialbirdShelf {
                         HStack(spacing: 8) {
                             ForEach(leagues, id: \.key) { league in
                                 Button {

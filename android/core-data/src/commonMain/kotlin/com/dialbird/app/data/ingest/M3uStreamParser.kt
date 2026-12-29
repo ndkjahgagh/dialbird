@@ -513,22 +513,24 @@ object M3uStreamParser {
         var truncated = false
         for ((idx, entry) in entries.withIndex()) {
             if ((idx and 0xFF) == 0) SyncRequests.checkActiveSuspend()
-            val rawUri = entry.uris.firstOrNull() ?: continue
-            val pipe = StreamUrlResolver.splitUrlAndPipeHeaders(rawUri)
-            val cleanUrl = rewriteStreamUrl?.invoke(pipe.cleanUrl) ?: pipe.cleanUrl
-            if (StreamUrlResolver.containsCredentialPlaceholder(cleanUrl)) continue
-            val allowed = if (allowPrivateLan) {
-                UrlSecurityPolicy.isSafeHttpUrl(cleanUrl)
-            } else {
-                UrlSecurityPolicy.isPublicNonLanHttpUrl(cleanUrl)
-            }
-            if (!allowed) continue
-            val credentialed = pipe.userAgent.isNotBlank() || pipe.referer.isNotBlank() ||
-                pipe.cookie.isNotBlank() || pipe.extraHeaders.isNotEmpty()
-            if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = credentialed)) {
-                insecure++
-                if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) continue
-            }
+            val (cleanUrl, pipe) = entry.uris.firstNotNullOfOrNull { rawUri ->
+                val pipe = StreamUrlResolver.splitUrlAndPipeHeaders(rawUri)
+                val cleanUrl = rewriteStreamUrl?.invoke(pipe.cleanUrl) ?: pipe.cleanUrl
+                if (StreamUrlResolver.containsCredentialPlaceholder(cleanUrl)) return@firstNotNullOfOrNull null
+                val allowed = if (allowPrivateLan) {
+                    UrlSecurityPolicy.isSafeHttpUrl(cleanUrl)
+                } else {
+                    UrlSecurityPolicy.isPublicNonLanHttpUrl(cleanUrl)
+                }
+                if (!allowed) return@firstNotNullOfOrNull null
+                val credentialed = pipe.userAgent.isNotBlank() || pipe.referer.isNotBlank() ||
+                    pipe.cookie.isNotBlank() || pipe.extraHeaders.isNotEmpty()
+                if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = credentialed)) {
+                    insecure++
+                    if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) return@firstNotNullOfOrNull null
+                }
+                cleanUrl to pipe
+            } ?: continue
             val safeGroup = SmartChannelMapper.sanitizeMetadataField(entry.group)
             val wanted = acceptLiveGroup == null || acceptLiveGroup(safeGroup)
             if (wanted && accepted++ >= maxEntries) {
@@ -806,7 +808,10 @@ object M3uStreamParser {
                                     sourceId = redactionCtx.sourceId,
                                     categoryName = rawGrp,
                                     title = cleanTitle,
-                                    streamRef = tokenizedVod,
+                                    streamRef = StreamUrlResolver.packReplayRef(
+                                tokenizedVod, rawUa, rawRef,
+                                StoredStreamHeaders.encode(entryStreamHeaders(StreamUrlResolver.sanitizeHeaderValue(rawCookie), parsedPipe.extraHeaders)),
+                            ),
                                     containerExt = ext,
                                     addedEpochSec = 0L, // A refresh does not establish the broadcast date.
                                     iconUrl = logoUrl,

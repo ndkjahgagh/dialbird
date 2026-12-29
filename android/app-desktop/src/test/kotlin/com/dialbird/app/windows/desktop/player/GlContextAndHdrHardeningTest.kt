@@ -122,7 +122,11 @@ class GlContextAndHdrHardeningTest {
             if (oomOnTexImage) pendingError = DesktopGlContext.GL_OUT_OF_MEMORY
         }
 
-        override fun pixelStorei(pname: Int, param: Int) = Unit
+        val pixelStore = mutableMapOf<Int, Int>()
+        var failMap = false
+        override fun pixelStorei(pname: Int, param: Int) {
+            pixelStore[pname] = param
+        }
 
         override fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?) {
             readFramebuffers += boundFramebuffer
@@ -170,9 +174,167 @@ class GlContextAndHdrHardeningTest {
         }
 
         override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? =
-            pboStorage[boundPbo]
+            if (failMap) null else pboStorage[boundPbo]
 
-        override fun unmapBuffer(target: Int) = Unit
+        var failUnmap = false
+        override fun unmapBuffer(target: Int) = !failUnmap
+    }
+
+    @Test
+    fun failedImmediateMapNeverPublishesAPreSeekFrameOrDropsTheRetry() {
+        val gl = FakeGlBindings()
+        val pipeline = GlFboPboPipeline(gl) { true }
+        Memory(64).use { dst ->
+            fun render(marker: Byte) = pipeline.renderAndCopyBgra(4, 4, dst) {
+                gl.setNextRenderedByte(marker)
+                true
+            }
+            assertTrue(render(1))
+            assertFalse(render(2)) // prime a pre-seek frame
+            pipeline.requestImmediateReadback()
+            gl.failMap = true
+            assertFalse(render(3))
+            gl.failMap = false
+            assertTrue(render(4))
+            assertEquals(4.toByte(), dst.getByte(0))
+            assertFalse(render(5))
+            assertTrue(render(6))
+            assertEquals(5.toByte(), dst.getByte(0))
+        }
+    }
+
+    @Test
+    fun corruptUnmapDropsTheFrameAndRetriesImmediately() {
+        val gl = FakeGlBindings()
+        val pipeline = GlFboPboPipeline(gl) { true }
+        Memory(64).use { dst ->
+            gl.failUnmap = true
+            assertFalse(pipeline.renderAndCopyBgra(4, 4, dst) { true })
+            gl.failUnmap = false
+            gl.setNextRenderedByte(12)
+            assertTrue(pipeline.renderAndCopyBgra(4, 4, dst) { true })
+            assertEquals(12.toByte(), dst.getByte(0))
+        }
+    }
+
+    @Test
+    fun resetsRendererPackOffsetsBeforeEachRead() {
+        val gl = FakeGlBindings()
+        val pipeline = GlFboPboPipeline(gl) { true }
+        Memory(64).use { dst ->
+            assertTrue(pipeline.renderAndCopyBgra(4, 4, dst) {
+                // libmpv and readback share a context.
+                for (key in 0x0D02..0x0D04) gl.pixelStorei(key, 3)
+                true
+            })
+            for (key in 0x0D02..0x0D04) assertEquals(0, gl.pixelStore[key])
+        }
+    }
+
+    @Test
+    fun asynchronousSdrRestorationRequiresObservedConfirmation() {
+        val delays = mutableListOf<Long>()
+        val samples = listOf(true, null, true, false).iterator()
+        assertTrue(WindowsDisplayHdrController.awaitSdr({ delays.add(it) }) { samples.next() })
+        assertEquals(listOf(25L, 50L, 100L), delays)
+        assertFalse(WindowsDisplayHdrController.awaitSdr({}) { null })
+        assertFalse(WindowsDisplayHdrController.awaitSdr({}) { true })
+    }
+
+    @Test
+    fun backgroundPresentationRestoresHdrAndResumesWithoutANewFormatEvent() {
+        var hdr = false
+        val backend = object : WindowsDisplayHdrBackend {
+            override fun queryDisplayCapability(targetHwnd: Long) =
+                DisplayHdrCapability(supported = true, currentlyEnabled = hdr, displayName = "A")
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean): Boolean {
+                hdr = enabled
+                return true
+            }
+        }
+        WindowsDisplayHdrController(backend).use { controller ->
+            controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500)
+            assertTrue(hdr)
+            controller.setPresentationVisible(false)
+            assertTrue(controller.awaitPendingAsyncForTest())
+            assertFalse(hdr)
+            controller.setPresentationVisible(true)
+            assertTrue(controller.awaitPendingAsyncForTest())
+            assertTrue(hdr)
+        }
+        assertFalse(hdr)
+    }
+
+    @Test
+    fun fillPreservesSourceDetailWithinReadbackBudget() {
+        fun size(mode: VideoAspectMode, multiView: Boolean = false) =
+            MpvRenderPipeline.computeRenderTargetSize(
+                viewportW = 900, viewportH = 900, videoW = 1920, videoH = 1080,
+                isMultiView = multiView, maxMultiViewW = 960, maxMultiViewH = 540, aspectMode = mode,
+            )
+        assertEquals(900 to 506, size(VideoAspectMode.FIT))
+        assertEquals(1600 to 900, size(VideoAspectMode.FILL))
+        assertEquals(960 to 540, size(VideoAspectMode.FILL, multiView = true))
+    }
+
+    @Test
+    fun sharedContextFailureRetriesIndependentGlAndRetainsActiveAnchor() {
+        val registry = SharedGlContextRegistry()
+        val attempts = mutableListOf<Pointer?>()
+        fun create(share: Pointer?): DesktopGlContext? {
+            attempts += share
+            if (share != null) return null
+            val handle = Pointer(attempts.size.toLong())
+            return object : DesktopGlContext {
+                override val sharedContextHandle = handle
+                override fun makeCurrent() = true
+                override fun getProcAddress(name: String): Pointer? = null
+                override fun ensureSize(w: Int, h: Int) = true
+                override fun renderAndCopyBgra(w: Int, h: Int, dstNativePtr: Pointer, renderIntoFbo: (Int) -> Boolean) = false
+                override fun close() = Unit
+            }
+        }
+        val first = registry.createOffscreenContext(true, ::create)
+        assertTrue(first.second)
+        val second = registry.createOffscreenContext(true, ::create)
+        assertTrue(second.first != null)
+        assertFalse(second.second)
+        assertEquals(listOf(null, Pointer(1), null), attempts)
+        registry.releaseRef(Pointer(1), poolIsEmpty = false)
+        assertTrue(registry.createOffscreenContext(true, ::create).second)
+        assertNull(attempts.last())
+    }
+
+    @Test
+    fun reconnectingMonitorIsRestoredEvenWhileOtherDisplayOwnsHdr() {
+        var selected = "A"
+        var connected = true
+        val enabledDisplays = mutableSetOf<String>()
+        val backend = object : WindowsDisplayHdrBackend {
+            override fun resolveMonitorKey(targetHwnd: Long) = selected
+            override fun queryDisplayCapability(targetHwnd: Long) = queryMonitorCapability(selected, targetHwnd)
+            override fun isMonitorDetached(monitorKey: String) = monitorKey == "A" && !connected
+            override fun queryMonitorCapability(monitorKey: String, targetHwnd: Long) =
+                if (isMonitorDetached(monitorKey)) null
+                else DisplayHdrCapability(supported = true, currentlyEnabled = monitorKey in enabledDisplays, displayName = monitorKey)
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean) = error("Must target the owning monitor")
+            override fun setAdvancedColorEnabledForMonitor(monitorKey: String, targetHwnd: Long, enabled: Boolean): Boolean {
+                if (isMonitorDetached(monitorKey)) return false
+                if (enabled) enabledDisplays.add(monitorKey) else enabledDisplays.remove(monitorKey)
+                return true
+            }
+        }
+        WindowsDisplayHdrController(backend).use { controller ->
+            controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500)
+            selected = "B"
+            connected = false
+            controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500)
+            assertEquals(setOf("A", "B"), enabledDisplays)
+            connected = true
+            controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500)
+            assertEquals(setOf("B"), enabledDisplays)
+        }
+        assertTrue(enabledDisplays.isEmpty())
     }
 
     @Test
@@ -344,6 +506,31 @@ class GlContextAndHdrHardeningTest {
             assertFalse(controller.toggledToHdrByDialbird)
         } finally {
             allowFirstCallFinish.countDown()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun hdrControllerMovesOnlyAfterConfirmedDisconnect() {
+        var selected = "A"
+        var detached = false
+        val backend = object : WindowsDisplayHdrBackend {
+            override fun resolveMonitorKey(targetHwnd: Long) = selected
+            override fun queryDisplayCapability(targetHwnd: Long) =
+                DisplayHdrCapability(supported = true, currentlyEnabled = false, displayName = selected)
+            override fun isMonitorDetached(monitorKey: String) = detached && monitorKey == "A"
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean) = enabled
+        }
+        val controller = WindowsDisplayHdrController(backend = backend)
+        try {
+            assertEquals(HdrToggleDecision.ENABLE_SYSTEM_HDR, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            selected = "B"
+            assertEquals(HdrToggleDecision.NO_OP, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            assertEquals("A", controller.activeMonitorKey)
+            detached = true
+            assertEquals(HdrToggleDecision.ENABLE_SYSTEM_HDR, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            assertEquals("B", controller.activeMonitorKey)
+        } finally {
             controller.close()
         }
     }

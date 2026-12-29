@@ -151,6 +151,7 @@ class DaemonAutoDvrEvaluator(
         )
         runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
         return AutoDvrRuleEvaluator.evaluateAndSchedule(
+            guideDb = db,
             rules = rules,
             upcomingPrograms = programs,
             channels = channels,

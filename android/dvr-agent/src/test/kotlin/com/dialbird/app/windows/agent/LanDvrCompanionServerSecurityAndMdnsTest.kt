@@ -257,6 +257,18 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
                 assertEquals("win-src-1", obj["sourceId"]!!.jsonPrimitive.content)
             }
 
+            val recycledId = crossSchedJson.replace("apple_sched_1", "recycled_station")
+                .replace("apple-only-ch-999", "win-ch-1")
+                .replace("apple-only-src-999", "win-src-1")
+                .replace("espn_hd", "different_station")
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings/schedule")
+                    .header("Authorization", "Bearer $bearer")
+                    .post(recycledId.toRequestBody("application/json".toMediaType()))
+                    .build(),
+            ).execute().use { resp -> assertEquals(409, resp.code) }
+
             // Unsafe metadata SSRF URL in streamUrl must be rejected with 400.
             val ssrfSchedJson = """
                 {

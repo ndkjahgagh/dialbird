@@ -1,6 +1,9 @@
 package com.dialbird.app.ui.guide
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -27,7 +31,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
@@ -37,6 +44,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDesktopDirectorySearch
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.PlatformVideoSurface
@@ -45,6 +53,7 @@ import com.dialbird.app.ui.browse.BrowseChannelContextMenuHost
 import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
 import com.dialbird.app.ui.browse.rememberIsCompactKeyboardOpen
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isDesktopRefreshShortcut
 import com.dialbird.app.ui.recording.RecordDialog
 import com.dialbird.app.ui.rememberChannelNumberInput
@@ -54,10 +63,12 @@ import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
@@ -77,10 +88,31 @@ fun TvGuideScreen(
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     isPhoneCompact: Boolean = false,
 ) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Budget inside the app's rails, system insets and bottom navigation.
+        val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 2.5f)
+        // TV already puts day navigation in the filter row. Preserve its focusable
+        // health actions and auto-preview at 960 × 540 dp, including the host chrome.
+        // TV preview video and its gutters don't scale with text. Budget the filter,
+        // action and time rows separately, leaving room for one complete channel.
+        val requiredHeight = if (state.isTvDevice) 212.dp + 82.dp * fontScale else 240.dp + 200.dp * fontScale
+        val shortWindow = maxHeight < requiredHeight
+        GuideContent(state, viewModel, activeTimeZone, isPhoneCompact, shortWindow)
+    }
+}
+
+@Composable
+private fun GuideContent(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    activeTimeZone: TimeZone,
+    isPhoneCompact: Boolean,
+    shortWindow: Boolean,
+) {
     val haptic = LocalHapticFeedback.current
-    val canChooseDensity = state.tvGuideGridMode && !isPhoneCompact
+    val canChooseDensity = state.tvGuideGridMode && !isPhoneCompact && !shortWindow
     var compactSelected by rememberSaveable(state.activeProfile.id) { mutableStateOf(false) }
-    val compactGuide = canChooseDensity && compactSelected
+    val compactGuide = shortWindow || (canChooseDensity && compactSelected)
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
     val previewSurfaceMode = if (state.tvGuideGridMode) {
         GuideAutoPreviewPolicy.PreviewSurfaceMode.GUIDE_TIME_GRID
@@ -88,7 +120,7 @@ fun TvGuideScreen(
         GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST
     }
     val previewVisible = GuideAutoPreviewPolicy.canShowInlinePreview(
-        previewInGuideEnabled = state.previewInGuide && !compactGuide,
+        previewInGuideEnabled = state.previewInGuide && !compactGuide && (state.tvGuideGridMode || !state.tvGuideReplaysOnly),
         surfaceMode = previewSurfaceMode,
         isPhoneCompact = isPhoneCompact,
         isCompactKeyboardOpen = isCompactKeyboardOpen,
@@ -115,7 +147,7 @@ fun TvGuideScreen(
     }
     if (state.sources.isNotEmpty() && state.sources.none { it.enabled } && state.visibleChannels.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Box(modifier = Modifier.widthIn(max = 640.dp)) {
+            Box(modifier = Modifier.widthIn(max = 640.dp).verticalScroll(rememberScrollState())) {
                 DialbirdInfoCard(
                     title = stringResource(Res.string.guide_all_sources_disabled_title),
                     body = stringResource(Res.string.guide_all_sources_disabled_body),
@@ -128,7 +160,7 @@ fun TvGuideScreen(
     }
     if (state.sources.isEmpty() && state.visibleChannels.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Box(modifier = Modifier.widthIn(max = 640.dp)) {
+            Box(modifier = Modifier.widthIn(max = 640.dp).verticalScroll(rememberScrollState())) {
                 DialbirdInfoCard(
                     title = stringResource(Res.string.guide_connect_title),
                     body = stringResource(Res.string.guide_connect_body),
@@ -186,7 +218,7 @@ fun TvGuideScreen(
     val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
     val targetChannelId = state.lastReturnedChannelId?.takeIf { it in rowIndexById } ?: displayedChannels.firstOrNull()?.channelId
     val targetFocusRequester = remember { FocusRequester() }
-    val favFilterFocusRequester = remember { FocusRequester() }
+    val gridEntryFocusRequester = remember { FocusRequester() }
     val filterBarEntryFocusRequester = remember { FocusRequester() }
     val healthBannerFocusRequester = remember { FocusRequester() }
     val spotlightActionFocusRequester = remember { FocusRequester() }
@@ -202,9 +234,34 @@ fun TvGuideScreen(
     var showGuideSearch by remember(state.activeProfile.id) { mutableStateOf(false) }
     var showGroupsDialog by remember(state.activeProfile.id) { mutableStateOf(false) }
     var groupsReorderName by remember(state.activeProfile.id) { mutableStateOf<String?>(null) }
-    var showDateJump by remember { mutableStateOf(false) }
+    // The grid owns the picker. A filtered-out grid must not keep modal or keypad state.
+    val canJumpDate = state.tvGuideGridMode && (state.isTvDevice || shortWindow) && displayedChannels.isNotEmpty()
+    var showDateJump by remember(canJumpDate, state.activeProfile.id) { mutableStateOf(false) }
     val dateJumpFocus = remember { FocusRequester() }
+    val gridDialogs = remember(
+        state.activeProfile.id, state.effectiveParentRules, state.tvGuideGridMode, displayedChannels.isEmpty(),
+    ) { GuideGridDialogs() }
     val windowStep = rememberSaveable { mutableIntStateOf(0) }
+    val timePan = rememberScrollState()
+    val jumpScope = rememberCoroutineScope()
+    val jumpToStep: (Int) -> Unit = { step ->
+        if (step == 0 && showReplaysOnly) viewModel.setTvGuideReplaysOnly(false)
+        windowStep.intValue = step
+        // An explicit jump must also cancel a fling when the step is already zero.
+        jumpScope.launch { timePan.scrollTo(0) }
+    }
+    var showHealth by remember(shortWindow, state.guideHealth.shouldShowBanner) { mutableStateOf(false) }
+    var replayChannelId by remember(state.activeProfile.id, showReplaysOnly, state.tvGuideGridMode) {
+        mutableStateOf<String?>(null)
+    }
+    val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
+    val replayChannel = if (replaysLocked) null else replayChannelId?.let { id ->
+        rowIndexById[id]?.let(displayedChannels::getOrNull)
+    }
+    val replayChoices = replayChannel?.let { replayFilterResult?.programsByChannelId?.get(it.channelId) }.orEmpty()
+    LaunchedEffect(replayChannelId, isProjectionReady, replayChoices.isEmpty(), replaysLocked) {
+        if (replaysLocked || (isProjectionReady && replayChoices.isEmpty())) replayChannelId = null
+    }
     val canQueryPreviewSlot = previewVisible && !state.singlePlayer.isSinglePlayerOpen && state.guidePreviewChannelId != null
     val playingPreviewChannelId = if (canQueryPreviewSlot) {
         remember(viewModel.playbackEngine) {
@@ -219,7 +276,7 @@ fun TvGuideScreen(
         else -> null
     }
     val hasFullscreenLiveVideo = state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.isLiveStream
-    val hasAnyGuideModal = contextChannel != null || detailTarget != null || recordingTarget != null || showGuideSearch || showGroupsDialog || showDateJump
+    val hasAnyGuideModal = gridDialogs.isOpen || contextChannel != null || detailTarget != null || recordingTarget != null || showGuideSearch || showGroupsDialog || showDateJump || showHealth || replayChannelId != null
     var prevModalOpen by remember { mutableStateOf(false) }
     LaunchedEffect(hasAnyGuideModal) {
         if (prevModalOpen && !hasAnyGuideModal && modalRestoreTarget != null) {
@@ -237,7 +294,19 @@ fun TvGuideScreen(
     RestoreFocusOnOverlayDismiss(
         overlayOpen = showDateJump,
         restoreTarget = dateJumpFocus,
-        enabled = state.isTvDevice,
+        enabled = state.isTvDevice && canJumpDate,
+    )
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = showGroupsDialog || showHealth,
+        restoreTarget = filterBarEntryFocusRequester,
+        enabled = state.isTvDevice && !hasAnyGuideModal,
+    )
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = gridDialogs.isOpen,
+        restoreTarget = gridEntryFocusRequester,
+        fallbackTarget = filterBarEntryFocusRequester,
+        enabled = state.isTvDevice && !hasAnyGuideModal && modalRestoreTarget == null,
     )
 
     // Restore TV focus after closing Guide Search, Program Detail, Record, or Channel Context modals.
@@ -247,12 +316,11 @@ fun TvGuideScreen(
         enabled = state.isTvDevice && detailTarget == null,
     )
     RestoreFocusOnOverlayDismiss(
-        overlayOpen = contextChannel != null || detailTarget != null || recordingTarget != null,
-        restoreTargetProvider = { detailReturnFocus ?: if (targetChannelId != null) targetFocusRequester else favFilterFocusRequester },
+        overlayOpen = contextChannel != null || detailTarget != null || recordingTarget != null || replayChannelId != null,
+        restoreTargetProvider = { detailReturnFocus ?: if (targetChannelId != null) targetFocusRequester else filterBarEntryFocusRequester },
         enabled = state.isTvDevice && !(state.tvGuideGridMode && modalRestoreTarget != null),
     )
 
-    val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
     var prevGuideRestricted by remember { mutableStateOf(state.effectiveParentRules.restricted) }
     var prevGuideProfileId by remember { mutableStateOf(state.activeProfile.id) }
 
@@ -310,7 +378,7 @@ fun TvGuideScreen(
         listItemIndex = listItemIndex,
         scrollToItem = { listState.scrollToItem(it) },
         targetFocusRequester = targetFocusRequester,
-        fallbackFocusRequester = favFilterFocusRequester,
+        fallbackFocusRequester = filterBarEntryFocusRequester,
         onConsumed = viewModel::consumePendingDirectoryFocusRestore,
         deferRestore = !isProjectionReady,
     )
@@ -364,7 +432,7 @@ fun TvGuideScreen(
             .fillMaxSize()
             .onPreviewKeyEvent { ev ->
                 if (!hasAnyGuideModal && ev.isDesktopRefreshShortcut()) {
-                    if (guideRefreshShortcutAvailable) {
+                    if (guideRefreshShortcutAvailable && ev.dialbirdRepeatCount == 0) {
                         viewModel.syncAllSources()
                     }
                     return@onPreviewKeyEvent guideRefreshShortcutAvailable
@@ -384,8 +452,10 @@ fun TvGuideScreen(
         }
         val contentPalette = if (hasFullscreenLiveVideo) CinemaGlassDarkPalette else ambientPalette
         val isSpotlightVisible = state.tvGuideGridMode && !compactGuide && !isPhoneCompact
-        val hasFocusableHealthBanner = state.guideHealth.shouldShowBanner &&
-            state.guideHealth.status != GuideHealthStatus.IMPORTING_GUIDE
+        val hasFocusableHealthBanner = !shortWindow && state.guideHealth.shouldShowBanner &&
+            state.guideHealth.status != GuideHealthStatus.IMPORTING_GUIDE &&
+            (!state.isSyncing || state.guideHealth.hasPlaylistSyncError ||
+                state.guideHealth.status == GuideHealthStatus.NO_GUIDE_CONFIGURED)
         val verticalFocusBands = remember(hasFocusableHealthBanner, isSpotlightVisible) {
             resolveGuideVerticalFocusBands(
                 hasFocusableHealthBanner = hasFocusableHealthBanner,
@@ -397,7 +467,9 @@ fun TvGuideScreen(
                 GuideFocusBand.FILTER_BAR -> runCatching { filterBarEntryFocusRequester.requestFocus() }.getOrDefault(false)
                 GuideFocusBand.HEALTH_BANNER -> runCatching { healthBannerFocusRequester.requestFocus() }.getOrDefault(false)
                 GuideFocusBand.SPOTLIGHT -> runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
-                GuideFocusBand.GRID -> runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+                GuideFocusBand.GRID -> if (state.tvGuideGridMode) {
+                    runCatching { gridEntryFocusRequester.requestFocus() }.getOrDefault(false)
+                } else false // Let normal focus search enter the list preview before its rows.
             }
         }
         CompositionLocalProvider(
@@ -422,15 +494,13 @@ fun TvGuideScreen(
                     dateJumpFocus = dateJumpFocus,
                     searchBtnFocusRequester = searchBtnFocusRequester,
                     filterBarEntryFocusRequester = filterBarEntryFocusRequester,
-                    favFilterFocusRequester = favFilterFocusRequester,
                     onFocusBelowFilterBar = {
                         focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.FILTER_BAR, +1, focusGuideBand)
                     },
-                    onJumpNow = {
-                        if (showReplaysOnly) viewModel.setTvGuideReplaysOnly(false)
-                        windowStep.intValue = 0
-                    },
-                    onOpenDateJump = { showDateJump = true },
+                    shortWindow = shortWindow,
+                    onShowHealth = { showHealth = true },
+                    onJumpNow = { jumpToStep(0) },
+                    onOpenDateJump = if (canJumpDate) ({ showDateJump = true }) else null,
                     onToggleCompactGuide = { compactSelected = !compactSelected },
                     onToggleViewMode = {
                         modalRestoreTarget = null
@@ -445,8 +515,7 @@ fun TvGuideScreen(
                         showGroupsDialog = true
                     },
                 )
-                if (state.guideHealth.shouldShowBanner) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                val healthBanner: @Composable () -> Unit = {
                     GuideHealthBanner(
                         health = state.guideHealth,
                         isSyncing = state.isSyncing,
@@ -455,17 +524,36 @@ fun TvGuideScreen(
                         use24HourTime = state.use24HourTime,
                         primaryActionFocusRequester = if (hasFocusableHealthBanner) healthBannerFocusRequester else null,
                         onNavigateUp = {
-                            focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, -1, focusGuideBand)
+                            !shortWindow && focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, -1, focusGuideBand)
                         },
                         onNavigateDown = {
-                            focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, +1, focusGuideBand)
+                            !shortWindow && focusAdjacentGuideBand(verticalFocusBands, GuideFocusBand.HEALTH_BANNER, +1, focusGuideBand)
                         },
-                        onSyncAll = { viewModel.syncAllSources() },
-                        onRetryGuide = { viewModel.syncEpgOnlyNow() },
+                        onSyncAll = {
+                            if (hasFocusableHealthBanner && state.isTvDevice) focusGuideBand(GuideFocusBand.FILTER_BAR)
+                            viewModel.syncAllSources()
+                        },
+                        onRetryGuide = {
+                            if (hasFocusableHealthBanner && state.isTvDevice) focusGuideBand(GuideFocusBand.FILTER_BAR)
+                            viewModel.syncEpgOnlyNow()
+                        },
                         onOpenSettings = { viewModel.selectSection(NavSection.SETTINGS) },
                     )
                 }
-                Spacer(modifier = Modifier.height(if (state.isTvDevice && canChooseDensity) 2.dp else 10.dp))
+                if (showHealth) {
+                    AdaptiveDialogScaffold(
+                        title = guideHealthTitle(state.guideHealth.status),
+                        onDismissRequest = { showHealth = false },
+                        maxWidth = 580.dp,
+                        autoFocusCloseOnTv = true,
+                    ) {
+                        Box(Modifier.verticalScroll(rememberScrollState())) { healthBanner() }
+                    }
+                } else if (!shortWindow && state.guideHealth.shouldShowBanner) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    healthBanner()
+                }
+                Spacer(modifier = Modifier.height(if (shortWindow || (state.isTvDevice && canChooseDensity)) 2.dp else 10.dp))
 
                 if (displayedChannels.isEmpty()) {
                     TvGuideEmptyChannelsState(
@@ -481,6 +569,8 @@ fun TvGuideScreen(
                     )
                 } else if (state.tvGuideGridMode) {
                     VirtualizedTimelineEpgView(
+                        dialogs = gridDialogs,
+                        gridEntryFocusRequester = gridEntryFocusRequester,
                         isProjectionReady = isProjectionReady,
                         state = state,
                         viewModel = viewModel,
@@ -522,7 +612,7 @@ fun TvGuideScreen(
                         currentlyPlayingChannelId = currentlyPlayingChannelId,
                         playingPreviewChannelId = playingPreviewChannelId,
                         targetFocusRequester = targetFocusRequester,
-                        fallbackFocusRequester = favFilterFocusRequester,
+                        fallbackFocusRequester = filterBarEntryFocusRequester,
                         filterBarFocusRequester = filterBarEntryFocusRequester,
                         healthBannerFocusRequester = if (hasFocusableHealthBanner) healthBannerFocusRequester else null,
                         spotlightActionFocusRequester = spotlightActionFocusRequester,
@@ -531,6 +621,9 @@ fun TvGuideScreen(
                         onModalRestoreConsumed = { modalRestoreTarget = null },
                         showTvOptionsHint = state.isTvDevice && !hasOpenedChannelOptions,
                         windowStep = windowStep,
+                        pan = timePan,
+                        onTimeJump = jumpToStep,
+                        shortWindow = shortWindow,
                         showDateJump = showDateJump,
                         onCloseDateJump = { showDateJump = false },
                         onOpenLive = remember(viewModel, isPhoneCompact, compactGuide) {
@@ -589,8 +682,15 @@ fun TvGuideScreen(
                         isCompactKeyboardOpen = isCompactKeyboardOpen,
                         hasOpenedChannelOptions = hasOpenedChannelOptions,
                         targetFocusRequester = targetFocusRequester,
-                        favFilterFocusRequester = favFilterFocusRequester,
+                        favFilterFocusRequester = filterBarEntryFocusRequester,
                         onToggleFavorite = toggleFavoriteChannel,
+                        allowListPreview = !shortWindow && !showReplaysOnly && !state.singlePlayer.isSinglePlayerOpen,
+                        onChooseReplay = { ch, focus ->
+                            if (!replaysLocked) {
+                                detailReturnFocus = focus
+                                replayChannelId = ch.channelId
+                            }
+                        },
                         onOpenChannelContext = { ch ->
                             detailReturnFocus = null
                             hasOpenedChannelOptions = true
@@ -613,6 +713,23 @@ fun TvGuideScreen(
                 activeTimeZone, viewModel,
             ) { recordingTarget = null }
         }
+    }
+    if (replayChannel != null && replayChoices.isNotEmpty()) {
+        GuideGroupedProgramsDialog(
+            channel = replayChannel,
+            programs = replayChoices.asReversed(),
+            nowSecState = nowSecState,
+            activeTimeZone = activeTimeZone,
+            use24HourTime = state.use24HourTime,
+            activeLocale = rememberActiveDialbirdLocale(),
+            isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl,
+            allowCatchup = !replaysLocked,
+            catchupCapableSourceIds = state.catchupCapableSourceIds,
+            onDismiss = { replayChannelId = null },
+            onOpenProgramDetail = { channel, program, _ ->
+                detailTarget = channel to program
+            },
+        )
     }
     detailTarget?.let { (ch, prog) ->
         TvGuideProgramDetailModalHost(

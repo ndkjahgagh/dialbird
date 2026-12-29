@@ -18,7 +18,7 @@ packages:
 settings:
   base:
     MARKETING_VERSION: "3.9.1"
-    CURRENT_PROJECT_VERSION: "391"
+    CURRENT_PROJECT_VERSION: "394"
     SWIFT_VERSION: "5"
     SWIFT_STRICT_CONCURRENCY: targeted
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -113,6 +113,8 @@ targets:
       - path: DialbirdTopShelf/Sources
       - path: Dialbird/Sources/Core/TopShelfDeepLink.swift
       - path: DialbirdTopShelf/Resources/TopShelf.xcstrings
+      - path: DialbirdTopShelf/Resources/ShelfMark-1x.png
+      - path: DialbirdTopShelf/Resources/ShelfMark-2x.png
       - path: DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy
     settings:
       base:

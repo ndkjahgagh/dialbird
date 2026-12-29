@@ -193,6 +193,10 @@ object PremiumFormatFormatter {
         return pills
     }
 
+    private val imaxToken = Regex("""(?:^|[^\p{L}\p{N}])imax(?:$|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+
+    fun hasImaxToken(text: String): Boolean = imaxToken.containsMatchIn(text)
+
     fun detectImaxEnhanced(
         audioMime: String = "",
         audioCodec: String = "",
@@ -211,7 +215,7 @@ object PremiumFormatFormatter {
         if (audioLabel != "DTS:X") return false
 
         if (hasImaxMetadataFlag) return true
-        if ("imax" in title.lowercase() || "imax" in editionTitle.lowercase()) return true
+        if (hasImaxToken(title) || hasImaxToken(editionTitle)) return true
         return aspectRatio in 1.88f..1.95f || aspectRatio in 1.40f..1.46f
     }
 

@@ -1,8 +1,19 @@
 import SwiftUI
 import DialbirdCore
 
+extension EpgSearchResult {
+    var guideMatchKey: AppleGuideProgramFocusKey {
+        AppleGuideProgramFocusKey(channelId: channel.channelId, programStartEpochSec: program.startEpochSec)
+    }
+}
+
 struct LiveGuideView: View {
     @State var paneWidth: CGFloat = 0
+    #if os(tvOS)
+    @ScaledMetric(relativeTo: .body) var guideRowHeight: CGFloat = 84
+    #else
+    @ScaledMetric(relativeTo: .body) var guideRowHeight: CGFloat = 58
+    #endif
     @State var recordingPending = false
     @State var recordingResult: String?
     @State var peers: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
@@ -11,6 +22,8 @@ struct LiveGuideView: View {
     @Environment(AppModel.self) var model
     @Environment(\.dialbirdTheme) var theme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @State var guideNowSec = Int64(Date().timeIntervalSince1970)
 
     @State var inspectedChannel: ChannelEntity?
     @State var inspectedProgram: EpgProgramEntity?
@@ -150,7 +163,7 @@ struct LiveGuideView: View {
             castBusy: st.cast.isConnectingOrConnected
         )
 
-        VStack(spacing: 0) {
+        DialbirdHeaderLayout(reserved: guideRowHeight + 128) {
             guideToolbar(st, query: query, displayedCount: displayed.count)
 
             if st.guideHealth.shouldShowBanner {
@@ -171,7 +184,7 @@ struct LiveGuideView: View {
                let compactPreviewCh = st.guidePreviewChannelId.flatMap({ pid in cachedChannel(pid) }) ?? selectedChannel ?? displayed.first {
                 compactChannelListPreviewBar(channel: compactPreviewCh, state: st)
             }
-
+        } content: {
             if isInspectorSplit {
                 HStack(spacing: 0) {
                     if st.tvGuideGridMode && st.activeSection == .tvGuide {
@@ -185,6 +198,7 @@ struct LiveGuideView: View {
                     if let ch = selectedChannel {
                         Divider().overlay(theme.cardDivider)
                         inspectorPane(channel: ch, state: st, selectedProgram: currentInspection == nil ? nil : inspectedProgram)
+                            .focusSection()
                             .frame(width: 340)
                             .background(translucentOverlay ? theme.drawer.opacity(0.76) : theme.drawer)
                     }
@@ -229,7 +243,18 @@ struct LiveGuideView: View {
                 cancelReplayReturn()
             }
             focusRestoreTask?.cancel()
-            guard pKey.programStartEpochSec != AppleGuideProgramFocusKey.emptyRow else { return }
+            if pKey.programStartEpochSec == AppleGuideProgramFocusKey.emptyRow {
+                if let preview = curSt.guidePreviewChannelId, preview != pKey.channelId {
+                    model.store.stopGuidePreview()
+                }
+                inspectedSearchKey = nil
+                inspectedChannel = cachedChannel(pKey.channelId)
+                inspectedProgram = nil
+                lastFocusRestoreKey = nil
+                lastChannelFocusRestoreId = pKey.channelId
+                // Keep focusAnchorSec so the next scheduled row stays at the same time.
+                return
+            }
             let geometry = activeGridGeometry
             let nowSec = Int64(Date().timeIntervalSince1970)
             let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: curSt.useDeviceLocalTimezone, manualId: curSt.manualTimezoneId)
@@ -258,11 +283,9 @@ struct LiveGuideView: View {
                 manuallyStoppedPreviewId = nil
             }
             guard let ch = cachedChannel(pKey.channelId) else { return }
-            if let prog = progList.first(where: { $0.startEpochSec == pKey.programStartEpochSec }) {
-                inspectedSearchKey = nil
-                inspectedChannel = ch
-                inspectedProgram = prog
-            }
+            inspectedSearchKey = nil
+            inspectedChannel = ch
+            inspectedProgram = progList.first { $0.startEpochSec == pKey.programStartEpochSec }
         }
         .onChange(of: isSearchFieldFocused) { _, editing in
             if editing { cancelReplayReturn() }
@@ -329,6 +352,14 @@ struct LiveGuideView: View {
                 scheduleGuideFocusRestore()
             }
         }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                let now = Int64(Date().timeIntervalSince1970)
+                guideNowSec = now
+                try? await Task.sleep(nanoseconds: UInt64(60 - now % 60) * 1_000_000_000)
+            }
+        }
         .onChange(of: st.isMutationRestricted) { _, restricted in
             if restricted {
                 showChannelOptions = false
@@ -376,11 +407,6 @@ struct LiveGuideView: View {
         .task(id: searchTaskKey) {
             await refreshProgramSearch(taskKey: searchTaskKey, savedSearch: activeSavedSearch)
         }
-        .background {
-            if translucentOverlay {
-                Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
-            }
-        }
         .sheet(isPresented: $showKeypadSheet) {
             keypadJumpSheet(st)
         }
@@ -391,10 +417,10 @@ struct LiveGuideView: View {
             providerHealthSheet(st)
         }
         .sheet(isPresented: $showGroupsSheet) {
-            AppleGroupsSheet()
+            AppleGroupsSheet().id(st.activeProfile.id)
         }
         .sheet(isPresented: $showHiddenChannelsSheet) {
-            AppleHiddenChannelsSheet()
+            AppleHiddenChannelsSheet().id(st.activeProfile.id)
         }
         .task(id: filterKey) {
             let snapshotBox = UncheckedSendable(value: st)
@@ -464,7 +490,7 @@ struct LiveGuideView: View {
                             .font(DialbirdTheme.font(13, weight: .semibold))
                             .foregroundStyle(theme.accentText)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    DialbirdShelf {
                         HStack(spacing: 8) {
                             guideToolbarButtons(st, hiddenChannelCount: hiddenChannelCount)
                         }
@@ -484,7 +510,7 @@ struct LiveGuideView: View {
                 .dialbirdTextFieldStyle()
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            DialbirdShelf {
                 HStack(spacing: 10) {
                     if !query.isEmpty || activeSavedSearch != nil {
                         Button(model.loc("common_clear")) {
@@ -548,7 +574,7 @@ struct LiveGuideView: View {
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            DialbirdShelf {
                 HStack(spacing: 8) {
                     Button {
                         model.store.selectBucket(bucket: nil)
@@ -608,7 +634,35 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     func channelListPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+        let pending = replayReturn(st).map {
+            AppleGuideListReturn(request: $0, destination: replayDestination($0, state: st))
+        }
+        ScrollViewReader { proxy in
+            channelListContent(channels, liveNowMatches: liveNowMatches, programMatches: programMatches, state: st, selectedId: selectedId)
+                .task(id: pending) {
+                    guard let pending, pending.request == replayReturn(model.currentState) else { return }
+                    if pending.destination == .unavailable { cancelReplayReturn() }
+                    guard case .row = pending.destination, !channels.isEmpty else { return }
+                    let id = pending.request.target.channelId
+                    proxy.scrollTo(AppleGuideListAnchor(channelId: id), anchor: .center)
+                    await Task.yield()
+                    guard !Task.isCancelled, pending.request == replayReturn(model.currentState),
+                          !isSearchFieldFocused, !showCompactInspector, !showChannelOptions,
+                          let channel = cachedChannel(id) else { return }
+                    inspectedSearchKey = nil
+                    inspectedChannel = channel
+                    inspectedProgram = nil
+                    lastFocusRestoreKey = nil
+                    lastChannelFocusRestoreId = id
+                    focusedChannelId = id
+                    cancelReplayReturn()
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func channelListContent(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
+        let nowSec = guideNowSec
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         ScrollView {
@@ -618,7 +672,7 @@ struct LiveGuideView: View {
                         .font(DialbirdTheme.font(12, weight: .bold))
                         .foregroundStyle(theme.liveGreen)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(Array(liveNowMatches.enumerated()), id: \.offset) { _, hit in
+                    ForEach(liveNowMatches, id: \.channel.channelId) { hit in
                         let ch = hit.channel
                         let displayTitle = model.store.resolveDisplayChannelTitle(channel: ch, state: st)
                         let headline = !hit.verifiedGameLabel.isEmpty ? hit.verifiedGameLabel : (hit.program?.title ?? displayTitle)
@@ -641,7 +695,7 @@ struct LiveGuideView: View {
                                                 .font(DialbirdTheme.font(14, weight: .semibold))
                                                 .foregroundStyle(theme.textPrimary)
                                                 .lineLimit(1)
-                                            QualityTagBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier)
+                                            QualityTagBadge(channel: ch)
                                             if hit.isVerifiedLiveGame {
                                                 Text(model.loc("search_verified_game_badge"))
                                                     .font(DialbirdTheme.font(10, weight: .bold))
@@ -676,7 +730,7 @@ struct LiveGuideView: View {
                         .font(DialbirdTheme.font(12, weight: .semibold))
                         .foregroundStyle(theme.accentText)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(Array(programMatches.enumerated()), id: \.offset) { _, hit in
+                    ForEach(programMatches, id: \.guideMatchKey) { hit in
                         let displayTitle = model.store.resolveDisplayChannelTitle(channel: hit.channel, state: st)
                         let isLiveNow = hit.program.startEpochSec <= nowSec && hit.program.endEpochSec > nowSec
                         DialbirdSurfaceCard(isSelected: inspectedChannel?.channelId == hit.channel.channelId && inspectedProgram?.startEpochSec == hit.program.startEpochSec, padding: 10) {
@@ -690,10 +744,11 @@ struct LiveGuideView: View {
                                             .font(DialbirdTheme.font(14, weight: .semibold))
                                             .foregroundStyle(theme.textPrimary)
                                             .lineLimit(1)
-                                        Text("\(displayTitle) · \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
+                                        Text("\(displayTitle) · \(DialbirdTimeFormatter.programWindow(startSec: hit.program.startEpochSec, endSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                             .font(DialbirdTheme.font(12))
                                             .foregroundStyle(theme.textMuted)
-                                            .lineLimit(1)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
                                     }
                                     Spacer()
                                     if isLiveNow {
@@ -763,7 +818,7 @@ struct LiveGuideView: View {
                                                 if isChannelCurrentlyPlaying(ch, state: st) {
                                                     playingBadgeView()
                                                 }
-                                                QualityTagBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier)
+                                                QualityTagBadge(channel: ch)
                                                 if model.store.isChannelOrSourceCatchupCapable(channel: ch, state: st) {
                                                     Image(systemName: "clock.arrow.circlepath")
                                                         .font(.system(size: 11))
@@ -838,6 +893,7 @@ struct LiveGuideView: View {
                                 }
                             }
                         }
+                        .id(AppleGuideListAnchor(channelId: ch.channelId))
                     }
                 }
             }
@@ -1153,13 +1209,13 @@ struct LiveGuideView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(Capsule().fill(theme.liveGreen.opacity(0.22)))
-        .foregroundStyle(theme.liveGreen)
+        .foregroundStyle(theme.playingBadgeText)
     }
 
     @ViewBuilder
     private func followedMatchesStrip(_ st: MainUiState) -> some View {
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
-        ScrollView(.horizontal, showsIndicators: false) {
+        DialbirdShelf {
             HStack(spacing: 8) {
                 Label(model.loc("guide_followed_upcoming"), systemImage: "bell.badge.fill")
                     .font(DialbirdTheme.font(12, weight: .bold))

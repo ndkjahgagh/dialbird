@@ -421,7 +421,7 @@ internal class ParentalSessionCoordinator(
             emptyList()
         }
         if (effRules.restricted) {
-            store.catalogProjection.enabledChannelsById = emptyMap()
+            store.catalogProjection.clearProfileIndexes()
         }
         store.uiStateHolder.update { cur ->
             val lockVod = effRules.restricted && effRules.lockReplays
@@ -431,7 +431,7 @@ internal class ParentalSessionCoordinator(
                 lockVod -> IptvVodUiState()
                 filterVodByGroups -> {
                     val allowedCats = cur.iptvVod.categories.filter {
-                        ParentalGate.allowsVodCategory(it.name, effRules) &&
+                        ParentalGate.allowsVodItem(it.name, effRules, isAdult = it.isAdult) &&
                             ProfileController.allowsVodCategory(it.name, cur.activeProfile)
                     }
                     val selCatAllowed = cur.iptvVod.selectedCategoryId?.let { selId -> allowedCats.any { it.id == selId } } ?: false
@@ -564,6 +564,7 @@ internal class ParentalSessionCoordinator(
                     progressByKey = emptyMap(),
                     unifiedContinueWatching = emptyList(),
                     epgByChannelId = emptyMap(),
+                    replayWindowProgramsByChannelId = emptyMap(),
                     upcomingFollowedMatches = emptyList(),
                     providerEvents = emptyList(),
                     activeScoreAlert = null,
@@ -771,14 +772,14 @@ internal class ParentalSessionCoordinator(
             }
             else -> {
                 // UI-SH-P1-00b: enforce enabledModules before opening IPTV VOD watchlist entry.
-                if (!st.enabledModules.iptvVod) return
+                if (!st.enabledModules.iptvVod || (effRules.restricted && effRules.blockAdult && entry.isAdult != false)) return
                 val vodMatch = st.iptvVod.items.firstOrNull {
                     (it.id == entry.itemId || it.providerItemId == entry.itemId) &&
                         (entry.sourceId.isBlank() || it.sourceId == entry.sourceId)
                 }
                 if (vodMatch != null) {
                     val effCat = store.resolveVodCategoryName(vodMatch, st)
-                    if (!ParentalGate.allowsVodCategory(effCat, effRules, vodMatch.rating) ||
+                    if (!ParentalGate.allowsVodItem(effCat, effRules, vodMatch.rating, vodMatch.isAdult) ||
                         !ProfileController.allowsVodCategory(effCat, st.activeProfile)
                     ) return
                     store.selectOnDemandSource(vodMatch.sourceId)
@@ -905,66 +906,7 @@ internal class ParentalSessionCoordinator(
     fun filterVodWatchlistForState(
         items: List<VodWatchlistItem>,
         state: MainUiState,
-    ): List<VodWatchlistItem> {
-        if (items.isEmpty()) return emptyList()
-        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
-        if (effRules.restricted && effRules.lockReplays) return emptyList()
-        val profileId = state.activeProfile.id
-        val hasGroupGate = (effRules.restricted && effRules.groups.isNotEmpty()) ||
-            !state.activeProfile.allowedGroupsJson.isNullOrBlank()
-        val hasRatingCeiling = effRules.restricted && !effRules.maxRating.isNullOrBlank()
-        return items.filter { item ->
-            if (item.deleted) return@filter false
-            if (item.profileId.isNotBlank() && item.profileId != profileId) return@filter false
-            val itemRating = item.contentRating.trim()
-            val itemCategory = item.categoryName.trim()
-            if (effRules.restricted) {
-                if (hasRatingCeiling && itemRating.isEmpty()) return@filter false
-                if (itemRating.isNotEmpty()) {
-                    if (!ParentalGate.allowsRating(itemRating, effRules)) return@filter false
-                    if (effRules.blockAdult && ParentalGate.isAdultCategory(itemRating)) return@filter false
-                }
-            }
-            if (hasGroupGate || itemCategory.isNotEmpty()) {
-                if (!ParentalGate.allowsVodCategory(itemCategory, effRules, itemRating.ifEmpty { null }) ||
-                    !ProfileController.allowsVodCategory(itemCategory, state.activeProfile)
-                ) {
-                    return@filter false
-                }
-            }
-            val kindLower = item.itemKind.lowercase()
-            val entryServer = item.serverIdentity.trim()
-            val entryUser = item.userIdentity.trim()
-            when {
-                "plex" in kindLower || item.sourceId == "plex" -> {
-                    if (state.plex.homeSessionLocked) return@filter false
-                    if (state.modulesConfigured && !state.enabledModules.plex) return@filter false
-                    val activeServer = state.plex.serverMachineId.trim()
-                    if (entryServer.isNotEmpty() && activeServer.isNotEmpty() && entryServer != activeServer) return@filter false
-                    val activeUser = state.plex.activeHomeUserUuid.trim()
-                    if (entryUser.isNotEmpty()) {
-                        if (!entryUser.equals(activeUser, ignoreCase = true)) return@filter false
-                    } else if (entryServer.isNotEmpty() && activeUser.isNotEmpty()) {
-                        return@filter false
-                    }
-                }
-                "jellyfin" in kindLower || item.sourceId == "jellyfin" -> {
-                    if (state.modulesConfigured && !state.enabledModules.jellyfin) return@filter false
-                    if (entryServer.isNotEmpty()) {
-                        if (!state.jellyfin.isConfigured) return@filter false
-                        val activeServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(state.jellyfin.serverUrl)
-                        if (OfflineDownloadMetadataCodec.canonicalizeServerUrl(entryServer) != activeServer) return@filter false
-                    }
-                    val activeUser = state.jellyfin.userId.trim()
-                    if (entryUser.isNotEmpty() && !entryUser.equals(activeUser, ignoreCase = true)) return@filter false
-                }
-                else -> {
-                    if (state.modulesConfigured && !state.enabledModules.iptvVod) return@filter false
-                }
-            }
-            true
-        }
-    }
+    ): List<VodWatchlistItem> = visibleWatchlist(items, state)
 
     fun filterContinueWatchingForParent(
         items: List<PlaybackProgressEntity>,
@@ -1046,6 +988,73 @@ internal class ParentalSessionCoordinator(
     }
 
     companion object {
+        // Apply the same policy *before* each UI publication, including preference reloads
+        // and edits that read the whole stored list while a profile is restricted.
+        internal fun visibleWatchlist(
+            items: List<VodWatchlistItem>,
+            state: MainUiState,
+        ): List<VodWatchlistItem> {
+            if (items.isEmpty()) return emptyList()
+            val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+            if (effRules.restricted && effRules.lockReplays) return emptyList()
+            val profileId = state.activeProfile.id
+            val hasGroupGate = (effRules.restricted && effRules.groups.isNotEmpty()) ||
+                !state.activeProfile.allowedGroupsJson.isNullOrBlank()
+            val hasRatingCeiling = effRules.restricted && !effRules.maxRating.isNullOrBlank()
+            return items.filter { item ->
+                if (item.deleted) return@filter false
+                if (item.profileId.isNotBlank() && item.profileId != profileId) return@filter false
+                val itemRating = item.contentRating.trim()
+                val itemCategory = item.categoryName.trim()
+                if (effRules.restricted) {
+                    if (hasRatingCeiling && itemRating.isEmpty()) return@filter false
+                    if (itemRating.isNotEmpty()) {
+                        if (!ParentalGate.allowsRating(itemRating, effRules)) return@filter false
+                        if (effRules.blockAdult && ParentalGate.isAdultCategory(itemRating)) return@filter false
+                    }
+                }
+                if (hasGroupGate || itemCategory.isNotEmpty()) {
+                    if (!ParentalGate.allowsVodCategory(itemCategory, effRules, itemRating.ifEmpty { null }) ||
+                        !ProfileController.allowsVodCategory(itemCategory, state.activeProfile)
+                    ) {
+                        return@filter false
+                    }
+                }
+                val kindLower = item.itemKind.lowercase()
+                val entryServer = item.serverIdentity.trim()
+                val entryUser = item.userIdentity.trim()
+                when {
+                    "plex" in kindLower || item.sourceId == "plex" -> {
+                        if (state.plex.homeSessionLocked) return@filter false
+                        if (state.modulesConfigured && !state.enabledModules.plex) return@filter false
+                        val activeServer = state.plex.serverMachineId.trim()
+                        if (entryServer.isNotEmpty() && activeServer.isNotEmpty() && entryServer != activeServer) return@filter false
+                        val activeUser = state.plex.activeHomeUserUuid.trim()
+                        if (entryUser.isNotEmpty()) {
+                            if (!entryUser.equals(activeUser, ignoreCase = true)) return@filter false
+                        } else if (entryServer.isNotEmpty() && activeUser.isNotEmpty()) {
+                            return@filter false
+                        }
+                    }
+                    "jellyfin" in kindLower || item.sourceId == "jellyfin" -> {
+                        if (state.modulesConfigured && !state.enabledModules.jellyfin) return@filter false
+                        if (entryServer.isNotEmpty()) {
+                            if (!state.jellyfin.isConfigured) return@filter false
+                            val activeServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(state.jellyfin.serverUrl)
+                            if (OfflineDownloadMetadataCodec.canonicalizeServerUrl(entryServer) != activeServer) return@filter false
+                        }
+                        val activeUser = state.jellyfin.userId.trim()
+                        if (entryUser.isNotEmpty() && !entryUser.equals(activeUser, ignoreCase = true)) return@filter false
+                    }
+                    else -> {
+                        if (state.modulesConfigured && !state.enabledModules.iptvVod) return@filter false
+                        if (effRules.restricted && effRules.blockAdult && (item.isAdult != false || ParentalGate.isAdultCategory(item.title))) return@filter false
+                    }
+                }
+                true
+            }
+        }
+
         internal const val JOB_PARENT_FILTER = "parent_filter"
         internal const val JOB_GUIDE_PREVIEW = "guide_preview"
         internal const val JOB_SEARCH = "search"

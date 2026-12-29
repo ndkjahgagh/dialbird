@@ -13,6 +13,21 @@ private struct BackupExport: Transferable {
 }
 #endif
 
+enum AppleBackupInput {
+    static let maxBytes = 2 * 1024 * 1024
+
+    static func read(_ url: URL) -> String? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard !Task.isCancelled, let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes + 1), data.count <= maxBytes,
+              !Task.isCancelled, let text = String(data: data, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+}
+
 struct BackupAndCloneSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -24,10 +39,24 @@ struct BackupAndCloneSheet: View {
     #if !os(tvOS)
     @State private var showFileImporter = false
     @State private var selectedFilename: String?
+    @State private var pendingImport: URL?
+    @State private var exportRequest: UUID?
+
+    private func clearTransfer() {
+        pendingImport = nil
+        exportRequest = nil
+        selectedFilename = nil
+        showFileImporter = false
+        backupText = ""
+        exportPassphrase = ""
+        restorePassphrase = ""
+        includeCreds = false
+        status = ""
+    }
     #endif
 
     var body: some View {
-        let restricted = model.uiState.isMutationRestricted
+        let restricted = model.shellSlice.isMutationRestricted
         NavigationStack {
             Form {
                 #if os(tvOS)
@@ -43,26 +72,36 @@ struct BackupAndCloneSheet: View {
                             .disabled(restricted)
                     }
                     Button(model.loc("settings_backup_export_settings")) {
-                        guard !model.uiState.isMutationRestricted else {
+                        guard !model.shellSlice.isMutationRestricted else {
                             status = model.loc("parental_access_required")
                             return
                         }
+                        let request = UUID()
+                        let profile = model.catalogSlice.activeProfileId
+                        exportRequest = request
+                        pendingImport = nil
+                        selectedFilename = nil
+                        backupText = ""
                         Task {
+                            guard request == exportRequest else { return }
+                            defer { if request == exportRequest { exportRequest = nil } }
                             do {
-                                selectedFilename = nil
-                                backupText = ""
-                                backupText = try await model.store.exportBackupJson(
+                                let json = try await model.store.exportBackupJson(
                                     includeCredentials: includeCreds,
                                     passphrase: exportPassphrase.isEmpty ? nil : exportPassphrase
                                 )
+                                guard request == exportRequest, !model.currentState.isMutationRestricted,
+                                      profile == model.catalogSlice.activeProfileId else { return }
+                                backupText = json
                                 status = model.loc("settings_backup_exported")
                             } catch {
+                                guard request == exportRequest, !model.currentState.isMutationRestricted else { return }
                                 status = error.localizedDescription
                             }
                         }
                     }
-                    .disabled(restricted)
-                    if !backupText.isEmpty {
+                    .disabled(restricted || exportRequest != nil)
+                    if !restricted && !backupText.isEmpty {
                         ShareLink(item: BackupExport(text: backupText), preview: SharePreview("Dialbird-backup.json")) {
                             Label(model.loc("settings_backup_export_settings"), systemImage: "square.and.arrow.up")
                         }
@@ -74,12 +113,20 @@ struct BackupAndCloneSheet: View {
                         Text(selectedFilename).font(.caption)
                     }
                     TextEditor(text: Binding(get: { backupText }, set: {
+                        pendingImport = nil
+                        exportRequest = nil
                         selectedFilename = nil
+                        guard $0.utf8.count <= AppleBackupInput.maxBytes else {
+                            backupText = ""
+                            status = model.loc("settings_backup_read_failed")
+                            return
+                        }
                         status = ""
                         backupText = $0
                     })).frame(minHeight: 120)
                     .disabled(restricted)
                     Button {
+                        exportRequest = nil
                         showFileImporter = true
                     } label: {
                         Label(model.loc("settings_backup_json_label"), systemImage: "doc")
@@ -90,7 +137,7 @@ struct BackupAndCloneSheet: View {
                     SecureField(model.loc("settings_backup_passphrase_label"), text: $restorePassphrase)
                         .disabled(restricted)
                     Button(model.loc("settings_backup_restore_action")) {
-                        guard !model.uiState.isMutationRestricted else {
+                        guard !model.shellSlice.isMutationRestricted else {
                             status = model.loc("parental_access_required")
                             return
                         }
@@ -111,8 +158,8 @@ struct BackupAndCloneSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(restricted || backupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.dialbirdPrimary)
+                    .disabled(restricted || pendingImport != nil || backupText.isEmpty)
                     if !status.isEmpty {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }
@@ -121,26 +168,39 @@ struct BackupAndCloneSheet: View {
             }
             .navigationTitle(model.loc("settings_backup_title"))
             #if !os(tvOS)
+            .onChange(of: restricted) { _, locked in
+                if locked { clearTransfer() }
+            }
+            .onChange(of: model.catalogSlice.activeProfileId) { _, _ in clearTransfer() }
+            .onDisappear { exportRequest = nil }
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.json, .plainText],
                 allowsMultipleSelection: false
             ) { result in
+                guard !model.currentState.isMutationRestricted else { return }
                 if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }
                 if case .success(let urls) = result, urls.isEmpty { return }
                 selectedFilename = nil
                 restorePassphrase = ""
                 backupText = ""
                 status = model.loc("settings_backup_read_failed")
+                pendingImport = nil
                 guard case .success(let urls) = result, let url = urls.first else { return }
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                guard let handle = try? FileHandle(forReadingFrom: url) else { return }
-                defer { try? handle.close() }
-                let limit = 2 * 1024 * 1024
-                guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
-                      let text = String(data: data, encoding: .utf8),
-                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                status = ""
+                pendingImport = url
+            }
+            .task(id: pendingImport) {
+                guard let url = pendingImport, !model.shellSlice.isMutationRestricted else { return }
+                let reader = Task.detached(priority: .userInitiated) { AppleBackupInput.read(url) }
+                let text = await withTaskCancellationHandler { await reader.value } onCancel: { reader.cancel() }
+                guard !Task.isCancelled, pendingImport == url else { return }
+                pendingImport = nil
+                guard !model.shellSlice.isMutationRestricted else { return }
+                guard let text else {
+                    status = model.loc("settings_backup_read_failed")
+                    return
+                }
                 backupText = text
                 selectedFilename = url.lastPathComponent
                 status = ""
@@ -157,6 +217,7 @@ struct BackupAndCloneSheet: View {
 
 
 struct UserSyncSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
@@ -171,7 +232,8 @@ struct UserSyncSheet: View {
     @State private var busy = false
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.settingsSlice
+        let st = model.currentState
         let status = st.userSyncStatus
 
         NavigationStack {
@@ -233,7 +295,7 @@ struct UserSyncSheet: View {
                     }
                     if let testMsg = status.testMessage, !testMsg.isEmpty {
                         Text(testMsg)
-                            .foregroundStyle((status.testOk?.boolValue == true) ? .green : .red)
+                            .foregroundStyle((status.testOk?.boolValue == true) ? theme.liveGreen : theme.error)
                     }
                     if !status.lastSyncSummary.isEmpty {
                         Text(status.lastSyncSummary)
@@ -248,7 +310,7 @@ struct UserSyncSheet: View {
                     if status.pendingParentalRelaxations.isEmpty, let err = status.lastSyncError, !err.isEmpty {
                         Text(err)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
                 }
 
@@ -266,7 +328,7 @@ struct UserSyncSheet: View {
                     Button(model.loc("common_save")) {
                         saveAndRun(action: .saveOnly)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .disabled(busy)
 
                     Button(model.loc("common_sync_now")) {
@@ -276,12 +338,13 @@ struct UserSyncSheet: View {
 
                     if status.isConfigured {
                         Button(model.loc("settings_user_sync_clear_btn"), role: .destructive) {
+                            guard !model.currentState.isMutationRestricted else { return }
                             model.clearUserSyncConfig()
                             dismiss()
                         }
                     }
                 }
-                .disabled(busy || status.isSyncing || status.isTesting)
+                .disabled(st.isMutationRestricted || busy || status.isSyncing || status.isTesting)
             }
             .navigationTitle(model.loc("settings_user_sync_title"))
             .toolbar {
@@ -308,6 +371,8 @@ struct UserSyncSheet: View {
     }
 
     private func saveAndRun(action: SyncSaveAction) {
+        guard !model.currentState.isMutationRestricted, !busy else { return }
+        let profile = model.catalogSlice.activeProfileId
         let cfg = AppleModelBuilders.shared.makeUserSyncConfig(
             enabled: enabled,
             backend: backend,
@@ -325,7 +390,7 @@ struct UserSyncSheet: View {
                 passwordOrToken: webDavPassword.isEmpty ? nil : webDavPassword,
                 passphrase: passphrase.isEmpty ? nil : passphrase
             )
-            if saved {
+            if saved && !model.currentState.isMutationRestricted && profile == model.catalogSlice.activeProfileId {
                 switch action {
                 case .saveOnly:
                     break
@@ -341,6 +406,7 @@ struct UserSyncSheet: View {
 }
 
 private struct UserSyncProfileReview: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     let status: UserSyncStatus
@@ -349,7 +415,8 @@ private struct UserSyncProfileReview: View {
     @State private var errorMessage = ""
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.profilePickerRevision
+        let st = model.currentState
         let changes = status.pendingParentalRelaxations
         let owner = ProfileController.Companion.shared.syncPinOwner(profiles: st.profiles, changes: changes)
         let hasAdmin = st.parent.enabled || st.profiles.contains {
@@ -373,7 +440,7 @@ private struct UserSyncProfileReview: View {
                 }
                 SecureField(model.loc("parental_pin_label"), text: $pin)
                 if !errorMessage.isEmpty {
-                    Text(errorMessage).foregroundStyle(.red)
+                    Text(errorMessage).foregroundStyle(theme.error)
                 }
                 Button(model.loc("common_confirm")) {
                     guard !busy, AppleUserSyncBridge.canSubmitReview(pin: pin, reviewId: reviewId) else { return }

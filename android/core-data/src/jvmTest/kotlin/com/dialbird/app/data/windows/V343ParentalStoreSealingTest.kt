@@ -52,6 +52,29 @@ class V343ParentalStoreSealingTest {
     }
 
     @Test
+    fun unavailableKeyringStaysLockedAndReverifiesWithoutAFileChange() = withPaths { paths ->
+        ParentalControls(open(paths)).setPin("2468")
+        var locked = true
+        var calls = 0
+        val protector = object : PrefsPayloadProtector by FakeProtector {
+            override fun unprotect(ciphertext: ByteArray): ByteArray {
+                calls++
+                check(!locked)
+                return FakeProtector.unprotect(ciphertext)
+            }
+        }
+        val store = open(paths, protector)
+        val parental = ParentalControls(store)
+        assertTrue(parental.integrityFailed())
+        assertTrue(parental.rules().restricted)
+        assertEquals(1, calls)
+        locked = false
+        store.retryClockNs = { System.nanoTime() + 6_000_000_000L }
+        assertTrue(parental.verify("2468"))
+        assertFalse(parental.integrityFailed())
+    }
+
+    @Test
     fun deletedStoreFailsClosed() = withPaths { paths ->
         ParentalControls(open(paths)).setPin("2468")
         assertTrue(paths.parentalPrefsFile.delete())

@@ -82,7 +82,7 @@ internal class Win32MediaKeyHook private constructor(
         fun install(
             window: Window,
             isSmtcHandlingActive: () -> Boolean = { false },
-            onMediaKey: (Int) -> Unit,
+            onMediaKey: (Int) -> Boolean,
         ): Win32MediaKeyHook? {
             if (!Platform.isWindows() || !window.isDisplayable) return null
             val hwndPtr = runCatching { Native.getWindowPointer(window) }.getOrNull() ?: return null
@@ -107,8 +107,9 @@ internal class Win32MediaKeyHook private constructor(
                             closed = closed.get(),
                             smtcHandlingActive = runCatching { isSmtcHandlingActive() }.getOrDefault(false),
                         )
-                        if (decision == KeyHookDecision.DISPATCH_AND_CONSUME) {
-                            runCatching { onMediaKey(vk) }
+                        if (decision == KeyHookDecision.DISPATCH_AND_CONSUME &&
+                            runCatching { onMediaKey(vk) }.getOrDefault(false)
+                        ) {
                             return WinDef.LRESULT(1)
                         }
                     }

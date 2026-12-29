@@ -18,6 +18,8 @@ import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -36,6 +38,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.core.net.toUri
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -52,6 +56,8 @@ import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.request.allowRgb565
 import coil3.request.bitmapConfig
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -89,7 +95,17 @@ actual fun ProvidePlatformBackHost(content: @Composable () -> Unit) {
 
 actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = this
 
+@Composable
+internal actual fun platformImeVisible(): Boolean = WindowInsets.isImeVisible
+
 internal actual fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier = this
+
+internal actual fun adaptiveDialogProperties(secure: Boolean): DialogProperties =
+    DialogProperties(
+        usePlatformDefaultWidth = false,
+        securePolicy = if (secure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+        decorFitsSystemWindows = false,
+    )
 
 @Composable
 actual fun PlatformDialogWindowEffect(
@@ -97,39 +113,55 @@ actual fun PlatformDialogWindowEffect(
     keepScreenOn: Boolean,
     immersiveBars: Boolean,
 ) {
-    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-    DisposableEffect(window, secure, immersiveBars) {
-        if (window != null) {
-            if (secure) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
-            if (immersiveBars) {
-                WindowCompat.getInsetsController(window, window.decorView).apply {
-                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    hide(WindowInsetsCompat.Type.systemBars())
-                }
-            }
-        }
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window ?: return
+    DisposableEffect(window, secure, keepScreenOn) {
+        val requestedFlags = (if (secure) WindowManager.LayoutParams.FLAG_SECURE else 0) or
+            (if (keepScreenOn) WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0)
+        val addedFlags = requestedFlags and window.attributes.flags.inv()
+        if (addedFlags != 0) window.addFlags(addedFlags)
         onDispose {
-            if (window != null) {
-                if (secure) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-                if (immersiveBars) {
-                    WindowCompat.getInsetsController(window, window.decorView)
-                        .show(WindowInsetsCompat.Type.systemBars())
-                }
-            }
+            if (addedFlags != 0) window.clearFlags(addedFlags)
         }
     }
-    DisposableEffect(window, keepScreenOn) {
-        if (window != null && keepScreenOn) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-        onDispose {
-            if (window != null && keepScreenOn) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+    val controller = remember(window) { WindowCompat.getInsetsController(window, window.decorView) }
+    val originalBehavior = remember(controller) { controller.systemBarsBehavior }
+    val wasImmersive = remember(controller) { mutableStateOf(false) }
+    val darkIcons = !immersiveBars && !LocalVideoOverlaySurface.current && !LocalDialbirdColors.current.isDark
+    // On Android the dialog can compose before the system hands it control of
+    // the bars. Retry at window focus, without fighting a transient swipe.
+    val immersiveFocus = immersiveBars && LocalWindowInfo.current.isWindowFocused
+    DisposableEffect(controller, darkIcons, immersiveBars, immersiveFocus) {
+        controller.isAppearanceLightStatusBars = darkIcons
+        controller.isAppearanceLightNavigationBars = darkIcons
+        if (immersiveBars) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (!wasImmersive.value || immersiveFocus) {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
             }
+        } else if (wasImmersive.value) {
+            // Only reveal bars when this same dialog switches modes. On dismissal the host owns them.
+            controller.systemBarsBehavior = originalBehavior
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        wasImmersive.value = immersiveBars
+        onDispose { }
+    }
+    // Android 11+ can grant control after focus, notably between successive
+    // playback dialogs. Request only newly granted bars, once per transfer.
+    // A user swipe or an unrelated IME change must not trigger another hide.
+    if (immersiveBars && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        DisposableEffect(controller) {
+            val bars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
+            var controlled = 0
+            val listener = WindowInsetsControllerCompat.OnControllableInsetsChangedListener { owner, mask ->
+                val available = mask and bars
+                val gained = available and controlled.inv()
+                controlled = available
+                if (gained != 0) owner.hide(gained)
+            }
+            controller.addOnControllableInsetsChangedListener(listener)
+            onDispose { controller.removeOnControllableInsetsChangedListener(listener) }
         }
     }
 }
@@ -190,9 +222,11 @@ actual fun rememberPlatformFoldingState(): PlatformFoldingState? {
     val activity = remember(context) { context.findActivity() }
     val flow = remember(activity) { activity?.let { WindowInfoTracker.getOrCreate(it).windowLayoutInfo(it) } }
     val info = flow?.collectAsStateWithLifecycle(initialValue = null)?.value
-    val fold = info?.displayFeatures?.filterIsInstance<FoldingFeature>()?.firstOrNull() ?: return null
+    val folds = info?.displayFeatures?.filterIsInstance<FoldingFeature>() ?: return null
+    val fold = folds.firstOrNull { it.occlusionType == FoldingFeature.OcclusionType.FULL }
+        ?: folds.firstOrNull { it.isSeparating } ?: folds.firstOrNull() ?: return null
     return PlatformFoldingState(
-        isSeparating = fold.isSeparating,
+        isSeparating = fold.isSeparating || fold.occlusionType == FoldingFeature.OcclusionType.FULL,
         isHalfOpenedHorizontal = fold.state == FoldingFeature.State.HALF_OPENED &&
             fold.orientation == FoldingFeature.Orientation.HORIZONTAL,
         isVerticalOrientation = fold.orientation == FoldingFeature.Orientation.VERTICAL,
@@ -210,10 +244,14 @@ actual fun rememberAccessibilityRecommendedTimeoutMs(desiredMs: Int): Long {
     val accessibilityManager = remember(ctx) {
         ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     }
-    return accessibilityManager?.getRecommendedTimeoutMillis(
-        desiredMs,
-        AccessibilityManager.FLAG_CONTENT_CONTROLS or AccessibilityManager.FLAG_CONTENT_TEXT,
-    )?.toLong()?.coerceAtLeast(desiredMs.toLong()) ?: desiredMs.toLong()
+    // Re-read when the window returns from accessibility settings, not on every OSD frame.
+    val focused = LocalWindowInfo.current.isWindowFocused
+    return remember(accessibilityManager, desiredMs, LocalConfiguration.current, focused) {
+        accessibilityManager?.getRecommendedTimeoutMillis(
+            desiredMs,
+            AccessibilityManager.FLAG_CONTENT_CONTROLS or AccessibilityManager.FLAG_CONTENT_TEXT,
+        )?.toLong()?.coerceAtLeast(desiredMs.toLong()) ?: desiredMs.toLong()
+    }
 }
 
 @Composable

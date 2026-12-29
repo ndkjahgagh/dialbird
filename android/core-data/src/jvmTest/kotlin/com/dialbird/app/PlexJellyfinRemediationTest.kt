@@ -501,7 +501,7 @@ class PlexJellyfinRemediationTest {
     // =========================================================================
     // P1-32 & P2-32: PlexTranscodeDownloader /decision pre-flight, resume reset,
     //                playlist shrink reset, sink reuse/batching, pause/cancel guard,
-    //                no wasted /stop on immediate start.m3u8 HTTP 500
+    //                bounded /stop on failed start.m3u8
     // =========================================================================
 
     @Test
@@ -533,6 +533,7 @@ class PlexJellyfinRemediationTest {
         val stopCalls = CopyOnWriteArrayList<String>()
         val segmentCount = AtomicInteger(15)
         val seg0Requests = AtomicInteger(0)
+        val corruptSegment = AtomicBoolean(false)
         val failStartWith500 = AtomicBoolean(false)
         val wifiConnected = AtomicBoolean(true)
         val dropWifiAfterSegment = AtomicInteger(-1)
@@ -573,7 +574,7 @@ class PlexJellyfinRemediationTest {
                             wifiConnected.set(false)
                         }
                         Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                            .body("[$idx]".encodeToByteArray().toResponseBody("video/mp2t".toMediaType())).build()
+                            .body((if (corruptSegment.get()) "<html>login</html>" else "S$idx!").encodeToByteArray().toResponseBody("video/mp2t".toMediaType())).build()
                     }
                     "/video/:/transcode/universal/stop" in url -> {
                         stopCalls.add(url)
@@ -620,7 +621,7 @@ class PlexJellyfinRemediationTest {
             )
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, done15.status)
             assertTrue(done15.localPath.endsWith(".ts"))
-            assertEquals((0 until 15).joinToString("") { "[$it]" }, File(done15.localPath).readText())
+            assertEquals((0 until 15).joinToString("") { "S$it!" }, File(done15.localPath).readText())
             val decIdx = requestSequence.indexOfFirst { "/video/:/transcode/universal/decision" in it }
             val startIdx = requestSequence.indexOfFirst { "/video/:/transcode/universal/start.m3u8" in it }
             assertTrue(decIdx in 0 until startIdx, "Expected /decision before start.m3u8")
@@ -664,7 +665,7 @@ class PlexJellyfinRemediationTest {
             )
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, resumed.status)
             assertEquals(2, seg0Requests.get(), "Resume after stopped session must restart cleanly from segment 0")
-            assertEquals((0 until 5).joinToString("") { "[$it]" }, File(resumed.localPath).readText())
+            assertEquals((0 until 5).joinToString("") { "S$it!" }, File(resumed.localPath).readText())
 
             // 3. Playlist shrink below checkpointed completedCount resets cleanly from segment 0
             segmentCount.set(3)
@@ -687,7 +688,20 @@ class PlexJellyfinRemediationTest {
                 sessionIdentifier = "sess-fixed",
             )
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, shrinkDone.status)
-            assertEquals("[0][1][2]", File(shrinkDone.localPath).readText())
+            assertEquals("S0!S1!S2!", File(shrinkDone.localPath).readText())
+
+            corruptSegment.set(true)
+            activeDownloader.enqueue(
+                downloadId = "dl_corrupt", item = item, mode = PlexDownloadMode.TRANSCODED_480P_2M,
+                baseUrl = baseUrl, token = "tok-dl",
+            )
+            val rejected = activeDownloader.downloadTranscoded(
+                downloadId = "dl_corrupt", item = item, mode = PlexDownloadMode.TRANSCODED_480P_2M,
+                config = cfg, baseUrl = baseUrl, routeTier = PlexRouteTier.WAN,
+            )
+            assertEquals(VodDownloadEntity.STATUS_FAILED, rejected.status)
+            assertFalse(File(rejected.localPath).exists())
+            corruptSegment.set(false)
 
             // 4. pause() cannot overwrite STATUS_CANCELLED
             activeDownloader.enqueue(
@@ -701,7 +715,7 @@ class PlexJellyfinRemediationTest {
             activeDownloader.pause("dl_cancel_guard")
             assertEquals(VodDownloadEntity.STATUS_CANCELLED, db.vodDownloadDao().getById("dl_cancel_guard")?.status)
 
-            // 5. Immediate start.m3u8 HTTP 500 when /decision returns 404 skips wasted stopTranscodeSession
+            // 5. Immediate start.m3u8 HTTP 500 when /decision returns 404 still attempts stopTranscodeSession
             stopCalls.clear()
             failStartWith500.set(true)
             val failOnlyClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
@@ -742,7 +756,7 @@ class PlexJellyfinRemediationTest {
                 routeTier = PlexRouteTier.WAN,
             )
             assertEquals(VodDownloadEntity.STATUS_FAILED, failed.status)
-            assertTrue(stopCalls.isEmpty(), "Should not call /stop when start.m3u8 failed immediately without starting a session")
+            assertEquals(1, stopCalls.size, "An ambiguous start must trigger one session stop")
         } finally {
             db.close()
             dir.deleteRecursively()

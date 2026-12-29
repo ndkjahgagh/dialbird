@@ -63,6 +63,7 @@ internal data class PlayerAudioSyncUiState(
     val channelOffsetMs: Int,
     val globalOffsetMs: Int,
     val hasChannelOverride: Boolean,
+    val canEdit: Boolean = true,
 ) {
     /**
      * Value shown and stepped by the currently selected scope so resetting a channel override to 0ms
@@ -95,17 +96,23 @@ internal fun resolveAudioSyncUiState(
     globalOffsetMs: Int,
     selectedScope: PlayerAudioSyncScope,
 ): PlayerAudioSyncUiState {
-    val canUseChannel = activeChannelId.isNotBlank() && isLiveStream && hasActiveChannel && !isMutationRestricted
+    val canUseChannel = activeChannelId.isNotBlank() && isLiveStream && hasActiveChannel
     val clampedChannel = channelPrefOffsetMs.coerceIn(-1000, 1000)
     val clampedGlobal = globalOffsetMs.coerceIn(-1000, 1000)
     val hasOverride = canUseChannel && clampedChannel != 0
-    val effectiveScope = if (canUseChannel) selectedScope else PlayerAudioSyncScope.GLOBAL
+    val effectiveScope = when {
+        !canUseChannel -> PlayerAudioSyncScope.GLOBAL
+        isMutationRestricted && hasOverride -> PlayerAudioSyncScope.CHANNEL
+        isMutationRestricted -> PlayerAudioSyncScope.GLOBAL
+        else -> selectedScope
+    }
     return PlayerAudioSyncUiState(
         canUseChannelScope = canUseChannel,
         scope = effectiveScope,
         channelOffsetMs = clampedChannel,
         globalOffsetMs = clampedGlobal,
         hasChannelOverride = hasOverride,
+        canEdit = !isMutationRestricted,
     )
 }
 
@@ -116,6 +123,7 @@ internal fun applyAudioSyncAdjustment(
     onSetChannelOffset: (channelId: String, offsetMs: Int) -> Unit,
     onSetGlobalOffset: (offsetMs: Int) -> Unit,
 ) {
+    if (!syncState.canEdit) return
     val clamped = nextOffsetMs.coerceIn(-1000, 1000)
     if (syncState.canUseChannelScope && syncState.scope == PlayerAudioSyncScope.CHANNEL && activeChannelId.isNotBlank()) {
         onSetChannelOffset(activeChannelId, clamped)
@@ -142,6 +150,7 @@ internal fun PlayerAudioSyncScopeHeader(
         DialbirdActionPill(
             label = stringResource(Res.string.guide_column_channel),
             selected = syncState.scope == PlayerAudioSyncScope.CHANNEL,
+            enabled = syncState.canEdit,
             selectable = true,
             accentTint = DialbirdAccentText,
             onClick = { onSelectScope(PlayerAudioSyncScope.CHANNEL) },
@@ -149,6 +158,7 @@ internal fun PlayerAudioSyncScopeHeader(
         DialbirdActionPill(
             label = stringResource(Res.string.common_global),
             selected = syncState.scope == PlayerAudioSyncScope.GLOBAL,
+            enabled = syncState.canEdit,
             selectable = true,
             accentTint = DialbirdAccentText,
             onClick = { onSelectScope(PlayerAudioSyncScope.GLOBAL) },
@@ -192,7 +202,8 @@ internal fun TrackSelectionDialog(
         title = stringResource(if (mode == TrackPickerMode.AUDIO) Res.string.player_audio_tracks else Res.string.player_captions_subtitles),
         onDismissRequest = onDismiss,
         maxWidth = 500.dp,
-        initialFocusRequester = firstFocus,
+        initialFocusRequester = firstFocus.takeUnless { audioEmptyFocusFallback && !audioSyncState.canEdit },
+        autoFocusCloseOnTv = audioEmptyFocusFallback && !audioSyncState.canEdit,
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
@@ -292,9 +303,10 @@ internal fun TrackSelectionDialog(
                                 }
                                 DialbirdActionPill(
                                     label = lbl,
+                                    enabled = audioSyncState.canEdit,
                                     selected = delta == 0 && displayedAudioOffsetMs == 0,
                                     accentTint = DialbirdGold,
-                                    focusRequester = if (audioEmptyFocusFallback && delta == 0) firstFocus else null,
+                                    focusRequester = if (audioEmptyFocusFallback && audioSyncState.canEdit && delta == 0) firstFocus else null,
                                     onClick = {
                                         val next = if (delta == 0) 0 else (displayedAudioOffsetMs + delta).coerceIn(-1000, 1000)
                                         onAdjustAudioSync(next)

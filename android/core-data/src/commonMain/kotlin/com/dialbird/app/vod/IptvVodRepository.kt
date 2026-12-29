@@ -127,13 +127,15 @@ class IptvVodRepository(
             if (wantEpisode) {
                 for ((k, detail) in detailCache.entriesSnapshot()) {
                     if (!k.startsWith(prefix)) continue
+                    if (!seriesId.isNullOrBlank() && seriesId != detail.item.id && seriesId != detail.item.providerItemId) continue
                     val ep = detail.seasons.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
-                    val parentItem = findItemLocked(prefix, seriesId ?: detail.item.id) ?: detail.item
+                    val parentItem = findItemLocked(prefix, detail.item.id) ?: detail.item
                     return parentItem to ep
                 }
                 for ((k, m3u) in m3uCatalogCache.entriesSnapshot()) {
                     if (k.sourceId != sourceId) continue
                     for ((sId, seasonsMap) in m3u.seriesEpisodesById) {
+                        if (!seriesId.isNullOrBlank() && sId != seriesId) continue
                         val ep = seasonsMap.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
                         val parentItem = m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == sId }
                             ?: continue

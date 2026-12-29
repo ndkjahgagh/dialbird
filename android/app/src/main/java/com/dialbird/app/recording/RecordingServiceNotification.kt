@@ -77,11 +77,8 @@ internal fun RecordingService.postLowStorageWarningNotification(item: Recording)
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ),
             )
-            val titleText = if (cachedParentalRestricted) {
-                locStr(R.string.app_name)
-            } else {
-                item.title.ifBlank { item.channelTitle }
-            }
+            // The active profile may have changed since admission.
+            val titleText = locStr(R.string.app_name)
             mgr.notify(
                 "low_storage_${item.id}",
                 RecordingScheduler.RESUME_HINT + 2,

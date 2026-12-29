@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fam_year">Em que ano você nasceu?</string>
+    <string name="fam_year_help">Sua resposta ajuda a definir a experiência de visualização. Ela fica neste dispositivo e nunca é salva.</string>
+    <string name="fam_digits">Ano de nascimento</string>
+    <string name="fam_invalid">Digite um ano válido com quatro dígitos.</string>
+    <string name="fam_continue">Continuar</string>
+    <string name="fam_library">Biblioteca da família</string>
+    <string name="fam_open">Abrir o Dialbird</string>
+    <string name="fam_manage">Gerenciar a biblioteca da família</string>
+    <string name="fam_demo">Ver demo</string>
+    <string name="fam_privacy">Política de privacidade</string>
+    <string name="fam_cancel">Cancelar</string>
+    <string name="fam_setup">Crie um PIN da família</string>
+    <string name="fam_confirm">Confirme o PIN da família</string>
+    <string name="fam_unlock">Digite o PIN da família</string>
+    <string name="fam_pin">PIN da família</string>
+    <string name="fam_pin_help">Use de 4 a 8 dígitos. Depois de criar o PIN, você vai precisar dele para gerenciar a biblioteca da família ou abrir o player padrão.</string>
+    <string name="fam_mismatch">Os PINs não coincidem. Digite o primeiro PIN novamente.</string>
+    <string name="fam_retry">Confira o PIN e tente de novo.</string>
+    <string name="fam_locked">Muitas tentativas. Tente de novo em um minuto.</string>
+    <string name="fam_error">Não foi possível verificar o PIN. Tente de novo.</string>
+    <string name="fam_backspace">Apagar</string>
+    <string name="fam_parent_failed">A verificação do responsável falhou. Volte à biblioteca da família para tentar novamente.</string>
+</resources>

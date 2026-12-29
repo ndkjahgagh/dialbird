@@ -8,8 +8,8 @@ import DialbirdCore
 /// - On iOS/iPadOS, stores downloads in `Application Support/Dialbird/Downloads` (excluded from iCloud backup).
 /// - On tvOS, stores downloads in `.cachesDirectory/Dialbird/Downloads` because tvOS reserves persistent
 ///   application support storage; exposes `isTvCacheOnly` so the UI surfaces a clear cache-eviction notice.
-/// - Supports `URLSessionConfiguration.background` transfers so large downloads survive past iOS's ~30 s
-///   `beginBackgroundTask` budget, and shares the consolidated `AppleNetworkPathObserver.shared` (`A-BUG-3`).
+/// - AppModel pauses shared foreground transfers on background entry. The finite system task
+///   gives the downloader time to checkpoint progress for manual resume.
 final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessionDownloadDelegate, @unchecked Sendable {
     #if os(tvOS)
     static let isTvCacheOnly: Bool = true
@@ -460,6 +460,9 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     private func beginBackgroundTaskIfNeeded() {
         guard backgroundTaskId == .invalid else { return }
         backgroundTaskId = beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated {
+                AppModel.running?.pauseForegroundDownloads()
+            }
             self?.endBackgroundTaskIfNeeded()
         }
     }

@@ -1,11 +1,13 @@
 package com.dialbird.app.player
 
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -22,6 +24,8 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -77,6 +81,46 @@ class WholeFramePlaybackDeviceTest {
     fun tearDown() {
         socket.close()
         if (::pool.isInitialized) rule.runOnUiThread { pool.releaseAll() }
+    }
+
+    @Test
+    fun tenLocalChannelChangesRenderTheirFirstVideoFrame() {
+        val slot = rule.runOnUiThread {
+            pool.getOrCreateSlot(
+                slotIndex = 0,
+                isMultiView = false,
+                enableMediaSession = false,
+                config = PlayerEngineConfig(useLibassForAss = false),
+            ).also { it.player.setVideoSurfaceView(view) }
+        }
+        repeat(10) { index ->
+            val path = "channel-$index.ts"
+            val rendered = CountDownLatch(1)
+            var startedAt = 0L
+            var firstFrameMs = 0L
+            val listener = object : Player.Listener {
+                override fun onRenderedFirstFrame() {
+                    if (rendered.count == 0L) return
+                    if (slot.player.currentMediaItem?.localConfiguration?.uri?.lastPathSegment != path) return
+                    firstFrameMs = SystemClock.elapsedRealtime() - startedAt
+                    rendered.countDown()
+                }
+            }
+            try {
+                rule.runOnUiThread {
+                    slot.player.addListener(listener)
+                    startedAt = SystemClock.elapsedRealtime()
+                    pool.playStream(slot, path, ResolvedPlaybackRequest("$base/$path", "Dialbird test", allowPrivateLan = true))
+                }
+                assertTrue("No rendered frame for channel $index", rendered.await(20, TimeUnit.SECONDS))
+                instrumentation.sendStatus(2, Bundle().apply {
+                    putInt("channelIndex", index)
+                    putLong("firstFrameMs", firstFrameMs)
+                })
+            } finally {
+                rule.runOnUiThread { slot.player.removeListener(listener) }
+            }
+        }
     }
 
     @Test fun liveTransportStreamKeepsMoving() = assertKeepsMoving { openLive("live.ts") }

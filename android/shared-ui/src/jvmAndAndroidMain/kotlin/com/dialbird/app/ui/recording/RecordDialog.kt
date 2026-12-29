@@ -1,15 +1,20 @@
 package com.dialbird.app.ui.recording
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -24,10 +29,12 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -45,6 +52,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.recording.RecordingTarget
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.rememberPlatformDialogBoundsPx
 import com.dialbird.app.ui.DialbirdDatePickerDialog
 import com.dialbird.app.ui.DialbirdTimePickerDialog
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
@@ -90,7 +98,12 @@ private val RECORDING_TIME_STEPPERS: List<RecordingTimeStepperSpec> = listOf(
 )
 
 internal sealed interface RecordWindowResult {
-    data class Valid(val startMs: Long, val endMs: Long) : RecordWindowResult
+    data class Valid(
+        val startMs: Long,
+        val endMs: Long,
+        // Local recordings start at the current time. Server retries identify the original guide window.
+        val dispatcharrStartMs: Long = startMs,
+    ) : RecordWindowResult
     data object ErrFutureTime : RecordWindowResult
     data object ErrProgrammeEnded : RecordWindowResult
     data object ErrDurationRange : RecordWindowResult
@@ -119,7 +132,9 @@ internal fun validateRecordWindow(
             ?: return RecordWindowResult.ErrDurationRange
         startMs + count * 60_000L
     }
-    return RecordWindowResult.Valid(startMs, endMs)
+    return RecordWindowResult.Valid(
+        startMs, endMs, if (fromGuide && guideStartSec != null) guideStartSec * 1000L else startMs,
+    )
 }
 
 internal fun resolveRecordTargetLocation(
@@ -167,6 +182,65 @@ internal fun rememberDebouncedFilteredChannels(
         }
     }
     return filtered
+}
+
+@Composable
+internal fun useInlineRecordingActions(): Boolean {
+    val density = LocalDensity.current
+    val height = rememberPlatformDialogBoundsPx().second
+    val ime = WindowInsets.ime
+    val inlineActions by remember(height, density, ime) {
+        androidx.compose.runtime.derivedStateOf {
+            with(density) { (height - ime.getBottom(this)).toDp() < 210.dp + 90.dp * fontScale }
+        }
+    }
+    return inlineActions
+}
+
+@Composable
+internal fun RecordingFooter(alert: String?, inline: Boolean, attempt: Int, actions: @Composable () -> Unit) {
+    if (inline) {
+        // On short windows the controls scroll with the form. Two nested vertical
+        // scrollers here would leave the editable area smaller than a single field.
+        if (alert != null) {
+            val errorLocation = remember { BringIntoViewRequester() }
+            Text(
+                alert,
+                color = DialbirdRose,
+                modifier = Modifier.bringIntoViewRequester(errorLocation)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            LaunchedEffect(alert, attempt) {
+                withFrameNanos { }
+                errorLocation.bringIntoView()
+            }
+        }
+        actions()
+        return
+    }
+    // The scaffold measures its footer before the form. Leave room for at least
+    // one editable field even when translated labels wrap to several rows.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scroll = rememberScrollState()
+        LaunchedEffect(alert, attempt) {
+            if (alert != null) scroll.scrollTo(0)
+        }
+        Column(
+            modifier = Modifier.fillMaxWidth()
+                .heightIn(max = (maxHeight - 72.dp).coerceAtLeast(48.dp))
+                .verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (alert != null) {
+                Text(
+                    alert,
+                    color = DialbirdRose,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            actions()
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -284,158 +358,139 @@ fun RecordDialog(
         }
     }
 
-    AdaptiveDialogScaffold(
-        title = stringResource(if (timed) Res.string.guide_schedule_recording else Res.string.recordings_dialog_record_live),
-        onDismissRequest = { if (!busy) onDismiss() },
-        maxWidth = 560.dp,
-        dismissEnabled = !busy,
-        initialFocusRequester = if (confirmPreemption || notRecordable != null) first else primary,
-        footer = {
-            // Beside the buttons, because the end of the scrolling part is out of sight on a TV.
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                (notRecordable ?: error)?.let {
-                    Text(
-                        it,
-                        color = DialbirdRose,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+    val formScroll = rememberScrollState()
+    val dateFocus = remember { FocusRequester() }
+    val timeFocus = remember { FocusRequester() }
+    var returnFocus by remember { mutableStateOf<FocusRequester?>(null) }
+
+    if (showDatePicker) {
+        DialbirdDatePickerDialog(
+            initialDate = selectedZoned.toLocalDate(),
+            onDateSelected = { chosenDate ->
+                startMs = resolveLocalPicker(selectedZoned.toLocalDateTime().with(chosenDate))
+                userChoseTargetLocation = true
+                error = null
+                showDatePicker = false
+            },
+            onDismiss = { showDatePicker = false },
+        )
+        return
+    }
+    if (showTimePicker) {
+        DialbirdTimePickerDialog(
+            initialHour = selectedZoned.hour,
+            initialMinute = selectedZoned.minute,
+            is24Hour = use24Hour,
+            onTimeSelected = { h, m ->
+                startMs = resolveLocalPicker(selectedZoned.toLocalDateTime().withHour(h).withMinute(m))
+                userChoseTargetLocation = true
+                error = null
+                showTimePicker = false
+            },
+            onDismiss = { showTimePicker = false },
+        )
+        return
+    }
+
+    val inlineActions = useInlineRecordingActions()
+    var attempt by remember { mutableIntStateOf(0) }
+    val controls: @Composable () -> Unit = {
+        RecordingFooter(notRecordable ?: error, inlineActions, attempt) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                DialbirdActionPill(
+                    stringResource(if (confirmPreemption && !followCapture) Res.string.recordings_keep_watching else Res.string.common_cancel),
+                    focusRequester = first,
+                    enabled = !busy,
+                    onClick = onDismiss,
+                )
+                // UI-P1-18: Keep Schedule actionable when exact-alarm permission is missing so tapping it
+                // directly opens Android's exact-alarm grant screen instead of silently disabling.
+                DialbirdActionPill(
+                    stringResource(
+                        when {
+                            !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
+                            timed -> Res.string.recordings_schedule_action
+                            followCapture -> Res.string.recordings_watch_capture
+                            confirmPreemption -> Res.string.recordings_stop_and_record
+                            else -> Res.string.recordings_record_now
+                        }
+                    ),
+                    focusRequester = primary,
+                    selected = true,
+                    enabled = !busy && notRecordable == null,
+                ) {
+                    attempt++
+                    if (!targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31) {
+                        grantExactAlarm()
+                        return@DialbirdActionPill
+                    }
+                    val now = System.currentTimeMillis()
+                    val window = validateRecordWindow(
+                        fromGuide = fromGuide,
+                        timed = timed,
+                        nowMs = now,
+                        guideStartSec = startSec,
+                        guideEndSec = endSec,
+                        customStartMs = startMs,
+                        durationMinutesText = minutes,
                     )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DialbirdActionPill(
-                        stringResource(if (confirmPreemption && !followCapture) Res.string.recordings_keep_watching else Res.string.common_cancel),
-                        focusRequester = first,
-                        enabled = !busy,
-                        onClick = onDismiss,
-                    )
-                    // UI-P1-18: Keep Schedule actionable when exact-alarm permission is missing so tapping it
-                    // directly opens Android's exact-alarm grant screen instead of silently disabling.
-                    DialbirdActionPill(
-                        stringResource(
-                            when {
-                                !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
-                                timed -> Res.string.recordings_schedule_action
-                                followCapture -> Res.string.recordings_watch_capture
-                                confirmPreemption -> Res.string.recordings_stop_and_record
-                                else -> Res.string.recordings_record_now
-                            }
-                        ),
-                        focusRequester = primary,
-                        selected = true,
-                        enabled = !busy && notRecordable == null,
-                    ) {
-                        if (!targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31) {
-                            grantExactAlarm()
+                    val validWindow = when (window) {
+                        is RecordWindowResult.Valid -> window
+                        RecordWindowResult.ErrFutureTime -> {
+                            error = errFutureTime
                             return@DialbirdActionPill
                         }
-                        val now = System.currentTimeMillis()
-                        val window = validateRecordWindow(
-                            fromGuide = fromGuide,
-                            timed = timed,
-                            nowMs = now,
-                            guideStartSec = startSec,
-                            guideEndSec = endSec,
-                            customStartMs = startMs,
-                            durationMinutesText = minutes,
-                        )
-                        val validWindow = when (window) {
-                            is RecordWindowResult.Valid -> window
-                            RecordWindowResult.ErrFutureTime -> {
-                                error = errFutureTime
-                                return@DialbirdActionPill
-                            }
-                            RecordWindowResult.ErrProgrammeEnded -> {
-                                error = errProgrammeEnded
-                                return@DialbirdActionPill
-                            }
-                            RecordWindowResult.ErrDurationRange -> {
-                                error = errDurationRange
-                                return@DialbirdActionPill
-                            }
-                        }
-                        val ms = validWindow.startMs
-                        val until = validWindow.endMs
-                        if (followCapture && canFollow && ms <= now) {
-                            if (!viewModel.canRecordAndWatch(channel, desktop)) {
-                                error = followUnavailable
-                                return@DialbirdActionPill
-                            }
-                            busy = true
-                            error = null
-                            scope.launch {
-                                val failure = try {
-                                    val priorToast = viewModel.toastState.value
-                                    val priorRecIds = viewModel.uiState.value.recordings.mapTo(HashSet()) { it.id }
-                                    viewModel.playback.recordAndWatch(
-                                        channel = channel,
-                                        title = title.trim(),
-                                        startMs = ms,
-                                        endMs = until,
-                                        postPadding = postPaddingMin,
-                                        desktop = desktop,
-                                        unavailableMessage = followUnavailable,
-                                    )
-                                    val settled = withTimeoutOrNull(1_500L) {
-                                        combine(viewModel.uiState, viewModel.toastState) { st, toast -> st to toast }
-                                            .first { (st, toast) ->
-                                                val hasNewRec = st.recordings.any {
-                                                    it.id !in priorRecIds && it.channelId == channel.channelId
-                                                }
-                                                val handedOff = !st.singlePlayer.isSinglePlayerOpen &&
-                                                    st.activeSection == NavSection.RECORDINGS
-                                                hasNewRec || handedOff || (toast != null && toast !== priorToast)
-                                            }
-                                    }
-                                    val curState = settled?.first ?: viewModel.uiState.value
-                                    val curToast = settled?.second ?: viewModel.toastState.value
-                                    val started = curState.recordings.any {
-                                        it.id !in priorRecIds && it.channelId == channel.channelId
-                                    } || (!curState.singlePlayer.isSinglePlayerOpen && curState.activeSection == NavSection.RECORDINGS)
-                                    when {
-                                        started -> null
-                                        curToast != null && curToast !== priorToast -> curToast.message
-                                        else -> followUnavailable
-                                    }
-                                } catch (c: CancellationException) {
-                                    throw c
-                                } catch (t: Throwable) {
-                                    t.message?.takeIf { it.isNotBlank() } ?: errRecordFailed
-                                } finally {
-                                    busy = false
-                                }
-                                if (failure == null) {
-                                    onDismiss()
-                                } else {
-                                    error = failure
-                                }
-                            }
+                        RecordWindowResult.ErrProgrammeEnded -> {
+                            error = errProgrammeEnded
                             return@DialbirdActionPill
                         }
-                        val localStart = if (timed || fromGuide) maxOf(now, ms - prePaddingMin * 60_000L) else ms
-                        if (!targetingServer && localStart <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
-                            confirmPreemption = true
+                        RecordWindowResult.ErrDurationRange -> {
+                            error = errDurationRange
+                            return@DialbirdActionPill
+                        }
+                    }
+                    val ms = validWindow.startMs
+                    val until = validWindow.endMs
+                    if (followCapture && canFollow && ms <= now) {
+                        if (!viewModel.canRecordAndWatch(channel, desktop)) {
+                            error = followUnavailable
                             return@DialbirdActionPill
                         }
                         busy = true
+                        error = null
                         scope.launch {
-                            error = try {
-                                if (targetingServer) {
-                                    viewModel.scheduleDispatcharrRecording(
-                                        channel = channel,
-                                        title = title.trim(),
-                                        startMs = ms,
-                                        endMs = until,
-                                        prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                        postPaddingMin = postPaddingMin,
-                                    )
-                                } else {
-                                    viewModel.addRecording(
-                                        channel = channel,
-                                        title = title.trim(),
-                                        startMs = ms,
-                                        endMs = until,
-                                        prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                        postPaddingMin = postPaddingMin,
-                                    )
+                            val failure = try {
+                                val priorToast = viewModel.toastState.value
+                                val priorRecIds = viewModel.uiState.value.recordings.mapTo(HashSet()) { it.id }
+                                viewModel.playback.recordAndWatch(
+                                    channel = channel,
+                                    title = title.trim(),
+                                    startMs = ms,
+                                    endMs = until,
+                                    postPadding = postPaddingMin,
+                                    desktop = desktop,
+                                    unavailableMessage = followUnavailable,
+                                )
+                                val settled = withTimeoutOrNull(1_500L) {
+                                    combine(viewModel.uiState, viewModel.toastState) { st, toast -> st to toast }
+                                        .first { (st, toast) ->
+                                            val hasNewRec = st.recordings.any {
+                                                it.id !in priorRecIds && it.channelId == channel.channelId
+                                            }
+                                            val handedOff = !st.singlePlayer.isSinglePlayerOpen &&
+                                                st.activeSection == NavSection.RECORDINGS
+                                            hasNewRec || handedOff || (toast != null && toast !== priorToast)
+                                        }
+                                }
+                                val curState = settled?.first ?: viewModel.uiState.value
+                                val curToast = settled?.second ?: viewModel.toastState.value
+                                val started = curState.recordings.any {
+                                    it.id !in priorRecIds && it.channelId == channel.channelId
+                                } || (!curState.singlePlayer.isSinglePlayerOpen && curState.activeSection == NavSection.RECORDINGS)
+                                when {
+                                    started -> null
+                                    curToast != null && curToast !== priorToast -> curToast.message
+                                    else -> followUnavailable
                                 }
                             } catch (c: CancellationException) {
                                 throw c
@@ -444,15 +499,64 @@ fun RecordDialog(
                             } finally {
                                 busy = false
                             }
-                            if (error == null) onDismiss()
+                            if (failure == null) {
+                                onDismiss()
+                            } else {
+                                error = failure
+                            }
                         }
+                        return@DialbirdActionPill
+                    }
+                    val localStart = if (timed || fromGuide) maxOf(now, ms - prePaddingMin * 60_000L) else ms
+                    if (!targetingServer && localStart <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
+                        confirmPreemption = true
+                        return@DialbirdActionPill
+                    }
+                    busy = true
+                    scope.launch {
+                        error = try {
+                            if (targetingServer) {
+                                viewModel.scheduleDispatcharrRecording(
+                                    channel = channel,
+                                    title = title.trim(),
+                                    startMs = validWindow.dispatcharrStartMs,
+                                    endMs = until,
+                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                    postPaddingMin = postPaddingMin,
+                                )
+                            } else {
+                                viewModel.addRecording(
+                                    channel = channel,
+                                    title = title.trim(),
+                                    startMs = ms,
+                                    endMs = until,
+                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                    postPaddingMin = postPaddingMin,
+                                )
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            t.message?.takeIf { it.isNotBlank() } ?: errRecordFailed
+                        } finally {
+                            busy = false
+                        }
+                        if (error == null) onDismiss()
                     }
                 }
             }
-        },
+        }
+    }
+    AdaptiveDialogScaffold(
+        title = stringResource(if (timed) Res.string.guide_schedule_recording else Res.string.recordings_dialog_record_live),
+        onDismissRequest = { if (!busy) onDismiss() },
+        maxWidth = 560.dp,
+        dismissEnabled = !busy,
+        initialFocusRequester = if (confirmPreemption || notRecordable != null) first else returnFocus ?: primary,
+        footer = if (inlineActions) null else controls,
     ) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            Modifier.fillMaxWidth().verticalScroll(formScroll),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(channel.title, color = DialbirdAccentText)
@@ -478,7 +582,7 @@ fun RecordDialog(
                 } else {
                     Modifier
                 }
-                Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DialbirdActionPill(stringResource(Res.string.common_now), selected = !timed, selectable = true, modifier = nowLaterDownMod) {
                         timed = false
                         userChoseTargetLocation = true
@@ -515,9 +619,15 @@ fun RecordDialog(
                         }
                     } else {
                         // UI-P2-05: Dialbird-themed Compose Date/Time pickers instead of legacy Holo dialogs.
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            DialbirdActionPill(dateLabel) { showDatePicker = true }
-                            DialbirdActionPill(LocaleFormatters.bidiWrap(timeWithZoneLabel, isRtl)) { showTimePicker = true }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DialbirdActionPill(dateLabel, focusRequester = dateFocus) {
+                                returnFocus = dateFocus
+                                showDatePicker = true
+                            }
+                            DialbirdActionPill(LocaleFormatters.bidiWrap(timeWithZoneLabel, isRtl), focusRequester = timeFocus) {
+                                returnFocus = timeFocus
+                                showTimePicker = true
+                            }
                         }
                         Text(
                             stringResource(Res.string.recordings_local_time_zone, LocaleFormatters.bidiWrap(zone.id, isRtl)),
@@ -530,6 +640,7 @@ fun RecordDialog(
                     onValueChange = {
                         if (it.length <= 4 && it.all(Char::isDigit)) {
                             minutes = it
+                            if (error == errDurationRange) error = null
                             userChoseTargetLocation = true
                         }
                     },
@@ -542,12 +653,19 @@ fun RecordDialog(
                 )
             }
             if (timed || fromGuide) {
+                val prePaddingLabel = stringResource(Res.string.recordings_pre_padding_label)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(Res.string.recordings_pre_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
+                    Text(prePaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
                             val lbl = stringResource(Res.string.common_minutes_label, mins)
-                            DialbirdActionPill(lbl, selected = prePaddingMin == mins, selectable = true, accentTint = DialbirdGold) {
+                            DialbirdActionPill(
+                                lbl,
+                                selected = prePaddingMin == mins,
+                                selectable = true,
+                                accentTint = DialbirdGold,
+                                contentDescription = "$prePaddingLabel: $lbl",
+                            ) {
                                 prePaddingMin = mins
                                 userChoseTargetLocation = true
                             }
@@ -555,12 +673,19 @@ fun RecordDialog(
                     }
                 }
             }
+            val postPaddingLabel = stringResource(Res.string.recordings_post_padding_label)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(Res.string.recordings_post_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
+                Text(postPaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                 FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
                         val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
-                        DialbirdActionPill(lbl, selected = postPaddingMin == mins, selectable = true, accentTint = DialbirdGold) {
+                        DialbirdActionPill(
+                            lbl,
+                            selected = postPaddingMin == mins,
+                            selectable = true,
+                            accentTint = DialbirdGold,
+                            contentDescription = "$postPaddingLabel: $lbl",
+                        ) {
                             postPaddingMin = mins
                             userChoseTargetLocation = true
                         }
@@ -570,7 +695,7 @@ fun RecordDialog(
             if (canServerRecord) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(stringResource(Res.string.recordings_target_label), color = DialbirdTextMuted, fontSize = 12.sp)
-                    Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.recordings_target_dispatcharr),
                             selected = targetingServer,
@@ -639,38 +764,13 @@ fun RecordDialog(
                     }
                 }
             }
+            if (inlineActions) controls()
         }
         LaunchedEffect(confirmPreemption) {
             if (confirmPreemption) runCatching { first.requestFocus() }
         }
     }
 
-    if (showDatePicker) {
-        DialbirdDatePickerDialog(
-            initialDate = selectedZoned.toLocalDate(),
-            onDateSelected = { chosenDate ->
-                startMs = resolveLocalPicker(selectedZoned.toLocalDateTime().with(chosenDate))
-                userChoseTargetLocation = true
-                error = null
-                showDatePicker = false
-            },
-            onDismiss = { showDatePicker = false },
-        )
-    }
-    if (showTimePicker) {
-        DialbirdTimePickerDialog(
-            initialHour = selectedZoned.hour,
-            initialMinute = selectedZoned.minute,
-            is24Hour = use24Hour,
-            onTimeSelected = { h, m ->
-                startMs = resolveLocalPicker(selectedZoned.toLocalDateTime().withHour(h).withMinute(m))
-                userChoseTargetLocation = true
-                error = null
-                showTimePicker = false
-            },
-            onDismiss = { showTimePicker = false },
-        )
-    }
 }
 
 @Composable
@@ -688,20 +788,50 @@ internal fun RecordingChannelPickerDialog(
         maxWidth = 520.dp,
         initialFocusRequester = pickerInitialFocus,
     ) {
-        ClubhouseTextField(
-            value = search,
-            onValueChange = { search = it },
-            label = { Text(stringResource(Res.string.recordings_search_channels)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().focusRequester(pickerInitialFocus),
+        RecordingChannelChoices(
+            channels = pickerFiltered,
+            query = search,
+            onQueryChange = { search = it },
+            searchFocus = pickerInitialFocus,
+            onSelect = onSelect,
         )
-        LazyColumn(
-            modifier = Modifier.heightIn(max = 380.dp).weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(pickerFiltered, key = { it.channelId }, contentType = { "rec_picker_ch" }) { ch ->
-                DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) { onSelect(ch) }
+    }
+}
+
+// Keep the search box and results in one scroll region. At 200% on a short TV or
+// above a phone IME, a fixed search field can otherwise consume the entire list.
+@Composable
+internal fun ColumnScope.RecordingChannelChoices(
+    channels: List<ChannelEntity>,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    searchFocus: FocusRequester,
+    onSelect: (ChannelEntity) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp).weight(1f, fill = false),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item(key = "rec_search", contentType = "rec_picker_search") {
+            ClubhouseTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                label = { Text(stringResource(Res.string.recordings_search_channels)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
+            )
+        }
+        if (channels.isEmpty()) {
+            item(key = "rec_empty", contentType = "rec_picker_empty") {
+                Text(
+                    stringResource(Res.string.browse_no_matching_channels),
+                    color = DialbirdTextMuted,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
+        }
+        items(channels, key = { "rec_channel_${it.channelId}" }, contentType = { "rec_picker_ch" }) { ch ->
+            DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) { onSelect(ch) }
         }
     }
 }

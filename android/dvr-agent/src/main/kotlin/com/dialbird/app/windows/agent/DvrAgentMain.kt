@@ -689,7 +689,7 @@ object DvrAgentRunner {
                         }
                         else -> {
                             failedRefreshStreak = 0
-                            DaemonAutoDvrEvaluator.INTERVAL_MS
+                            epgRefresher.nextDelayMs()
                         }
                     }
                     delay(nextDelayMs)

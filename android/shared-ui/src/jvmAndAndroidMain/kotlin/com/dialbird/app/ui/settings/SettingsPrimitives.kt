@@ -76,7 +76,8 @@ internal fun Modifier.settingTargetAnchor(target: SettingTarget): Modifier {
         .then(if (bringIntoView != null) Modifier.bringIntoViewRequester(bringIntoView) else Modifier)
         .then(
             if (highlighted) {
-                Modifier.border(2.dp, DialbirdGold, SettingsInsetShape)
+                val shape = if (target == SettingTarget.HiddenChannels) SettingsCardShape else SettingsInsetShape
+                Modifier.border(2.dp, DialbirdGold, shape)
             } else {
                 Modifier
             },

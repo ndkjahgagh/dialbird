@@ -1,7 +1,6 @@
 package com.dialbird.app.store
 
 import com.dialbird.app.DialbirdStore
-import com.dialbird.app.DialbirdStoreKeys
 import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.GuideCombinedSearchResult
 import com.dialbird.app.GuideProgramFilter
@@ -68,7 +67,7 @@ internal class EpgGuideCoordinator(
     private val cachedSummaryByChannelId = HashMap<String, List<EpgProgramEntity>>()
     private val cachedSummaryRefreshAt = HashMap<String, Long>()
     private val cachedSummaryChannelSig = HashMap<String, Long>()
-    private var lastReplayLoadKey: Triple<Long, Long, String>? = null
+    @Volatile private var lastReplayLoadKey: Pair<EpgRebuildKey, Int>? = null
 
     // P47: Cache past-window named provider events per (epgRevision, sourcesSig) so 300 s ticks
     // query only now..now+24h instead of re-reading up to 14 days of full EPG rows every 5 minutes.
@@ -134,14 +133,12 @@ internal class EpgGuideCoordinator(
     private var lastCompletedRebuildKey: EpgRebuildKey? = null
     private var lastCompletedRebuildAtMs: Long = Long.MIN_VALUE
 
-    fun rebuildEpgAndSportsIndex(fromForeground: Boolean = false) {
-        val currentState = store.uiStateHolder.value
-        if (!currentState.enabledModules.iptvLive) return
+    private fun guideKey(currentState: MainUiState): EpgRebuildKey {
         val enabledSourcesPre = currentState.sources.filter { it.enabled }
         val preSourcesSig = enabledSourcesPre.fold(1) { acc, s ->
             31 * acc + (s.id.hashCode() * 31 + s.epgOffsetMinutes) * 31 + s.priority
         }
-        val currentRebuildKey = EpgRebuildKey(
+        return EpgRebuildKey(
             catalogRev = currentState.catalogRevision,
             epgRev = SyncRepository.epgRevision.value,
             profileId = currentState.activeProfile.id,
@@ -150,6 +147,14 @@ internal class EpgGuideCoordinator(
             channelPrefs = guidePrefs(currentState.channelPrefs),
             profile = currentState.activeProfile,
         )
+    }
+
+    private fun replayKey(state: MainUiState) = guideKey(state) to state.guideMappingRevision
+
+    fun rebuildEpgAndSportsIndex(fromForeground: Boolean = false) {
+        val currentState = store.uiStateHolder.value
+        if (!currentState.enabledModules.iptvLive) return
+        val currentRebuildKey = guideKey(currentState)
         // Never leave cards from a previous profile or guide mapping on screen
         // during the deferred cold sports sweep.
         if (currentState.providerEvents.isNotEmpty() &&
@@ -167,12 +172,8 @@ internal class EpgGuideCoordinator(
             refreshGuideHealth()
         }
         if (currentState.tvGuideReplaysOnly) {
-            val replayKey = Triple(
-                SyncRepository.epgRevision.value,
-                currentState.catalogRevision,
-                currentState.activeProfile.id,
-            )
-            if (replayKey != lastReplayLoadKey) {
+            if ((currentRebuildKey to currentState.guideMappingRevision) != lastReplayLoadKey) {
+                store.uiStateHolder.update { it.copy(replayWindowProgramsByChannelId = emptyMap()) }
                 loadReplayWindowProgramsAsync()
             }
         }
@@ -1013,12 +1014,11 @@ internal class EpgGuideCoordinator(
     fun loadReplayWindowProgramsAsync() {
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_REPLAY_GUIDE_LOAD, store.ioDispatcher) {
             val st = store.uiStateHolder.value
-            val replayKey = Triple(SyncRepository.epgRevision.value, st.catalogRevision, st.activeProfile.id)
+            val requestedKey = replayKey(st)
             val rawCatchup = st.visibleChannels.filter { it.hasCatchup }
             if (rawCatchup.isEmpty()) {
-                lastReplayLoadKey = replayKey
                 withContext(store.mainImmediate) {
-                    store.uiStateHolder.update { it.copy(replayWindowProgramsByChannelId = emptyMap()) }
+                    publishReplayWindow(requestedKey, emptyMap())
                 }
                 return@launchKeyed
             }
@@ -1074,12 +1074,19 @@ internal class EpgGuideCoordinator(
                 }
             }
             ensureActive()
-            lastReplayLoadKey = replayKey
-            withContext(store.mainImmediate) {
-                if (store.uiStateHolder.value.tvGuideReplaysOnly) {
-                    store.uiStateHolder.update { it.copy(replayWindowProgramsByChannelId = loaded) }
-                }
-            }
+            withContext(store.mainImmediate) { publishReplayWindow(requestedKey, loaded) }
+        }
+    }
+
+    private fun publishReplayWindow(
+        requestedKey: Pair<EpgRebuildKey, Int>,
+        rows: Map<String, List<EpgProgramEntity>>,
+    ) {
+        store.uiStateHolder.update { current ->
+            if (current.tvGuideReplaysOnly && replayKey(current) == requestedKey) {
+                lastReplayLoadKey = requestedKey
+                current.copy(replayWindowProgramsByChannelId = rows)
+            } else current
         }
     }
 
@@ -1146,8 +1153,8 @@ internal class EpgGuideCoordinator(
         }
     }
 
-    fun setDirectorySearchQuery(q: String) {
-        store.storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH, q)
+    fun setDirectorySearchQuery(query: String) {
+        val q = query.take(256)
         store.jobs.cancel(ParentalSessionCoordinator.JOB_SEARCH)
         store.uiStateHolder.update {
             it.copy(
@@ -1175,7 +1182,8 @@ internal class EpgGuideCoordinator(
             val rawTokens = trimmed.split(searchTokenSplitRe).map { it.trim() }.filter { it.isNotEmpty() }
             val normTokens = rawTokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
             val directAndPrefHits = HashSet<String>()
-            for (ch in stSnap.visibleChannels) {
+            for ((index, ch) in stSnap.visibleChannels.withIndex()) {
+                if (index % 256 == 0) ensureActive()
                 val pref = safeChPrefs[ch.channelId]
                 if (matchesDirectoryQuery(ch, pref, trimmed, normTrimmed, rawTokens, normTokens)) {
                     directAndPrefHits.add(ch.channelId)
@@ -1502,11 +1510,13 @@ internal class EpgGuideCoordinator(
                             cur.copy(
                                 effectiveGuideIds = cached,
                                 guideMappingRevision = cur.guideMappingRevision + 1,
+                                replayWindowProgramsByChannelId = emptyMap(),
                             )
                         } else {
                             cur
                         }
                     }
+                    if (store.uiStateHolder.value.tvGuideReplaysOnly) loadReplayWindowProgramsAsync()
                 }
                 return cached
             }
@@ -1568,11 +1578,13 @@ internal class EpgGuideCoordinator(
                     cur.copy(
                         effectiveGuideIds = resolved,
                         guideMappingRevision = cur.guideMappingRevision + 1,
+                        replayWindowProgramsByChannelId = emptyMap(),
                     )
                 } else {
                     cur
                 }
             }
+            if (store.uiStateHolder.value.tvGuideReplaysOnly) loadReplayWindowProgramsAsync()
         }
         return resolved
     }

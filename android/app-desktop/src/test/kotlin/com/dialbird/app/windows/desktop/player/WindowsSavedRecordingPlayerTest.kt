@@ -30,13 +30,7 @@ class WindowsSavedRecordingPlayerTest {
         val tempDir = Files.createTempDirectory("dialbird-saved-player-").toFile()
         val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
         val creds = DesktopCredentialStore(paths.secretsFile)
-        val mediaFile = System.getProperty("dialbird.testMedia.dir")?.let(::File)
-            ?.resolve("test_1080p60_ch1.ts")
-            ?.takeIf { it.isFile }
-            ?: File("windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
-            ?: File("../windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
-            ?: File(requireNotNull(System.getProperty("dialbird.testMedia.ts")))
-        check(mediaFile.isFile) { "Missing saved recording fixture: $mediaFile" }
+        val mediaFile = transportStream()
         val stagedMediaFile = File(paths.recordingsDir, mediaFile.name).also {
             mediaFile.copyTo(it, overwrite = true)
         }
@@ -77,6 +71,128 @@ class WindowsSavedRecordingPlayerTest {
         } finally {
             player.release()
             tempDir.deleteRecursively()
+        }
+    }
+
+    private fun transportStream(): File {
+        val mediaFile = System.getProperty("dialbird.testMedia.dir")?.let(::File)
+            ?.resolve("test_1080p60_ch1.ts")
+            ?.takeIf { it.isFile }
+            ?: File("windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
+            ?: File("../windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
+            ?: File(requireNotNull(System.getProperty("dialbird.testMedia.ts")))
+        check(mediaFile.isFile) { "Missing saved recording fixture: $mediaFile" }
+        return mediaFile
+    }
+
+    @Test
+    fun localRecordingFinalizedWhilePausedPlaysTheAppendedTail() = runBlocking {
+        assumeTrue("The growing TS test needs Windows libmpv", Platform.isWindows() && LibMpvNative.isAvailable())
+        val tempDir = Files.createTempDirectory("dialbird-growing-player-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val source = transportStream()
+        val staged = source.copyTo(File(paths.recordingsDir, "growing.ts"))
+        val prefix = (staged.length() / 2 / 188) * 188
+        java.io.RandomAccessFile(staged, "rw").use { it.setLength(prefix) }
+        val growing = java.util.concurrent.atomic.AtomicBoolean(true)
+        val player = WindowsSavedRecordingPlayer(
+            paths = paths,
+            smbSecretStore = DesktopCredentialStore(paths.secretsFile),
+            smbRelativePath = "",
+            expectedTargetId = "",
+            isGrowingProvider = growing::get,
+            httpHeaders = emptyMap(),
+            allowedHttpOriginBaseUrl = null,
+        )
+        try {
+            player.setMuted(true)
+            player.updateViewportSize(480, 270)
+            player.setMediaItems(listOf(staged.toURI().toString()), 0, 0L)
+            player.prepareAndPlay()
+            val initial = withTimeout(15_000L) { player.state.first { it.isPlaying && it.durationMs > 0L } }
+            player.pause()
+            source.inputStream().use { input ->
+                input.channel.position(prefix)
+                java.io.FileOutputStream(staged, true).use { output -> input.copyTo(output) }
+            }
+            assertEquals(source.length(), staged.length())
+            growing.set(false)
+            player.setPlaybackSpeed(2f)
+            player.play()
+            val tail = withTimeout(20_000L) {
+                player.state.first { it.isEnded || it.hasError || it.currentPositionMs > initial.durationMs + 500L }
+            }
+            assertTrue("Playback ended at the original snapshot", !tail.hasError && !tail.isEnded)
+            assertTrue(tail.durationMs > initial.durationMs + 1_000L)
+            assertTrue(tail.currentPositionMs > initial.durationMs + 500L)
+        } finally {
+            player.release()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localGrowthRequiresTheOriginalFileWithoutTruncation() {
+        val root = Files.createTempDirectory("dialbird-growing-identity-").toFile()
+        try {
+            val current = File(root, "capture.ts").apply { writeBytes(ByteArray(188)) }
+            fun snapshot() = checkNotNull(LocalRecordingLease.acquire(current)).use { it.snapshot }
+            val start = snapshot()
+            assertEquals(188L, start.bytes)
+            current.appendBytes(ByteArray(188))
+            val grown = snapshot()
+            assertTrue(grown.continues(start))
+            assertEquals(376L, grown.bytes)
+            current.writeBytes(ByteArray(188))
+            assertTrue(!snapshot().continues(grown))
+            // Retain the old file so its filesystem identity cannot be recycled.
+            Files.move(current.toPath(), File(root, "previous.ts").toPath())
+            current.writeBytes(ByteArray(752))
+            assertTrue(!snapshot().continues(start))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun growingSmbRouteReportsTheServedObjectLengthRatherThanTheRequestedRange() {
+        val lengths = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val size = java.util.concurrent.atomic.AtomicLong(1_024L)
+        SmbLoopbackHttpProxy(
+            sessionOpener = { _, _ ->
+                object : SmbReadSession {
+                    override val fileLength: Long get() = size.get()
+                    override fun readAt(offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int =
+                        minOf(length, (fileLength - offset).toInt().coerceAtLeast(0))
+                    override fun close() = Unit
+                }
+            },
+        ).use { proxy ->
+            val cfg = SmbDvrConfig(enabled = true, host = "192.168.1.50", share = "dvr", username = "guest")
+            val url = requireNotNull(proxy.registerDynamicTarget(
+                relativePath = "rec/live.ts", configProvider = { cfg }, fileName = "live.ts",
+                onResponseLength = { lengths += it },
+            ))
+            fun request(method: String) {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
+                    requestMethod = method
+                    setRequestProperty("Range", "bytes=32-63")
+                }
+                try {
+                    assertTrue(conn.responseCode in 200..299)
+                    conn.inputStream.use { it.readBytes() }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            request("GET")
+            size.set(2_048L)
+            request("HEAD")
+            assertEquals(listOf(1_024L), lengths)
+            request("GET")
+            assertEquals(listOf(1_024L, 2_048L), lengths)
         }
     }
 

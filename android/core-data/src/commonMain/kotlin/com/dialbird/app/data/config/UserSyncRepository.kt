@@ -1220,40 +1220,46 @@ class UserSyncRepository(
             IptvHttpClient.configureDoh(effectiveUx.dohEnabled, effectiveUx.dohProvider)
         }
 
-        if (localRows.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
-            val localInFlight = if (snapshotTimestampMs != null) {
-                UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
-                    .filter { it.updatedAtEpochMs > snapshotTimestampMs && it.profileId !in deletedProfileSet }
-            } else {
-                emptyList()
+        UxPreferencesStore.withPersonalizationLock {
+            if (localRows.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+                val before = preSyncLocal?.vodWatchlist?.associateBy { it.profileId to it.itemKey }
+                val localInFlight = if (before != null || snapshotTimestampMs != null) {
+                    UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
+                        .filter { it.profileId !in deletedProfileSet && (if (before != null) before[it.profileId to it.itemKey] != it else it.updatedAtEpochMs >= checkNotNull(snapshotTimestampMs)) }
+                } else {
+                    emptyList()
+                }
+                val edited = localInFlight.mapTo(hashSetOf()) { it.profileId to it.itemKey }
+                val filteredMerged = localRows.vodWatchlist.filter { it.profileId !in deletedProfileSet && (it.profileId to it.itemKey) !in edited }
+                val finalWatchlist = mergeByKey(
+                    local = localInFlight,
+                    remote = filteredMerged,
+                    keyOf = { it.profileId to it.itemKey },
+                    timestampOf = { it.updatedAtEpochMs },
+                    tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.addedAtEpochMs >= b.addedAtEpochMs) a else b },
+                )
+                UxPreferencesStore.replaceVodWatchlistAll(prefs, finalWatchlist)
             }
-            val filteredMerged = localRows.vodWatchlist.filter { it.profileId !in deletedProfileSet }
-            val finalWatchlist = mergeByKey(
-                local = localInFlight,
-                remote = filteredMerged,
-                keyOf = { it.profileId to it.itemKey },
-                timestampOf = { it.updatedAtEpochMs },
-                tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.addedAtEpochMs >= b.addedAtEpochMs) a else b },
-            )
-            UxPreferencesStore.replaceVodWatchlistAll(prefs, finalWatchlist)
-        }
 
-        if (localRows.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
-            val localInFlight = if (snapshotTimestampMs != null) {
-                UxPreferencesStore.readFollowedProgrammes(prefs, includeDeleted = true)
-                    .filter { it.updatedAtEpochMs > snapshotTimestampMs && it.profileId !in deletedProfileSet }
-            } else {
-                emptyList()
+            if (localRows.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+                val before = preSyncLocal?.followedProgrammes?.associateBy { it.profileId to it.id }
+                val localInFlight = if (before != null || snapshotTimestampMs != null) {
+                    UxPreferencesStore.readFollowedProgrammes(prefs, includeDeleted = true)
+                        .filter { it.profileId !in deletedProfileSet && (if (before != null) before[it.profileId to it.id] != it else it.updatedAtEpochMs >= checkNotNull(snapshotTimestampMs)) }
+                } else {
+                    emptyList()
+                }
+                val edited = localInFlight.mapTo(hashSetOf()) { it.profileId to it.id }
+                val filteredMerged = localRows.followedProgrammes.filter { it.profileId !in deletedProfileSet && (it.profileId to it.id) !in edited }
+                val finalFollowed = mergeByKey(
+                    local = localInFlight,
+                    remote = filteredMerged,
+                    keyOf = { it.profileId to it.id },
+                    timestampOf = { it.updatedAtEpochMs },
+                    tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.titleQuery <= b.titleQuery) a else b },
+                )
+                UxPreferencesStore.replaceFollowedProgrammesAll(prefs, finalFollowed)
             }
-            val filteredMerged = localRows.followedProgrammes.filter { it.profileId !in deletedProfileSet }
-            val finalFollowed = mergeByKey(
-                local = localInFlight,
-                remote = filteredMerged,
-                keyOf = { it.profileId to it.id },
-                timestampOf = { it.updatedAtEpochMs },
-                tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.titleQuery <= b.titleQuery) a else b },
-            )
-            UxPreferencesStore.replaceFollowedProgrammesAll(prefs, finalFollowed)
         }
 
         if (localRows.speedTestHistory.isNotEmpty() || localRows.speedTestClearedAtEpochMs > 0L) {
@@ -1752,27 +1758,10 @@ class UserSyncRepository(
             prettyPrint = false
         }
 
-        /**
-         * Encrypts [payload], dropping its oldest tombstones only when it would otherwise exceed the
-         * envelope limit. The caller still applies the full payload locally.
-         */
-        internal fun encryptWithinSizeLimit(payload: UserSyncPayload, encrypt: (String) -> String): String {
-            var candidate = payload
-            var maxDeleted = MAX_UNSYNCED_TOMBSTONE_ENTRIES
-            while (true) {
-                try {
-                    return encrypt(syncPayloadJson.encodeToString(candidate)).also { ConfigBackupCodec.requireBackupEnvelopeSize(it) }
-                } catch (e: BackupValidationException) {
-                    if (e.code != BackupValidationError.TOO_LARGE) throw e
-                    val rejected = candidate
-                    while (candidate == rejected) {
-                        if (maxDeleted <= MAX_FAVORITE_TOMBSTONES) throw e
-                        maxDeleted /= 2
-                        candidate = limitTombstones(rejected, maxDeleted)
-                    }
-                }
-            }
-        }
+        // Only acknowledge an upload containing the whole merge. Truncating a deletion
+        // would let an offline peer resurrect that row on its next successful sync.
+        internal fun encryptWithinSizeLimit(payload: UserSyncPayload, encrypt: (String) -> String): String =
+            encrypt(syncPayloadJson.encodeToString(payload)).also { ConfigBackupCodec.requireBackupEnvelopeSize(it) }
 
         private fun limitTombstones(payload: UserSyncPayload, maxDeleted: Int, cutoffMs: Long = 0L): UserSyncPayload {
             fun cap(minimum: Int) = maxOf(minimum, maxDeleted)
@@ -1916,7 +1905,8 @@ class UserSyncRepository(
                 keyOf = { it.id },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
-                    val chosen = if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.name >= b.name) a else b
+                    val chosen = if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.name != b.name) (if (a.name > b.name) a else b)
+                    else if (syncPayloadJson.encodeToString(a) <= syncPayloadJson.encodeToString(b)) a else b
                     if (!chosen.deleted && chosen.plexHomeUserUuid == null) {
                         val fallbackUuid = a.plexHomeUserUuid ?: b.plexHomeUserUuid
                         if (fallbackUuid != null) chosen.copy(plexHomeUserUuid = fallbackUuid) else chosen
@@ -1986,7 +1976,8 @@ class UserSyncRepository(
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
                     if (a.deleted != b.deleted) (if (a.deleted) a else b)
-                    else if (a.sortOrder <= b.sortOrder) a else b
+                    else if (a.sortOrder != b.sortOrder) (if (a.sortOrder < b.sortOrder) a else b)
+                    else if (a.hidden) a else b
                 },
             )
             val mergedUxSettings = when {
@@ -2006,7 +1997,10 @@ class UserSyncRepository(
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
                     if (a.deleted != b.deleted) (if (a.deleted) a else b)
-                    else if (a.addedAtEpochMs >= b.addedAtEpochMs) a else b
+                    else if (a.isAdult != b.isAdult) {
+                        // A relayed legacy copy must not erase a known provider flag.
+                        if (a.isAdult == true || b.isAdult == null) a else b
+                    } else if (a.addedAtEpochMs >= b.addedAtEpochMs) a else b
                 },
             )
             val mergedFollowed = mergeByKey(

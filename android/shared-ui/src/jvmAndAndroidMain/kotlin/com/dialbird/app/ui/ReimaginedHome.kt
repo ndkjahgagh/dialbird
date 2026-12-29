@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -48,7 +48,8 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
-import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.ui.vod.artworkTarget
+import com.dialbird.app.ui.vod.buildJellyfinCacheAccountKey
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
@@ -71,9 +72,10 @@ import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterArtwork
 import com.dialbird.app.ui.vod.episodeCaption
 import com.dialbird.app.ui.vod.hasResumePosition
-import com.dialbird.app.ui.vod.jellyfinWatchlistPosterUrl
+
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 
 internal data class HomeTile(
@@ -180,6 +182,19 @@ internal fun buildHomeFeed(
     return HomeFeed(hero, continuing, channels.map(::channelTile), recent, favorites.map(::channelTile))
 }
 
+internal fun useCompactHomeFeature(width: Dp, fontScale: Float, tv: Boolean): Boolean =
+    if (tv) width < 600.dp else width < 700.dp * fontScale.coerceAtLeast(1f)
+
+@Composable
+private fun BindHomeEntry(entry: FocusRequester, attachment: (Any, Boolean) -> Unit) {
+    // Lazy items can coexist for a frame while the first shelf gives way to a loaded hero.
+    DisposableEffect(entry, attachment) {
+        val token = Any()
+        attachment(token, true)
+        onDispose { attachment(token, false) }
+    }
+}
+
 internal fun LazyListScope.reimaginedHomeItems(
     feed: HomeFeed,
     state: MainUiState,
@@ -190,7 +205,7 @@ internal fun LazyListScope.reimaginedHomeItems(
     entryFocus: FocusRequester,
     focusFor: (String) -> Modifier,
     canShowVod: Boolean,
-    onEntryAttachedChanged: (Boolean) -> Unit = {},
+    onEntryAttachedChanged: (Any, Boolean) -> Unit,
     resumeHandoffFocus: FocusRequester? = null,
     topRecordings: List<Recording>? = null,
 ) {
@@ -209,16 +224,14 @@ internal fun LazyListScope.reimaginedHomeItems(
     feed.hero?.let { hero ->
         first = false
         item("home_featured", contentType = "home_hero") {
-            DisposableEffect(Unit) {
-                onEntryAttachedChanged(true)
-                onDispose { onEntryAttachedChanged(false) }
-            }
+            BindHomeEntry(entryFocus, onEntryAttachedChanged)
             val nav = LocalTopNavigation.current
             val upTarget = resumeHandoffFocus ?: nav
             HomeFeature(
                 hero, state, now, imageLoader, jellyfinLoader,
                 focusFor("hero").focusRequester(entryFocus).focusProperties { up = upTarget ?: FocusRequester.Default },
                 if (canShowVod) hero.details else null,
+                secondaryModifier = focusFor("hero_secondary"),
                 storeGuide = { store.selectSection(NavSection.TV_GUIDE) },
                 upFocusTarget = upTarget,
             )
@@ -238,6 +251,7 @@ internal fun LazyListScope.reimaginedHomeItems(
             val palette = LocalDialbirdColors.current
             val nav = LocalTopNavigation.current
             val upTarget = resumeHandoffFocus ?: nav
+            val firstAction = if (firstRow && action != null) remember(key) { FocusRequester() } else null
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val inset = (maxWidth * .028f - 16.dp).coerceIn(5.dp, 46.dp)
@@ -260,7 +274,11 @@ internal fun LazyListScope.reimaginedHomeItems(
                         if (action != null) {
                             HomeButton(
                                 stringResource(action), false, focusFor("$key:open").widthIn(max = usable * .49f)
-                                    .focusProperties { if (firstRow && upTarget != null) up = upTarget },
+                                    .then(if (firstAction != null) Modifier.focusRequester(firstAction) else Modifier)
+                                    .focusProperties {
+                                        if (firstRow && upTarget != null) up = upTarget
+                                        if (firstRow) down = entryFocus
+                                    },
                                 onClick = open,
                             )
                         }
@@ -271,19 +289,14 @@ internal fun LazyListScope.reimaginedHomeItems(
                     ) {
                         itemsIndexed(cards, key = { _, card -> card.key }, contentType = { _, _ -> "home_media_card" }) { index, card ->
                             val firstItem = index == 0 && firstRow
-                            if (firstItem) {
-                                DisposableEffect(Unit) {
-                                    onEntryAttachedChanged(true)
-                                    onDispose { onEntryAttachedChanged(false) }
-                                }
-                            }
+                            if (firstItem) BindHomeEntry(entryFocus, onEntryAttachedChanged)
                             HomeMediaCard(
                                 card, state, now, imageLoader, jellyfinLoader, width,
                                 focusFor("$key:${card.key}")
                                     .then(if (firstItem) Modifier.focusRequester(entryFocus) else Modifier)
                                     .focusProperties {
-                                        if (firstRow && upTarget != null) up = upTarget
-                                        if (index == 0) start = FocusRequester.Cancel
+                                        if (firstRow) up = firstAction ?: upTarget ?: FocusRequester.Default
+                                        if (index == 0 && state.isTvDevice) start = FocusRequester.Cancel
                                         if (index == cards.lastIndex) end = FocusRequester.Cancel
                                     },
                             )
@@ -345,27 +358,9 @@ private fun HomeTile.resolveArtworkUrlAndCache(
     }
     jellyfin != null && jfLoader != null -> {
         val server = state.jellyfin.serverUrl
-        val isEp = jellyfin.type.equals("Episode", ignoreCase = true)
-        val hideEpStill = state.hideUnstartedEpisodeSpoilers &&
-            isEp &&
-            !jellyfin.played &&
-            jellyfin.resumePositionMs <= 0L
-        val art = when {
-            !hideEpStill && isEp && jellyfin.episodeStillImageTag.isNotBlank() -> JellyfinClient.buildItemImageUrl(
-                serverUrl = server, itemId = jellyfin.id, imageType = "Primary",
-                tag = jellyfin.episodeStillImageTag, maxWidth = w,
-            )
-            jellyfin.backdropImageTag.isNotBlank() -> JellyfinClient.buildItemImageUrl(
-                serverUrl = server, itemId = jellyfin.backdropImageItemId.ifBlank { jellyfin.id }, imageType = "Backdrop",
-                tag = jellyfin.backdropImageTag, maxWidth = w,
-            )
-            hideEpStill && jellyfin.seriesId.isNotBlank() -> JellyfinClient.buildItemImageUrl(
-                serverUrl = server, itemId = jellyfin.seriesId, imageType = "Primary",
-                tag = "", maxWidth = w, allowTagless = true,
-            )
-            else -> jellyfinWatchlistPosterUrl(server, jellyfin)
-        }
-        art to "jf4:home:${server.hashCode()}:${state.jellyfin.username.hashCode()}:${state.jellyfin.sessionRevision}:${art.hashCode()}:$w"
+        val target = jellyfin.artworkTarget(wide = true, hideSpoilers = state.hideUnstartedEpisodeSpoilers)
+        val account = buildJellyfinCacheAccountKey(state.activeProfile.id, server, state.jellyfin.username)
+        target?.url(server, w).orEmpty() to target?.cacheKey("home:$account:${state.jellyfin.sessionRevision}", w)
     }
     else -> program?.iconUrl?.takeIf {
         it.isNotBlank() && '@' !in it.substringBefore('?') && StreamUrlResolver.isSafeHttpUrl(it)
@@ -402,7 +397,7 @@ private fun HomeTile.artwork(
     val h = (w * 9 / 16).coerceAtLeast(1)
     val (url, cache) = remember(plex, jellyfin, program?.iconUrl, state.plex.activeBaseUrl, state.plex.artworkScope,
         state.plex.artworkProfileId, state.plex.activeHomeUserUuid, state.plex.sessionRevision, state.plex.serverMachineId,
-        state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username,
+        state.activeProfile.id, state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username, jfLoader,
         state.hideUnstartedEpisodeSpoilers, hero, w, h,
     ) {
         resolveArtworkUrlAndCache(state, program, jfLoader, w, h)
@@ -417,9 +412,21 @@ private fun HomeTile.artwork(
                 ChannelBadgeOrLogo(channel, size = if (hero) 96.dp else 50.dp)
             }
         } else if (!hero) {
-            Text(title.take(1), color = LocalDialbirdColors.current.textMuted, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+            Text(takeGraphemes(title, 1), color = LocalDialbirdColors.current.textMuted, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         }
     }
+}
+
+/** Preserve the muted label through the last pixel of the 51% text column, including in RTL. */
+internal fun homeHeroScrim(canvas: Color, rtl: Boolean): List<Color> {
+    val ramp = listOf(
+        canvas,
+        canvas.copy(alpha = 0.95f),
+        canvas.copy(alpha = 0.92f),
+        canvas.copy(alpha = 0f),
+        canvas.copy(alpha = 0f),
+    )
+    return if (rtl) ramp.reversed() else ramp
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -432,6 +439,7 @@ private fun HomeFeature(
     jfLoader: ImageLoader?,
     modifier: Modifier,
     details: (() -> Unit)?,
+    secondaryModifier: Modifier,
     storeGuide: () -> Unit,
     upFocusTarget: FocusRequester? = null,
 ) {
@@ -470,7 +478,7 @@ private fun HomeFeature(
     }
     BoxWithConstraints(Modifier.fillMaxWidth().background(palette.canvas), contentAlignment = Alignment.CenterStart) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val compact = maxWidth.value < 700 * scale
+        val compact = useCompactHomeFeature(maxWidth, scale, state.isTvDevice)
         val inset = (maxWidth * .028f - 16.dp).coerceIn(5.dp, 46.dp)
         val artHeight = if (compact && hasHeroVisual) (maxWidth * .47f).coerceAtMost(265.dp) else 0.dp
         val tv = state.isTvDevice
@@ -481,7 +489,6 @@ private fun HomeFeature(
         }
         val typeSize = (maxWidth.value * if (tv) .049f else .055f).coerceIn(32f, 92f)
         val synopsisSize = (maxWidth.value * .014f).coerceIn(15f, 23f).sp
-        val scrim = listOf(palette.canvas, palette.canvas.copy(alpha = .95f), palette.canvas.copy(alpha = .76f), Color.Transparent, Color.Transparent)
         if (hasHeroVisual) {
             val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
                 else Modifier.matchParentSize()
@@ -494,10 +501,17 @@ private fun HomeFeature(
                         .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(palette.card),
                     protectBottomEdge = tile.channel != null,
                 )
-                if (!compact) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(if (rtl) scrim.reversed() else scrim)))
-                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                    0f to Color.Transparent, .65f to Color.Transparent, 1f to palette.canvas,
-                )))
+                if (!compact) {
+                    val horizontal = remember(palette.canvas, rtl) {
+                        Brush.horizontalGradient(homeHeroScrim(palette.canvas, rtl))
+                    }
+                    Box(Modifier.matchParentSize().background(horizontal))
+                }
+                val vertical = remember(palette.canvas) {
+                    val clear = palette.canvas.copy(alpha = 0f)
+                    Brush.verticalGradient(0f to clear, 0.65f to clear, 1f to palette.canvas)
+                }
+                Box(Modifier.matchParentSize().background(vertical))
             }
         }
         Column(
@@ -546,7 +560,7 @@ private fun HomeFeature(
                     val secondaryUp = upFocusTarget ?: nav
                     HomeButton(
                         stringResource(if (live) Res.string.nav_tv_guide else Res.string.common_more), false,
-                        Modifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
+                        secondaryModifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
                     ) { if (live) storeGuide() else details?.invoke() }
                 }
             }
@@ -585,15 +599,27 @@ private fun HomeButton(text: String, primary: Boolean, modifier: Modifier, onCli
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        if (primary) Canvas(Modifier.size(14.dp)) {
-            drawPath(Path().apply {
-                moveTo(0f, 0f)
-                lineTo(size.width, size.height / 2)
-                lineTo(0f, size.height)
-                close()
-            }, ink)
+        if (primary) {
+            Spacer(
+                Modifier.size(14.dp).drawWithCache {
+                    val triangle = Path().apply {
+                        moveTo(0f, 0f)
+                        lineTo(size.width, size.height / 2)
+                        lineTo(0f, size.height)
+                        close()
+                    }
+                    onDrawBehind { drawPath(triangle, ink) }
+                },
+            )
         }
-        Text(text, color = ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = text,
+            color = ink,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -669,7 +695,7 @@ private fun HomeMediaCardSubtitle(
     val minutesLeft by remember(program, position, duration, now) {
         derivedStateOf { computeHomeMediaMinutesLeft(program, position, duration, now.value) }
     }
-    val minutesLeftText = minutesLeft?.let { stringResource(Res.string.library_minutes_left, it) }
+    val minutesLeftText = minutesLeft?.let { pluralStringResource(Res.plurals.library_minutes_left, it, it) }
     val subtitle = when {
         baseSubtitle.isBlank() -> minutesLeftText.orEmpty()
         minutesLeftText.isNullOrBlank() -> baseSubtitle
@@ -724,6 +750,12 @@ private fun HomeMediaCard(
     val cardShape = RoundedCornerShape(CinemaTokens.RadiusHeaderTab)
     Column(
         modifier.width(width).onFocusChanged { focused = it.isFocused }
+            .clip(RoundedCornerShape(
+                topStart = CinemaTokens.RadiusCard,
+                topEnd = CinemaTokens.RadiusCard,
+                bottomStart = 4.dp,
+                bottomEnd = 4.dp,
+            ))
             .clickable(role = Role.Button, onClick = tile.activate),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {

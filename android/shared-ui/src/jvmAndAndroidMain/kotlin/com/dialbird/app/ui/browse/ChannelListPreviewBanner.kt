@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
@@ -43,6 +46,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -75,6 +79,7 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
@@ -300,10 +305,12 @@ fun ChannelListPreviewSection(
     onRestoreFocusAfterStop: (() -> Unit)? = null,
     positions: Map<String, Int>? = null,
     modifier: Modifier = Modifier,
+    layoutAllowsPreview: Boolean = true,
 ) {
     val isTv = state.isTvDevice || LocalIsTvDevice.current
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
-    val canShowPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+    // Keep the stop effect mounted when the thumbnail itself disappears after a resize or reorder.
+    val canShowPreview = layoutAllowsPreview && GuideAutoPreviewPolicy.canShowInlinePreview(
         previewInGuideEnabled = state.previewInGuide,
         surfaceMode = PreviewSurfaceMode.CHANNEL_LIST,
         isPhoneCompact = isPhoneCompact,
@@ -351,13 +358,24 @@ fun ChannelListPreviewSection(
         return
     }
 
+    var lastSyncedPreviewId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(previewableChannels, lookupPreviewable, defaultBannerChannels, targetChannelId, state.guidePreviewChannelId) {
         val currentId = controller.focusedChannelId
-        if (currentId == null || lookupPreviewable(currentId) == null) {
-            controller.focusedChannelId = state.guidePreviewChannelId?.takeIf { lookupPreviewable(it) != null }
-                ?: targetChannelId?.takeIf { lookupPreviewable(it) != null }
-                ?: defaultBannerChannels.firstOrNull()?.channelId
-                ?: previewableChannels.firstOrNull()?.channelId
+        val previewId = state.guidePreviewChannelId
+        val previewAvailable = previewId != null && lookupPreviewable(previewId) != null
+        val previewChanged = previewAvailable && previewId != lastSyncedPreviewId
+        if (previewId == null || previewAvailable) {
+            lastSyncedPreviewId = previewId
+        }
+        if (previewChanged || currentId == null || lookupPreviewable(currentId) == null) {
+            controller.focusedChannelId = if (previewChanged) {
+                previewId
+            } else {
+                state.guidePreviewChannelId?.takeIf { lookupPreviewable(it) != null }
+                    ?: targetChannelId?.takeIf { lookupPreviewable(it) != null }
+                    ?: defaultBannerChannels.firstOrNull()?.channelId
+                    ?: previewableChannels.firstOrNull()?.channelId
+            }
         }
     }
 
@@ -451,7 +469,7 @@ fun ChannelListPreviewSection(
     } ?: return
 
     val activeTargetId = when {
-        state.guidePreviewChannelId != null && state.guidePreviewChannelId == bannerChannel.channelId -> state.guidePreviewChannelId
+        state.guidePreviewChannelId != null -> state.guidePreviewChannelId
         failedPreviewChannelId != null && failedPreviewChannelId == bannerChannel.channelId -> failedPreviewChannelId
         else -> null
     }
@@ -486,6 +504,8 @@ fun ChannelListPreviewSection(
         programs = state.epgByChannelId[bannerChannel.channelId].orEmpty(),
         isFavorite = bannerChannel.channelId in state.favoriteChannelIds,
         guidePreviewChannelId = state.guidePreviewChannelId,
+        activePreviewChannel = activePreview,
+        activePreviewTitle = activePreview?.let { viewModel.resolveDisplayChannelTitle(it, state) },
         previewHasSlot = previewHasSlot,
         visualState = visualState,
         nowSecState = nowSecState,
@@ -520,6 +540,8 @@ private fun ChannelListPreviewBanner(
     programs: List<com.dialbird.app.data.db.EpgProgramEntity>,
     isFavorite: Boolean,
     guidePreviewChannelId: String?,
+    activePreviewChannel: ChannelEntity? = null,
+    activePreviewTitle: String? = null,
     previewHasSlot: Boolean,
     visualState: GuidePreviewVisualState = GuidePreviewVisualState.IDLE,
     nowSecState: State<Long>,
@@ -555,7 +577,8 @@ private fun ChannelListPreviewBanner(
         )
     }
     val titleFontFamily = rememberDialbirdDisplayFontFamily(activeLocale)
-    val matchingPreview = previewHasSlot && guidePreviewChannelId == channel.channelId && visualState != GuidePreviewVisualState.UNAVAILABLE
+    val previewDiffersFromBanner = guidePreviewChannelId != null && guidePreviewChannelId != channel.channelId
+    val matchingPreview = previewHasSlot && visualState != GuidePreviewVisualState.UNAVAILABLE
     val overlayColors = CinemaGlassDarkPalette
     val previewW = if (isTv || isPhoneCompact) 112.dp else 132.dp
     val previewH = if (isTv || isPhoneCompact) 63.dp else 74.dp
@@ -581,16 +604,42 @@ private fun ChannelListPreviewBanner(
                 PlatformVideoSurface(
                     slotId = 0,
                     aspectMode = VideoAspectMode.FILL,
-                    useTextureView = false,
+                    // The preview must follow its rounded Compose clip and placeholder.
+                    useTextureView = true,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+            if (previewDiffersFromBanner && activePreviewChannel != null && visualState == GuidePreviewVisualState.PLAYING) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(3.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(overlayColors.overlayPanel)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = activePreviewTitle ?: activePreviewChannel.title,
+                        color = overlayColors.overlayText,
+                        fontSize = if (isTv) 12.sp else 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (visualState != GuidePreviewVisualState.PLAYING) {
+                val placeholderChannel = if (previewDiffersFromBanner && activePreviewChannel != null) {
+                    activePreviewChannel
+                } else {
+                    channel
+                }
                 Box(
                     modifier = Modifier.matchParentSize().background(overlayColors.overlayCard),
                     contentAlignment = Alignment.Center,
                 ) {
-                    ChannelBadgeOrLogo(channel = channel, size = if (isPhoneCompact) 34.dp else 40.dp)
+                    CompositionLocalProvider(LocalVideoOverlaySurface provides true) {
+                        ChannelBadgeOrLogo(channel = placeholderChannel, size = if (isPhoneCompact) 34.dp else 40.dp)
+                    }
                     when (visualState) {
                         GuidePreviewVisualState.PENDING -> {
                             Box(
@@ -637,7 +686,7 @@ private fun ChannelListPreviewBanner(
         }
     }
 
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .focusGroup()
@@ -667,114 +716,129 @@ private fun ChannelListPreviewBanner(
                 top = if (isTv || isPhoneCompact) 5.dp else 8.dp,
                 bottom = if (isTv || isPhoneCompact) 5.dp else 8.dp,
             ),
-        horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact) 8.dp else 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!isTv) previewBox()
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                channel.channelNumber?.let { num ->
-                    Text(
-                        text = num.toString(),
-                        color = DialbirdTextMuted,
-                        style = TabularTextStyle,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
+        val stacked = maxWidth < 580.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val actions: @Composable () -> Unit = {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_watch_live),
+                        accentTint = DialbirdLiveGreen,
                         maxLines = 1,
-                    )
-                }
-                Text(
-                    text = channelTitle,
-                    modifier = Modifier.weight(1f, fill = false),
-                    color = DialbirdAccentText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (isLiveProg) {
-                    DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
-                }
-            }
-            val headline = nowProg?.title?.takeIf { it.isNotBlank() }
-                ?: if (channel.bucket.isNotBlank()) DialbirdStringMappers.localizedBucketLabel(channel.bucket)
-                else stringResource(Res.string.guide_no_schedule_info)
-            Text(
-                fontFamily = titleFontFamily,
-                text = headline,
-                color = DialbirdWhite,
-                fontSize = if (isTv || isPhoneCompact) 14.sp else 16.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val prog = nowProg
-            if (!isPhoneCompact && prog != null && timeRangeText.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = timeRangeText,
-                        color = DialbirdTextMuted,
-                        style = TabularTextStyle,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                    if (isLiveProg && prog.endEpochSec > prog.startEpochSec) {
-                        val trackCol = palette.cardDivider
-                        val fillCol = palette.accentText
-                        Spacer(
-                            modifier = Modifier
-                                .width(68.dp)
-                                .height(3.dp)
-                                .drawBehind {
-                                    val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
-                                    val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
-                                    val r = CornerRadius(size.height / 2f)
-                                    drawRoundRect(trackCol, cornerRadius = r)
-                                    val fw = size.width * frac
-                                    if (fw > 0f) {
-                                        val left = if (isRtl) size.width - fw else 0f
-                                        drawRoundRect(fillCol, topLeft = Offset(left, 0f), size = Size(fw, size.height), cornerRadius = r)
-                                    }
-                                },
+                    ) {
+                        onWatchLive(nowProg?.startEpochSec)
+                    }
+                    if (!isPhoneCompact) {
+                        DialbirdFavoritePill(
+                            isFavorite = isFavorite,
+                            onClick = onToggleFavorite,
                         )
                     }
-                }
+                    if (visualState == GuidePreviewVisualState.UNAVAILABLE) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_retry),
+                            maxLines = 1,
+                            onClick = onRetryPreview,
+                        )
+                    }
+                    if (guidePreviewChannelId != null) {
+                        DialbirdActionPill(
+                            label = "✕",
+                            maxLines = 1,
+                            contentDescription = stringResource(Res.string.a11y_stop_preview),
+                            onClick = onStopPreview,
+                        )
+                    }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.guide_watch_live),
-                accentTint = DialbirdLiveGreen,
-                maxLines = 1,
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact) 8.dp else 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                onWatchLive(nowProg?.startEpochSec)
+                if (!isTv) previewBox()
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        channel.channelNumber?.let { num ->
+                            Text(
+                                text = num.toString(),
+                                color = DialbirdTextMuted,
+                                style = TabularTextStyle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                        Text(
+                            // Keep accessibility layout bounds aligned with the rendered title.
+                            text = remember(channelTitle) { AnnotatedString(channelTitle) },
+                            modifier = Modifier.weight(1f, fill = false),
+                            color = DialbirdAccentText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isLiveProg && !stacked) {
+                            DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                        }
+                    }
+                    val headline = nowProg?.title?.takeIf { it.isNotBlank() }
+                        ?: if (channel.bucket.isNotBlank()) DialbirdStringMappers.localizedBucketLabel(channel.bucket)
+                        else stringResource(Res.string.guide_no_schedule_info)
+                    Text(
+                        fontFamily = titleFontFamily,
+                        text = remember(headline) { AnnotatedString(headline) },
+                        color = DialbirdWhite,
+                        fontSize = if (isTv || isPhoneCompact) 14.sp else 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val prog = nowProg
+                    if (!isPhoneCompact && !stacked && prog != null && timeRangeText.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = timeRangeText,
+                                color = DialbirdTextMuted,
+                                style = TabularTextStyle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                            if (isLiveProg && prog.endEpochSec > prog.startEpochSec) {
+                                val trackCol = palette.cardDivider
+                                val fillCol = palette.accentText
+                                Spacer(
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .height(3.dp)
+                                        .drawBehind {
+                                            val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
+                                            val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                            val r = CornerRadius(size.height / 2f)
+                                            drawRoundRect(trackCol, cornerRadius = r)
+                                            val fw = size.width * frac
+                                            if (fw > 0f) {
+                                                // Elapsed media time advances left to right independently of reading direction.
+                                                drawRoundRect(fillCol, topLeft = Offset.Zero, size = Size(fw, size.height), cornerRadius = r)
+                                            }
+                                        },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (!stacked) actions()
+                if (isTv) previewBox()
             }
-            if (!isPhoneCompact) {
-                DialbirdFavoritePill(
-                    isFavorite = isFavorite,
-                    onClick = onToggleFavorite,
-                )
-            }
-            if (visualState == GuidePreviewVisualState.UNAVAILABLE) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_retry),
-                    maxLines = 1,
-                    onClick = onRetryPreview,
-                )
-            }
-            if (guidePreviewChannelId != null) {
-                DialbirdActionPill(
-                    label = "✕",
-                    maxLines = 1,
-                    contentDescription = stringResource(Res.string.a11y_stop_preview),
-                    onClick = onStopPreview,
-                )
-            }
+            if (stacked) actions()
         }
-        if (isTv) previewBox()
     }
 }

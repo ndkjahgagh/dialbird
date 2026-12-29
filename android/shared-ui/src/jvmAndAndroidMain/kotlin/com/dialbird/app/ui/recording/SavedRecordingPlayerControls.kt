@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.recording
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -15,9 +16,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -31,16 +34,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -57,11 +64,16 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.recording.AdBreakMarker
+import com.dialbird.app.recording.CommercialSkipMarkers
 import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.player.TvFocusableScrubBar
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -81,6 +93,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlin.math.abs
 import org.jetbrains.compose.resources.stringResource
 
 private val RECORDING_SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -205,11 +218,12 @@ internal fun SavedPlayerSkipAdOverlay(
     onSkip: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val skipBottomOffset = if (showControls) 168.dp else 36.dp
+    // The enclosing column measures the transport before placing this button.
+    val skipBottomOffset = if (showControls) 0.dp else 36.dp
     Box(
         modifier = modifier
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(end = 24.dp + tvSafeX, bottom = skipBottomOffset + tvSafeY),
+            .windowInsetsPadding(if (showControls) WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal) else WindowInsets.safeDrawing)
+            .padding(end = 24.dp + tvSafeX, bottom = if (showControls) 0.dp else skipBottomOffset + tvSafeY),
     ) {
         DialbirdActionPill(
             label = stringResource(Res.string.recordings_skip_commercial_btn),
@@ -288,6 +302,10 @@ internal fun SavedPlayerBufferingIndicator(
 @Composable
 internal fun SavedPlayerTopBar(
     item: Recording,
+    player: PlatformSavedRecordingPlayer,
+    onEnterPip: (() -> Unit)?,
+    trackMenu: TrackType?,
+    onTrackMenuChange: (TrackType?) -> Unit,
     isTvDevice: Boolean,
     commercialJumpSec: Int,
     playbackSpeed: Float,
@@ -304,6 +322,16 @@ internal fun SavedPlayerTopBar(
     onToggleSpeedPicker: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
 ) {
+    val tracks by player.tracks.collectAsStateMultiplatform()
+    val audioFocus = remember { FocusRequester() }
+    val subtitleFocus = remember { FocusRequester() }
+    val menuFocus = remember { FocusRequester() }
+    RestoreFocusOnOverlayDismiss(
+        trackMenu == TrackType.AUDIO, audioFocus, enabled = isTvDevice, fallbackTarget = speedToggleFocus,
+    )
+    RestoreFocusOnOverlayDismiss(
+        trackMenu == TrackType.TEXT, subtitleFocus, enabled = isTvDevice, fallbackTarget = speedToggleFocus,
+    )
     val overlayFg = LocalDialbirdColors.current.overlayText
     val overlayMuted = LocalDialbirdColors.current.overlayTextMuted
     Column(
@@ -342,9 +370,9 @@ internal fun SavedPlayerTopBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
-            if (item.status == Recording.ACTIVE) {
-                DialbirdMetadataTag(stringResource(Res.string.recordings_badge_chase_play), tint = DialbirdLiveGreen)
+                if (item.status == Recording.ACTIVE) {
+                    DialbirdMetadataTag(stringResource(Res.string.recordings_badge_chase_play), tint = DialbirdLiveGreen)
+                }
             }
             DialbirdActionPill(stringResource(Res.string.common_close), onClick = onClose)
         }
@@ -371,8 +399,73 @@ internal fun SavedPlayerTopBar(
                 focusRequester = speedToggleFocus,
                 onClick = onToggleSpeedPicker,
             )
+            if (tracks.audio.size > 1) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.player_audio),
+                    selected = trackMenu == TrackType.AUDIO,
+                    focusRequester = audioFocus,
+                ) { onTrackMenuChange(if (trackMenu == TrackType.AUDIO) null else TrackType.AUDIO) }
+            }
+            if (tracks.subtitles.isNotEmpty()) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.player_captions),
+                    selected = trackMenu == TrackType.TEXT,
+                    focusRequester = subtitleFocus,
+                ) { onTrackMenuChange(if (trackMenu == TrackType.TEXT) null else TrackType.TEXT) }
+            }
+            if (onEnterPip != null) {
+                DialbirdActionPill(stringResource(Res.string.player_pip), onClick = onEnterPip)
+            }
         }
-        if (showSpeedPicker) {
+        if (trackMenu != null) {
+            val options = if (trackMenu == TrackType.AUDIO) tracks.audio else tracks.subtitles
+            val selectedIndex = options.indexOfFirst { it.isSelected }.let {
+                if (it < 0 && trackMenu == TrackType.AUDIO) 0 else it
+            }
+            val available = if (trackMenu == TrackType.AUDIO) options.size > 1 else options.isNotEmpty()
+            LaunchedEffect(trackMenu, available, isTvDevice) {
+                if (!available) {
+                    onTrackMenuChange(null)
+                } else if (isTvDevice) {
+                    withFrameNanos { }
+                    menuFocus.requestFocusSafely()
+                }
+            }
+            FlowRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (trackMenu == TrackType.TEXT) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.player_captions_off_disable),
+                        selected = selectedIndex < 0,
+                        focusRequester = if (selectedIndex < 0) menuFocus else null,
+                        selectable = true,
+                    ) {
+                        player.selectTrack(TrackType.TEXT, null)
+                        onTrackMenuChange(null)
+                    }
+                }
+                options.forEachIndexed { index, track ->
+                    DialbirdActionPill(
+                        label = track.label,
+                        selected = track.isSelected,
+                        selectable = true,
+                        focusRequester = if (index == selectedIndex) menuFocus else null,
+                    ) {
+                        player.selectTrack(trackMenu, track)
+                        onTrackMenuChange(null)
+                    }
+                }
+            }
+        } else if (showSpeedPicker) {
+            LaunchedEffect(isTvDevice) {
+                if (isTvDevice) {
+                    withFrameNanos { }
+                    menuFocus.requestFocusSafely()
+                }
+            }
             FlowRow(
                 modifier = Modifier.selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -383,6 +476,7 @@ internal fun SavedPlayerTopBar(
                         label = formatSpeedLabel(sp),
                         selected = playbackSpeed == sp,
                         selectable = true,
+                        focusRequester = if (playbackSpeed == sp) menuFocus else null,
                         accentTint = DialbirdGold,
                     ) {
                         onSelectSpeed(sp)
@@ -394,10 +488,27 @@ internal fun SavedPlayerTopBar(
 }
 
 @Composable
+private fun RecordingPartGlyph(next: Boolean, tint: Color) {
+    Canvas(Modifier.size(20.dp)) {
+        fun x(fraction: Float) = size.width * if (next) fraction else 1f - fraction
+        val triangle = Path().apply {
+            moveTo(x(0.16f), size.height * 0.16f)
+            lineTo(x(0.68f), size.height * 0.5f)
+            lineTo(x(0.16f), size.height * 0.84f)
+            close()
+        }
+        drawPath(triangle, color = tint)
+        drawLine(tint, Offset(x(0.8f), size.height * 0.16f), Offset(x(0.8f), size.height * 0.84f), 2.dp.toPx())
+    }
+}
+
+@Composable
 internal fun SavedPlayerTransportBar(
     player: PlatformSavedRecordingPlayer,
     sessionKey: Any,
     multipartTimeline: MultipartTimeline,
+    probedStarts: State<List<Long?>>,
+    adMarkers: List<AdBreakMarker>,
     trackedPartCount: Int,
     isTvDevice: Boolean,
     isRtl: Boolean,
@@ -470,6 +581,8 @@ internal fun SavedPlayerTransportBar(
                 player = player,
                 sessionKey = sessionKey,
                 multipartTimeline = multipartTimeline,
+                probedStarts = probedStarts,
+                adMarkers = adMarkers,
                 trackedPartCount = trackedPartCount,
                 isTvDevice = isTvDevice,
                 isRtl = isRtl,
@@ -482,49 +595,54 @@ internal fun SavedPlayerTransportBar(
                 onCoalescedSeekFlush = onCoalescedSeekFlush,
                 onBumpOsd = onBumpOsd,
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (trackedPartCount > 1) {
-                    val prevPartNum = if (buttons.canRestartCurrentPart) currentPartIdx + 1 else currentPartIdx.coerceAtLeast(1)
-                    DialbirdActionPill(
-                        label = "|<",
-                        enabled = currentPartIdx > 0 || buttons.canRestartCurrentPart,
-                        contentDescription = stringResource(Res.string.a11y_previous_part, prevPartNum, trackedPartCount),
-                    ) {
-                        val prevIdx = if (buttons.canRestartCurrentPart) currentPartIdx else (currentPartIdx - 1).coerceAtLeast(0)
-                        onSeekToPartStart(prevIdx)
-                    }
-                }
-                DialbirdActionPill(stringResource(Res.string.player_seek_minus_15s)) {
-                    onSeekRelativeCumulativeMs(-15_000L)
-                    onBumpOsd()
-                }
-                DialbirdActionPill(
-                    label = stringResource(if (buttons.playWhenReady) Res.string.common_pause else Res.string.common_play),
-                    selected = true,
-                    accentTint = DialbirdGold,
-                    focusRequester = playPauseFocus,
+            // Media time always increases from left to right, just like the scrubber.
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    onTogglePlayPause(buttons.playWhenReady)
-                }
-                DialbirdActionPill(stringResource(Res.string.player_seek_plus_15s)) {
-                    onSeekRelativeCumulativeMs(15_000L)
-                    onBumpOsd()
-                }
-                if (trackedPartCount > 1) {
-                    val nextPartNum = (currentPartIdx + 2).coerceAtMost(trackedPartCount)
+                    if (trackedPartCount > 1) {
+                        val prevPartNum = if (buttons.canRestartCurrentPart) currentPartIdx + 1 else currentPartIdx.coerceAtLeast(1)
+                        DialbirdActionPill(
+                            label = "",
+                            leadingIcon = { tint -> RecordingPartGlyph(next = false, tint = tint) },
+                            enabled = currentPartIdx > 0 || buttons.canRestartCurrentPart,
+                            contentDescription = stringResource(Res.string.a11y_previous_part, prevPartNum, trackedPartCount),
+                        ) {
+                            val prevIdx = if (buttons.canRestartCurrentPart) currentPartIdx else (currentPartIdx - 1).coerceAtLeast(0)
+                            onSeekToPartStart(prevIdx)
+                        }
+                    }
+                    DialbirdActionPill(stringResource(Res.string.player_seek_minus_15s)) {
+                        onSeekRelativeCumulativeMs(-15_000L)
+                        onBumpOsd()
+                    }
                     DialbirdActionPill(
-                        label = ">|",
-                        enabled = currentPartIdx < trackedPartCount - 1,
-                        contentDescription = stringResource(Res.string.a11y_next_part, nextPartNum, trackedPartCount),
+                        label = stringResource(if (buttons.playWhenReady) Res.string.common_pause else Res.string.common_play),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        focusRequester = playPauseFocus,
                     ) {
-                        val nextIdx = (currentPartIdx + 1).coerceAtMost(trackedPartCount - 1)
-                        onSeekToPartStart(nextIdx)
+                        onTogglePlayPause(buttons.playWhenReady)
+                    }
+                    DialbirdActionPill(stringResource(Res.string.player_seek_plus_15s)) {
+                        onSeekRelativeCumulativeMs(15_000L)
+                        onBumpOsd()
+                    }
+                    if (trackedPartCount > 1) {
+                        val nextPartNum = (currentPartIdx + 2).coerceAtMost(trackedPartCount)
+                        DialbirdActionPill(
+                            label = "",
+                            leadingIcon = { tint -> RecordingPartGlyph(next = true, tint = tint) },
+                            enabled = currentPartIdx < trackedPartCount - 1,
+                            contentDescription = stringResource(Res.string.a11y_next_part, nextPartNum, trackedPartCount),
+                        ) {
+                            val nextIdx = (currentPartIdx + 1).coerceAtMost(trackedPartCount - 1)
+                            onSeekToPartStart(nextIdx)
+                        }
                     }
                 }
             }
@@ -541,6 +659,8 @@ private fun SavedPlayerTimelineScrubSection(
     player: PlatformSavedRecordingPlayer,
     sessionKey: Any,
     multipartTimeline: MultipartTimeline,
+    probedStarts: State<List<Long?>>,
+    adMarkers: List<AdBreakMarker>,
     trackedPartCount: Int,
     isTvDevice: Boolean,
     isRtl: Boolean,
@@ -579,15 +699,27 @@ private fun SavedPlayerTimelineScrubSection(
         },
     )
     var scrubCumMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
+    var pendingSeekMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
 
     val partCount = trackedPartCount.coerceAtLeast(1)
     val currentPartIdx = timeline.currentPartIndex.coerceIn(0, partCount - 1)
-    val cumPosMs = multipartTimeline.cumulativePositionMsOrNull(
-        currentPartIdx,
-        timeline.currentPositionMs.coerceAtLeast(0L),
-    ) ?: timeline.currentPositionMs.coerceAtLeast(0L)
-    val totalDurMs = multipartTimeline.totalDurationMs()
-    val displayCumMs = (scrubCumMs ?: coalescedSeekTargetCumMs ?: cumPosMs).coerceAtLeast(0L)
+    var starts by remember(multipartTimeline) { mutableStateOf(multipartTimeline.partStartsMs()) }
+    LaunchedEffect(multipartTimeline, probedStarts.value, timeline.partDurationsMs, timeline.durationMs, currentPartIdx) {
+        multipartTimeline.syncFromPartDurations(timeline.partDurationsMs)
+        if (timeline.durationMs > 0L) multipartTimeline.updatePartDuration(currentPartIdx, timeline.durationMs)
+        starts = multipartTimeline.partStartsMs()
+    }
+    val cumPosMs = (starts.getOrNull(currentPartIdx) ?: 0L) + timeline.currentPositionMs.coerceAtLeast(0L)
+    val totalDurMs = starts.lastOrNull() ?: 0L
+    // Keep the released thumb at its requested position until the decoder acknowledges
+    // the seek. Bound the wait so a failed or clamped seek returns to the real position.
+    val reachedTarget = pendingSeekMs?.let { abs(cumPosMs - it) <= 750L } == true
+    LaunchedEffect(pendingSeekMs, reachedTarget) {
+        if (pendingSeekMs == null) return@LaunchedEffect
+        if (!reachedTarget) delay(1_500L)
+        pendingSeekMs = null
+    }
+    val displayCumMs = (scrubCumMs ?: coalescedSeekTargetCumMs ?: pendingSeekMs ?: cumPosMs).coerceAtLeast(0L)
     val sliderFraction = if (totalDurMs > 0L) {
         (displayCumMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
     } else {
@@ -625,18 +757,33 @@ private fun SavedPlayerTimelineScrubSection(
                 )
             }
         }
+        if (totalDurMs > 0L && (adMarkers.isNotEmpty() || partCount > 1)) {
+            val breaks = remember(adMarkers, starts) { CommercialSkipMarkers.resolveForTimeline(adMarkers, starts.dropLast(1)) }
+            val markerColor = DialbirdGold
+            Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                fun x(ms: Long) = size.width * (ms.toFloat() / totalDurMs).coerceIn(0f, 1f)
+                for (marker in breaks) {
+                    drawLine(markerColor, Offset(x(marker.startMs), center.y), Offset(x(marker.endMs), center.y), size.height)
+                }
+                for (i in 1 until starts.lastIndex) {
+                    val position = starts[i] ?: continue
+                    drawLine(overlayFg, Offset(x(position), 0f), Offset(x(position), size.height), 2.dp.toPx())
+                }
+            }
+        }
         if (!isTvDevice) {
             Slider(
                 value = sliderFraction,
                 onValueChange = { frac ->
                     if (totalDurMs > 0L) {
+                        pendingSeekMs = null
                         onScrubbingChanged(true)
                         scrubCumMs = (frac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
                         onBumpOsd()
                     }
                 },
                 onValueChangeFinished = {
-                    scrubCumMs?.let { onSeekToCumulativeMs(it) }
+                    pendingSeekMs = scrubCumMs?.takeIf(onSeekToCumulativeMs)
                     onScrubbingChanged(false)
                     scrubCumMs = null
                     onBumpOsd()
@@ -645,7 +792,10 @@ private fun SavedPlayerTimelineScrubSection(
                 colors = SliderDefaults.colors(
                     thumbColor = DialbirdGold,
                     activeTrackColor = DialbirdGold,
-                    inactiveTrackColor = Color(0x48FFFFFF),
+                    inactiveTrackColor = Color(0x70FFFFFF),
+                    disabledThumbColor = overlayMuted,
+                    disabledActiveTrackColor = overlayMuted,
+                    disabledInactiveTrackColor = Color(0x99FFFFFF),
                 ),
                 modifier = Modifier
                     .fillMaxWidth()

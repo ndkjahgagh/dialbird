@@ -5,8 +5,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -20,7 +18,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,13 +31,19 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.error
@@ -63,6 +69,7 @@ import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.app.ui.platformImeVisible
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
@@ -141,10 +148,12 @@ private class ClubhouseFieldKeyState {
     var imeRequestedThisEdit: Boolean = false
     var imeSeenWhileEditing: Boolean = false
     var confirmArmed: Boolean = false
+    var searchArmed: Key? = null
     var backArmed: Boolean = false
     var dpadMoveConsumedDir: FocusDirection? = null
 
     fun resetIme() {
+        searchArmed = null
         imeRequestedThisEdit = false
         imeSeenWhileEditing = false
     }
@@ -180,6 +189,7 @@ fun ClubhouseTextField(
     keyboardActions: KeyboardActions? = null,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     forceLtr: Boolean = false,
+    onDone: (() -> Unit)? = null,
     onSearch: (() -> Unit)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
@@ -227,11 +237,9 @@ fun ClubhouseTextField(
     // Keep the newest typed buffer visible across frames so fast typing/deleting never drops characters.
     val displayedValue = textFieldValue
 
-    val density = LocalDensity.current
-    val imeInsets = WindowInsets.ime
-    val imeVisible by remember(isTv, editing, density, imeInsets) {
-        androidx.compose.runtime.derivedStateOf { isTv && editing && imeInsets.getBottom(density) > 0 }
-    }
+    // A floating TV number pad can be visible without intersecting this dialog.
+    // Latch its real visibility, independent of the inset height used for layout.
+    val imeVisible by rememberUpdatedState(isTv && editing && platformImeVisible())
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
@@ -244,7 +252,7 @@ fun ClubhouseTextField(
         keyboard?.hide()
     }
 
-    LaunchedEffect(editing, imeVisible, isTv, enabled) {
+    LaunchedEffect(editing, isTv, enabled) {
         if (!isTv) return@LaunchedEffect
         if (!enabled) {
             editing = false
@@ -258,16 +266,39 @@ fun ClubhouseTextField(
                 withFrameNanos { }
                 keyboard?.show()
                 keyState.imeRequestedThisEdit = true
-            } else if (imeVisible) {
-                keyState.imeSeenWhileEditing = true
-            } else if (keyState.imeSeenWhileEditing) {
-                // Soft IME dismissed via Done or Back consumed by IME -> return to TV Browse Mode.
-                editing = false
-                keyState.resetIme()
+            }
+            // A visibility change can arrive during the frame above. Observe
+            // the current value as well as later transitions without cancelling
+            // the request when the keyboard appears. Hardware-only edits have
+            // no visible -> hidden transition and retain their key handling.
+            snapshotFlow { imeVisible }.collect { visible ->
+                if (visible) {
+                    keyState.imeSeenWhileEditing = true
+                } else if (keyState.imeSeenWhileEditing) {
+                    editing = false
+                    keyState.resetIme()
+                }
             }
         } else {
             keyState.resetIme()
         }
+    }
+
+    fun handleEditBack(event: KeyEvent): Boolean {
+        if (!editing || !event.isBackOrEscapeKey()) return false
+        when (event.type) {
+            KeyEventType.KeyDown -> if (event.dialbirdRepeatCount == 0) keyState.backArmed = true
+            KeyEventType.KeyUp -> {
+                val fire = keyState.backArmed && !event.dialbirdIsCanceled
+                keyState.backArmed = false
+                if (fire) {
+                    editing = false
+                    keyState.resetIme()
+                    keyboard?.hide()
+                }
+            }
+        }
+        return true
     }
 
     val browseHintDesc = stringResource(Res.string.a11y_tv_field_browse_hint)
@@ -286,9 +317,15 @@ fun ClubhouseTextField(
                     keyState.resetAll()
                 }
             }
+            // The TV keyboard can consume Back before Compose receives an ordinary
+            // preview event, including keyboards that report zero occlusion. Complete
+            // that same key press here and leave focus on the read-only field.
+            .onPreInterceptKeyBeforeSoftKeyboard(::handleEditBack)
             .onPreviewKeyEvent { ev ->
                 if (!editing) {
                     when {
+                        // Ctrl+Alt is emitted for AltGr on some hardware keyboards.
+                        ev.isMetaPressed || ev.isCtrlPressed != ev.isAltPressed -> false
                         ev.isConfirmKeyPress() -> {
                             when (ev.type) {
                                 KeyEventType.KeyDown -> {
@@ -396,10 +433,10 @@ fun ClubhouseTextField(
                                         false
                                     }
                                     is DialbirdKeyCharResult.Printable -> {
-                                        val nextText = textFieldValue.text + kcRes.text
-                                        textFieldValue = TextFieldValue(nextText, TextRange(nextText.length))
-                                        pendingEchoes.recordEmit(nextText)
-                                        onValueChange(nextText)
+                                        val next = browseInsert(textFieldValue, kcRes.text)
+                                        textFieldValue = next
+                                        pendingEchoes.recordEmit(next.text)
+                                        onValueChange(next.text)
                                         keyState.imeRequestedThisEdit = true
                                         editing = true
                                         true
@@ -413,25 +450,7 @@ fun ClubhouseTextField(
                     }
                 } else {
                     when {
-                        ev.isBackOrEscapeKey() -> {
-                            when (ev.type) {
-                                KeyEventType.KeyDown -> {
-                                    if (ev.dialbirdRepeatCount == 0) keyState.backArmed = true
-                                    true
-                                }
-                                KeyEventType.KeyUp -> {
-                                    val fire = keyState.backArmed && !ev.dialbirdIsCanceled
-                                    keyState.backArmed = false
-                                    if (fire) {
-                                        editing = false
-                                        keyState.resetIme()
-                                        keyboard?.hide()
-                                    }
-                                    true
-                                }
-                                else -> true
-                            }
-                        }
+                        ev.isBackOrEscapeKey() -> handleEditBack(ev)
                         ev.isDpadDownKey() -> {
                             val cursorEnd = displayedValue.selection.end.coerceIn(0, displayedValue.text.length)
                             val onLastLine = singleLine || '\n' !in displayedValue.text.substring(cursorEnd)
@@ -490,28 +509,35 @@ fun ClubhouseTextField(
             }
     }
 
-    fun submitSearch() {
+    val submitAction = onSearch ?: onDone
+    fun submitField() {
         editing = false
         keyState.resetIme()
         keyboard?.hide()
-        onSearch?.invoke()
+        submitAction?.invoke()
     }
-    val searchKeys = if (enabled && onSearch != null) {
-        Modifier.onPreviewKeyEvent { event ->
-            if (isTv && !editing) return@onPreviewKeyEvent false
-            if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
-            if (event.type == KeyEventType.KeyUp && !event.dialbirdIsCanceled) submitSearch()
-            true
-        }
+    val submitKeys = if (enabled && submitAction != null) {
+        Modifier.onFocusChanged { if (!it.hasFocus) keyState.searchArmed = null }
+            .onPreviewKeyEvent { event ->
+                if (isTv && !editing) return@onPreviewKeyEvent false
+                if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+                when (event.type) {
+                    KeyEventType.KeyDown -> if (event.dialbirdRepeatCount == 0) keyState.searchArmed = event.key
+                    KeyEventType.KeyUp -> {
+                        // Observe every release, including one delivered after focus moved. JVM uses this
+                        // event to retire the held key before the next physical press.
+                        val submit = !event.dialbirdIsCanceled && keyState.searchArmed == event.key
+                        keyState.searchArmed = null
+                        if (submit) submitField()
+                    }
+                }
+                true
+            }
     } else Modifier
-    val resolvedActions = remember(keyboardActions, keyboard, focusManager, onSearch) {
+    val resolvedActions = remember(keyboardActions, keyboard, focusManager, submitAction) {
         keyboardActions ?: KeyboardActions(
-            onSearch = { submitSearch() },
-            onDone = {
-                editing = false
-                keyState.resetIme()
-                keyboard?.hide()
-            },
+            onSearch = { submitField() },
+            onDone = { submitField() },
             onNext = {
                 editing = false
                 keyState.resetIme()
@@ -586,7 +612,7 @@ fun ClubhouseTextField(
                 onValueChange(next.text)
             }
         },
-        modifier = modifier.then(errorSemanticsMod).then(tvBehavior).then(searchKeys),
+        modifier = modifier.then(errorSemanticsMod).then(tvBehavior).then(submitKeys),
         enabled = enabled,
         readOnly = isTv && !editing,
         isError = isError,
@@ -598,7 +624,11 @@ fun ClubhouseTextField(
         placeholder = placeholder,
         supportingText = resolvedSupportingText,
         trailingIcon = resolvedTrailingIcon,
-        keyboardOptions = if (onSearch == null) keyboardOptions else keyboardOptions.copy(imeAction = ImeAction.Search),
+        keyboardOptions = when {
+            onSearch != null -> keyboardOptions.copy(imeAction = ImeAction.Search)
+            onDone != null -> keyboardOptions.copy(imeAction = ImeAction.Done)
+            else -> keyboardOptions
+        },
         keyboardActions = resolvedActions,
         visualTransformation = visualTransformation,
         shape = DialbirdShapeControl,
@@ -613,6 +643,7 @@ private fun TvFieldModeBadge(editing: Boolean) {
     val badgeTint = if (editing) palette.accentText else palette.focusRing
     Box(
         modifier = Modifier
+            .widthIn(max = 112.dp)
             .drawWithCache {
                 val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
@@ -636,6 +667,7 @@ private fun TvFieldModeBadge(editing: Boolean) {
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -643,6 +675,22 @@ private fun TvFieldModeBadge(editing: Boolean) {
 // JVM and Android ICU both support extended grapheme clusters. Use the entire
 // cluster when an external selection accidentally lands within a surrogate pair.
 private val grapheme by lazy { Regex("\\X") }
+
+internal fun browseInsert(value: TextFieldValue, input: String): TextFieldValue {
+    var start = value.selection.min
+    var end = value.selection.max
+    // Do not split a surrogate pair or the glyph formed by a combining sequence.
+    for (match in grapheme.findAll(value.text)) {
+        if (start > match.range.first && start in match.range) {
+            start = if (value.selection.collapsed) match.range.last + 1 else match.range.first
+        }
+        if (end in match.range) {
+            if (end > match.range.first) end = match.range.last + 1
+            break
+        }
+    }
+    return TextFieldValue(value.text.replaceRange(start, end, input), TextRange(start + input.length))
+}
 
 internal fun browseBackspace(value: TextFieldValue): TextFieldValue {
     val selection = value.selection

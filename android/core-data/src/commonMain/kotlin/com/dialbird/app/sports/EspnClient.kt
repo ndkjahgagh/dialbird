@@ -54,7 +54,7 @@ class EspnClient(
     internal val textFetcher: (suspend (String) -> String)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
-    // P54: Bound concurrent scoreboard JSON deserializations to cap transient heap peak.
+    // Include transfer in the permit lifetime so a queue of full response strings cannot build up.
     private val parseSemaphore = Semaphore(2)
 
     @Serializable
@@ -332,19 +332,19 @@ class EspnClient(
                                 "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}"
                             }
                             val url = "$ESPN_SITE_BASE/$cleanSportPath/scoreboard?$qs"
+                        val fetched = parseSemaphore.withPermit {
                             val text = fetchTextWithRateLimitBackoff(
                                 bucketKey = "scoreboard:${sb.key}",
                                 url = url,
                                 maxBytes = 12 * 1024 * 1024,
                             )
                             coroutineContext.ensureActive()
-                            val fetched = if (text != null) {
-                                parseSemaphore.withPermit {
-                                    runCatching { parseScoreboardJson(text, sb.key, sb.label, myTeams) }
-                                }
+                            if (text != null) {
+                                runCatching { parseScoreboardJson(text, sb.key, sb.label, myTeams) }
                             } else {
                                 Result.failure(IllegalStateException("Unavailable"))
                             }
+                        }
                             coroutineContext.ensureActive()
                             val list = fetched.getOrNull()
                             if (list != null) {
@@ -377,54 +377,56 @@ class EspnClient(
                             null
                         } else {
                             val url = "$ESPN_SITE_BASE/${lg.sportPath}/teams/${lg.espnId}/schedule"
-                            val text = fetchTextWithRateLimitBackoff(
-                                bucketKey = "schedule:${lg.leagueKey}",
-                                url = url,
-                                maxBytes = 8 * 1024 * 1024,
-                            )
-                            coroutineContext.ensureActive()
-                            val fetched = if (text != null) {
-                                runCatching {
-                                    val minSec = (nowMs / 1000L) - (7L * 86_400L)
-                                    val maxSec = (nowMs / 1000L) + (14L * 86_400L)
-                                    parseScoreboardJson(text, lg.leagueKey, lg.leagueKey.uppercase(), myTeams)
-                                        .filter { g ->
-                                            if (g.startTs !in minSec..maxSec) return@filter false
-                                            val haystack = buildString {
-                                                append(g.title).append(' ')
-                                                append(g.shortTitle).append(' ')
-                                                append(g.homeTeam.name).append(' ')
-                                                append(g.awayTeam.name)
-                                            }.lowercase()
-                                            if (lg.expectedSubstr.isNotBlank() && lg.expectedSubstr.lowercase() !in haystack) {
-                                                return@filter false
-                                            }
-                                            val ownTeam = when {
-                                                lg.espnId.isNotBlank() && g.homeTeam.espnId == lg.espnId -> g.homeTeam
-                                                lg.espnId.isNotBlank() && g.awayTeam.espnId == lg.espnId -> g.awayTeam
-                                                else -> null
-                                            }
-                                            val forbiddenTarget = if (ownTeam != null) {
-                                                buildString {
-                                                    append(ownTeam.name).append(' ')
-                                                    append(ownTeam.shortName).append(' ')
-                                                    append(ownTeam.location).append(' ')
-                                                    append(ownTeam.nickname)
+                            val fetched = parseSemaphore.withPermit {
+                                val text = fetchTextWithRateLimitBackoff(
+                                    bucketKey = "schedule:${lg.leagueKey}",
+                                    url = url,
+                                    maxBytes = 8 * 1024 * 1024,
+                                )
+                                coroutineContext.ensureActive()
+                                if (text != null) {
+                                    runCatching {
+                                        val minSec = (nowMs / 1000L) - (7L * 86_400L)
+                                        val maxSec = (nowMs / 1000L) + (14L * 86_400L)
+                                        parseScoreboardJson(text, lg.leagueKey, lg.leagueKey.uppercase(), myTeams)
+                                            .filter { g ->
+                                                if (g.startTs !in minSec..maxSec) return@filter false
+                                                val haystack = buildString {
+                                                    append(g.title).append(' ')
+                                                    append(g.shortTitle).append(' ')
+                                                    append(g.homeTeam.name).append(' ')
+                                                    append(g.awayTeam.name)
                                                 }.lowercase()
-                                            } else {
-                                                haystack
+                                                if (lg.expectedSubstr.isNotBlank() && lg.expectedSubstr.lowercase() !in haystack) {
+                                                    return@filter false
+                                                }
+                                                val ownTeam = when {
+                                                    lg.espnId.isNotBlank() && g.homeTeam.espnId == lg.espnId -> g.homeTeam
+                                                    lg.espnId.isNotBlank() && g.awayTeam.espnId == lg.espnId -> g.awayTeam
+                                                    else -> null
+                                                }
+                                                val forbiddenTarget = if (ownTeam != null) {
+                                                    buildString {
+                                                        append(ownTeam.name).append(' ')
+                                                        append(ownTeam.shortName).append(' ')
+                                                        append(ownTeam.location).append(' ')
+                                                        append(ownTeam.nickname)
+                                                    }.lowercase()
+                                                } else {
+                                                    haystack
+                                                }
+                                                if (lg.forbiddenSubstrs.any { it.isNotBlank() && it.lowercase() in forbiddenTarget }) {
+                                                    return@filter false
+                                                }
+                                                true
                                             }
-                                            if (lg.forbiddenSubstrs.any { it.isNotBlank() && it.lowercase() in forbiddenTarget }) {
-                                                return@filter false
+                                            .map { g ->
+                                                if (mt.key in g.myTeamKeys) g else g.copy(myTeamKeys = g.myTeamKeys + mt.key)
                                             }
-                                            true
-                                        }
-                                        .map { g ->
-                                            if (mt.key in g.myTeamKeys) g else g.copy(myTeamKeys = g.myTeamKeys + mt.key)
-                                        }
+                                    }
+                                } else {
+                                    Result.failure(IllegalStateException("Unavailable"))
                                 }
-                            } else {
-                                Result.failure(IllegalStateException("Unavailable"))
                             }
                             coroutineContext.ensureActive()
                             val parsed = fetched.getOrNull()
@@ -468,14 +470,29 @@ class EspnClient(
                 if (schedule == null) continue
                 recordFetch(schedule)
                 for (g in schedule.events) {
-                    if (g.gameId !in mergedByGameId) observedAt[g.gameId] = schedule.fetchedAtMs
-                    val merged = mergedByGameId[g.gameId]?.let { existing ->
-                        val keys = (existing.myTeamKeys + g.myTeamKeys + tKey).distinct()
-                        existing.copy(myTeamKeys = keys)
-                    } ?: g
+                    val existing = mergedByGameId[g.gameId]
+                    val keys = (existing?.myTeamKeys.orEmpty() + g.myTeamKeys + tKey).distinct()
+                    val newer = schedule.fetchedAtMs > (observedAt[g.gameId] ?: Long.MIN_VALUE)
+                    val useSchedule = existing == null || (newer && when {
+                        existing.isCompleted -> g.isCompleted
+                        existing.isLive -> g.isLive || g.isCompleted
+                        else -> true
+                    })
+                    val merged = if (useSchedule) {
+                        observedAt[g.gameId] = schedule.fetchedAtMs
+                        g.copy(
+                            myTeamKeys = keys,
+                            broadcastNetworks = g.broadcastNetworks.ifEmpty { existing?.broadcastNetworks.orEmpty() },
+                        )
+                    } else {
+                        checkNotNull(existing).copy(myTeamKeys = keys)
+                    }
                     mergedByGameId[merged.gameId] = merged
                     teamAccum.getOrPut(tKey) { LinkedHashMap() }[merged.gameId] = merged
                 }
+            }
+            for ((league, events) in sbEventsByLeague.toMap()) {
+                sbEventsByLeague[league] = events.map { mergedByGameId[it.gameId] ?: it }.sortedBy { it.startTs }
             }
             for (g in mergedByGameId.values) {
                 for (tk in g.myTeamKeys) {

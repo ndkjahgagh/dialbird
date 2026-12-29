@@ -190,8 +190,11 @@ internal class CatalogProjectionCoordinator(
     internal val channelGroupingMutex = Mutex()
     private var dbObserverJobs: List<Job> = emptyList()
 
-    @Volatile
-    private var cachedFavoriteNav: Triple<List<ChannelEntity>, Set<String>, List<ChannelEntity>>? = null
+    fun clearProfileIndexes() {
+        enabledChannelsById = emptyMap()
+        manualFeedGroups = emptyMap()
+        visibleIndex = VisibleIndex(emptyList())
+    }
 
     /** Each channel's position in [channels], ready made when that list is the published one. */
     fun visiblePositions(channels: List<ChannelEntity>): Map<String, Int> =
@@ -242,12 +245,16 @@ internal class CatalogProjectionCoordinator(
     }
 
     fun favoriteNavigationChannelsFor(state: MainUiState): List<ChannelEntity> {
-        cachedFavoriteNav?.let { (channels, ids, favorites) ->
-            if (channels === state.visibleChannels && ids === state.favoriteChannelIds) return favorites
-        }
-        return ChannelDirectoryPolicy.resolveFavoriteChannels(state.visibleChannels, state.favoriteChannelIds).also {
-            cachedFavoriteNav = Triple(state.visibleChannels, state.favoriteChannelIds, it)
-        }
+        val index = visibleIndex
+        return if (index.channels === state.visibleChannels) index.favorites(state.favoriteChannelIds)
+        else ChannelDirectoryPolicy.resolveFavoriteChannels(state.visibleChannels, state.favoriteChannelIds)
+    }
+
+    fun bucketNavigationChannelsFor(state: MainUiState): List<ChannelEntity> {
+        val bucket = state.selectedBucket ?: return state.visibleChannels
+        val index = visibleIndex
+        return if (index.channels === state.visibleChannels) index.inBucket(bucket)
+        else state.visibleChannels.filter { it.bucket == bucket }
     }
 
     fun launchStartupCatalogCacheLoad() {
@@ -538,7 +545,7 @@ internal class CatalogProjectionCoordinator(
             } else {
                 withContext(store.ioDispatcher) {
                     store.db.readChannelCatalog(rawEnabledChannelsById).also {
-                        catalogIndex = CatalogIndex(it)
+                        catalogIndex = CatalogIndex.forPlayback(it)
                     }
                 }
             }
@@ -1105,7 +1112,7 @@ internal class CatalogProjectionCoordinator(
                 val rawAllEnabled = if (sourcesCatalogChanged) {
                     withContext(store.ioDispatcher) {
                         store.db.readChannelCatalog(rawEnabledChannelsById).also {
-                            catalogIndex = CatalogIndex(it)
+                            catalogIndex = CatalogIndex.forPlayback(it)
                         }
                     }
                 } else {
@@ -1120,7 +1127,15 @@ internal class CatalogProjectionCoordinator(
                 latestDbChannelPrefs = channelMap
                 val needsProjection = sourcesCatalogChanged || groupPrefsChanged || visibilityPrefsChanged || lastObservedSourceKeys == null
                 if (!needsProjection || !store.uiStateHolder.value.enabledModules.iptvLive) {
-                    store.uiStateHolder.update { it.copy(sources = sources, channelPrefs = channelMap) }
+                    store.uiStateHolder.update {
+                        it.copy(
+                            sources = sources,
+                            channelPrefs = channelMap,
+                            replayWindowProgramsByChannelId = if (epgPrefsChanged || sourceEpgOffsetsChanged) {
+                                emptyMap()
+                            } else it.replayWindowProgramsByChannelId,
+                        )
+                    }
                     if (store.uiStateHolder.value.enabledModules.iptvLive) {
                         if (sourceConnLimitsChanged) {
                             store.multiView.refreshConnectionBudgetAsync(sources.filter { it.enabled })
@@ -1405,7 +1420,7 @@ internal class CatalogProjectionCoordinator(
                             (castTarget is ActivePlaybackTarget.JellyfinItemTarget &&
                                 (!session.jellyfinConfigured || !store.parentalSession.isTargetAllowedByRules(castTarget, snap.parent)))
                     }
-                    val rawDls = rawVodDownloads
+                    val rawDls = currentRawDownloads(snap)
                     val watchlistForProfile = withContext(store.ioDispatcher) {
                         UxPreferencesStore.readVodWatchlist(store.prefs, profileId = snap.activeProfile.id)
                     }
@@ -1431,11 +1446,14 @@ internal class CatalogProjectionCoordinator(
                         snapshot = cwSnap,
                         capturedProgress = progress,
                         abortIf = { it.activeProfile.id != snap.activeProfile.id },
-                        guardMatch = { sameProjectionSessionGuard(it, snap) && it.vodWatchlist === snap.vodWatchlist },
+                        guardMatch = {
+                            sameProjectionSessionGuard(it, snap) && it.vodWatchlist === snap.vodWatchlist &&
+                                currentRawDownloads(it) === rawDls
+                        },
                         onGuardMatch = { it.copy(vodDownloads = dls, vodWatchlist = wl) },
                         onGuardMismatch = {
                             it.copy(
-                                vodDownloads = rawDls.filter { dl -> store.parentalSession.canAccessOfflineDownload(dl, it) },
+                                vodDownloads = currentRawDownloads(it).filter { dl -> store.parentalSession.canAccessOfflineDownload(dl, it) },
                                 vodWatchlist = latestVisibleWatchlist(it),
                             )
                         },
@@ -1669,10 +1687,11 @@ internal class CatalogProjectionCoordinator(
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val profileId = store.uiStateHolder.value.activeProfile.id
         val state = store.uiStateHolder.value
-        val visibleIds = state.visibleChannels.asSequence()
-            .filter { state.showUnhealthyFeeds || it.channelId !in state.unhealthyChannelIds }
-            .mapTo(HashSet()) { it.channelId }
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val positions = visiblePositions(state.visibleChannels)
+            val visibleIds = state.favoriteChannelIds.filterTo(HashSet()) {
+                it in positions && (state.showUnhealthyFeeds || it !in state.unhealthyChannelIds)
+            }
             var changedIds: List<String> = emptyList()
             store.db.runInWriteTransaction {
                 val all = store.db.favoriteDao().getAll(profileId)
@@ -1688,11 +1707,10 @@ internal class CatalogProjectionCoordinator(
                     val next = if (fav.channelId in visibleIds) reordered.next() else fav
                     next.copy(sortOrder = i)
                 }
-                store.db.favoriteDao().upsertAll(renumbered)
                 val beforeOrderById = all.associate { it.channelId to it.sortOrder }
-                changedIds = renumbered
-                    .filter { beforeOrderById[it.channelId] != it.sortOrder }
-                    .map { it.channelId }
+                val changed = renumbered.filter { beforeOrderById[it.channelId] != it.sortOrder }
+                if (changed.isNotEmpty()) store.db.favoriteDao().upsertAll(changed)
+                changedIds = changed.map { it.channelId }
             }
             if (changedIds.isNotEmpty()) {
                 // M30: Record sync timestamps for every displaced row so moving a favorite up survives sync.
@@ -1846,6 +1864,30 @@ internal class CatalogProjectionCoordinator(
             }
         }
     }
+
+    suspend fun showHiddenChannels(profileId: String, channelIds: List<String>): List<String> =
+        withContext(store.ioDispatcher) {
+            store.channelPrefMutex.withLock {
+                fun authorized(): Boolean = store.uiStateHolder.value.let {
+                    it.activeProfile.id == profileId && !it.isMutationRestricted && !it.isProfileSelectionRequired
+                }
+                if (!authorized()) return@withLock emptyList()
+                val dao = store.db.channelPrefDao()
+                val requested = channelIds.distinct()
+                val restored = runSuspendCatching {
+                    store.db.runInWriteTransaction {
+                        val changed = requested.chunked(500).flatMap { dao.getByIds(it) }
+                            .filter { it.hidden && store.parentalSession.allowsChannelIdWithPrefs(it.channelId) }
+                            .map { it.copy(hidden = false) }
+                        if (!authorized()) return@runInWriteTransaction emptyList<String>()
+                        if (changed.isNotEmpty()) dao.upsertAll(changed)
+                        changed.map { it.channelId }
+                    }
+                }.getOrElse { emptyList() }
+                if (restored.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(restored)
+                restored
+            }
+        }
 
     fun setChannelHidden(channelId: String, hidden: Boolean, title: String = "") {
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return

@@ -57,14 +57,28 @@ internal class RecordingStubPlaybackEngine(
 ) : PlaybackEngine {
     val openedChannelIds = CopyOnWriteArrayList<String>()
     val openedConfigs = CopyOnWriteArrayList<SlotPlaybackConfig>()
+    val openedUrls = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+    /** Publish the player error before the corresponding preview-release callback arrives. */
+    fun reportSlotError(slotId: Int) {
+        _slots.update { slots ->
+            val current = slots.getValue(slotId)
+            slots + (slotId to current.copy(status = SlotPlaybackStatus.ERROR, isPlaying = false))
+        }
+    }
+
+    fun notifyPlaybackListeners(event: PlaybackEngineListener.() -> Unit) {
+        listeners.forEach(event)
+    }
 
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             openedChannelIds.add(config.channelId)
             openedConfigs.add(config)
+            openedUrls.add(request.url)
             _slots.update { cur ->
                 cur + (
                     slotId to PlayerSlotState(

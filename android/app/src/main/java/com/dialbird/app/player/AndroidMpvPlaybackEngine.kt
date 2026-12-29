@@ -336,6 +336,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         publishSlotState = ::publishSlotState,
         startTelemetryJob = { holder -> observerDelegate.startTelemetryJob(holder) },
         pauseSlot = { slotId -> acquireSlot(slotId).pause() },
+        resumeAudioRoute = ::resumePendingAudioRoute,
     )
 
     private val subtitleDelegate = AndroidMpvSubtitleDelegate(
@@ -344,7 +345,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         isBackgroundAudioOnly = { backgroundAudioOnly },
         runOnMain = ::runOnMain,
         publishSlotState = ::publishSlotState,
-        maybeApplySeamlessSurfaceFrameRate = { holder -> surfaceCoordinator.maybeApplySeamlessSurfaceFrameRate(holder) },
     )
 
     init {
@@ -546,6 +546,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         setPictureControls(slotId = slotId, controls = adjustments)
     }
 
+    private fun resumePendingAudioRoute(holder: AndroidMpvSlotHolder) {
+        if (holder.pendingAudioRouting && holder.audioRoutingUpdateJob?.isActive != true) {
+            applyLiveSettings(holder.slotId, holder.engineConfig, holder.aspectMode)
+        }
+    }
+
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
         runOnMain {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
@@ -566,7 +572,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             surfaceCoordinator.applyAspectMode(holder)
             subtitleDelegate.applyPictureControlsNativeAsync(holder)
             subtitleDelegate.applyVideoFiltersNativeAsync(holder)
-            if (delta.audioRoutingChanged) {
+            if (delta.audioRoutingChanged) holder.pendingAudioRouting = true
+            if (holder.pendingAudioRouting && holder.desiredPlayWhenReady && holder.playWhenReady) {
                 holder.audioRoutingUpdateJob?.cancel()
                 holder.audioRoutingUpdateJob = null
                 if (shouldReprobeAudioCapabilitiesOnLiveRoutingChange(
@@ -587,17 +594,19 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     isDisposedOrDestroying = holder.isDisposedOrDestroying(),
                                     stoppingIntentionally = holder.stoppingIntentionally,
                                     hasMediaItem = holder.hasMediaItem,
-                                    desiredPlayWhenReady = holder.desiredPlayWhenReady,
+                                    desiredPlayWhenReady = holder.desiredPlayWhenReady && holder.playWhenReady,
                                 )
                             }
                         },
                         onApply = { freshProbe ->
+                            holder.pendingAudioRouting = false
                             holder.audioProbe = freshProbe
                             holder.bluetoothAudioActive = freshProbe.bluetoothAudioActive
                             audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, holder.engineConfig, freshProbe)
                         },
                     )
                 } else {
+                    holder.pendingAudioRouting = false
                     audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, normalized, holder.audioProbe)
                 }
             } else {
@@ -610,19 +619,19 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     runCatching { holder.mpv.setPropertyString("hwdec", hwdecTarget) }
                 }
                 if (delta.doviModeChanged) {
-                    val forceHdr10 = normalized.doviProfile7Mode == DoviProfile7Mode.FORCE_HDR10
-                    runCatching { holder.mpv.setPropertyString("target-colorspace-hint", if (forceHdr10) "no" else "yes") }
-                    runCatching { holder.mpv.setPropertyString("hdr-compute-peak", "no") }
+                    liveHdrOptions(normalized.doviProfile7Mode).forEach { (key, value) ->
+                        runCatching { holder.mpv.setPropertyString(key, value) }
+                    }
                 }
                 holder.mpv.setPropertyDouble("audio-delay", delayMs / 1000.0)
             }
-            surfaceCoordinator.maybeApplySeamlessSurfaceFrameRate(holder)
             publishSlotState(holder)
         }
     }
 
-    fun setAspectMode(slotId: Int, aspectMode: VideoAspectMode) {
+    fun setAspectMode(slotId: Int, aspectMode: VideoAspectMode, useSubtitleMargins: Boolean = false) {
         runOnMain {
+            surfaceCoordinator.useSubtitleMargins = useSubtitleMargins
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
             if (holder.released) return@runOnMain
             holder.aspectMode = aspectMode
@@ -640,9 +649,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
     fun detachSurfaceView(slotId: Int, surfaceView: SurfaceView? = null) {
         runOnMain {
-            surfaceCoordinator.detachSurfaceView(slotId, surfaceView) { id ->
-                synchronized(stateLock) { slotHolders[id] }
-            }
+            surfaceCoordinator.detachSurfaceView(slotId, surfaceView)
         }
     }
 
@@ -680,13 +687,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     override fun releaseAll() {
         val token: SlotLifecycleCoordinator.ReleaseAllToken
         val holders: List<AndroidMpvSlotHolder>
-        val surfacePairs: List<Pair<Int, SurfaceView>>
+        val releaseSurfaceBindings: List<() -> Unit>
         synchronized(stateLock) {
             handles.clear()
             holders = slotHolders.values.toList()
             pendingOpens.clear()
             slotHolders.clear()
-            surfacePairs = surfaceCoordinator.clearAttachedSurfacesLocked()
+            releaseSurfaceBindings = surfaceCoordinator.clearAttachedSurfacesLocked()
             token = lifecycleCoordinator.beginReleaseAll()
         }
         holders.forEach { it.openJob?.cancel() }
@@ -705,7 +712,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
         }
         runOnMain {
-            surfacePairs.forEach { (id, sv) -> surfaceCoordinator.removeSurfaceCallback(id, sv) }
+            releaseSurfaceBindings.forEach { it() }
             holders.forEach { lifecycleDelegate.disposeHolder(it) }
             val clearAll = synchronized(stateLock) {
                 lifecycleCoordinator.shouldExecuteReleaseAll(token)
@@ -786,6 +793,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.playWhenReady = true
                 audioDelegate.updateAudioFocusForActiveHolders()
                 if (holder.playWhenReady) {
+                    resumePendingAudioRoute(holder)
                     holder.nativeExecutor.submit {
                         holder.mpv.setPropertyBoolean("pause", false)
                     }
@@ -1004,6 +1012,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
     companion object {
         const val BACKEND_NAME = "libmpv"
+
+        // A live player retains the previous tone curve. Reset it explicitly without touching vf.
+        internal fun liveHdrOptions(mode: DoviProfile7Mode): Map<String, String> =
+            SharedMpvHdrUtils.buildHdrToneMappingOptions(
+                doviProfile7Mode = mode,
+                includeAutoToneMapping = true,
+                includeEmptyVfForForceHdr10 = false,
+            )
 
         internal fun canReuseWarmMpvHolder(
             holderReleased: Boolean,

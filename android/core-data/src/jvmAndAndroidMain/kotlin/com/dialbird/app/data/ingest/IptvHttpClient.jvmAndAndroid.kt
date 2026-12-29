@@ -313,6 +313,17 @@ actual class IptvHttpClient private constructor(
             registerWithSyncRequests = spec.registerWithSyncRequests,
         ) { resp ->
             val rawBody = resp.body
+            if (spec.successTextOnly) {
+                val limit = spec.maxResponseBytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                // Decode directly from the bounded accumulator. Do not copy it to a
+                // second byte array, or retain any payload when only status matters.
+                val text = if (resp.isSuccessful) readResponseTextBounded(resp, limit) else ""
+                return@executeEnqueuedWithBodyCancellably HttpRawResponse(
+                    code = resp.code, finalUrl = resp.request.url.toString(),
+                    bodyBytes = ByteArray(0), bodyText = text, headers = resp.headers.toMultimap(),
+                    contentType = rawBody.contentType()?.toString() ?: resp.header("Content-Type"),
+                )
+            }
             val bytes = rawBody.source().let { src ->
                 val contentLength = rawBody.contentLength()
                 val limit = spec.maxResponseBytes.coerceAtLeast(0L)
@@ -1158,13 +1169,14 @@ actual class IptvHttpClient private constructor(
         }
 
         fun createGuardedClient(
-            upstreamDns: Dns = Dns.SYSTEM,
+            // A null upstream joins the app DNS cache and its network-change invalidation.
+            upstreamDns: Dns? = Dns.SYSTEM,
             activeSecretsProvider: () -> Collection<String> = StreamUrlResolver::activeConfiguredSecrets,
             httpsOnlySecretsProvider: () -> Collection<String> = StreamUrlResolver::httpsOnlyConfiguredSecrets,
             defaultAllowPrivateLan: Boolean = false,
             blockHttpsToHttpDowngrade: Boolean = false,
         ): OkHttpClient {
-            val guardedDns = CachedIpv4FirstDns(upstreamDns)
+            val guardedDns = if (upstreamDns == null) sharedDns else CachedIpv4FirstDns(upstreamDns)
             return PlatformTrust.applyTo(OkHttpClient.Builder())
                 .proxy(Proxy.NO_PROXY)
                 .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))

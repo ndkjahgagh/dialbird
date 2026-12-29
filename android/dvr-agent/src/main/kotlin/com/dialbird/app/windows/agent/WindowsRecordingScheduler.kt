@@ -642,9 +642,8 @@ class WindowsRecordingScheduler(
     override fun persistSafTreeUri(treeUri: String): Boolean {
         val dir = WindowsRecordingStorage.parseLocalDirectoryPath(treeUri) ?: return false
         if (!dir.exists()) runCatching { dir.mkdirs() }
-        if (!WindowsRecordingStorage.isValidWritableDirectory(dir)) return false
-        saveSafTreeUri(dir.toURI().toString())
-        return true
+        // Validation can finish after another choice. Only the controller commits it.
+        return WindowsRecordingStorage.isValidWritableDirectory(dir)
     }
 
     override fun saveSafTreeUri(treeUri: String) {

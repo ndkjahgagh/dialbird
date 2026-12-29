@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.LocaleManager
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Build
 import android.os.LocaleList
 import androidx.annotation.PluralsRes
@@ -19,11 +20,19 @@ import java.util.Locale
 
 fun DialbirdLocales.activeLocale(context: Context): Locale {
     AppLocaleContext.resolveOverrideLocale(context)?.let { return it }
+    if (AppLocaleContext.pendingTag(context) == "") {
+        val system = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.getSystemService(LocaleManager::class.java)?.systemLocales?.get(0)
+            } else Resources.getSystem().configuration.locales[0]
+        }.getOrNull()
+        if (system != null) return resourceLocale(system)
+    }
     val configLocale = runCatching {
         val locales = context.resources.configuration.locales
         if (!locales.isEmpty) locales[0] else null
     }.getOrNull()
-    return configLocale ?: Locale.getDefault()
+    return resourceLocale(configLocale ?: Locale.getDefault())
 }
 
 object AppLocaleContext {
@@ -61,6 +70,63 @@ object AppLocaleContext {
         return DialbirdLocales.normalizeTag(raw)
     }
 
+    private const val PLATFORM_LOCALE_MIGRATED = "platform_locale_migrated"
+
+    // Only the host's write/apply transaction is pending. Ordinary preference writes never
+    // establish an application override or leak it into another context.
+    private data class Selection(val owner: Application, val tag: String)
+    @Volatile private var selection: Selection? = null
+
+    internal fun pendingTag(context: Context): String? {
+        val pending = selection ?: return null
+        return pending.tag.takeIf { context === pending.owner || context.applicationContext === pending.owner }
+    }
+
+    @Synchronized
+    internal fun beginSelection(app: Application, normalizedTag: String) {
+        selection = Selection(app, normalizedTag)
+        writeStoredTag(app, normalizedTag)
+    }
+
+    @Synchronized
+    internal fun finishSelection(app: Application, normalizedTag: String) {
+        if (selection?.owner === app && selection?.tag == normalizedTag) selection = null
+        invalidateCache()
+    }
+
+    internal fun choosePlatformTag(platform: String?, stored: String, migrated: Boolean, pending: String? = null): String? =
+        when {
+            pending != null -> pending
+            platform == null -> null // Service unavailable. Use the compatibility path.
+            platform.isEmpty() && !migrated -> stored
+            else -> platform
+        }
+
+    internal fun platformTag(context: Context, migrate: Boolean = false): String? {
+        pendingTag(context)?.let { return it }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        return runCatching {
+            val manager = context.getSystemService(LocaleManager::class.java) ?: return null
+            val locales = manager.applicationLocales
+            val platform = if (locales.isEmpty) "" else DialbirdLocales.normalizeTag(locales[0].toLanguageTag())
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val migrated = prefs.getBoolean(PLATFORM_LOCALE_MIGRATED, false)
+            val stored = readStoredTag(context)
+            val tag = choosePlatformTag(platform, stored, migrated, pendingTag(context)) ?: return null
+            if (migrate && tag != platform) manager.applicationLocales = LocaleList.forLanguageTags(tag)
+            // Read-only lookups must never mirror stale platform data over an in-app choice.
+            if (migrate && (!migrated || stored != tag)) {
+                prefs.edit {
+                    putBoolean(PLATFORM_LOCALE_MIGRATED, true)
+                    putString(PREF_APP_LANGUAGE_TAG, tag)
+                }
+                invalidateCache()
+            }
+            tag
+        }.getOrNull()
+    }
+
+    @Synchronized
     fun writeStoredTag(context: Context, rawTag: String): String {
         val normalized = DialbirdLocales.normalizeTag(rawTag)
         runCatching {
@@ -72,8 +138,9 @@ object AppLocaleContext {
     }
 
     fun wrap(context: Context): Context {
-        val targetLocale = resolveOverrideLocale(context) ?: return context
         val baseResConfig = context.resources.configuration
+        val targetLocale = DialbirdLocales.activeLocale(context)
+        if (baseResConfig.locales[0] == targetLocale) return context
         val localeTag = targetLocale.toLanguageTag()
         if (context is Application) {
             val cached = cachedAppWrapped
@@ -96,6 +163,9 @@ object AppLocaleContext {
     }
 
     internal fun resolveOverrideLocale(context: Context): Locale? {
+        pendingTag(context)?.let { pending ->
+            return pending.takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag)
+        }
         val appOrSelf = runCatching { context.applicationContext }.getOrNull() ?: context
         val configLocalesTag = runCatching {
             appOrSelf.resources?.configuration?.locales?.toLanguageTags().orEmpty()
@@ -105,19 +175,13 @@ object AppLocaleContext {
         if (cached != null && cached.configLocalesTag == configLocalesTag && cached.storedTag == storedTag) {
             return cached.overrideLocale
         }
-        val platformLocale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching {
-                val locales = context.getSystemService(LocaleManager::class.java)?.applicationLocales
-                if (locales != null && !locales.isEmpty) locales[0] else null
-            }.getOrNull()
-        } else {
-            null
-        }
+        val platformTag = platformTag(context)
+        val platformLocale = platformTag?.takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag)
         val appCompatLocale = runCatching {
             val locales = AppCompatDelegate.getApplicationLocales()
             if (!locales.isEmpty) locales[0] else null
         }.getOrNull()
-        val resolved = resolveEffectiveOverrideLocale(
+        val resolved = if (platformTag == "") null else resolveEffectiveOverrideLocale(
             platformLocale = platformLocale,
             appCompatLocale = appCompatLocale,
             storedTag = storedTag,
@@ -136,7 +200,7 @@ object AppLocaleContext {
         storedTag: String,
     ): Locale? {
         if (platformLocale != null) return platformLocale
-        if (appCompatLocale != null) return appCompatLocale
+        if (appCompatLocale != null) return DialbirdLocales.resourceLocale(appCompatLocale)
         val cleanTag = DialbirdLocales.normalizeTag(storedTag)
         return if (cleanTag.isNotEmpty()) Locale.forLanguageTag(cleanTag) else null
     }
@@ -144,22 +208,22 @@ object AppLocaleContext {
 
 object AndroidLocaleStrings {
     @StringRes
-    private fun bucketLabelRes(canonicalBucket: String): Int? = when (canonicalBucket.trim().lowercase(Locale.US)) {
-        "us sports", "sports" -> R.string.bucket_sports
-        "local tv", "us local tv", "local news" -> R.string.bucket_local_news
-        "regional tv" -> R.string.bucket_regional_tv
-        "live events" -> R.string.bucket_live_events
-        "us news", "news" -> R.string.bucket_news
-        "us movies", "movies" -> R.string.bucket_movies
-        "us entertainment", "entertainment" -> R.string.bucket_entertainment
-        "us kids", "kids" -> R.string.bucket_kids
-        "music" -> R.string.bucket_music
-        "us documentaries", "documentary", "documentaries" -> R.string.bucket_documentary
-        "lifestyle" -> R.string.bucket_lifestyle
-        "international" -> R.string.bucket_international
-        "other", "uncategorized" -> R.string.bucket_other
-        "live tv" -> R.string.bucket_live_tv
-        else -> null
+    private fun bucketLabelRes(canonicalBucket: String): Int? = when (DialbirdStringMappers.bucketLabel(canonicalBucket)) {
+        DialbirdStringMappers.BucketLabel.SPORTS -> R.string.bucket_sports
+        DialbirdStringMappers.BucketLabel.LOCAL_NEWS -> R.string.bucket_local_news
+        DialbirdStringMappers.BucketLabel.REGIONAL_TV -> R.string.bucket_regional_tv
+        DialbirdStringMappers.BucketLabel.LIVE_EVENTS -> R.string.bucket_live_events
+        DialbirdStringMappers.BucketLabel.NEWS -> R.string.bucket_news
+        DialbirdStringMappers.BucketLabel.MOVIES -> R.string.bucket_movies
+        DialbirdStringMappers.BucketLabel.ENTERTAINMENT -> R.string.bucket_entertainment
+        DialbirdStringMappers.BucketLabel.KIDS -> R.string.bucket_kids
+        DialbirdStringMappers.BucketLabel.MUSIC -> R.string.bucket_music
+        DialbirdStringMappers.BucketLabel.DOCUMENTARY -> R.string.bucket_documentary
+        DialbirdStringMappers.BucketLabel.LIFESTYLE -> R.string.bucket_lifestyle
+        DialbirdStringMappers.BucketLabel.INTERNATIONAL -> R.string.bucket_international
+        DialbirdStringMappers.BucketLabel.OTHER -> R.string.bucket_other
+        DialbirdStringMappers.BucketLabel.LIVE_TV -> R.string.bucket_live_tv
+        null -> null
     }
 
     fun bucketDisplayLabel(context: Context, canonicalBucket: String): String {
@@ -168,22 +232,22 @@ object AndroidLocaleStrings {
     }
 
     @StringRes
-    private fun leagueLabelRes(leagueKey: String): Int? = when (leagueKey.trim().lowercase(Locale.US)) {
-        "nfl" -> R.string.sports_league_nfl
-        "cfb", "ncaaf" -> R.string.sports_league_cfb
-        "nba" -> R.string.sports_league_nba
-        "nhl" -> R.string.sports_league_nhl
-        "mlb" -> R.string.sports_league_mlb
-        "ncaab", "cbb", "ncaam" -> R.string.sports_league_ncaab
-        "college-baseball" -> R.string.sports_league_college_baseball
-        "ufc", "mma" -> R.string.sports_league_ufc
-        "golf", "pga" -> R.string.sports_league_golf
-        "f1" -> R.string.sports_league_f1
-        "epl" -> R.string.sports_league_epl
-        "mls" -> R.string.sports_league_mls
-        "ucl" -> R.string.sports_league_ucl
-        "provider" -> R.string.sports_league_provider
-        else -> null
+    private fun leagueLabelRes(leagueKey: String): Int? = when (DialbirdStringMappers.leagueLabel(leagueKey)) {
+        DialbirdStringMappers.LeagueLabel.NFL -> R.string.sports_league_nfl
+        DialbirdStringMappers.LeagueLabel.CFB -> R.string.sports_league_cfb
+        DialbirdStringMappers.LeagueLabel.NBA -> R.string.sports_league_nba
+        DialbirdStringMappers.LeagueLabel.NHL -> R.string.sports_league_nhl
+        DialbirdStringMappers.LeagueLabel.MLB -> R.string.sports_league_mlb
+        DialbirdStringMappers.LeagueLabel.NCAAB -> R.string.sports_league_ncaab
+        DialbirdStringMappers.LeagueLabel.COLLEGE_BASEBALL -> R.string.sports_league_college_baseball
+        DialbirdStringMappers.LeagueLabel.UFC -> R.string.sports_league_ufc
+        DialbirdStringMappers.LeagueLabel.GOLF -> R.string.sports_league_golf
+        DialbirdStringMappers.LeagueLabel.F1 -> R.string.sports_league_f1
+        DialbirdStringMappers.LeagueLabel.EPL -> R.string.sports_league_epl
+        DialbirdStringMappers.LeagueLabel.MLS -> R.string.sports_league_mls
+        DialbirdStringMappers.LeagueLabel.UCL -> R.string.sports_league_ucl
+        DialbirdStringMappers.LeagueLabel.PROVIDER -> R.string.sports_league_provider
+        null -> null
     }
 
     fun leagueDisplayLabel(context: Context, leagueKey: String, fallback: String): String {
@@ -224,6 +288,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_ASPECT_RATIO_SET -> R.string.err_aspect_ratio_set
     VmStringKey.ERR_AUDIO_TRACK_SET -> R.string.err_audio_track_set
     VmStringKey.ERR_BACKUP_ID_COLLISION -> R.string.err_backup_id_collision
+    VmStringKey.ERR_BACKUP_PARTIAL_RESTORE -> R.string.err_backup_partial_restore
     VmStringKey.ERR_BACKUP_INVALID_AUTODVR -> R.string.err_backup_invalid_autodvr
     VmStringKey.ERR_BACKUP_INVALID_EXTRA_EPG_ID -> R.string.err_backup_invalid_extra_epg_id
     VmStringKey.ERR_BACKUP_INVALID_HEADER_NAME -> R.string.err_backup_invalid_header_name
@@ -535,6 +600,12 @@ class AndroidStrings(private val app: Application) : Strings {
     private fun localizedCtx(): Context = AppLocaleContext.wrap(app)
 
     override fun str(key: VmStringKey, vararg args: Any): String {
+        if (key == VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT) {
+            val limit = (args.firstOrNull() as? Number)?.toInt() ?: args.firstOrNull()?.toString()?.toIntOrNull()
+            if (limit != null) return localizedCtx().resources.getQuantityString(
+                R.plurals.recordings_err_device_limit_plural, limit, limit,
+            )
+        }
         val id = key.toAndroidRes()
         return if (args.isEmpty()) localizedCtx().getString(id) else localizedCtx().getString(id, *args)
     }

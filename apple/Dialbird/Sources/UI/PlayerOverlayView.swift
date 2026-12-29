@@ -14,6 +14,7 @@ enum PlayerUserAgentRecovery {
 /// Focus keys the player assigns itself when a prompt appears while the controls are hidden.
 enum PlayerPromptFocus {
     static let surface = "surface"
+    static let subSync = "subtitle_sync_minus_50"
     static let retry = "recovery_retry"
     static let skip = "skip_segment"
     static let upNext = "up_next_play"
@@ -51,6 +52,71 @@ enum PlayerControlsAutoHide {
     }
 }
 
+/// Shared by playback, recording sidecars and the settings preview.
+struct DialbirdCaptionText: View {
+    let text: String
+    let style: CaptionStylePrefs
+    let isTv: Bool
+
+    var body: some View {
+        let subtitle = Text(text)
+            .font(DialbirdTheme.font((isTv ? 22 : 16) * CGFloat(style.textScalePercent) / 100, weight: .semibold))
+            .multilineTextAlignment(.center)
+        let ink = subtitle.foregroundStyle(.white)
+        Group {
+            switch style.edgeType {
+            case 1:
+                ink.background {
+                    // Draw the eight adjacent offsets only for outline mode.
+                    // Keep decoration out of both layout and VoiceOver.
+                    ZStack {
+                        ForEach(-1...1, id: \.self) { x in
+                            ForEach(-1...1, id: \.self) { y in
+                                if x != 0 || y != 0 {
+                                    subtitle.foregroundStyle(.black)
+                                        .offset(x: CGFloat(x), y: CGFloat(y))
+                                }
+                            }
+                        }
+                    }
+                    .accessibilityHidden(true)
+                }
+            case 2:
+                ink.shadow(color: .black, radius: 1, x: 2, y: 2)
+            default:
+                ink
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(Double(style.bgAlphaPercent) / 100)))
+    }
+}
+
+struct PlayerCaptionLayer: View {
+    let cues: [TextCue]
+    let state: MainUiState
+    let showControls: Bool
+
+    var body: some View {
+        if !cues.isEmpty {
+            VStack {
+                Spacer()
+                VStack(spacing: 4) {
+                    ForEach(Array(cues.enumerated()), id: \.offset) { _, cue in
+                        if !cue.text.isEmpty {
+                            DialbirdCaptionText(text: cue.text, style: state.captionStyle, isTv: state.isTvDevice)
+                        }
+                    }
+                }
+                .padding(.horizontal, state.subUseMargins ? 48 : 24)
+                .padding(.bottom, showControls ? (state.subUseMargins ? 148 : 130) : (state.subUseMargins ? 52 : 28))
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 struct PlayerOverlayView: View {
     @Environment(AppModel.self) var model
     @Environment(\.dialbirdTheme) var theme
@@ -58,13 +124,14 @@ struct PlayerOverlayView: View {
     @State var showControls = true
     @State var showSideGuide = false
     @State var sideGuideClose = PlayerSideGuideCloseAction()
-    @State var showTracksSheet = false
-    @State var showUserAgentPicker = false
+    enum Panel: String, Identifiable {
+        case tracks, userAgent, manualCatchup, variants, episodes, chapters, diagnostics
+        var id: String { rawValue }
+    }
+    @State var panel: Panel?
+    @State var sleepTimerSelection: Int?
+    @State var pendingDiagnostics: ChannelEntity?
     @State var pendingDefaultAgent: String?
-    @State var showManualCatchupSheet = false
-    @State var showVariantsSheet = false
-    @State var showEpisodesSheet = false
-    @State var showChaptersSheet = false
     @State var showSubSyncBar = false
     @State var customCatchupOffsetMin = 45
     @State var currentPosMs: Int64 = 0
@@ -87,6 +154,11 @@ struct PlayerOverlayView: View {
     @State var gestureHudTask: Task<Void, Never>?
     @State var osdAutoHideTask: Task<Void, Never>?
     @State var dragStartBrightness: CGFloat?
+    #if os(iOS)
+    @State private var adjustedScreen: UIScreen?
+    @State private var initialBrightness: CGFloat?
+    @State private var lastAppliedBrightness: CGFloat?
+    #endif
     struct SkipPrompt: Equatable {
         let slot: ObjectIdentifier
         let generation: UInt64
@@ -155,26 +227,8 @@ struct PlayerOverlayView: View {
             }
             #endif
 
-            if !isMpvNativeSubtitles && !activeCues.isEmpty {
-                VStack {
-                    Spacer()
-                    VStack(spacing: 4) {
-                        ForEach(Array(activeCues.enumerated()), id: \.offset) { _, cue in
-                            if !cue.text.isEmpty {
-                                Text(cue.text)
-                                    .font(DialbirdTheme.font(st.isTvDevice ? 22 : 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.75)))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, st.subUseMargins ? 48 : 24)
-                    .padding(.bottom, showControls ? (st.subUseMargins ? 148 : 130) : (st.subUseMargins ? 52 : 28))
-                }
-                .allowsHitTesting(false)
+            if !isMpvNativeSubtitles {
+                PlayerCaptionLayer(cues: activeCues, state: st, showControls: showControls)
             }
 
             if let err = sp.errorMessage {
@@ -224,21 +278,6 @@ struct PlayerOverlayView: View {
                 }
                 .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if showSubSyncBar && model.isMpvActiveOnPrimarySlot {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        edgeSubtitleSyncBar(state: st)
-                            .environment(\.dialbirdTheme, dark)
-                            .environment(\.colorScheme, .dark)
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, showControls ? 136 : 24)
-                    }
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if let hudText = gestureHudText {
@@ -299,7 +338,7 @@ struct PlayerOverlayView: View {
                 .transition(.move(edge: .trailing))
             }
 
-            if st.showCornerClock && !showControls && !showSideGuide {
+            if st.showCornerClock && !showControls && !hasOpenPanel && !st.showStatsForNerds {
                 let tz = DialbirdTimeFormatter.resolvedTimeZone(
                     useDeviceLocal: st.useDeviceLocalTimezone,
                     manualId: st.manualTimezoneId
@@ -330,7 +369,9 @@ struct PlayerOverlayView: View {
                 .allowsHitTesting(false)
             }
 
-            if st.showStatsForNerds, let snap = model.store.captureCurrentDiagnostics(slotIndex: 0) {
+            if st.showStatsForNerds, !showControls, !hasOpenPanel,
+               sp.errorMessage == nil, !sp.stallDetected, !showsUpNext(sp), skipPrompt == nil,
+               let snap = model.store.captureCurrentDiagnostics(slotIndex: 0) {
                 VStack {
                     HStack {
                         PlayerStatsOverlayView(snap: snap, state: st, sp: sp, formatTelemetry: formatTelemetry)
@@ -341,122 +382,50 @@ struct PlayerOverlayView: View {
                     Spacer()
                 }
                 .padding(20)
+                .allowsHitTesting(false)
             }
 
-            if let prompt = skipPrompt, let skipSeg = promptedSkipSegment(sp, state: st) {
-                let skipTitle: String = {
-                    switch skipSeg.type {
-                    case .outro: return model.loc("player_skip_credits")
-                    case .commercial: return model.loc("player_skip_commercial")
-                    case .preview: return model.loc("apple_skip_preview")
-                    case .recap: return model.loc("apple_skip_recap")
-                    default: return model.loc("player_skip_intro")
-                    }
-                }()
+            if !showControls {
                 VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Button {
-                            guard let handle = model.playbackEngine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle,
-                                  ObjectIdentifier(handle) == prompt.slot,
-                                  handle.isCurrentGeneration(prompt.generation),
-                                  let raw = handle.currentPositionMs()?.int64Value,
-                                  model.currentState.singlePlayer.activeMediaSegments.contains(where: {
-                                      $0.id == prompt.segment && $0.startMs == prompt.startMs && $0.endMs == prompt.endMs
-                                  }) else { return }
-                            let now = model.store.playerTitlePosition(local: raw)
-                            guard now >= prompt.startMs && now < prompt.endMs else { return }
-                            skipPrompt = nil
-                            if sp.isJellyfinPlayback {
-                                model.skipActiveMediaSegment()
-                            } else {
-                                currentPosMs = prompt.endMs
-                                model.store.seekToSinglePlayer(positionMs: prompt.endMs)
-                            }
-                        } label: {
-                            DialbirdPill(title: skipTitle, isSelected: true, icon: "forward.end.fill")
-                        }
-                        .buttonStyle(.dialbirdPillFocus)
-                        .environment(\.dialbirdTheme, dark)
-                        .environment(\.colorScheme, .dark)
-                        #if os(tvOS)
-                        .focused($tvChromeFocus, equals: PlayerPromptFocus.skip)
-                        .onMoveCommand(perform: summonControlsOnMove)
-                        #endif
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, showControls ? 116 : 36)
+                    Spacer(minLength: 0)
+                    playbackPrompt(sp, state: st)
                 }
-            }
-
-            if showsUpNext(sp) {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Text(model.loc("vod_up_next_in", Int64(sp.upNextCountdownSec)))
-                            .font(DialbirdTheme.font(14, weight: .bold))
-                            .foregroundStyle(dark.overlayText)
-                        Text(sp.nextEpisodeTitle)
-                            .font(DialbirdTheme.font(13))
-                            .foregroundStyle(dark.overlayTextMuted)
-                        Button {
-                            model.store.confirmUpNextNow()
-                        } label: {
-                            Text(model.loc("vod_play_now"))
-                                .foregroundStyle(dark.onAccent)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(dark.accent)
-                        #if os(tvOS)
-                        .focused($tvChromeFocus, equals: PlayerPromptFocus.upNext)
-                        #endif
-                        Button(model.loc("common_cancel")) {
-                            model.store.cancelUpNextCountdown()
-                        }
-                        .buttonStyle(.bordered)
-                        .foregroundStyle(dark.overlayText)
-                        #if os(tvOS)
-                        .focused($tvChromeFocus, equals: "up_next_cancel")
-                        #endif
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
-                    .environment(\.dialbirdTheme, dark)
-                    .environment(\.colorScheme, .dark)
-                    .padding(.bottom, 90)
-                }
+                .padding(.bottom, 24)
             }
         }
-        .sheet(isPresented: $showTracksSheet) {
-            tracksAndOptionsSheet(sp, state: st)
+        #if os(iOS)
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            restoreBrightness()
         }
-        .sheet(isPresented: $showUserAgentPicker) {
-            userAgentRecoverySheet(state: st)
-        }
-        .sheet(isPresented: $showManualCatchupSheet) {
-            if let ch = activeChannel(for: sp, state: st) {
-                manualCatchupSheet(channel: ch, state: st)
+        #endif
+        .sheet(item: Binding(
+            get: { panel ?? (diagnosticsVisible ? Panel.diagnostics : nil) },
+            set: { next in
+                if next == nil && panel == nil && diagnosticsVisible { model.dismissCatchupDiagnostics() }
+                panel = next
             }
-        }
-        .sheet(isPresented: $showVariantsSheet) {
-            streamVariantsSheet(sp)
-        }
-        .sheet(isPresented: $showEpisodesSheet) {
-            episodesSwitcherSheet(sp)
-        }
-        .sheet(isPresented: $showChaptersSheet) {
-            chaptersSheet(sp)
-        }
-        .sheet(isPresented: Binding(
-            get: {
-                let cd = st.catchupDiagnostics
-                return cd.isLoading || cd.report != nil || cd.error != nil
-            },
-            set: { if !$0 { model.dismissCatchupDiagnostics() } }
-        )) {
-            catchupDiagnosticsSheet(st.catchupDiagnostics)
+        ), onDismiss: {
+            #if os(tvOS)
+            if showSubSyncBar { movePromptFocus(to: PlayerPromptFocus.subSync) }
+            #endif
+            // Wait for the prior presentation to finish before requesting its successor.
+            guard let channel = pendingDiagnostics else { return }
+            pendingDiagnostics = nil
+            guard model.currentState.singlePlayer.isSinglePlayerOpen else { return }
+            model.runCatchupDiagnostics(channel: channel)
+        }) { destination in
+            switch destination {
+            case .tracks: tracksAndOptionsSheet(sp, state: st)
+            case .userAgent: userAgentRecoverySheet(state: st)
+            case .manualCatchup:
+                if let ch = activeChannel(for: sp, state: st) { manualCatchupSheet(channel: ch, state: st) }
+            case .variants: streamVariantsSheet(sp)
+            case .episodes: PlayerEpisodePicker(panel: $panel)
+            case .chapters: chaptersSheet(sp)
+            case .diagnostics: catchupDiagnosticsSheet(model.playerSlice.catchupDiagnostics)
+            }
         }
         .onAppear {
             refreshActiveChannelCache(for: sp, state: st)
@@ -485,6 +454,16 @@ struct PlayerOverlayView: View {
         }
         .onChange(of: showControls) { _, visible in
             if visible {
+                if !isScrubbing && model.playbackEngine.hasSlot(slotId: 0) {
+                    let slot = model.playbackEngine.acquireSlot(slotId: 0)
+                    let duration = model.store.playerTitleDuration(local: slot.durationMs()?.int64Value ?? 0)
+                    if let local = slot.currentPositionMs()?.int64Value {
+                        let position = model.store.playerTitlePosition(local: local)
+                        totalDurMs = duration
+                        currentPosMs = max(0, duration > 0 ? min(position, duration) : position)
+                        scrubPosMs = Double(currentPosMs)
+                    }
+                }
                 scheduleOsdAutoHide(for: model.currentState.singlePlayer)
             } else {
                 osdAutoHideTask?.cancel()
@@ -500,10 +479,7 @@ struct PlayerOverlayView: View {
         .onChange(of: showSideGuide) { _, _ in
             scheduleOsdAutoHide(for: model.currentState.singlePlayer)
         }
-        .onChange(of: showTracksSheet) { _, _ in
-            scheduleOsdAutoHide(for: model.currentState.singlePlayer)
-        }
-        .onChange(of: [showUserAgentPicker, showManualCatchupSheet, showVariantsSheet, showEpisodesSheet, showChaptersSheet]) { _, _ in
+        .onChange(of: panel) { _, _ in
             scheduleOsdAutoHide(for: model.currentState.singlePlayer)
         }
         .onChange(of: showSubSyncBar) { _, _ in
@@ -522,22 +498,26 @@ struct PlayerOverlayView: View {
             refreshFormatTelemetry(showFormatBadges: model.currentState.showFormatBadges)
         }
         .onDisappear {
+            #if os(iOS)
+            restoreBrightness()
+            #endif
             pollTask?.cancel()
             popupDismissTask?.cancel()
             autoSkipBannerTask?.cancel()
             gestureHudTask?.cancel()
             osdAutoHideTask?.cancel()
+            #if os(tvOS)
+            tvPromptFocusTask?.cancel()
+            #endif
             TrickplaySpriteCache.shared.clear()
         }
         #if os(tvOS)
-        .onChange(of: promptFocusTarget(sp, state: st)) { _, target in
-            movePromptFocus(to: target)
+        .onChange(of: promptFocusTarget(sp, state: st), initial: true) { _, target in
+            movePromptFocus(to: target ?? (showControls && !hasOpenPanel ? "play_pause" : nil))
         }
         .onChange(of: hasOpenPanel) { wasOpen, isOpen in
             if wasOpen && !isOpen && showControls && st.singlePlayer.errorMessage == nil && !st.singlePlayer.stallDetected {
-                if let restore = lastTvChromeFocusBeforePanel {
-                    movePromptFocus(to: restore)
-                }
+                movePromptFocus(to: lastTvChromeFocusBeforePanel ?? "play_pause")
             }
         }
         .onPlayPauseCommand {
@@ -594,6 +574,17 @@ struct PlayerOverlayView: View {
     }
 
     #if !os(tvOS)
+    private func restoreBrightness() {
+        if let screen = adjustedScreen, let original = initialBrightness, let applied = lastAppliedBrightness,
+           abs(screen.brightness - applied) < 0.005 {
+            screen.brightness = original
+        }
+        adjustedScreen = nil
+        initialBrightness = nil
+        lastAppliedBrightness = nil
+        dragStartBrightness = nil
+    }
+
     @ViewBuilder
     private func mobileGestureSurface(sp: ActivePlaybackState, state st: MainUiState) -> some View {
         GeometryReader { geo in
@@ -601,7 +592,7 @@ struct PlayerOverlayView: View {
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) { location in
                     guard !sp.isLiveStream || sp.isSeekable else { return }
-                    let isLeft = location.x < geo.size.width * 0.45
+                    let isLeft = location.x < geo.size.width * 0.5
                     let deltaMs: Int64 = isLeft ? -15_000 : 30_000
                     model.store.seekRelativeSinglePlayer(deltaMs: deltaMs)
                     showGestureHud(isLeft ? "-15s" : "+30s")
@@ -621,12 +612,18 @@ struct PlayerOverlayView: View {
                             let deltaFraction = -dy / max(180, geo.size.height * 0.65)
                             if isLeftHalf {
                                 if let screen = activeWindowScreen() {
+                                    if adjustedScreen !== screen {
+                                        restoreBrightness()
+                                        adjustedScreen = screen
+                                        initialBrightness = screen.brightness
+                                    }
                                     if dragStartBrightness == nil {
                                         dragStartBrightness = screen.brightness
                                     }
                                     let base = dragStartBrightness ?? screen.brightness
                                     let next = max(0.05, min(1.0, base + deltaFraction))
                                     screen.brightness = next
+                                    lastAppliedBrightness = screen.brightness
                                     showGestureHud(model.loc("player_brightness_hud", Int64((next * 100).rounded())))
                                 }
                             } else {
@@ -670,9 +667,13 @@ struct PlayerOverlayView: View {
     }
     #endif
 
+    private var diagnosticsVisible: Bool {
+        let diagnostics = model.playerSlice.catchupDiagnostics
+        return diagnostics.isLoading || diagnostics.report != nil || diagnostics.error != nil
+    }
+
     var hasOpenPanel: Bool {
-        showSideGuide || showTracksSheet || showUserAgentPicker || showManualCatchupSheet ||
-            showVariantsSheet || showEpisodesSheet || showChaptersSheet || showSubSyncBar
+        showSideGuide || panel != nil || pendingDiagnostics != nil || diagnosticsVisible || showSubSyncBar
     }
 
     private func canAutoHideControls(for sp: ActivePlaybackState) -> Bool {
@@ -694,13 +695,111 @@ struct PlayerOverlayView: View {
         })
     }
 
+    @ViewBuilder
+    func playbackPrompt(_ sp: ActivePlaybackState, state st: MainUiState) -> some View {
+        let dark = theme.darkOverlayTheme
+        if !showSideGuide && sp.errorMessage == nil && !sp.stallDetected {
+            if showSubSyncBar && model.isMpvActiveOnPrimarySlot {
+                edgeSubtitleSyncBar(state: st)
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
+                    .padding(.horizontal, 18)
+            } else if showsUpNext(sp) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        Text(model.loc("vod_up_next_in", Int64(model.upNextCountdownSec > 0 ? model.upNextCountdownSec : Int(sp.upNextCountdownSec))))
+                            .font(DialbirdTheme.font(14, weight: .bold))
+                            .foregroundStyle(dark.overlayText)
+                        Text(sp.nextEpisodeTitle)
+                            .font(DialbirdTheme.font(13))
+                            .foregroundStyle(dark.overlayTextMuted)
+                            .lineLimit(1)
+                            .frame(maxWidth: 240)
+                        Button {
+                            model.store.confirmUpNextNow()
+                        } label: {
+                            Text(model.loc("vod_play_now"))
+                                .foregroundStyle(dark.onAccent)
+                        }
+                        .buttonStyle(.dialbirdPrimary)
+                        .tint(dark.accent)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: PlayerPromptFocus.upNext)
+                        #endif
+                        Button(model.loc("common_cancel")) {
+                            model.store.cancelUpNextCountdown()
+                        }
+                        .buttonStyle(.bordered)
+                        .foregroundStyle(dark.overlayText)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "up_next_cancel")
+                        #endif
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 18)
+            } else if let prompt = skipPrompt, let skipSeg = promptedSkipSegment(sp, state: st) {
+                let skipTitle: String = {
+                    switch skipSeg.type {
+                    case .outro: return model.loc("player_skip_credits")
+                    case .commercial: return model.loc("player_skip_commercial")
+                    case .preview: return model.loc("apple_skip_preview")
+                    case .recap: return model.loc("apple_skip_recap")
+                    default: return model.loc("player_skip_intro")
+                    }
+                }()
+                HStack {
+                    Spacer()
+                    Button {
+                        guard let handle = model.playbackEngine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle,
+                              ObjectIdentifier(handle) == prompt.slot,
+                              handle.isCurrentGeneration(prompt.generation),
+                              let raw = handle.currentPositionMs()?.int64Value,
+                              model.currentState.singlePlayer.activeMediaSegments.contains(where: {
+                                  $0.id == prompt.segment && $0.startMs == prompt.startMs && $0.endMs == prompt.endMs
+                              }) else { return }
+                        let now = model.store.playerTitlePosition(local: raw)
+                        guard now >= prompt.startMs && now < prompt.endMs else { return }
+                        skipPrompt = nil
+                        if sp.isJellyfinPlayback {
+                            model.skipActiveMediaSegment()
+                        } else {
+                            currentPosMs = prompt.endMs
+                            model.store.seekToSinglePlayer(positionMs: prompt.endMs)
+                        }
+                    } label: {
+                        DialbirdPill(title: skipTitle, isSelected: true, icon: "forward.end.fill")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
+                    #if os(tvOS)
+                    .focused($tvChromeFocus, equals: PlayerPromptFocus.skip)
+                    .onMoveCommand(perform: summonControlsOnMove)
+                    #endif
+                }
+                .padding(.horizontal, 24)
+            }
+        }
+    }
+
     private func showsUpNext(_ sp: ActivePlaybackState) -> Bool {
         sp.upNextCountdownSec > 0 && !sp.nextEpisodeTitle.isEmpty
     }
 
     #if os(tvOS)
     private func promptFocusTarget(_ sp: ActivePlaybackState, state st: MainUiState) -> String? {
-        PlayerPromptFocus.target(
+        if showSubSyncBar, panel == nil, !showSideGuide, !diagnosticsVisible,
+           sp.errorMessage == nil, !sp.stallDetected, model.isMpvActiveOnPrimarySlot {
+            return PlayerPromptFocus.subSync
+        }
+        return PlayerPromptFocus.target(
             showControls: showControls,
             hasOpenPanel: hasOpenPanel,
             showsRecovery: sp.errorMessage != nil || sp.stallDetected,
@@ -848,7 +947,7 @@ struct PlayerOverlayView: View {
                         if totalDurMs != dur { totalDurMs = dur }
                         if let pos = titlePosition, !isScrubbing, currentPosMs != pos {
                             currentPosMs = pos
-                            scrubPosMs = Double(pos)
+                            scrubPosMs = Double(max(0, dur > 0 ? min(pos, dur) : pos))
                         }
                         if sp.isLiveStream && sp.isSeekable {
                             let behind = handle.liveBehindOffsetMs()

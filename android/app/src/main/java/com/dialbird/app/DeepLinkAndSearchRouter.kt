@@ -32,6 +32,7 @@ import com.dialbird.app.reminder.ReminderAlarmReceiver
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -337,6 +338,7 @@ internal class DeepLinkAndSearchRouter(
                 RecordingService.OPEN_LIBRARY -> {
                     val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
                     if (!ReminderAlarmReceiver.verifyInternalIntentToken(activity, tok)) return
+                    cancelPendingSearch()
                     if (isNewIntent) vm.closeSinglePlayer()
                     vm.selectSection(NavSection.RECORDINGS)
                     return
@@ -347,6 +349,7 @@ internal class DeepLinkAndSearchRouter(
                     val reminderId = ReminderAlarmReceiver.extractReminderIdFromIntent(intent).orEmpty()
                     val channelId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID).orEmpty()
                     val gameId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID).orEmpty()
+                    cancelPendingSearch()
                     vm.handleReminderDeepLink(
                         reminderId = reminderId,
                         channelId = channelId,
@@ -355,6 +358,7 @@ internal class DeepLinkAndSearchRouter(
                     return
                 }
                 MediaPlaybackService.ACTION_OPEN_PLAYER -> {
+                    cancelPendingSearch()
                     return
                 }
                 MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH -> {
@@ -362,7 +366,7 @@ internal class DeepLinkAndSearchRouter(
                     return
                 }
             }
-            when (val target = TvHomeChannelPublisher.parseDeepLink(intent.data)) {
+            when (val target = TvHomeChannelPublisher.parseDeepLink(intent.data)?.also { cancelPendingSearch() }) {
                 is TvHomeChannelPublisher.DeepLinkTarget.Channel -> {
                     vm.handleDeepLinkChannel(target.channelId)
                 }
@@ -394,6 +398,7 @@ internal class DeepLinkAndSearchRouter(
                         !intent.hasCategory(Intent.CATEGORY_LAUNCHER) &&
                         vm.uiState.value.cast.isConnected
                     ) {
+                        cancelPendingSearch()
                         vm.openCastRemotePlayer()
                     }
                 }
@@ -410,6 +415,7 @@ internal class DeepLinkAndSearchRouter(
         val vm = viewModelProvider()
         val isTvDevice = isTvDeviceProvider()
         TvHomeChannelPublisher.parseDeepLink(intent.data)?.let { deepLink ->
+            cancelPendingSearch()
             when (deepLink) {
                 is TvHomeChannelPublisher.DeepLinkTarget.Channel -> vm.handleDeepLinkChannel(deepLink.channelId)
                 is TvHomeChannelPublisher.DeepLinkTarget.Replay -> vm.handleDeepLinkReplay(deepLink.replayId)
@@ -436,6 +442,7 @@ internal class DeepLinkAndSearchRouter(
                 vm.uiState.first { isCatalogReadyForVoiceSearch(it, request.preferVod) }
             } ?: vm.uiState.value
 
+            ensureActive()
             val q = request.query
             if (q.isBlank()) {
                 vm.selectSection(
@@ -452,12 +459,14 @@ internal class DeepLinkAndSearchRouter(
                 val matchedChannel = withContext(Dispatchers.Default) {
                     findBestSearchChannelMatch(readyState.visibleChannels, q)
                 }
+                ensureActive()
                 if (matchedChannel != null) {
                     vm.handleDeepLinkChannel(matchedChannel.channelId)
                     return@launch
                 }
                 val epgHits = runSuspendCatching { vm.searchGuidePrograms(q, includeCatchupDays = 0, limit = 10) }
                     .getOrDefault(emptyList())
+                ensureActive()
                 val nowSec = System.currentTimeMillis() / 1000L
                 // M119: Only tune a guide hit that is actually on air right now; upcoming airings
                 // must not preempt Plex, Jellyfin, replay, or IPTV VOD library matches.
@@ -539,11 +548,10 @@ internal class DeepLinkAndSearchRouter(
         val localPos = parsed.positionMs.coerceAtLeast(0L)
         val span = snapshot.partSpan
         val effectivePosMs = span?.let { if (parsed.completed) it.endMs else it.titleTime(localPos) } ?: localPos
-        val effectiveDurMs = span?.totalMs ?: parsed.durationMs.coerceAtLeast(0L)
-        val titleCompleted = if (span == null) parsed.completed else {
-            span.endMs == span.totalMs && com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
-                .hasReachedWatchedThreshold(effectivePosMs, effectiveDurMs, current.watchedThresholdPercent)
-        }
+        val effectiveDurMs = span?.totalMs ?: parsed.durationMs.takeIf { it > 0L } ?: snapshot.durationMs
+        val titleCompleted = (span == null || span.endMs == span.totalMs) &&
+            (parsed.completed || com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
+                .hasReachedWatchedThreshold(effectivePosMs, effectiveDurMs, current.watchedThresholdPercent))
         val sessionDurationMs = if (snapshot.launchedAtElapsedMs > 0L) {
             (android.os.SystemClock.elapsedRealtime() - snapshot.launchedAtElapsedMs).coerceAtLeast(0L)
         } else {
@@ -578,7 +586,7 @@ internal class DeepLinkAndSearchRouter(
                     channelId = snapshot.channelId,
                     positionMs = effectivePosMs,
                     durationMs = effectiveDurMs.takeIf { it > 0 } ?: snapshot.durationMs,
-                    completed = parsed.completed,
+                    completed = titleCompleted,
                     legacyKey = if (itemType == "iptv_vod") PlaybackProgressEntity.buildKey("vod", snapshot.itemId) else null,
                 )
             }

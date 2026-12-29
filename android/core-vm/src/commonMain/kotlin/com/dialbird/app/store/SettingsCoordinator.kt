@@ -693,20 +693,22 @@ class SettingsCoordinator internal constructor(
         }
     }
 
-    fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null) {
-        if (!requireUnlocked()) return
+    fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null): Boolean {
+        if (!requireUnlocked()) return false
+        val before = resolveChannelPreferredEngine(channelId)
         if (channelId != null) {
-            if (!store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+            if (!store.parentalSession.allowsChannelIdWithPrefs(channelId)) return false
             // Retry can run in this same input event, before the Room observer emits.
             store.uiStateHolder.update { state ->
                 val current = state.channelPrefs[channelId] ?: com.dialbird.app.data.db.ChannelPrefEntity(channelId)
                 state.copy(channelPrefs = state.channelPrefs + (channelId to current.copy(preferredEngine = pref.name)))
             }
             store.catalogProjection.updateChannelPrefAsync(channelId) { it.copy(preferredEngine = pref.name) }
-            return
+            return before != resolveChannelPreferredEngine(channelId)
         }
         store.prefs.edit { putString("playback_engine_preference", pref.name) }
         store.uiStateHolder.update { it.copy(playbackEnginePreference = pref) }
+        return before != pref
     }
 
     fun resetRemoteKeyBindings() = setRemoteKeyBindings(RemoteKeyBindings())

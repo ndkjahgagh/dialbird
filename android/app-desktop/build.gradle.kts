@@ -132,6 +132,24 @@ fun resolveCachedTestMediaDir(): File? = repoRootDir?.let { root ->
     ).firstOrNull { it.isDirectory }
 }
 
+// Render from the same vector paths as AWT using the configured JDK, without external image tools.
+val desktopArtworkDir = layout.buildDirectory.dir("generated/desktop-artwork")
+val artworkLauncher = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+val generateDesktopArtwork = tasks.register<Exec>("generateDesktopArtwork") {
+    val generator = layout.projectDirectory.file("src/packaging/java/GenerateDesktopArtwork.java")
+    val renderer = tasks.named<JavaCompile>("compileJava").flatMap { it.destinationDirectory }
+    inputs.file(generator)
+    inputs.dir(renderer)
+    outputs.dir(desktopArtworkDir)
+    commandLine(
+        artworkLauncher.get().executablePath.asFile.absolutePath,
+        "-Djava.awt.headless=true",
+        "-cp", renderer.get().asFile.absolutePath,
+        generator.asFile.absolutePath,
+        desktopArtworkDir.get().asFile.absolutePath,
+    )
+}
+
 compose.desktop {
     application {
         mainClass = "com.dialbird.app.windows.desktop.DesktopMainKt"
@@ -178,18 +196,12 @@ compose.desktop {
             windows {
                 dirChooser = true
                 perUserInstall = true
-                val ico = repoRootDir?.let { File(it, "windows/packaging/Assets/DialbirdDesktop.ico") }
-                if (ico != null && ico.isFile) {
-                    iconFile.set(ico)
-                }
+                iconFile.set(desktopArtworkDir.map { it.file("DialbirdDesktop.ico") })
             }
             macOS {
                 bundleID = "com.dialbird.desktop"
                 packageName = "DialbirdDesktop"
-                val icns = project.file("src/main/packaging/DialbirdDesktop.icns")
-                if (icns.isFile) {
-                    iconFile.set(icns)
-                }
+                iconFile.set(desktopArtworkDir.map { it.file("DialbirdDesktop.icns") })
                 val macEntitlements = project.file("src/main/packaging/macos-entitlements.plist")
                 if (macEntitlements.isFile) {
                     entitlementsFile.set(macEntitlements)
@@ -210,7 +222,7 @@ compose.desktop {
             }
             linux {
                 packageName = "dialbird-desktop"
-                iconFile.set(project.file("src/main/packaging/DialbirdDesktop.png"))
+                iconFile.set(desktopArtworkDir.map { it.file("DialbirdDesktop.png") })
             }
         }
     }
@@ -503,6 +515,7 @@ verifyDesktopBundledAssets.configure {
 }
 
 val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
+    dependsOn(generateDesktopArtwork)
     if (OperatingSystem.current().isLinux) {
         inputs.property("requirePinnedInventory", linuxRequirePinnedInventory)
         linuxNativeInventoryFile?.let { inputs.file(it) }
@@ -597,6 +610,7 @@ val writeUnixDvrAgentLauncherProps = tasks.register("writeUnixDvrAgentLauncherPr
 }
 
 tasks.withType<AbstractJPackageTask>().configureEach {
+    dependsOn(generateDesktopArtwork)
     if (desktopHostOs.isLinux || desktopHostOs.isMacOsX) {
         dependsOn(writeUnixDvrAgentLauncherProps)
         freeArgs.addAll(provider {
@@ -683,7 +697,9 @@ tasks.named("check").configure {
 }
 
 tasks.withType<Test>().configureEach {
-    dependsOn(stagePackagedLicenseResources)
+    dependsOn(stagePackagedLicenseResources, generateDesktopArtwork)
+    inputs.dir(desktopArtworkDir)
+    systemProperty("dialbird.test.artworkDir", desktopArtworkDir.get().asFile.absolutePath)
     inputs.file(stagedDesktopNotices)
     systemProperty("dialbird.test.stagedNotices", stagedDesktopNotices.get().asFile.absolutePath)
     systemProperty("file.encoding", "UTF-8")

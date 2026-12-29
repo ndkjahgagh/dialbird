@@ -84,6 +84,30 @@ class WindowsRecordingStorageAndScheduleTest {
     }
 
     @Test
+    fun priorDestinationsAreScopedAndMissingMediaRetriesSoonerThanSuccessfulProbes() {
+        val tempDir = java.nio.file.Files.createTempDirectory("dialbird-prior-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val prefs = WindowsPreferencesStore(paths)
+            val prior = File(tempDir, "old-root")
+            val selected = File(prior, "rec_selected").apply { mkdirs() }
+            File(prior, "rec_other").mkdirs()
+            prefs.edit { putString(Recording.PREF_DVR_PRIOR_ROOT_URIS, prior.toURI().toString()) }
+            val granted = WindowsRecordingStorage.savedPlaybackRoots(paths, prefs, "rec_selected").map { it.canonicalFile }
+            assertTrue(selected.canonicalFile in granted)
+            assertFalse(prior.canonicalFile in granted)
+            assertFalse(File(prior, "rec_other").canonicalFile in granted)
+            val negative = WindowsRecordingStorage.MediaSnapshot(0, true, 0L)
+            val positive = WindowsRecordingStorage.MediaSnapshot(1, false, 0L)
+            assertFalse(negative.fresh(3_000_000_000L))
+            assertTrue(positive.fresh(3_000_000_000L))
+            assertFalse(positive.fresh(31_000_000_000L))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun deleteLocalMediaNeverDeletesCustomRootOrSiblingsWhenRecordingMovedOut() {
         val tempDir = Files.createTempDirectory("dialbird-storage-containment-").toFile()
         try {

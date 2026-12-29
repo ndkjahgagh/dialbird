@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="vod_library_heading">المكتبة</string>
-    <string name="library_minutes_left">متبقٍ %1$d د</string>
+    <plurals name="library_minutes_left">
+        <item quantity="zero">متبقٍ %1$d د</item>
+        <item quantity="one">متبقٍ %1$d د</item>
+        <item quantity="two">متبقٍ %1$d د</item>
+        <item quantity="few">متبقٍ %1$d د</item>
+        <item quantity="many">متبقٍ %1$d د</item>
+        <item quantity="other">متبقٍ %1$d د</item>
+    </plurals>
 </resources>

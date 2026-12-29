@@ -3,7 +3,6 @@ package com.dialbird.app.vm.core
 import kotlinx.coroutines.withContext
 import android.app.ActivityManager
 import android.app.Application
-import android.app.LocaleManager
 import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -154,16 +153,7 @@ class AndroidLocaleHost(
     private val scope: CoroutineScope,
 ) : LocaleHost {
     override fun readEffectiveLanguageTag(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val platformLocales = runCatching {
-                app.getSystemService(LocaleManager::class.java)?.applicationLocales
-            }.getOrNull()
-            if (platformLocales != null && !platformLocales.isEmpty) {
-                val tag = platformLocales[0]?.toLanguageTag().orEmpty()
-                val norm = DialbirdLocales.normalizeTag(tag)
-                if (norm.isNotEmpty()) return norm
-            }
-        }
+        AppLocaleContext.platformTag(app, migrate = true)?.let { return it }
         val appLocales = runCatching { AppCompatDelegate.getApplicationLocales() }.getOrNull()
         if (appLocales != null && !appLocales.isEmpty) {
             val tag = appLocales[0]?.toLanguageTag().orEmpty()
@@ -176,7 +166,7 @@ class AndroidLocaleHost(
     override fun readStoredLanguageTag(): String = AppLocaleContext.readStoredTag(app)
 
     override fun writeStoredLanguageTag(normalizedTag: String) {
-        AppLocaleContext.writeStoredTag(app, normalizedTag)
+        AppLocaleContext.beginSelection(app, normalizedTag)
     }
 
     override fun normalizeLanguageTag(tag: String): String = DialbirdLocales.normalizeTag(tag)
@@ -191,8 +181,7 @@ class AndroidLocaleHost(
                 LocaleListCompat.forLanguageTags(normalizedTag)
             }
             runCatching { AppCompatDelegate.setApplicationLocales(locales) }
-            AppLocaleContext.invalidateCache()
-        }
+        }.invokeOnCompletion { AppLocaleContext.finishSelection(app, normalizedTag) }
     }
 
     override fun systemTimeZone(): TimeZone = TimeZone.currentSystemDefault()

@@ -106,6 +106,7 @@ struct SourcesManagerSheet: View {
     @State private var includeSportsReplayVod = true
     @State private var saveError: String?
     @State private var isSaving = false
+    @State private var editorRequest: UInt64 = 0
     @State private var editingId: String?
     @State private var editingSource: PlaylistSourceEntity?
     @State private var editingSecrets: SourceSecrets?
@@ -121,19 +122,19 @@ struct SourcesManagerSheet: View {
     @State private var extraEpgError = ""
 
     var body: some View {
-        let sourcesTitle = model.pluralLoc("sources", count: model.uiState.sources.count)
-        let restricted = model.uiState.isMutationRestricted
+        let sourcesTitle = model.pluralLoc("sources", count: model.sourceSettingsState.sources.count)
+        let restricted = model.sourceSettingsState.isMutationRestricted
         NavigationStack {
             List {
                 Section(sourcesTitle) {
-                    ForEach(model.uiState.sources, id: \.id) { src in
+                    ForEach(model.sourceSettingsState.sources, id: \.id) { src in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(src.name).font(.headline)
                                 Spacer()
                                 Text(src.sourceType).font(.caption).foregroundStyle(.secondary)
                             }
-                            let health = model.uiState.guideHealthBySource[src.id]
+                            let health = model.sourceSettingsState.guideHealthBySource[src.id]
                             let coverageText: String = {
                                 if let health, health.matchedChannels >= 0, health.guideChannels >= 0 {
                                     return model.loc("source_guide_coverage", Int64(health.matchedChannels), Int64(health.guideChannels))
@@ -154,7 +155,7 @@ struct SourcesManagerSheet: View {
                                     Button(model.loc("source_epg_offset_apply")) {
                                         model.store.acceptSuggestedEpgOffset(sourceId: src.id, offsetMinutes: health.suggestedEpgOffsetMinutes)
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.dialbirdPrimary)
                                     .disabled(restricted)
                                     Button(model.loc("source_epg_offset_dismiss")) {
                                         model.store.dismissSuggestedEpgOffset(sourceId: src.id)
@@ -166,7 +167,7 @@ struct SourcesManagerSheet: View {
                             if !src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Text(src.lastSyncError)
                                     .font(.caption)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(theme.error)
                                     .lineLimit(3)
                             }
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -254,6 +255,7 @@ struct SourcesManagerSheet: View {
                         }
                     }
                     TextField(model.loc("source_field_display_name"), text: $name)
+                        .id("sourceEditorName")
                     if type != .jellyfinLive {
                         TextField(urlPlaceholder, text: Binding(
                             get: { urlField },
@@ -406,6 +408,9 @@ struct SourcesManagerSheet: View {
                         TextField(model.loc("source_field_epg_url"), text: $epgUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
+                        #if !os(tvOS)
+                        .keyboardType(.numbersAndPunctuation)
+                        #endif
                     if type == .dispatcharr {
                         Toggle(model.loc("source_dispatcharr_connections_auto"), isOn: $autoConnections)
                     }
@@ -418,10 +423,16 @@ struct SourcesManagerSheet: View {
                                 if maxConnections > 1 { maxConnections -= 1 }
                             }
                             .buttonStyle(.bordered)
+                            .accessibilityLabel(Text("\(model.loc("source_field_max_connections")) −1"))
+                            .accessibilityValue(Text("\(maxConnections)"))
+                            .disabled(maxConnections <= 1)
                             Button("+") {
                                 if maxConnections < (type == .dispatcharr ? 5 : 16) { maxConnections += 1 }
                             }
                             .buttonStyle(.bordered)
+                            .accessibilityLabel(Text("\(model.loc("source_field_max_connections")) +1"))
+                            .accessibilityValue(Text("\(maxConnections)"))
+                            .disabled(maxConnections >= (type == .dispatcharr ? 5 : 16))
                         }
                         #else
                         Stepper("\(model.loc("source_field_max_connections")): \(maxConnections)", value: $maxConnections, in: 1...(type == .dispatcharr ? 5 : 16))
@@ -496,7 +507,7 @@ struct SourcesManagerSheet: View {
                     if let err = saveError, !err.isEmpty {
                         Text(err)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
 
                     if editingId == nil && type != .dispatcharr {
@@ -510,7 +521,7 @@ struct SourcesManagerSheet: View {
                         Button(model.loc(isSaving ? "source_saving" : "source_save_and_sync")) {
                             saveSource()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .disabled(isSaving || restricted)
                         if editingId != nil {
                             Button(model.loc("common_cancel")) {
@@ -529,6 +540,7 @@ struct SourcesManagerSheet: View {
                 udpxySection
                     .disabled(restricted)
             }
+            .modifier(SourceEditorScroll(request: editorRequest))
             .navigationTitle(sourcesTitle)
             .onAppear {
                 guard !udpxyLoaded else { return }
@@ -543,7 +555,7 @@ struct SourcesManagerSheet: View {
         }
         .sheet(item: $groupRequest) { request in
             SourceGroupPicker(request: request) { groups in
-                guard groupRequest?.id == request.id, !model.uiState.isMutationRestricted else { return }
+                guard groupRequest?.id == request.id, !model.sourceSettingsState.isMutationRestricted else { return }
                 let source = model.store.sourceWithIncludedGroups(source: request.source, groups: groups)
                 if let secrets = request.draftSecrets {
                     persistSource(source, secrets: secrets, filter: request.filterExpression)
@@ -559,8 +571,8 @@ struct SourcesManagerSheet: View {
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
         ), presenting: pendingDelete) { source in
             Button(model.loc("settings_delete_source_confirm"), role: .destructive) {
-                guard !model.uiState.isMutationRestricted,
-                      model.uiState.sources.contains(where: { $0.id == source.id }) else { return }
+                guard !model.sourceSettingsState.isMutationRestricted,
+                      model.sourceSettingsState.sources.contains(where: { $0.id == source.id }) else { return }
                 if editingId == source.id { resetEditor() }
                 model.store.deleteSource(sourceId: source.id)
             }
@@ -589,7 +601,7 @@ struct SourcesManagerSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     if let err = epg.lastError, !err.isEmpty {
-                        Text(err).font(.caption).foregroundStyle(.red).lineLimit(2)
+                        Text(err).font(.caption).foregroundStyle(theme.error).lineLimit(2)
                     }
                     HStack(spacing: 8) {
                         Button(epg.enabled ? model.loc("common_hide") : model.loc("common_show")) {
@@ -609,7 +621,7 @@ struct SourcesManagerSheet: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !extraEpgError.isEmpty {
-                Text(extraEpgError).font(.caption).foregroundStyle(.red)
+                Text(extraEpgError).font(.caption).foregroundStyle(theme.error)
             }
             HStack(spacing: 10) {
                 Button(model.loc("common_add")) {
@@ -626,7 +638,7 @@ struct SourcesManagerSheet: View {
                         extraEpgUrlField = ""
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
                 .disabled(extraEpgUrlField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if !extraSources.isEmpty {
@@ -657,11 +669,11 @@ struct SourcesManagerSheet: View {
             if udpxyRejected {
                 Text(model.loc("settings_err_udpxy"))
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.error)
             }
             HStack {
                 Button(model.loc("common_save")) { saveUdpxyAddress(udpxyField) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                 Button(model.loc("common_clear")) { saveUdpxyAddress("") }
                     .buttonStyle(.bordered)
             }
@@ -679,8 +691,8 @@ struct SourcesManagerSheet: View {
 
     private var activeEditorTimeZone: TimeZone {
         DialbirdTimeFormatter.resolvedTimeZone(
-            useDeviceLocal: model.uiState.useDeviceLocalTimezone,
-            manualId: model.uiState.manualTimezoneId
+            useDeviceLocal: model.sourceSettingsState.useDeviceLocalTimezone,
+            manualId: model.sourceSettingsState.manualTimezoneId
         )
     }
 
@@ -734,10 +746,23 @@ struct SourcesManagerSheet: View {
         saveError = nil
     }
 
+    private struct SourceEditorScroll: ViewModifier {
+        let request: UInt64
+
+        func body(content: Content) -> some View {
+            ScrollViewReader { reader in
+                content.onChange(of: request) { _, _ in
+                    reader.scrollTo("sourceEditorName", anchor: .center)
+                }
+            }
+        }
+    }
+
     private func beginEditing(_ src: PlaylistSourceEntity) {
-        guard !model.uiState.isMutationRestricted else { return }
+        guard !model.sourceSettingsState.isMutationRestricted else { return }
         let sec = model.container.secretStore.getSecrets(sourceId: src.id)
         editingId = src.id
+        editorRequest &+= 1
         editingSource = src
         editingSecrets = sec
         saveError = nil
@@ -843,7 +868,7 @@ struct SourcesManagerSheet: View {
     }
 
     private func saveSource(chooseGroups: Bool = false) {
-        guard !model.uiState.isMutationRestricted else {
+        guard !model.sourceSettingsState.isMutationRestricted else {
             saveError = model.loc("parental_access_required")
             return
         }
@@ -947,7 +972,7 @@ struct SourcesManagerSheet: View {
         }
 
         let id = editingId ?? UUID().uuidString.lowercased()
-        let prev = model.uiState.sources.first { $0.id == id }
+        let prev = model.sourceSettingsState.sources.first { $0.id == id }
         guard editingId == nil || prev != nil else {
             saveError = model.loc("source_err_save_failed")
             return
@@ -962,7 +987,7 @@ struct SourcesManagerSheet: View {
             name: trimmedName.isEmpty ? type.name : trimmedName,
             sourceType: type.name,
             classificationMode: isDispatcharr ? ClassificationMode.curatedPassthrough.name : classificationMode.name,
-            priority: prev?.priority ?? Int32(model.uiState.sources.count),
+            priority: prev?.priority ?? Int32(model.sourceSettingsState.sources.count),
             maxConnections: automatic ? 0 : connectionLimit,
             includeUnmatchedGroups: isDispatcharr ? true : includeUnmatchedGroups,
             includeSportsReplayVod: isDispatcharr ? false : includeSportsReplayVod,
@@ -1017,7 +1042,7 @@ struct SourcesManagerSheet: View {
     }
 
     private func persistSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets, filter: String) {
-        guard !isSaving, !model.uiState.isMutationRestricted else { return }
+        guard !isSaving, !model.sourceSettingsState.isMutationRestricted else { return }
         isSaving = true
         model.store.saveSourceWithFilterAndSync(source: src, secrets: secrets, filterExpression: filter) { saved in
             let ok = dialbirdUnwrapBool(saved)
@@ -1040,7 +1065,7 @@ struct CountryFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let st = model.uiState
+        let st = model.sourceSettingsState
         NavigationStack {
             List {
                 Section {

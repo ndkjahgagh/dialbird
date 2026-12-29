@@ -246,9 +246,12 @@ class Wave5BMedia3AndCapabilitiesTest {
 
         assertTrue(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
         assertTrue(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
-        assertTrue(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET))
-        assertTrue(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLE_SPEAKER))
         assertTrue(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_HEARING_AID))
+        // Pure JVM unit tests run with Build.VERSION.SDK_INT == 0, so API 31+/33+ constants stay gated off here;
+        // AudioCapabilitiesDeviceTest verifies both API < 31 and API >= 31/33 branches on real Android runtimes.
+        assertFalse(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertFalse(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        assertFalse(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_BLE_BROADCAST))
         assertFalse(DialbirdAudioCapabilities.isBluetoothAudioDeviceType(AudioDeviceInfo.TYPE_HDMI))
     }
 
@@ -297,11 +300,17 @@ class Wave5BMedia3AndCapabilitiesTest {
     }
 
     @Test
-    fun videoLimitsCombineEveryDecoderAndNeverInventALimit() {
+    fun videoLimitsPreserveOneRealDecoderProfile() {
         val hardware = DeviceMediaCapabilities.videoLimits(1920, 1088, profiles = listOf(1), tenBitProfiles = setOf(2))
         assertEquals(VideoLimits(1920, 1088, 8), hardware)
         val software = DeviceMediaCapabilities.videoLimits(1280, 2048, profiles = listOf(1, 2), tenBitProfiles = setOf(2))
-        assertEquals(VideoLimits(1920, 2048, 10), hardware.orBetter(software))
+        assertEquals(software, hardware.orBetter(software))
+        val fourK = VideoLimits(3840, 2160, 8)
+        val tenBit = VideoLimits(1920, 1080, 10)
+        val caps = DeviceCapabilitySnapshot(setOf("hevc"), false, emptySet(), decoderVideoLimits = mapOf("hevc" to listOf(fourK, tenBit)))
+        assertFalse(caps.supportsVideoFormat("hevc", 3840, 2160, 10))
+        assertTrue(caps.supportsVideoFormat("hevc", 3840, 2160, 8))
+        assertTrue(caps.supportsVideoFormat("hevc", 1920, 1080, 10))
         val silent = DeviceMediaCapabilities.videoLimits(null, null, profiles = emptyList(), tenBitProfiles = setOf(2))
         assertEquals(VideoLimits(Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE), hardware.orBetter(silent))
     }

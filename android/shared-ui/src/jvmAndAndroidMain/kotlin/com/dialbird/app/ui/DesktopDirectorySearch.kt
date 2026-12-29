@@ -22,14 +22,14 @@ class DesktopDirectorySearch {
         if (event.isDirectoryFindShortcut()) {
             val openAction = onOpenSearch
             if (openAction != null) {
-                openAction()
+                if (event.dialbirdRepeatCount == 0) openAction()
                 return true
             }
             return target?.requestFocusSafely() == true
         }
         if (event.isDesktopRefreshShortcut()) {
             val refreshAction = onRefresh ?: return false
-            refreshAction()
+            if (event.dialbirdRepeatCount == 0) refreshAction()
             return true
         }
         return false

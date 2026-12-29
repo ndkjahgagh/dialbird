@@ -70,7 +70,15 @@ internal class DeepLinkCoordinator(
         }
     }
 
+    private val catchupLookup = "deepLinkCatchupLookup"
+
+    fun cancelCatchupLookup() = store.jobs.cancel(catchupLookup)
+
     var pendingDeepLink: PendingDeepLink? = null
+        set(value) {
+            if (value != null) cancelCatchupLookup()
+            field = value
+        }
     /** AND-1: the pending deep link waited behind the mandatory (D-17) profile picker; its age restarts once released. */
     var deepLinkHeldByProfilePicker: Boolean = false
     var deepLinkHeldByStartupHydration: Boolean = false
@@ -280,7 +288,8 @@ internal class DeepLinkCoordinator(
                     return true
                 }
                 dismissOptionalProfilePickerForLaunch()
-                store.jobs.launchTracked(store.parentScope) {
+                val sequence = store.singlePlayback.singlePlayerTargetSeq
+                store.jobs.launchKeyed(store.parentScope, catchupLookup, store.mainImmediate) {
                     val prog = withContext(store.ioDispatcher) {
                         val candidates = store.epgGuide.queryChannelPrograms(
                             channels = listOf(ch),
@@ -297,6 +306,13 @@ internal class DeepLinkCoordinator(
                                 abs(it.startEpochSec - pending.startEpochSec) <= 600L
                         }
                     }
+                    val current = store.uiStateHolder.value
+                    if (!store.hostLifecycle.isHostForeground || current.isProfileSelectionRequired ||
+                        current.activeProfile.id != st.activeProfile.id || current.activeSection != st.activeSection ||
+                        current.effectiveParentRules != baseRules || current.channelPrefs[ch.channelId]?.hidden == true ||
+                        store.singlePlayback.singlePlayerTargetSeq != sequence ||
+                        store.catalogProjection.enabledChannelsById[ch.channelId] != ch
+                    ) return@launchKeyed
                     if (prog != null) {
                         store.openCatchupProgram(ch, prog)
                     } else {

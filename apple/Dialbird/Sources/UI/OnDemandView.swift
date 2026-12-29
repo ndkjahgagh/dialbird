@@ -201,6 +201,7 @@ struct OnDemandView: View {
     var body: some View {
         let _ = model.jellyfinSlice
         let _ = model.plexSlice
+        let _ = model.shellSlice.isSinglePlayerOpen
         let st = model.currentState
         let mods = st.enabledModules
         let showPlex = mods.plex
@@ -222,7 +223,7 @@ struct OnDemandView: View {
         let usePlex = showPlex && activeSourceKey == "plex"
         let useJellyfin = showJellyfin && activeSourceKey == "jellyfin"
 
-        VStack(spacing: 0) {
+        DialbirdHeaderLayout(reserved: 240) {
             if !mods.isPlexOnly {
                 onDemandHeader(
                     st,
@@ -263,7 +264,7 @@ struct OnDemandView: View {
                 .padding(.vertical, 8)
                 .background(theme.cardFocused)
             }
-
+        } content: {
             if usePlex {
                 PlexLibraryContentView()
             } else if useJellyfin {
@@ -285,24 +286,24 @@ struct OnDemandView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { st.plex.detailItem != nil },
-            set: { if !$0 { model.dismissPlexDetail() } }
+            get: { !st.singlePlayer.isSinglePlayerOpen && st.plex.detailItem != nil },
+            set: { if !$0 && !model.currentState.singlePlayer.isSinglePlayerOpen { model.dismissPlexDetail() } }
         )) {
             if let plexItem = st.plex.detailItem {
                 PlexDetailSheet(item: plexItem)
             }
         }
         .sheet(isPresented: Binding(
-            get: { st.iptvVod.selectedDetail != nil },
-            set: { if !$0 { model.store.dismissIptvVodDetail() } }
+            get: { !st.singlePlayer.isSinglePlayerOpen && st.iptvVod.selectedDetail != nil },
+            set: { if !$0 && !model.currentState.singlePlayer.isSinglePlayerOpen { model.store.dismissIptvVodDetail() } }
         )) {
             if let detail = st.iptvVod.selectedDetail {
                 iptvVodDetailSheet(detail)
             }
         }
         .sheet(isPresented: Binding(
-            get: { st.jellyfin.selectedDetailItem != nil },
-            set: { if !$0 { model.store.dismissJellyfinDetail() } }
+            get: { !st.singlePlayer.isSinglePlayerOpen && st.jellyfin.selectedDetailItem != nil },
+            set: { if !$0 && !model.currentState.singlePlayer.isSinglePlayerOpen { model.store.dismissJellyfinDetail() } }
         )) {
             if let item = st.jellyfin.selectedDetailItem {
                 jellyfinDetailSheet(item, jellyfin: st.jellyfin)
@@ -364,7 +365,7 @@ struct OnDemandView: View {
                 .buttonStyle(.dialbirdPillFocus)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            DialbirdShelf {
                 HStack(spacing: 8) {
                     if showPlex {
                         Button {
@@ -424,8 +425,8 @@ struct OnDemandView: View {
                 Spacer()
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+            DialbirdShelf {
+                LazyHStack(spacing: 10) {
                     ForEach(items, id: \.itemKey) { wItem in
                         DialbirdWatchlistCard(
                             item: wItem,
@@ -463,11 +464,15 @@ struct OnDemandView: View {
                         .font(DialbirdTheme.font(11))
                         .foregroundStyle(theme.warning)
                         .lineLimit(2)
+                } else {
+                    Text(model.loc("apple_downloads_foreground", fallback: "Keep Dialbird open to finish downloads. Resume paused transfers here."))
+                        .font(.caption)
+                        .foregroundStyle(theme.textMuted)
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+            DialbirdShelf {
+                LazyHStack(spacing: 10) {
                     ForEach(st.vodDownloads, id: \.downloadId) { dl in
                         DialbirdOfflineDownloadCard(
                             download: dl,
@@ -488,7 +493,7 @@ struct OnDemandView: View {
     private func downloadButton(sourceId: String, itemId: String, action: @escaping () -> Void) -> some View {
         let _ = model.jellyfinSlice
         let st = model.currentState
-        let row = st.vodDownloads.first {
+        let row = model.downloadsByItem[itemId]?.first {
             $0.profileId == st.activeProfile.id && $0.sourceId == sourceId && $0.itemId == itemId
         }
         if let row, row.status != VodDownloadEntity.companion.STATUS_CANCELLED {
@@ -512,7 +517,7 @@ struct OnDemandView: View {
         let metadata = st.tmdbMetadataByKey
         let hasPersonFilter = !st.personFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let displayItems = hasPersonFilter ? model.filteredIptvVodItems() : vod.items
-        VStack(spacing: 10) {
+        DialbirdHeaderLayout(reserved: 140, spacing: 10) {
             HStack(spacing: 10) {
                 Picker("", selection: Binding(
                     get: { vod.selectedKind },
@@ -531,8 +536,8 @@ struct OnDemandView: View {
             .padding(.horizontal, 18)
             .padding(.top, 10)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+            DialbirdShelf {
+                LazyHStack(spacing: 8) {
                     ForEach(vod.categories, id: \.id) { cat in
                         Button {
                             model.store.selectIptvVodCategory(categoryId: cat.id, categoryName: cat.name)
@@ -545,6 +550,7 @@ struct OnDemandView: View {
                 .padding(.horizontal, 18)
             }
 
+        } content: {
             if (vod.isLoadingCategories || vod.isLoadingItems) && displayItems.isEmpty {
                 Spacer()
                 ProgressView()
@@ -573,6 +579,7 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.dialbirdFocus)
+                            .playbackLaunchFocus()
                         }
                     }
                     .padding(18)
@@ -592,9 +599,9 @@ struct OnDemandView: View {
     @ViewBuilder
     private func jellyfinContent(_ jf: JellyfinUiState, state st: MainUiState) -> some View {
         let metadata = st.tmdbMetadataByKey
-        VStack(spacing: 10) {
+        DialbirdHeaderLayout(reserved: 140, spacing: 10) {
             HStack(spacing: 10) {
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         Button {
                             model.store.selectJellyfinView(viewId: nil)
@@ -635,6 +642,7 @@ struct OnDemandView: View {
             .padding(.horizontal, 18)
             .padding(.top, 10)
 
+        } content: {
             ScrollView {
                 // H32: Show browseItems whenever a library is selected OR a search query is active.
                 let showBrowse = jf.selectedViewId != nil ||
@@ -687,6 +695,7 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.dialbirdFocus)
+                            .playbackLaunchFocus()
                         }
                     }
                     .padding(18)
@@ -798,11 +807,11 @@ struct OnDemandView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(Color.black.opacity(0.75)))
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(theme.darkOverlayTheme.warning)
                             .padding(6)
                     }
                 }
-                .frame(height: 150)
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 Text(title)
@@ -834,8 +843,7 @@ struct OnDemandView: View {
 
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
+                LazyVStack(alignment: .leading, spacing: 14) {
                     Text(detail.item.title)
                         .font(DialbirdTheme.font(22, weight: .bold))
 
@@ -877,7 +885,7 @@ struct OnDemandView: View {
                     }
 
                     if detail.item.kind == .movie {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        DialbirdShelf {
                             HStack(spacing: 10) {
                                 Button(model.loc("vod_play_now")) {
                                     model.store.dismissIptvVodDetail()
@@ -890,7 +898,7 @@ struct OnDemandView: View {
                                         overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
                                     )
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.dialbirdPrimary)
                                 Button(model.loc("vod_play_from_start")) {
                                     model.store.dismissIptvVodDetail()
                                     model.store.openIptvVodPlayback(
@@ -922,7 +930,7 @@ struct OnDemandView: View {
                             ?? Int(IptvSeasonSelection.shared.initialSeason(state: st, detail: detail))
                         if !seasonNums.isEmpty {
                             ScrollViewReader { proxy in
-                                ScrollView(.horizontal, showsIndicators: false) {
+                                DialbirdShelf {
                                     HStack {
                                         ForEach(seasonNums, id: \.self) { season in
                                             Button {
@@ -947,7 +955,7 @@ struct OnDemandView: View {
                                 }
                             }
                             let eps = detail.seasons[KotlinInt(value: Int32(seasonNum))] ?? []
-                            ForEach(Array(eps.enumerated()), id: \.offset) { idx, ep in
+                            ForEach(Array(eps.enumerated()), id: \.element.id) { idx, ep in
                                 HStack(spacing: 8) {
                                     Button {
                                         let nextEp = (idx + 1 < eps.count) ? eps[idx + 1] : nil
@@ -979,6 +987,9 @@ struct OnDemandView: View {
                 }
                 .padding(20)
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let toast = model.toastState { DialbirdToastBanner(toast: toast).padding(8) }
+            }
             .onAppear {
                 if st.tmdbConfigured {
                     model.enrichVodMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year)
@@ -1007,8 +1018,7 @@ struct OnDemandView: View {
 
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
+                LazyVStack(alignment: .leading, spacing: 14) {
                     Text(item.name).font(DialbirdTheme.font(22, weight: .bold))
 
                     if let meta {
@@ -1073,7 +1083,7 @@ struct OnDemandView: View {
 
                     if item.type == "Series" {
                         if !jf.detailSeasons.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
+                            DialbirdShelf {
                                 HStack {
                                     ForEach(jf.detailSeasons, id: \.id) { season in
                                         let unwatched = season.unwatchedItemCount?.intValue ?? 0
@@ -1088,7 +1098,7 @@ struct OnDemandView: View {
                                 }
                             }
                         }
-                        ForEach(Array(jf.detailEpisodes.enumerated()), id: \.offset) { idx, ep in
+                        ForEach(Array(jf.detailEpisodes.enumerated()), id: \.element.id) { idx, ep in
                             let hideEpSpoiler = st.hideUnstartedEpisodeSpoilers && !ep.played && ep.resumePositionMs <= 0
                             HStack(spacing: 8) {
                                 Button {
@@ -1128,7 +1138,7 @@ struct OnDemandView: View {
                             }
                         }
                     } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        DialbirdShelf {
                             HStack(spacing: 10) {
                                 Button(model.loc("vod_play_now")) {
                                     model.store.dismissJellyfinDetail()
@@ -1141,7 +1151,7 @@ struct OnDemandView: View {
                                         overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
                                     )
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.dialbirdPrimary)
                                 if item.resumePositionMs >= 5_000 {
                                     Button(model.loc("vod_play_from_start")) {
                                         model.store.dismissJellyfinDetail()
@@ -1165,6 +1175,9 @@ struct OnDemandView: View {
                     }
                 }
                 .padding(20)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let toast = model.toastState { DialbirdToastBanner(toast: toast).padding(8) }
             }
             .onAppear {
                 if st.tmdbConfigured {
@@ -1212,7 +1225,7 @@ struct OnDemandView: View {
             if meta.ratingVoteAvg > 0 {
                 Text(String(format: "TMDB ★ %.1f", meta.ratingVoteAvg))
                     .font(DialbirdTheme.font(12, weight: .bold))
-                    .foregroundStyle(.yellow)
+                    .foregroundStyle(theme.warning)
             }
             if !meta.year.isEmpty {
                 Text(meta.year)
@@ -1235,8 +1248,8 @@ struct OnDemandView: View {
                 Text(model.loc("vod_directors_label"))
                     .font(DialbirdTheme.font(12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                DialbirdShelf {
+                    LazyHStack(spacing: 8) {
                         ForEach(directors, id: \.self) { person in
                             Button {
                                 model.filterVodByPerson(person)
@@ -1255,8 +1268,8 @@ struct OnDemandView: View {
                 Text(model.loc("vod_cast_label"))
                     .font(DialbirdTheme.font(12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                DialbirdShelf {
+                    LazyHStack(spacing: 8) {
                         ForEach(cast, id: \.self) { person in
                             Button {
                                 model.filterVodByPerson(person)

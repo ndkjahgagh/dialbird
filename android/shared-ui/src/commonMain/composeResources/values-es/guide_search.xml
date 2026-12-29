@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="guide_library_scope">Se buscan los títulos ya cargados en A la carta.</string>
+    <string name="guide_library_scope">Se buscan los títulos ya cargados en la biblioteca.</string>
     <string name="guide_tab_empty">No hay coincidencias en esta pestaña.</string>
 </resources>

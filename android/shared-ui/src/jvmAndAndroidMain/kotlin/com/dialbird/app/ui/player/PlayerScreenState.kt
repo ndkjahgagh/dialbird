@@ -187,8 +187,21 @@ internal class PlayerSessionUiState(
     var coalescedSeekTargetMs by mutableStateOf<Long?>(null)
     var coalescedSeekJob by mutableStateOf<Job?>(null)
 
+    private var expectedSeekUntilMs = -1L
+
     fun markSubtitleSeekDiscontinuity() {
+        markExplicitSeek(com.dialbird.app.ui.PlatformSystemInfo.elapsedRealtimeMs())
+    }
+
+    internal fun markExplicitSeek(nowMs: Long) {
         subtitleSeekGeneration++
+        expectedSeekUntilMs = nowMs + 2_500L
+    }
+
+    /** Consume exactly one poll confirming a seek already signalled by the controls. */
+    fun observeSubtitleJump(nowMs: Long) {
+        if (nowMs > expectedSeekUntilMs) subtitleSeekGeneration++
+        expectedSeekUntilMs = -1L
     }
 }
 

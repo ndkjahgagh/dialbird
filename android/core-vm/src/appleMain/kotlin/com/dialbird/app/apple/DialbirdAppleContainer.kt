@@ -103,6 +103,11 @@ import com.dialbird.app.vod.VodKind
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.cinterop.ExperimentalForeignApi
+import com.dialbird.app.vm.ParentalIdleRelockPolicy
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -601,7 +606,10 @@ class AppleDvrPlatform(
                             detailCode = remote.detailCode,
                             startMs = remote.startMs,
                             endMs = remote.endMs,
-                            smbRelativePath = remote.smbRelativePath?.takeIf { it.isNotBlank() } ?: row.smbRelativePath,
+                    smbRelativePath = remote.smbRelativePath?.takeIf { it.isNotBlank() } ?: row.smbRelativePath,
+                    smbTargetId = if (remote.smbRelativePath.isNullOrBlank() || remote.smbRelativePath == row.smbRelativePath) {
+                        row.smbTargetId
+                    } else null,
                             failoverCount = remote.failoverCount,
                             adMarkersJson = remote.adMarkersJson?.takeIf { it.isNotBlank() } ?: row.adMarkersJson,
                         )
@@ -656,7 +664,7 @@ class AppleDvrPlatform(
                         val cfg = smbSecretStore?.getSmbDvrConfig()
                         if (cfg != null && cfg.isConfigured) {
                             val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
-                            val smbTargetOk = item.smbTargetId.isNullOrBlank() || item.smbTargetId == currentTarget
+                        val smbTargetOk = !item.smbTargetId.isNullOrBlank() && item.smbTargetId == currentTarget
                             if (smbTargetOk) {
                                 val manifestOk = runCatching {
                                     SmbSharedDvrIndex.removeRecording(cfg, item.id)
@@ -674,7 +682,7 @@ class AppleDvrPlatform(
                         }
                     }
                     delegateRes
-                } else if (item.originDevice?.contains("Companion") == true && !forceRemoveRowOnly) {
+            } else if ((!isSharedNas || item.originDevice?.contains("Companion", ignoreCase = true) == true) && !forceRemoveRowOnly) {
                     RecordingRemoveResult.StorageDeleteFailed(
                         storage = "Companion",
                         reason = "LAN DVR Companion is not paired.",
@@ -690,7 +698,7 @@ class AppleDvrPlatform(
                             )
                         } else {
                             val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
-                            if (!item.smbTargetId.isNullOrBlank() && item.smbTargetId != currentTarget) {
+                        if (item.smbTargetId.isNullOrBlank() || item.smbTargetId != currentTarget) {
                                 RecordingRemoveResult.NasTargetMismatch
                             } else {
                                 when (val delRes = SmbRecordingStorage.deleteRecordingResult(cfg, smbRel)) {
@@ -753,10 +761,10 @@ class AppleDvrPlatform(
             res
         }
 
-    private fun recordPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
+    private fun recordPendingNasManifestRemoval(entry: PendingNasManifestRemoval): Unit = synchronized(removalLock) {
         val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet()).toMutableSet()
         if (cur.add(entry.encode())) {
-            prefs.edit { putStringSet("pending_nas_manifest_removals", cur) }
+            prefs.edit(commit = true) { putStringSet("pending_nas_manifest_removals", cur) }
         }
     }
 
@@ -793,14 +801,14 @@ class AppleDvrPlatform(
         return raw.mapNotNull { PendingNasManifestRemoval.decode(it) }
     }
 
-    override fun clearPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
+    override fun clearPendingNasManifestRemoval(entry: PendingNasManifestRemoval): Unit = synchronized(removalLock) {
         val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet())
         val next = cur.filterTo(LinkedHashSet()) { raw ->
             val decoded = PendingNasManifestRemoval.decode(raw)
             decoded != entry && raw != entry.encode()
         }
         if (next.size != cur.size) {
-            prefs.edit { putStringSet("pending_nas_manifest_removals", next) }
+            prefs.edit(commit = true) { putStringSet("pending_nas_manifest_removals", next) }
         }
     }
 }
@@ -1728,6 +1736,40 @@ class DialbirdAppleContainer(
     ).also { storeRef.set(it) }
 
     val uiState: StateFlow<MainUiState> get() = store.uiState
+    fun homeChannels(state: MainUiState, recentLimit: Int): AppleHomeChannels =
+        AppleModelBuilders.homeChannels(state, recentLimit, store.visiblePositions(state.visibleChannels))
+
+    fun shelfChannels(state: MainUiState, limit: Int): AppleTopShelfChannels =
+        AppleModelBuilders.shelfChannels(state, limit, store.visiblePositions(state.visibleChannels))
+    val upNextCountdownSec: StateFlow<Int> get() = store.upNextCountdownSecFlow
+    val currentUpNextCountdownSec: Int get() = upNextCountdownSec.value
+
+    private var lastInteractionMs = platformOsElapsedRealtimeMs()
+    fun noteParentalActivity() { lastInteractionMs = platformOsElapsedRealtimeMs() }
+
+    init {
+        scope.launch {
+            uiState.map { state ->
+                Triple(
+                    state.parentalIdleRelockMinutes,
+                    ParentalIdleRelockPolicy.hasUnlockedState(
+                        state.parent.unlocked, state.kidsSettingsUnlocked, state.activeProfile.isKidsProfile,
+                    ),
+                    ParentalIdleRelockPolicy.isVideoPlaying(state),
+                )
+            }.distinctUntilChanged().collectLatest { (minutes, unlocked, playing) ->
+                noteParentalActivity()
+                ParentalIdleRelockPolicy.runTimer(
+                    minutes, unlocked, playing,
+                    nowMs = { platformOsElapsedRealtimeMs() },
+                    lastActivityMs = { lastInteractionMs },
+                ) {
+                    store.lockKidsSettings()
+                    store.lockParentalControls()
+                }
+            }
+        }
+    }
     val toastState: StateFlow<ToastState?> get() = store.toastState
     val syncStatusText: StateFlow<String> get() = store.syncStatusText
     val providerHealth: StateFlow<Map<String, ProviderHealth>> get() = store.providerHealth
@@ -1867,7 +1909,7 @@ class DialbirdAppleContainer(
         allowedGroupsJson = allowedGroupsJson,
         countryFilterJson = countryFilterJson,
         pin = pin,
-        clearPin = clearPin,
+        clearPin = clearPin && pin.isNullOrBlank(),
         clearAllowedGroups = clearAllowedGroups,
         clearCountryFilter = clearCountryFilter,
         authPin = authPin,

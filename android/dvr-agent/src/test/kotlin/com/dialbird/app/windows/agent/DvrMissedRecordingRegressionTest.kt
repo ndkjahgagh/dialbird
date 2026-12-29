@@ -174,6 +174,13 @@ class DvrMissedRecordingRegressionTest {
         )
     }
 
+    // Both tests model successful bootstraps. List the loaded jobs just as launchctl would.
+    private fun loadedLaunchAgents(dir: File, cmd: List<String>): Result<String> =
+        if (cmd == listOf("launchctl", "list")) {
+            Result.success(dir.listFiles().orEmpty().filter { it.extension == "plist" }
+                .joinToString("\n") { "-\t0\t${it.nameWithoutExtension}" })
+        } else Result.success("OK")
+
     @Test
     fun macReconcileReRegistersPlistsOfAMovedAgent() = withPaths("dialbird-moved-mac-") { paths, _ ->
         val agentsDir = File(paths.rootDir, "LaunchAgents").apply { mkdirs() }
@@ -184,7 +191,7 @@ class DvrMissedRecordingRegressionTest {
                     paths,
                     launchAgentsDirOverride = agentsDir,
                     agentExeOverride = it,
-                    commandRunner = { Result.success("OK") },
+                    commandRunner = { cmd -> loadedLaunchAgents(agentsDir, cmd) },
                     domainTargetProvider = { "gui/501" },
                 )
             },
@@ -202,7 +209,7 @@ class DvrMissedRecordingRegressionTest {
             paths,
             launchAgentsDirOverride = agentsDir,
             agentExeOverride = File(paths.rootDir, "agent").apply { writeText("stub") },
-            commandRunner = { Result.success("OK") },
+            commandRunner = { cmd -> loadedLaunchAgents(agentsDir, cmd) },
             domainTargetProvider = { "gui/501" },
             zoneIdProvider = { systemZone },
         )

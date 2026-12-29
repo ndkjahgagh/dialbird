@@ -469,6 +469,14 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         return true
     }
 
+    fileprivate func cancelStream(forConnection id: ObjectIdentifier) {
+        lock.lock()
+        let stream = activeStreamsByRoute.values.lazy.compactMap { bucket in
+            bucket.values.first { ObjectIdentifier($0.connection) == id }
+        }.first
+        lock.unlock()
+        if let stream { cancelStream(stream) }
+    }
     fileprivate func cancelAllStreams(forRouteId routeId: String) {
         lock.lock()
         let tracked = activeStreamsByRoute.removeValue(forKey: routeId).map { Array($0.values) } ?? []
@@ -1455,7 +1463,10 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             queueLabel: "com.dialbird.auth.proxy",
             qos: .userInitiated,
             maxHeaderBytes: 64 * 1024,
-            headerReadTimeoutSec: Self.headerReadTimeoutSec
+            headerReadTimeoutSec: Self.headerReadTimeoutSec,
+            onConnectionClosed: { [weak delegate = self.delegate] id in
+                delegate?.cancelStream(forConnection: id)
+            }
         ) { [weak self] conn, _, headerData in
             self?.dispatchParsedRequest(conn: conn, headerData: headerData)
         }
@@ -2214,15 +2225,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             return
         }
 
-        conn.stateUpdateHandler = { [weak delegate = self.delegate, weak streamState] newState in
-            switch newState {
-            case .cancelled, .failed:
-                guard let streamState else { return }
-                delegate?.cancelStream(streamState)
-            default:
-                break
-            }
-        }
+        // The server owns connection state. Cover a disconnect before the delegate tracked this request.
         switch conn.state {
         case .cancelled, .failed:
             delegate.cancelStream(streamState)

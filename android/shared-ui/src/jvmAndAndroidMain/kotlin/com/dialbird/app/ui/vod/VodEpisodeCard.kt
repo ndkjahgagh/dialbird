@@ -55,6 +55,8 @@ internal fun VodDownloadActionPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val canStart = existingDownload == null || existingDownload.status == VodDownloadEntity.STATUS_FAILED ||
+        existingDownload.status == VodDownloadEntity.STATUS_CANCELLED
     DialbirdActionPill(
         label = if (existingDownload != null) {
             vodDownloadStatusLabel(existingDownload.status)
@@ -62,13 +64,10 @@ internal fun VodDownloadActionPill(
             stringResource(Res.string.vod_download)
         },
         selected = existingDownload?.status == VodDownloadEntity.STATUS_COMPLETED,
-        accentTint = DialbirdAccentText,
+        accentTint = if (existingDownload?.status == VodDownloadEntity.STATUS_FAILED) DialbirdGold else DialbirdAccentText,
+        enabled = canStart,
         modifier = modifier,
-        onClick = {
-            if (existingDownload == null || existingDownload.status == VodDownloadEntity.STATUS_FAILED ||
-                existingDownload.status == VodDownloadEntity.STATUS_CANCELLED
-            ) onClick()
-        },
+        onClick = onClick,
     )
 }
 
@@ -187,8 +186,7 @@ internal fun VodDetailHeroHeader(
                     color = DialbirdWhite,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
-                    maxLines = if (isSeries) 5 else Int.MAX_VALUE,
-                    overflow = if (isSeries) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    overflow = TextOverflow.Clip,
                 )
             }
             if (tmdbMeta != null) {
@@ -250,20 +248,20 @@ internal fun VodEpisodeCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Row(
+                Text(
+                    text = title,
+                    color = DialbirdWhite,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = title,
-                        color = DialbirdWhite,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
                     if (durationMinutes != null && durationMinutes > 0) {
                         Text(
                             text = stringResource(Res.string.common_minutes_short, durationMinutes),
@@ -274,7 +272,7 @@ internal fun VodEpisodeCard(
                         )
                     }
                     if (watched) {
-                        DialbirdMetadataTag("✓ " + stringResource(Res.string.vod_watched), DialbirdLiveGreen)
+                        DialbirdMetadataTag(stringResource(Res.string.vod_watched), DialbirdLiveGreen)
                     } else if (hasResume) {
                         DialbirdMetadataTag(stringResource(Res.string.vod_resume), DialbirdAccentText)
                     }

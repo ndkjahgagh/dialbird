@@ -292,7 +292,7 @@ class PlexOfflineCopyTest {
     }
 
     @Test
-    fun withoutMetadataOnlyATranscodeOfTheFirstVersionIsResumed() {
+    fun withoutMetadataVersionSpecificJobsStayPausedUntilTheirSourceCanBeMatched() {
         val server = TranscodeServer(media = null)
         plexTest(respond = server::respond) { env ->
             val second = transcodeId(twoVersions.withSelectedVersion(2L))
@@ -301,13 +301,28 @@ class PlexOfflineCopyTest {
             env.awaitStatus(second, VodDownloadEntity.STATUS_FAILED)
             assertTrue(server.asked.isEmpty(), server.asked.toString())
 
-            for (id in listOf(transcodeId(twoVersions), "older_id")) {
-                server.asked.clear()
-                env.db.vodDownloadDao().upsert(paused(id, env))
-                env.store.resumeVodDownload(id)
-                env.awaitStatus(id, VodDownloadEntity.STATUS_COMPLETED)
-                assertEquals(listOf<Pair<String, String?>>("decision" to "0", "start" to "0"), server.asked.toList())
-            }
+            val first = transcodeId(twoVersions)
+            env.db.vodDownloadDao().upsert(paused(first, env))
+            env.store.resumeVodDownload(first)
+            env.awaitStatus(first, VodDownloadEntity.STATUS_FAILED)
+            assertTrue(server.asked.isEmpty())
+
+            env.db.vodDownloadDao().upsert(paused("older_id", env))
+            env.store.resumeVodDownload("older_id")
+            env.awaitStatus("older_id", VodDownloadEntity.STATUS_COMPLETED)
+            assertEquals(listOf<Pair<String, String?>>("decision" to "0", "start" to "0"), server.asked.toList())
+        }
+    }
+
+    @Test
+    fun aLibraryRescanCanReverseTheOrderOfMediaWithoutReplacingTheDownload() {
+        val server = TranscodeServer("$secondMedia,$firstMedia")
+        plexTest(respond = server::respond) { env ->
+            val id = transcodeId(twoVersions)
+            env.db.vodDownloadDao().upsert(paused(id, env))
+            env.store.resumeVodDownload(id)
+            env.awaitStatus(id, VodDownloadEntity.STATUS_COMPLETED)
+            assertEquals(listOf<Pair<String, String?>>("decision" to "1", "start" to "1"), server.asked.toList())
         }
     }
 

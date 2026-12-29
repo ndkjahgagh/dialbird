@@ -311,9 +311,7 @@ class MediaPlaybackService : MediaSessionService() {
                 startRequested = false
             }
             foregroundActive = false
-            if (attemptId > 0L) {
-                onStartPromotionFailed?.invoke(attemptId)
-            }
+            if (attemptId > 0L) reportPromotionFailure(attemptId)
             stopSelfResult(startId)
             return
         }
@@ -368,9 +366,7 @@ class MediaPlaybackService : MediaSessionService() {
         if (shouldExit) {
             stopForegroundAndExit()
         }
-        if (attemptId > 0L) {
-            onStartPromotionFailed?.invoke(attemptId)
-        }
+        if (attemptId > 0L) reportPromotionFailure(attemptId)
     }
 
     private fun attach(session: MediaSession) {
@@ -550,6 +546,16 @@ class MediaPlaybackService : MediaSessionService() {
         private const val REQ_OPEN = 2811
 
         private val nextAttemptSeq = java.util.concurrent.atomic.AtomicLong(0L)
+        // Activity stop and service promotion both run on the main looper. If promotion
+        // fails first, the host has no active attempt yet. Latch that failure for stop.
+        private val rejectedAttempt = java.util.concurrent.atomic.AtomicLong(0L)
+
+        internal fun usableAttempt(id: Long): Long = if (rejectedAttempt.get() == id) 0L else id
+
+        internal fun reportPromotionFailure(attemptId: Long) {
+            rejectedAttempt.set(attemptId)
+            onStartPromotionFailed?.invoke(attemptId)
+        }
 
         @Volatile
         var onStartPromotionFailed: ((Long) -> Unit)? = null
@@ -571,6 +577,7 @@ class MediaPlaybackService : MediaSessionService() {
         private var startRequested: Boolean = false
 
         internal fun resetStateForTest() {
+            rejectedAttempt.set(0L)
             synchronized(stateLock) {
                 pendingStartCount = 0
                 stopRequested = false

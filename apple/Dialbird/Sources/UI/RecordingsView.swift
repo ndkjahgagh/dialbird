@@ -22,7 +22,7 @@ struct RecordingsView: View {
     @State private var openRecordingTask: Task<Void, Never>?
 
     var body: some View {
-        let st = model.uiState
+        let st = model.recordingsState
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
         let accessibleDispatcharr = st.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
         let hasDispatcharrSources = st.sources.contains {
@@ -35,7 +35,7 @@ struct RecordingsView: View {
         let dispatcharrPollKey = "\(serverListVisible)|\(st.activeProfile.id)|\(dispatcharrScheduleSignature)"
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 headerRow(st)
 
                 if model.isCompanionPaired, let companion = model.companionClient.currentServer, !model.isCompanionReplayLocked {
@@ -85,7 +85,7 @@ struct RecordingsView: View {
                         )
                         newRuleKeyword = ""
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                     .disabled(st.isMutationRestricted)
                 }
@@ -163,6 +163,27 @@ struct RecordingsView: View {
             openRecordingTask?.cancel()
             openRecordingTask = nil
         }
+        .task(id: st.pendingOpenRecordingId) {
+            guard let pending = st.pendingOpenRecordingId else { return }
+            let owner = st.activeProfile.id
+            // A deep link can arrive before the first recording observation.
+            for _ in 0..<40 {
+                let current = model.currentState
+                guard !Task.isCancelled, current.pendingOpenRecordingId == pending else { return }
+                guard current.enabledModules.effectiveDvr, current.activeProfile.id == owner,
+                      !current.isProfileSelectionRequired, !model.isCompanionReplayLocked else { break }
+                if let row = current.recordings.first(where: { $0.id == pending }) {
+                    guard model.store.canAccessRecording(item: row) else { break }
+                    model.store.playback.consumePendingOpenRecordingId()
+                    openSavedRecordingAsync(row, requireChasePlayReady: row.status == Recording.Companion.shared.ACTIVE)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 125_000_000)
+            }
+            guard !Task.isCancelled, model.currentState.pendingOpenRecordingId == pending else { return }
+            model.store.playback.consumePendingOpenRecordingId()
+            model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+        }
         .task(id: "\(serverListVisible)|\(st.activeProfile.id)|\(hasDispatcharrSources)") {
             // Reconcile growing Dispatcharr recordings on view appear and when returning from SavedRecordingPlayerSheet.
             if serverListVisible {
@@ -172,7 +193,7 @@ struct RecordingsView: View {
         .task(id: dispatcharrPollKey) {
             guard serverListVisible else { return }
             while !Task.isCancelled {
-                let rows = model.uiState.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
+                let rows = model.recordingsState.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
                 let nowSec = Int64(Date().timeIntervalSince1970)
                 guard let waitSec = AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
                     recordings: rows,
@@ -186,7 +207,7 @@ struct RecordingsView: View {
                     break
                 }
                 guard !Task.isCancelled else { break }
-                let latestRows = model.uiState.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
+                let latestRows = model.recordingsState.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
                 guard AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
                     recordings: latestRows,
                     nowSec: Int64(Date().timeIntervalSince1970)
@@ -209,7 +230,7 @@ struct RecordingsView: View {
                    set: { if !$0 { pendingDeletion = nil } }
                ), presenting: pendingDeletion) { pending in
             Button(model.loc("common_delete"), role: .destructive) {
-                guard !model.uiState.isMutationRestricted else { return }
+                guard !model.recordingsState.isMutationRestricted else { return }
                 pending.perform()
             }
             Button(model.loc("common_cancel"), role: .cancel) {}
@@ -357,7 +378,7 @@ struct RecordingsView: View {
                         if item.streamReady {
                             Button(model.loc("common_play")) {
                                 // Re-check at tap time and resolve all parts lazily (H14).
-                                let currentState = model.uiState
+                                let currentState = model.recordingsState
                                 guard currentState.enabledModules.effectiveDvr,
                                       model.canAccessCompanionRecording(item) else { return }
                                 let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
@@ -380,7 +401,7 @@ struct RecordingsView: View {
                                     headers: [:]
                                 )
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
                             .tint(theme.accent)
                         }
                     }
@@ -518,7 +539,7 @@ struct RecordingsView: View {
                         Button(model.loc("recordings_play_chase_play")) {
                             openSavedRecordingAsync(rec, requireChasePlayReady: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
                     }
                     Button(model.loc("common_stop")) {
@@ -532,7 +553,7 @@ struct RecordingsView: View {
                         Button(model.loc("common_play")) {
                             openSavedRecordingAsync(rec, requireChasePlayReady: false)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
                     }
                     Button(role: .destructive) {
@@ -569,7 +590,7 @@ struct RecordingsView: View {
                 Spacer()
                 if canPlay {
                     Button(rec.status == .recording ? model.loc("recordings_play_chase_play") : model.loc("common_play")) {
-                        let requestedProfileId = model.uiState.activeProfile.id
+                        let requestedProfileId = model.recordingsState.activeProfile.id
                         openRecordingTask?.cancel()
                         openRecordingTask = Task { @MainActor in
                             guard !Task.isCancelled else { return }
@@ -589,7 +610,7 @@ struct RecordingsView: View {
                                 let hdrs = (session.media.second as? [String: String]) ?? [:]
                                 let freshRec = session.recording
                                 let title = freshRec.title.isEmpty ? freshRec.channelName : freshRec.title
-                                let currentState = model.uiState
+                                let currentState = model.recordingsState
                                 guard currentState.enabledModules.effectiveDvr,
                                       currentState.activeProfile.id == requestedProfileId,
                                       model.store.isDispatcharrPlaybackCurrent(session: session),
@@ -615,29 +636,29 @@ struct RecordingsView: View {
                                     dispatcharrSession: session,
                                     headers: hdrs
                                 )
-                            } else if !Task.isCancelled && model.uiState.activeProfile.id == requestedProfileId {
+                            } else if !Task.isCancelled && model.recordingsState.activeProfile.id == requestedProfileId {
                                 model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                 }
 
                 if canManage && rec.status == .recording {
                     Button(model.loc("common_stop")) {
-                        guard !model.uiState.isMutationRestricted,
-                              model.uiState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage,
+                        guard !model.recordingsState.isMutationRestricted,
+                              model.recordingsState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage,
                               model.store.canAccessDispatcharrRecording(item: rec) else { return }
                         model.store.stopDispatcharrRecording(rec: rec)
                     }
                     .buttonStyle(.bordered)
                 } else if canManage {
                     Button(role: .destructive) {
-                        guard !model.uiState.isMutationRestricted,
-                              model.uiState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage else { return }
+                        guard !model.recordingsState.isMutationRestricted,
+                              model.recordingsState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage else { return }
                         pendingDeletion = RecordingDeletion(name: rec.title.isEmpty ? rec.channelName : rec.title, isRule: false) {
-                            guard model.uiState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage,
+                            guard model.recordingsState.dispatcharrDvrPrivilegesBySource[rec.sourceId] == .manage,
                                   model.store.canAccessDispatcharrRecording(item: rec) else { return }
                             model.store.deleteDispatcharrRecording(rec: rec)
                         }
@@ -655,7 +676,7 @@ struct RecordingsView: View {
         let store = model.store
         let storeBox = UncheckedSendable(value: store)
         let recBox = UncheckedSendable(value: rec)
-        let requestedProfileId = model.uiState.activeProfile.id
+        let requestedProfileId = model.recordingsState.activeProfile.id
         let bridge = model.dvrBridge
         let partCount = model.companionRecordings.first { $0.id == rec.id && $0.streamReady }?.partCount
         openRecordingTask?.cancel()
@@ -672,7 +693,7 @@ struct RecordingsView: View {
                 return (isReady, resolved)
             }.value
             guard !Task.isCancelled else { return }
-            let currentState = model.uiState
+            let currentState = model.recordingsState
             guard currentState.enabledModules.effectiveDvr,
                   currentState.activeProfile.id == requestedProfileId,
                   store.canAccessRecording(item: rec) else {
@@ -681,10 +702,8 @@ struct RecordingsView: View {
             let companionBlocked = model.isCompanionReplayLocked || !model.isCompanionPaired
             let usableUris = companionBlocked ? uris.filter { !Self.isCompanionLoopbackUrl($0) } : uris
             let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
-            if !hasDirectStorage && companionBlocked {
-                return
-            }
-            if !uris.isEmpty && usableUris.isEmpty {
+            if (!hasDirectStorage && companionBlocked) || (!uris.isEmpty && usableUris.isEmpty) {
+                store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                 return
             }
             guard ready, !usableUris.isEmpty else {
@@ -873,12 +892,12 @@ private struct EditAutoDvrRuleSheet: View {
                                 set: { selectedChannelId = $0.isEmpty ? nil : $0 }
                             ),
                             searchProvider: { q in
-                                ApplePlaybackState.shared.searchPermittedChannels(
+                                (try? await ApplePlaybackState.shared.searchPermittedChannels(
                                     store: model.store,
                                     state: model.currentState,
                                     query: q,
                                     limit: Int32(AppleChannelSearch.defaultLimit)
-                                )
+                                )) ?? []
                             },
                             titleResolver: { id in
                                 model.store.lookupEnabledChannelById(channelId: id)?.title
@@ -906,10 +925,16 @@ private struct EditAutoDvrRuleSheet: View {
                             if prePad > 0 { prePad -= 1 }
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel(Text("\(model.loc("settings_dvr_pre_padding_title")) −1"))
+                        .accessibilityValue(Text("\(prePad)"))
+                        .disabled(prePad <= 0)
                         Button("+") {
                             if prePad < 15 { prePad += 1 }
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel(Text("\(model.loc("settings_dvr_pre_padding_title")) +1"))
+                        .accessibilityValue(Text("\(prePad)"))
+                        .disabled(prePad >= 15)
                     }
                     HStack {
                         Text("+\(postPad)m")
@@ -918,10 +943,16 @@ private struct EditAutoDvrRuleSheet: View {
                             postPad = max(0, postPad - 5)
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel(Text("\(model.loc("settings_dvr_post_padding_title")) −5"))
+                        .accessibilityValue(Text("\(postPad)"))
+                        .disabled(postPad <= 0)
                         Button("+") {
                             postPad = min(120, postPad + 5)
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel(Text("\(model.loc("settings_dvr_post_padding_title")) +5"))
+                        .accessibilityValue(Text("\(postPad)"))
+                        .disabled(postPad >= 120)
                     }
                     #else
                     Stepper("-\(prePad)m", value: $prePad, in: 0...15)
@@ -994,7 +1025,7 @@ struct ChannelSearchButton: View {
     let channels: [ChannelEntity]
     let allowEmpty: Bool
     @Binding var selectedId: String
-    let searchProvider: ((String) -> [ChannelEntity])?
+    let searchProvider: ((String) async -> [ChannelEntity])?
     let titleResolver: ((String) -> String?)?
     @State private var query = ""
     @State private var presenting = false
@@ -1005,7 +1036,7 @@ struct ChannelSearchButton: View {
         channels: [ChannelEntity] = [],
         allowEmpty: Bool,
         selectedId: Binding<String>,
-        searchProvider: ((String) -> [ChannelEntity])? = nil,
+        searchProvider: ((String) async -> [ChannelEntity])? = nil,
         titleResolver: ((String) -> String?)? = nil
     ) {
         self.channels = channels
@@ -1026,19 +1057,27 @@ struct ChannelSearchButton: View {
     var body: some View {
         Button {
             query = ""
-            if let provider = searchProvider {
-                matches = provider("")
-            } else {
-                matches = Array(channels.prefix(AppleChannelSearch.defaultLimit))
-            }
+            matches = []
             presenting = true
         } label: {
-            Text(selectedTitle ?? model.loc("common_none"))
+            Label(selectedTitle ?? model.loc("common_none"), systemImage: "magnifyingglass")
+                .multilineTextAlignment(.leading)
+                .frame(minHeight: 44)
         }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(model.loc("recordings_choose_channel"))
+        .accessibilityValue(selectedTitle ?? model.loc("common_none"))
         .onChange(of: selectedId, initial: true) { _, id in
             selectedTitle = resolveSelectedTitle(id)
         }
-        .onChange(of: channels.count) { _, _ in
+        .onChange(of: channels) { _, _ in
+            selectedTitle = resolveSelectedTitle(selectedId)
+        }
+        .onChange(of: model.catalogSlice.catalogRevision) { _, _ in
+            selectedTitle = resolveSelectedTitle(selectedId)
+        }
+        .onChange(of: model.catalogSlice.activeProfileId) { _, _ in
+            matches = []
             selectedTitle = resolveSelectedTitle(selectedId)
         }
         .sheet(isPresented: $presenting) {
@@ -1066,10 +1105,14 @@ struct ChannelSearchButton: View {
                 }
                 .navigationTitle(model.loc("recordings_choose_channel"))
                 .searchable(text: $query, prompt: model.loc("recordings_search_channels"))
-                .task(id: query) {
+                .task(id: "\(model.catalogSlice.activeProfileId)|\(model.catalogSlice.catalogRevision)|\(model.catalogSlice.effectiveParentRules.hash())|\(query)") {
                     let q = query
                     if let provider = searchProvider {
-                        matches = provider(q)
+                        matches = []
+                        if !q.isEmpty { try? await Task.sleep(nanoseconds: 140_000_000) }
+                        guard !Task.isCancelled else { return }
+                        let rows = await provider(q)
+                        if !Task.isCancelled { matches = rows }
                         return
                     }
                     let snapshot = channels

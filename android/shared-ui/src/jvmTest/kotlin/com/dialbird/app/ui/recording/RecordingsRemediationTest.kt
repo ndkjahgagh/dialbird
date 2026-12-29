@@ -12,6 +12,9 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -31,10 +34,16 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.test.runDesktopComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.CommercialSkipMode
@@ -56,7 +65,9 @@ import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.TrackType
+import com.dialbird.app.ui.SavedRecordingTracks
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
@@ -89,6 +100,7 @@ import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.StorePlatformHost
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -181,7 +193,7 @@ class RecordingsRemediationTest {
     }
 
     private class FakeSavedRecordingPlayer(
-        private val initialState: SavedRecordingPlaybackState = SavedRecordingPlaybackState(),
+        initialState: SavedRecordingPlaybackState = SavedRecordingPlaybackState(),
         private val autoPlayOnPrepare: Boolean = true,
     ) : PlatformSavedRecordingPlayer {
         private val _state = MutableStateFlow(initialState)
@@ -371,6 +383,16 @@ class RecordingsRemediationTest {
     // ==================== P1-5: Dispatcharr Polling Loop Resilience ====================
 
     @Test
+    fun savedPipRejectsKidsParentalUnlockTvAndConflictingPlayback() {
+        val state = com.dialbird.app.MainUiState(isTvDevice = false, onboardingCompleted = true)
+        assertTrue(state.allowsSavedRecordingPip())
+        assertFalse(state.copy(isTvDevice = true).allowsSavedRecordingPip())
+        assertFalse(state.copy(activeProfile = state.activeProfile.copy(isKidsProfile = true)).allowsSavedRecordingPip())
+        assertFalse(state.copy(parent = state.parent.copy(enabled = true, unlocked = true)).allowsSavedRecordingPip())
+        assertFalse(state.copy(singlePlayer = state.singlePlayer.copy(isSinglePlayerOpen = true)).allowsSavedRecordingPip())
+    }
+
+    @Test
     fun dispatcharrRefreshLoopContinuesWhenServerListDoesNotChangeAndStopsOnCompletion() = runTest {
         var nowSec = 1095L
         var rows = listOf(
@@ -465,6 +487,18 @@ class RecordingsRemediationTest {
         assertTrue(valid is RecordWindowResult.Valid)
         val ok = valid as RecordWindowResult.Valid
         assertEquals(nowMs, ok.startMs)
+        assertEquals(nowMs - 600_000L, ok.dispatcharrStartMs)
+        val retry = validateRecordWindow(
+            fromGuide = true,
+            timed = false,
+            nowMs = nowMs + 15_000L,
+            guideStartSec = nowMs / 1000L - 600L,
+            guideEndSec = nowMs / 1000L + 1800L,
+            customStartMs = nowMs,
+            durationMinutesText = "60",
+        ) as RecordWindowResult.Valid
+        assertEquals(ok.dispatcharrStartMs, retry.dispatcharrStartMs)
+        assertEquals(nowMs + 15_000L, retry.startMs)
         assertEquals(((nowMs / 1000L) + 1800L) * 1000L, ok.endMs)
     }
 
@@ -529,6 +563,105 @@ class RecordingsRemediationTest {
             harness.cleanup()
         }
     }
+
+    @Test
+    fun editableRecordingFormFitsShortTvAtDoubleText() = editableRecordingForm(640, 300, true)
+
+    @Test
+    fun editableRecordingFormFitsSmallPhoneAtDoubleText() = editableRecordingForm(320, 480, false)
+
+    private fun editableRecordingForm(width: Int, height: Int, tv: Boolean) =
+        runDesktopComposeUiTest(width = width, height = height) {
+            val channel = ChannelEntity(
+                channelId = "compact", sourceId = "src-1", title = "News",
+                streamRef = "https://example.invalid/live/1.m3u8", visibility = "visible",
+            )
+            val harness = createStoreHarness(isTv = tv)
+            try {
+                var dismissed = false
+                setContent {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides tv,
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
+                                RecordDialog(
+                                    channel = channel, programTitle = "Original",
+                                    startSec = null, endSec = null,
+                                    zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
+                                    onDismiss = { dismissed = true },
+                                )
+                            }
+                        }
+                    }
+                }
+                fun edit(value: String, replacement: String) {
+                    val field = onNodeWithText(value).performScrollTo().assertIsDisplayed()
+                    field.requestFocus()
+                    if (tv) field.performKeyInput { pressKey(Key.Enter) }
+                    field.performTextReplacement(replacement)
+                    onNodeWithText(replacement).assertExists()
+                }
+                edit("Original", "Edited title")
+                onNodeWithText("Later").performScrollTo().assertIsDisplayed().performClick()
+                edit("60", "0")
+                val schedule = onNodeWithText("Schedule").performScrollTo().assertIsDisplayed().assertIsEnabled()
+                val node = schedule.fetchSemanticsNode()
+                assertTrue("Primary recording action has no usable height", node.boundsInWindow.height >= 44f)
+                assertEquals(node.size.width.toFloat(), node.boundsInWindow.width, 1f)
+                schedule.performClick()
+                onNodeWithText("Enter a duration from 1 to 720 minutes.").assertIsDisplayed()
+                assertFalse(dismissed)
+                assertTrue(harness.store.uiState.value.recordings.isEmpty())
+                onNodeWithText("Cancel").performScrollTo().assertIsDisplayed().performClick()
+                runOnIdle { assertTrue(dismissed) }
+            } finally {
+                harness.cleanup()
+            }
+        }
+
+    @Test
+    fun compactRecordingActionsFitAtDoubleFontSizeAndExplainARejectedAttempt() =
+        runDesktopComposeUiTest(width = 320, height = 480) {
+            val channel = ChannelEntity(
+                channelId = "small", sourceId = "src-1", title = "News",
+                streamRef = "https://example.invalid/live/1.m3u8", visibility = "visible",
+            )
+            val harness = createStoreHarness { _, _ -> }
+            try {
+                val now = System.currentTimeMillis() / 1000L
+                var dismissed = false
+                setContent {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides false,
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
+                                RecordDialog(
+                                    channel = channel, programTitle = "Ended",
+                                    startSec = now - 3600L, endSec = now - 60L,
+                                    zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
+                                    onDismiss = { dismissed = true },
+                                )
+                            }
+                        }
+                    }
+                }
+                val record = onNodeWithText("Record now").performScrollTo().assertIsDisplayed()
+                val node = record.fetchSemanticsNode()
+                assertTrue("Primary action collapsed", node.size.width >= 48)
+                assertEquals(node.size.width.toFloat(), node.boundsInWindow.width, 1f)
+                record.performClick()
+                onNodeWithText("This programme has ended.").assertIsDisplayed()
+                assertFalse(dismissed)
+                onNodeWithText("Cancel").performScrollTo().assertIsDisplayed().performClick()
+                runOnIdle { assertTrue(dismissed) }
+            } finally {
+                harness.cleanup()
+            }
+        }
 
     @Test
     fun aRefusedRecordingIsExplainedInViewOnATvSizedScreen() = recordDialogOnATv(sourceId = "src-1") {
@@ -749,6 +882,99 @@ class RecordingsRemediationTest {
         } finally {
             harness.cleanup()
         }
+    }
+
+    @Test
+    fun pausedRecordingReflectsProbeTracksAndDesktopSeekWithRtlControls() = runComposeUiTest {
+        val harness = createStoreHarness(isTv = false)
+        val probe = CompletableDeferred<Unit>()
+        try {
+            val fake = FakeSavedRecordingPlayer(autoPlayOnPrepare = false)
+            val english = MediaTrackOption(0, 0, "English audio", "en", true, 1)
+            val french = MediaTrackOption(0, 1, "French audio", "fr", false, 1)
+            val captions = MediaTrackOption(1, 0, "English subtitles", "en", false, 3)
+            val choices = mutableListOf<Pair<TrackType, String?>>()
+            val saved = object : PlatformSavedRecordingPlayer by fake {
+                override val tracks = MutableStateFlow(SavedRecordingTracks(listOf(english, french), listOf(captions)))
+                override fun selectTrack(type: TrackType, option: MediaTrackOption?) {
+                    choices.add(type to option?.trackId)
+                }
+            }
+            val bridge = object : PlatformUiBridge {
+                override suspend fun prefillMultipartTimeline(timeline: MultipartTimeline, uriStrings: List<String>) {
+                    probe.await()
+                    timeline.updatePartDuration(0, 60_000L)
+                    timeline.updatePartDuration(1, 60_000L)
+                }
+            }
+            val item = Recording(
+                id = "paused-probe", channelId = "one", sourceId = "src", channelTitle = "Station",
+                groupKey = "g", feedKey = "feed", title = "Two-part programme",
+                startMs = 0L, endMs = 120_000L, status = Recording.COMPLETE,
+            )
+            val factory = SavedRecordingPlayerFactory { _, _, _, _, _, _ -> saved }
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            SavedPlayer(
+                                item = item,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            val slider = onNodeWithContentDescription("Playback timeline")
+            slider.assertIsNotEnabled()
+            probe.complete(Unit)
+            waitUntil(timeoutMillis = 5_000) { !slider.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled) }
+            slider.assertIsEnabled()
+            val rewind = onNodeWithText("-15s").fetchSemanticsNode().boundsInRoot
+            val forward = onNodeWithText("+15s").fetchSemanticsNode().boundsInRoot
+            assertTrue("Chronological seek order must survive RTL", rewind.right < forward.left)
+            onNodeWithContentDescription("Next part (2 of 2)").assertIsDisplayed()
+            val play = onNodeWithText("Play")
+            play.requestFocus()
+            play.performKeyInput { pressKey(Key.DirectionRight) }
+            waitForIdle()
+            assertEquals(listOf(0 to 15_000L), fake.seekCalls)
+            play.performKeyInput { pressKey(Key.DirectionLeft) }
+            waitForIdle()
+            assertEquals(0 to 0L, fake.seekCalls.last())
+            onNodeWithText("Audio").performClick()
+            onNodeWithText("French audio").performClick()
+            onNodeWithText("Captions").performClick()
+            onNodeWithText("English subtitles").performClick()
+            onNodeWithText("Captions").performClick()
+            onNodeWithText("Off / Disable Captions").performClick()
+            assertEquals(
+                listOf(TrackType.AUDIO to french.trackId, TrackType.TEXT to captions.trackId, TrackType.TEXT to null),
+                choices,
+            )
+        } finally {
+            probe.cancel()
+            harness.cleanup()
+        }
+    }
+
+    @Test
+    fun emptyRecordingChannelSearchHasAVisibleResult() = runComposeUiTest {
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                RecordingChannelPickerDialog(channels = emptyList(), onSelect = { error("No playback source") }, onDismiss = {})
+            }
+        }
+        waitForIdle()
+        onNodeWithText("No matching channels").assertIsDisplayed()
     }
 
     // ==================== P1-6 & P1-1: SavedPlayer TV OSD Auto-Hide & Surface Isolation ====================

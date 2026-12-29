@@ -97,8 +97,11 @@ object StreamUrlResolver : StreamUrlResolverBase() {
 
     fun isValidMacAddress(mac: String): Boolean = UrlSecurityPolicy.isValidMacAddress(mac)
 
-    private val activeConfiguredSecretsRef = atomic<Set<String>>(emptySet())
-    private val activeCompiledSecretsRef = atomic<List<UrlSecurityPolicy.CompiledSecretMatcher>>(emptyList())
+    private data class SecretSnapshot(
+        val values: Set<String> = emptySet(),
+        val compiled: List<UrlSecurityPolicy.CompiledSecretMatcher> = emptyList(),
+    )
+    private val activeSecrets = atomic(SecretSnapshot())
     private val dispatcharrOriginsRef = atomic<Set<LanArtworkOriginPolicy.Pin>>(emptySet())
     private val httpsOnlyConfiguredSecretsRef = atomic<Set<String>>(emptySet())
     private val configuredSecretsInitialized = atomic(false)
@@ -394,7 +397,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val ctx = extractRedactionContext("", secrets)
         val candidates = LinkedHashSet<String>().apply {
             addAll(extractKnownSecrets(secrets))
-            addAll(activeConfiguredSecretsRef.value)
+            addAll(activeSecrets.value.values)
             ctx.xtreamPassword.takeIf { it.length >= 2 }?.let(::add)
             ctx.xtreamUsername.takeIf { it.length >= 2 }?.let(::add)
             secrets.xtreamPassword.takeIf { it.length >= 2 }?.let(::add)
@@ -795,8 +798,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 if (sec !in primaryHttpSecrets) add(sec)
             }
         }
-        activeConfiguredSecretsRef.value = combined
-        activeCompiledSecretsRef.value = UrlSecurityPolicy.compileSecrets(combined)
+        activeSecrets.value = SecretSnapshot(combined, UrlSecurityPolicy.compileSecrets(combined))
         httpsOnlyConfiguredSecretsRef.value = httpsSecrets
         LanArtworkOriginPolicy.updateFromSecrets(allSecrets)
         if (plexConfig != null) {
@@ -816,8 +818,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     }
 
     fun resetConfiguredSecretsForTest() {
-        activeConfiguredSecretsRef.value = emptySet()
-        activeCompiledSecretsRef.value = emptyList()
+        activeSecrets.value = SecretSnapshot()
         httpsOnlyConfiguredSecretsRef.value = emptySet()
         LanArtworkOriginPolicy.clear()
         dispatcharrOriginsRef.value = emptySet()
@@ -826,8 +827,12 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         CatchupTemplateEngine.clearAllForTest()
     }
 
-    fun activeConfiguredSecrets(): Set<String> = activeConfiguredSecretsRef.value
-    internal fun activeCompiledSecrets(): List<UrlSecurityPolicy.CompiledSecretMatcher> = activeCompiledSecretsRef.value
+    fun activeConfiguredSecrets(): Set<String> = activeSecrets.value.values
+    internal fun matchersFor(values: Collection<String>): List<UrlSecurityPolicy.CompiledSecretMatcher> {
+        val current = activeSecrets.value
+        return if (current.values === values) current.compiled else UrlSecurityPolicy.compileSecrets(values)
+    }
+    internal fun activeCompiledSecrets(): List<UrlSecurityPolicy.CompiledSecretMatcher> = activeSecrets.value.compiled
     fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.value
 
     fun containsCredentialPlaceholder(raw: String): Boolean = hasUnexpandedCredentialPlaceholder(raw)
@@ -847,31 +852,17 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         enforceHttpsOnlySecrets: Boolean = strictHttpsCredentialsRef.value,
         hasPrivateHeaders: Boolean = false,
     ): Boolean {
-        if (!isSafeHttpUrl(raw)) return false
+        val url = UrlSecurityPolicy.parseSafeHttpUrl(raw) ?: return false
         if (hasUnexpandedCredentialPlaceholder(raw)) return false
-        val url = raw.toParsedHttpUrlOrNull() ?: return false
         if (url.isHttps) return true
         if (enforceHttpsOnlySecrets) {
             if (hasPrivateHeaders) return false
-            val allKnown = if (httpsOnlySecrets.isNotEmpty()) {
-                LinkedHashSet<String>(httpsOnlySecrets.size + activeConfiguredSecretsRef.value.size).apply {
-                    addAll(httpsOnlySecrets)
-                    addAll(activeConfiguredSecretsRef.value)
-                }
-            } else {
-                activeConfiguredSecretsRef.value
-            }
-            if (requireInitializedSecrets && !configuredSecretsInitialized.value && allKnown.isEmpty()) {
-                if (!isCredentialSafeTransport(raw, credentialed = true, knownSecrets = emptySet())) {
-                    return false
-                }
-            }
-            if (!isCredentialSafeTransport(raw, credentialed = false, knownSecrets = allKnown) ||
-                looksLikePlaintextXtreamPath(raw) ||
-                containsKnownSecret(url, allKnown)
-            ) {
-                return false
-            }
+            val active = activeSecrets.value.values
+            val allKnown = if (active.containsAll(httpsOnlySecrets)) active else active + httpsOnlySecrets
+            if (requireInitializedSecrets && !configuredSecretsInitialized.value && allKnown.isEmpty()) return false
+            if (!isCredentialSafeTransportParsed(url, raw, knownSecrets = allKnown) ||
+                UrlSecurityPolicy.looksLikeXtreamPath(url)
+            ) return false
         }
         return true
     }
@@ -1224,10 +1215,25 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 },
             )
         }
-        val url = resolveStreamRefAtDnsIndex(replay.streamRef, secrets, backupDnsIndex)
+        val opened = openStreamRefForPlayback(replay.streamRef, secrets)
+        val parts = if (opened.startsWith("m3u-replay-v1\n")) opened.split('\n', limit = 5) else emptyList()
+        val ref = parts.getOrNull(4) ?: opened
+        val url = resolveOpenedRef(ref, secrets, backupDnsIndex)
         val headers = LinkedHashMap<String, String>()
+        val entryUa = sanitizeHeaderValue(parts.getOrNull(1).orEmpty()).ifBlank { ua }
+        if (parts.size == 5) {
+            val original = resolveOpenedRef(ref, secrets, 0)
+            sanitizeHeaderValue(parts[2]).takeIf { it.isNotBlank() }?.let { headers["Referer"] = it }
+            headers.putAll(scopeEntryHeadersToOrigin(StoredStreamHeaders.decode(parts[3]), original, url))
+        }
         headers.putAll(safeCustomHeadersForUrl(url, secrets))
-        return ResolvedPlaybackRequest(url = url, userAgent = ua, headers = headers, allowPrivateLan = allowPrivateLan)
+        return ResolvedPlaybackRequest(url = url, userAgent = entryUa, headers = headers, allowPrivateLan = allowPrivateLan)
+    }
+
+    // The entire value is sealed by the existing replay storage path.
+    internal fun packReplayRef(ref: String, userAgent: String, referer: String, headers: String): String {
+        if (userAgent.isBlank() && referer.isBlank() && headers.isBlank()) return ref
+        return listOf("m3u-replay-v1", sanitizeHeaderValue(userAgent), sanitizeHeaderValue(referer), headers, ref).joinToString("\n")
     }
 
     fun isCatchupAvailable(channel: ChannelEntity, program: EpgProgramEntity, nowSec: Long): Boolean =
@@ -1702,6 +1708,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         backupDnsIndex: Int = 0,
     ): String {
         val ref = openStreamRefForPlayback(streamRef, secrets)
+        return resolveOpenedRef(ref, secrets, backupDnsIndex)
+    }
+
+    private fun resolveOpenedRef(ref: String, secrets: SourceSecrets, backupDnsIndex: Int): String {
         fun xtreamBaseOrEmpty(): String {
             val primaryBase = normalizeXtreamBaseUrl(secrets.xtreamBaseUrl)
             val base = resolveEffectiveXtreamBaseAtDnsIndex(secrets, backupDnsIndex)

@@ -28,7 +28,6 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.requestFocus
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -129,6 +128,7 @@ class Phase0aTvComposeTest {
         compose.waitForIdle()
         val vm = vmRef!!
         compose.runOnUiThread {
+            if (vm.uiState.value.isProfilePickerVisible) vm.store.dismissProfilePicker()
             setUiState(vm) { cur ->
                 cur.copy(
                     isTvDevice = true,
@@ -546,6 +546,7 @@ class MultiViewPlaybackSmokeTest {
     }
 
     private fun withPlayingQuad(progressive: Boolean = false, verify: (MainViewModel) -> Unit) {
+        val model = compose.activityRule.scenario.enterPlayerForTest()
         val instrument = InstrumentationRegistry.getInstrumentation()
         val ctx: Context = instrument.targetContext
         val runtime = Runtime.getRuntime()
@@ -591,8 +592,6 @@ class MultiViewPlaybackSmokeTest {
                 )
             }
 
-            val activity = compose.activity
-            val model = ViewModelProvider(activity)[MainViewModel::class.java]
             val pool = model.playerPool
 
             try {

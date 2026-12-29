@@ -319,5 +319,28 @@ class SportsChannelMatcherTest {
         val matched = SportsChannelMatcher(listOf(alabamaTeam()), emptyMap(), FeedHealthStore()).matchFeeds(game, idx, jan2Sec * 1000L)
         assertEquals("r_jan2", matched.matchedReplay?.replayId)
         assertTrue(matched.feeds.any { it.channelId == espn.channelId })
+
+        val matcher = SportsChannelMatcher(listOf(alabamaTeam()), emptyMap(), FeedHealthStore())
+        fun options(rows: List<EpgProgramEntity>, replays: List<SportsReplayEntity> = emptyList()) =
+            SportsChannelMatcher.CatalogIndex(
+                channels = listOf(espn),
+                sourcesById = mapOf(src.id to src),
+                epgBySourceAndTvgIdLower = mapOf((src.id to "espn.us") to rows),
+                epgByTvgIdLower = mapOf("espn.us" to rows),
+                replays = replays,
+            )
+        val undatedTitle = "Alabama vs Tennessee Full Game"
+        val nearUpload = repWrongDate.copy(title = undatedTitle, normBlob = SmartChannelMapper.normalizeSearchBlob(undatedTitle))
+        val noTimestamp = repExactDate.copy(addedEpochSec = 0L)
+        val replay = matcher.matchFeeds(game, options(emptyList(), listOf(nearUpload, noTimestamp)), jan2Sec * 1000L)
+        assertEquals(noTimestamp.replayId, replay.matchedReplay?.replayId)
+        val live = game.copy(isLive = true, isCompleted = false)
+        val other = earlierUnrelatedProg.copy(startEpochSec = jan2Sec, endEpochSec = jan2Sec + 7200)
+        val later = other.copy(title = game.title, normBlob = SmartChannelMapper.normalizeSearchBlob(game.title),
+            startEpochSec = other.endEpochSec, endEpochSec = other.endEpochSec + 7200)
+        assertTrue(matcher.matchFeeds(live, options(listOf(other, later)), jan2Sec * 1000L).feeds.isEmpty())
+        val basketball = "College Basketball Alabama at Tennessee"
+        val conflict = other.copy(title = basketball, normBlob = SmartChannelMapper.normalizeSearchBlob(basketball))
+        assertTrue(matcher.matchFeeds(live, options(listOf(conflict)), jan2Sec * 1000L).feeds.isEmpty())
     }
 }

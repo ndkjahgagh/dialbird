@@ -44,7 +44,10 @@ import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.LiveHandoffBookmark
 import com.dialbird.app.data.config.ParentalGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
@@ -61,11 +64,13 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalTopNavigation
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.app.ui.vod.PlexPosterCard
 import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterCardBase
 import com.dialbird.app.ui.vod.rememberUnifiedContinueArtwork
+import com.dialbird.app.ui.vod.rememberWatchlistPoster
 import com.dialbird.app.ui.vod.episodeCaption
 import com.dialbird.app.ui.vod.plexHomeShelves
 import com.dialbird.app.vm.OfflineDownloadPolicy
@@ -246,20 +251,20 @@ fun WatchNowHomeScreen(
     }
     val hasAvailableLive = availablePreview12.isNotEmpty()
     // AND-PERF-3: Resolve up to 12 favorites in O(|favorites|) via visiblePositions preserving favoriteChannelIds order.
-    val favorites = remember(showIptv, state.visibleChannels, visiblePositions, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy) {
-        if (!showIptv || state.favoriteChannelIds.isEmpty()) {
-            emptyList()
-        } else {
-            buildList(minOf(state.favoriteChannelIds.size, 12)) {
-                for (id in state.favoriteChannelIds) {
-                    if (hideUnhealthy && id in state.unhealthyChannelIds) continue
-                    val idx = visiblePositions[id] ?: continue
-                    val ch = state.visibleChannels.getOrNull(idx) ?: continue
-                    add(ch)
-                    if (size >= 12) break
-                }
+    val (favorites, eligibleFavoriteCount) = remember(
+        showIptv, state.visibleChannels, visiblePositions, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy,
+    ) {
+        var count = 0
+        val preview = buildList(12) {
+            if (showIptv) for (id in state.favoriteChannelIds) {
+                if (hideUnhealthy && id in state.unhealthyChannelIds) continue
+                val idx = visiblePositions[id] ?: continue
+                val ch = state.visibleChannels.getOrNull(idx) ?: continue
+                count++
+                if (size < 12) add(ch)
             }
         }
+        preview to count
     }
     val live = favorites.ifEmpty { availablePreview12 }
 
@@ -358,7 +363,7 @@ fun WatchNowHomeScreen(
     val listState = androidx.compose.runtime.key(owner, reimagined) { rememberLazyListState() }
     // Restore the entire feature, including its source and live badge, when entering from the header.
     LaunchedEffect(lastFocusedKey, reimagined, state.isTvDevice) {
-        if (reimagined && state.isTvDevice && lastFocusedKey == "hero") {
+        if (reimagined && state.isTvDevice && (lastFocusedKey == "hero" || lastFocusedKey == "hero_secondary")) {
             listState.scrollToItem(0)
         }
     }
@@ -413,7 +418,7 @@ fun WatchNowHomeScreen(
             state = state,
             showPlex = showPlex,
             showJellyfin = showJellyfin,
-        )
+        ).distinctBy { it.itemKey }
     }
     val smartContinueItems = remember(state.unifiedContinueWatching, showPlex, showJellyfin, vodParentalLocked, state.effectiveParentRules, state.activeProfile) {
         if (vodParentalLocked) {
@@ -433,7 +438,7 @@ fun WatchNowHomeScreen(
                             ProfileController.allowsVodCategory(jItem.libraryViewName, state.activeProfile)
                     else -> true
                 }
-            }
+            }.distinctBy { it.source to it.key }
         }
     }
     val failingSources = remember(state.sources) {
@@ -451,6 +456,28 @@ fun WatchNowHomeScreen(
     val smartContinuePreview15 = remember(smartContinueItems) { smartContinueItems.take(15) }
     val activeWatchlistPreview12 = remember(activeWatchlist) { activeWatchlist.take(12) }
     val activeWatchlistPreview15 = remember(activeWatchlist) { activeWatchlist.take(15) }
+    val displayedWatchlist = if (reimagined) activeWatchlistPreview15 else activeWatchlistPreview12
+    val watchlistPrefix = if (reimagined) "wl:" else "simple_wl:"
+    var removing by remember(owner, reimagined) { mutableStateOf<Pair<String, Int>?>(null) }
+    fun removeWatchlistEntry(entry: VodWatchlistItem) {
+        if (state.isTvDevice && lastFocusedKey == watchlistPrefix + entry.itemKey) {
+            removing = entry.itemKey to displayedWatchlist.indexOfFirst { it.itemKey == entry.itemKey }
+        }
+        viewModel.toggleVodWatchlist(entry)
+    }
+    LaunchedEffect(removing, displayedWatchlist, lastFocusedKey) {
+        val pending = removing ?: return@LaunchedEffect
+        if (lastFocusedKey != watchlistPrefix + pending.first) {
+            removing = null
+            return@LaunchedEffect
+        }
+        if (displayedWatchlist.any { it.itemKey == pending.first }) return@LaunchedEffect
+        val neighbor = displayedWatchlist.getOrNull(pending.second.coerceAtMost(displayedWatchlist.lastIndex))
+        withFrameNanos { }
+        val target = neighbor?.let { requesters.rememberRequester(watchlistPrefix + it.itemKey) }
+        if (target?.requestFocusSafely() != true) entryFocus.requestFocusSafely()
+        removing = null
+    }
     val featuredLive = if (reimagined) remember(
         showIptv, favorites, availablePreview12, visiblePositions, state.visibleChannels,
         state.unhealthyChannelIds, hideUnhealthy, state.lastChannelId,
@@ -496,7 +523,7 @@ fun WatchNowHomeScreen(
             when {
                 showIptv -> "simple_live"
                 canShowVod -> "simple_watchlist"
-                smartContinueItems.isNotEmpty() -> "simple_ucw:${smartContinueItems.first().key}"
+                smartContinueItems.isNotEmpty() -> smartContinueItems.first().let { "simple_ucw:${it.source}:${it.key}" }
                 activeWatchlist.isNotEmpty() -> "simple_wl:${activeWatchlist.first().itemKey}"
                 else -> null
             }
@@ -540,16 +567,31 @@ fun WatchNowHomeScreen(
             .homeFocus(key)
     }
 
-    var liveHandoff by remember(
+    val handoffState = remember(
         viewModel, showIptv, state.activeProfile, state.effectiveParentRules, state.isProfileSelectionRequired,
         state.catalogRevision, state.sources, state.channelPrefs, state.epgSummaryEpochSec, state.epgByChannelId,
         state.isHostForeground, state.singlePlayer.isSinglePlayerOpen,
     ) {
-        mutableStateOf(
-            if (showIptv && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
-                viewModel.playback.loadFreshLiveHandoff()
-            } else null,
-        )
+        // A new profile or eligibility snapshot must never show the previous bookmark while loading.
+        mutableStateOf<LiveHandoffBookmark?>(null)
+    }
+    var liveHandoff by handoffState
+    LaunchedEffect(handoffState) {
+        if (showIptv && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
+            liveHandoff = withContext(Dispatchers.IO) { viewModel.playback.loadFreshLiveHandoff() }
+        }
+    }
+    var restoreAfterDismiss by remember(owner) { mutableStateOf(false) }
+    val navigation = LocalTopNavigation.current
+    LaunchedEffect(restoreAfterDismiss) {
+        if (!restoreAfterDismiss) return@LaunchedEffect
+        withFrameNanos { }
+        if (!entryFocus.requestFocusSafely()) {
+            if (listState.layoutInfo.totalItemsCount > 0) listState.scrollToItem(0)
+            withFrameNanos { }
+            if (!entryFocus.requestFocusSafely()) navigation?.requestFocusSafely()
+        }
+        restoreAfterDismiss = false
     }
     var liveHandoffAttached by remember { mutableStateOf(false) }
     val resumeHandoffFocus = if (liveHandoff != null && liveHandoffAttached) {
@@ -583,6 +625,7 @@ fun WatchNowHomeScreen(
                         modifier = Modifier.homeFocus("dismiss_live_handoff"),
                         onClick = {
                             viewModel.playback.dismissLiveHandoff()
+                            restoreAfterDismiss = state.isTvDevice
                             liveHandoff = null
                         },
                     )
@@ -637,8 +680,8 @@ fun WatchNowHomeScreen(
                         item(key = "simple_favorites", contentType = "simple_quick_card") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.nav_favorites),
-                                subtitle = stringResource(Res.string.guide_favorites_count, favorites.size),
-                                badge = "★",
+                                subtitle = stringResource(Res.string.guide_favorites_count, eligibleFavoriteCount),
+                                badge = "★\uFE0E",
                                 badgeColor = DialbirdGold,
                                 modifier = Modifier.width(236.dp).assignEntryFocusIfFirst("simple_favs"),
                                 onClick = { viewModel.selectSection(NavSection.FAVORITES) },
@@ -660,19 +703,23 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(smartContinuePreview12, key = { "simple_ucw:${it.key}" }, contentType = { "vod_poster" }) { item ->
+                            items(smartContinuePreview12, key = { "simple_ucw:${it.source}:${it.key}" }, contentType = { "vod_poster" }) { item ->
                                 val episode = item.plexItem?.episodeCaption()
-                                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state.plex)
+                                val wide = episode != null || item.jellyfinItem?.type.equals("Episode", true)
+                                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state)
                                 VodPosterCardBase(
                                     title = episode?.title ?: item.title,
                                     subtitle = episode?.subtitle ?: item.subtitle,
                                     rating = "",
                                     posterUrl = resolvedPosterUrl,
-                                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,
+                                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader else defaultImageLoader,
+                                    isJellyfinArtwork = item.source == ContinueWatchingSource.JELLYFIN,
+                                    landscape = wide,
                                     cacheKey = resolvedCacheKey,
                                     retryGeneration = 0,
                                     progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
-                                    modifier = Modifier.width(148.dp).assignEntryFocusIfFirst("simple_ucw:${item.key}"),
+                                    modifier = Modifier.width(if (wide) 224.dp else 148.dp)
+                                        .assignEntryFocusIfFirst("simple_ucw:${item.source}:${item.key}"),
                                     onClick = { viewModel.openUnifiedContinueWatchingItem(item) },
                                 )
                             }
@@ -698,12 +745,13 @@ fun WatchNowHomeScreen(
                                     title = entry.title,
                                     subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
                                     rating = "",
-                                    posterUrl = entry.posterUrl,
-                                    imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: defaultImageLoader else defaultImageLoader,
+                                    posterUrl = rememberWatchlistPoster(entry, state),
+                                    imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader else defaultImageLoader,
+                                    isJellyfinArtwork = entry.sourceId == "jellyfin",
                                     retryGeneration = 0,
                                     progressFraction = 0f,
                                     isInWatchlist = true,
-                                    onToggleWatchlist = { viewModel.toggleVodWatchlist(entry) },
+                                    onToggleWatchlist = { removeWatchlistEntry(entry) },
                                     modifier = Modifier.width(148.dp).assignEntryFocusIfFirst("simple_wl:${entry.itemKey}"),
                                     onClick = { viewModel.openWatchlistEntry(entry) },
                                 )
@@ -764,7 +812,7 @@ fun WatchNowHomeScreen(
                 entryFocus = entryFocus,
                 focusFor = { Modifier.homeFocus(it) },
                 canShowVod = canShowVod,
-                onEntryAttachedChanged = { attached -> setEntryAttached("reimagined", attached) },
+                onEntryAttachedChanged = setEntryAttached,
                 resumeHandoffFocus = resumeHandoffFocus,
                 topRecordings = topRecordings,
             )
@@ -799,7 +847,9 @@ fun WatchNowHomeScreen(
                         }
                     }
                     Box(
-                        modifier = Modifier.onFocusChanged {
+                        modifier = Modifier.then(
+                            if (isPlexSetupEntry) Modifier.focusRequester(requesters.rememberRequester("home_plex_setup")) else Modifier,
+                        ).onFocusChanged {
                             if (it.hasFocus) {
                                 lastFocusedKey = "home_plex_setup"
                                 lastFocusedScrollIndex = listState.firstVisibleItemIndex
@@ -862,8 +912,8 @@ fun WatchNowHomeScreen(
                                 item = item,
                                 plex = state.plex,
                                 imageLoader = defaultImageLoader,
-                                modifier = Modifier.width(136.dp).assignEntryFocusIfFirst(shelf.cardKey(item)),
                                 seriesFirst = shelf.kind != PlexShelfKind.RECENT,
+                                hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                                 onClick = {
                                     if (shelf.kind == PlexShelfKind.CONTINUE) {
                                         viewModel.openPlexPlayback(item)
@@ -1071,12 +1121,13 @@ fun WatchNowHomeScreen(
                                 title = entry.title,
                                 subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
                                 rating = "",
-                                posterUrl = entry.posterUrl,
-                                imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: defaultImageLoader else defaultImageLoader,
+                                posterUrl = rememberWatchlistPoster(entry, state),
+                                imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader else defaultImageLoader,
+                                isJellyfinArtwork = entry.sourceId == "jellyfin",
                                 retryGeneration = 0,
                                 progressFraction = 0f,
                                 isInWatchlist = true,
-                                onToggleWatchlist = { viewModel.toggleVodWatchlist(entry) },
+                                onToggleWatchlist = { removeWatchlistEntry(entry) },
                                 modifier = Modifier.width(124.dp).assignEntryFocusIfFirst("wl:${entry.itemKey}"),
                                 onClick = { viewModel.openWatchlistEntry(entry) },
                             )

@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +21,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -45,7 +47,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -140,8 +144,12 @@ internal fun DialbirdNavigationRail(
     val brandName = stringResource(Res.string.app_name)
     val palette = LocalDialbirdColors.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    // Compact tabs have 12dp of combined padding. Leave room for the larger
+    // bold label without resizing the guide as selection or focus moves.
+    val railWidth = if (compact) (84.dp * LocalDensity.current.fontScale).coerceIn(84.dp, 100.dp) else 188.dp
     Column(
         modifier = modifier
+            .width(railWidth)
             .background(DialbirdDrawerBlack, DialbirdShapeCard)
             .drawBehind {
                 val sw = 1.dp.toPx()
@@ -185,6 +193,11 @@ internal fun DialbirdNavigationRail(
     }
 }
 
+private val stackedLabelSize = 11.sp
+private val stackedLabelPadding = 2.dp
+
+private fun Density.stackedLabelDensity() = if (fontScale > 1.3f) Density(density, 1.3f) else this
+
 @Composable
 private fun NavigationItem(
     section: NavSection?,
@@ -203,7 +216,7 @@ private fun NavigationItem(
         else -> Color.Transparent
     }
     val foreground = when {
-        selected -> palette.accentText
+        selected -> if (palette.isDark) palette.accentText else palette.focusRing
         focused -> palette.textPrimary
         else -> palette.textMuted
     }
@@ -256,31 +269,28 @@ private fun NavigationItem(
         if (section != null) DialbirdSectionIcon(section, foreground, size = 20.dp, active = selected)
         else DialbirdMoreGlyph(foreground, size = 20.dp)
     }
-    // UI-P1-01: Never strip navigation labels at high fontScale; gently cap compact stacked nav-bar fontScale to 1.3f.
+    // Both rail styles can scroll vertically to accommodate longer translations.
     val currentDensity = LocalDensity.current
     val text: @Composable () -> Unit = {
-        val cappedDensity = if (stacked && currentDensity.fontScale > 1.3f) {
-            Density(currentDensity.density, 1.3f)
-        } else {
-            currentDensity
-        }
+        val cappedDensity = if (stacked) currentDensity.stackedLabelDensity() else currentDensity
         CompositionLocalProvider(LocalDensity provides cappedDensity) {
             Text(
-                text = label,
+                // Keep the paragraph used for accessibility text layout in sync with the
+                // actual wrapped label, including the density used by stacked tabs.
+                text = AnnotatedString(label),
                 color = if (selected && !focused && !stacked) DialbirdWhite else foreground,
-                fontSize = if (stacked) 11.sp else 14.sp,
+                fontSize = if (stacked) stackedLabelSize else 14.sp,
                 lineHeight = if (stacked) 14.sp else 20.sp,
                 fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                softWrap = false,
+                textAlign = if (stacked) TextAlign.Center else TextAlign.Start,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
         }
     }
     if (stacked) {
         Column(
-            target.padding(horizontal = 2.dp, vertical = 4.dp),
+            target.padding(horizontal = stackedLabelPadding, vertical = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
         ) {
@@ -299,6 +309,38 @@ private fun NavigationItem(
     }
 }
 
+private val phoneTabGap = 2.dp
+
+@Composable
+private fun rememberPhoneTabWidths(labels: List<String>, widthPx: Int): IntArray {
+    // Reserve the selected typeface even on inactive tabs. Focus, selection and
+    // guide movement must not move tap targets or trigger text measurement.
+    val labelDensity = LocalDensity.current.stackedLabelDensity()
+    val style = LocalTextStyle.current.copy(fontSize = stackedLabelSize, fontWeight = FontWeight.Bold)
+    val measurer = rememberTextMeasurer()
+    return remember(labels, widthPx, labelDensity, style, measurer) {
+        with(labelDensity) {
+            var free = widthPx - phoneTabGap.roundToPx() * (labels.size - 1)
+            val minimum = 48.dp.roundToPx()
+            if (free < minimum * labels.size) return@remember IntArray(labels.size) { 1 }
+            val desired = labels.map {
+                val text = measurer.measure(it, style, maxLines = 1, density = labelDensity)
+                maxOf(minimum, text.size.width + 2 * stackedLabelPadding.roundToPx() + 1)
+            }
+            // If all fit, give long labels their minimum first and split the rest
+            // evenly. Otherwise let short labels donate space before long ones wrap.
+            val fits = desired.sum() <= free
+            val widths = IntArray(labels.size)
+            desired.indices.sortedBy { if (fits) -desired[it] else desired[it] }.forEachIndexed { index, tab ->
+                val share = free / (labels.size - index)
+                widths[tab] = if (fits) maxOf(share, desired[tab]) else minOf(share, desired[tab])
+                free -= widths[tab]
+            }
+            widths
+        }
+    }
+}
+
 @Composable
 internal fun PhoneBottomNavBar(
     layout: PhoneNavLayout,
@@ -308,7 +350,9 @@ internal fun PhoneBottomNavBar(
     onOpenMore: () -> Unit,
 ) {
     val dividerColor = DialbirdCardDivider
-    Row(
+    val labels = layout.bottomTabs.map { stringResource(DialbirdNavPolicy.navLabelRes(it, modules, compact = true)) } +
+        if (layout.showMoreButton) listOf(stringResource(Res.string.common_more)) else emptyList()
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(DialbirdDrawerBlack)
@@ -316,30 +360,25 @@ internal fun PhoneBottomNavBar(
                 val sw = 1.dp.toPx()
                 drawLine(dividerColor, Offset(0f, sw / 2f), Offset(size.width, sw / 2f), strokeWidth = sw)
             }
-            .selectableGroup()
             .padding(horizontal = 6.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        layout.bottomTabs.forEach { section ->
-            NavigationItem(
-                section = section,
-                label = stringResource(DialbirdNavPolicy.navLabelRes(section, modules, compact = true)),
-                selected = activeSection == section,
-                stacked = true,
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectSection(section) },
-            )
-        }
-        if (layout.showMoreButton) {
-            NavigationItem(
-                section = null,
-                label = stringResource(Res.string.common_more),
-                selected = activeSection in layout.moreSections,
-                stacked = true,
-                modifier = Modifier.weight(1f),
-                onClick = onOpenMore,
-            )
+        val widths = rememberPhoneTabWidths(labels, constraints.maxWidth)
+        Row(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(phoneTabGap),
+            verticalAlignment = Alignment.Top,
+        ) {
+            labels.forEachIndexed { index, label ->
+                val section = layout.bottomTabs.getOrNull(index)
+                NavigationItem(
+                    section = section,
+                    label = label,
+                    selected = if (section == null) activeSection in layout.moreSections else activeSection == section,
+                    stacked = true,
+                    modifier = Modifier.weight(widths[index].toFloat()),
+                    onClick = { if (section == null) onOpenMore() else onSelectSection(section) },
+                )
+            }
         }
     }
 }
@@ -358,7 +397,7 @@ internal fun PhoneMoreDialog(
     onDismiss: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
-    val hasAnyItem = showCastOption || moreSections.isNotEmpty() || modules.iptvLive
+    val hasAnyItem = showCastOption || moreSections.isNotEmpty() || (modules.iptvLive && canSync)
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.common_more),
         onDismissRequest = onDismiss,
@@ -406,10 +445,7 @@ internal fun PhoneMoreDialog(
                 )
             }
             if (modules.iptvLive) {
-                val focusReq = if (!assignedFirst) {
-                    assignedFirst = true
-                    firstFocus
-                } else null
+                val focusReq = if (!assignedFirst && canSync) firstFocus else null
                 DialbirdActionPill(
                     label = stringResource(Res.string.nav_sync_playlists_and_guide),
                     modifier = Modifier.fillMaxWidth(),

@@ -234,6 +234,10 @@ internal fun IptvPlayerPool.ext_refreshAudioOffloadForAllSlots() {
  * `ExoPlayer.release()` calls across frames to avoid simultaneous ION/EGL memory spikes.
  */
 
+internal fun gainCrossesPcmBoundary(previous: Int, next: Int, loudness: BroadcastLoudnessMode, multiView: Boolean): Boolean =
+    !multiView && loudness == BroadcastLoudnessMode.OFF &&
+        ((previous > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT) != (next > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT))
+
 internal fun IptvPlayerPool.ext_setAudioGainPercent(slotIndex: Int, percent: Int) {
     val clamped = PlaybackConstants.clampAudioGainPercent(percent)
     slotAudioGainPercentMap.getOrPut(slotIndex) { AtomicInteger(PlaybackConstants.MIN_AUDIO_GAIN_PERCENT) }.set(clamped)
@@ -241,10 +245,9 @@ internal fun IptvPlayerPool.ext_setAudioGainPercent(slotIndex: Int, percent: Int
     val prevGain = slot.audioGainPercent
     slot.audioGainPercent = clamped
     slot.lastEngineConfig = slot.lastEngineConfig.copy(audioGainPercent = clamped)
-    val crossingPcmBoundary = !slot.isMultiViewMode &&
-        slot.bitstreamPassthroughActive &&
-        prevGain <= PlaybackConstants.MIN_AUDIO_GAIN_PERCENT &&
-        clamped > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT
+    val crossingPcmBoundary = gainCrossesPcmBoundary(
+        prevGain, clamped, slot.lastEngineConfig.broadcastLoudnessMode, slot.isMultiViewMode,
+    )
     if (crossingPcmBoundary && slot.lastPlaybackRequest != null) {
         renegotiateSlotInPlaceForAudioChange(slotIndex, slot.lastEngineConfig)
         return

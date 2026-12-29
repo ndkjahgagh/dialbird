@@ -19,8 +19,8 @@ internal actual fun platformUsableSpaceBytes(path: okio.Path): Long {
     while (cur != null && !cur.exists()) {
         cur = cur.parentFile
     }
-    val usable = runCatching { cur?.usableSpace ?: 0L }.getOrDefault(0L)
-    return if (usable > 0L) usable else -1L
+    // A successful zero must fail the reserve check before a partial is replaced.
+    return runCatching { cur?.usableSpace }.getOrNull() ?: -1L
 }
 
 internal actual fun platformFreeSpaceReserveBytes(): Long = 512L * 1024L * 1024L

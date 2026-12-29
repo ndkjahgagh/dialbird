@@ -373,7 +373,7 @@ object SmartChannelMapper {
         """(?:\bE!(?!\w)|\b(?:A&E|A\s+AND\s+E|AMC|BBC\s+AMERICA|BET|BRAVO|CMT|COMEDY\s+CENTRAL|COOKING\s+CHANNEL|COURT\s+TV|FOOD\s+NETWORK|FREEFORM|FXX|FX|FYI|GAME\s+SHOW|GSN|HALLMARK|HGTV|ION|LIFETIME|LOGO|MAGNOLIA|METV|MTV|OWN|OXYGEN|PARAMOUNT\s+NETWORK|POP\s+TV|REVOLT|SYFY|TBS|TLC|TNT|TRU\s*TV|TV\s+LAND|TV\s+ONE|UP\s+TV|USA\s+NETWORK|VH\s*1|WE\s+TV)\b)""",
         RegexOption.IGNORE_CASE,
     )
-    private val AFFILIATE_BUCKETS = setOf("Local TV", "Regional TV", "US Local TV", "Hidden US Affiliates")
+    internal val AFFILIATE_BUCKETS = setOf("Local TV", "Regional TV", "US Local TV", "Hidden US Affiliates")
 
     private val NETWORK_TOKENS = listOf(
         "ESPN+", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK+", "SECN+", "SEC NETWORK", "SECN",
@@ -537,6 +537,7 @@ object SmartChannelMapper {
         "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4, "may" to 5, "jun" to 6,
         "jul" to 7, "aug" to 8, "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12,
     )
+    private val NAMED_DATE_YEAR = Regex("""^(?:\s*,\s*|\s+)((?:19|20)\d{2})\b(?!\s*:\d)""")
     private val DAY_MONTH_RE = Regex(
         """(?:^|[\s(@|:\-–])(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\b""",
         RegexOption.IGNORE_CASE,
@@ -1070,7 +1071,10 @@ object SmartChannelMapper {
                 ] ?: 0
                 val dayNum = (if (dayMonM != null) dayMonM.groupValues[1] else monM!!.groupValues[2]).toIntOrNull() ?: 0
                 var bestDelta: Int? = null
-                for (yr in (refYear - 1)..(refYear + 1)) {
+                val dateEnd = (dayMonM ?: monM!!).range.last + 1
+                    val explicitYear = NAMED_DATE_YEAR.find(t.substring(dateEnd))?.groupValues?.get(1)?.toIntOrNull()
+                    val years = if (explicitYear == null) (refYear - 1)..(refYear + 1) else explicitYear..explicitYear
+                    for (yr in years) {
                     val d = dayDelta(yr, monNum, dayNum) ?: continue
                     if (bestDelta == null || kotlin.math.abs(d) < kotlin.math.abs(bestDelta)) {
                         bestDelta = d
@@ -1756,12 +1760,12 @@ object SmartChannelMapper {
         source: PlaylistSourceEntity,
         channels: List<ChannelEntity>,
         marketPrefs: UserMarketPrefs,
+        matcher: CompiledMarketMatcher = compileMarketMatcher(marketPrefs),
     ): List<ChannelEntity> {
         if (isDispatcharrSource(source)) return emptyList()
         if (ClassificationMode.fromString(source.classificationMode) != ClassificationMode.RAW_PROVIDER_SMART_FILTER) {
             return emptyList()
         }
-        val matcher = compileMarketMatcher(marketPrefs)
         val changed = mutableListOf<ChannelEntity>()
         for (ch in channels) {
             if (ch.bucket !in AFFILIATE_BUCKETS) continue
@@ -2078,7 +2082,7 @@ object SmartChannelMapper {
             val idxSep = maxOf(text.lastIndexOf('_'), text.lastIndexOf('-'))
             if (idxSep in 2 until text.length - 1) {
                 var tail = text.substring(idxSep + 1)
-                while (tail.isNotEmpty() && tail.last().isDigit()) tail = tail.dropLast(1)
+                tail = tail.trimEnd { it.isDigit() }
                 if (tail.length in 2..3) {
                     val tailUp = tail.uppercase()
                     val allowSepCountry = tail == tailUp || CountryChannelFilter.isSpaceSafeCountryToken(tailUp, tailUp)
@@ -2150,7 +2154,7 @@ object SmartChannelMapper {
                 return@repeat
             }
             var alphaTail = rawTail
-            while (alphaTail.isNotEmpty() && alphaTail.last().isDigit()) alphaTail = alphaTail.dropLast(1)
+            alphaTail = alphaTail.trimEnd { it.isDigit() }
             val alphaUpper = alphaTail.uppercase()
             val allowSepCountry = sep == '.' || alphaTail == alphaUpper ||
                 CountryChannelFilter.isSpaceSafeCountryToken(alphaUpper, alphaUpper)

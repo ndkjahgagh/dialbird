@@ -127,7 +127,7 @@ class UserSyncController(
                     ?: config.webDavPassword.takeIf { it.isNotEmpty() }
                 val resolvedPassword = when {
                     incomingPassword != null -> incomingPassword
-                    cleanUrl.equals(sanitizeWebDavUrl(existing.webDavBaseUrl), ignoreCase = true) &&
+                    cleanUrl == sanitizeWebDavUrl(existing.webDavBaseUrl) &&
                         cleanUser == existing.webDavUsername -> existing.webDavPassword
                     else -> ""
                 }
@@ -139,12 +139,12 @@ class UserSyncController(
                     .ifBlank { "DialbirdSync/dialbird-sync.json" }
 
                 val sameRemoteAsExisting = config.backend == existing.backend &&
-                    cleanUrl.equals(sanitizeWebDavUrl(existing.webDavBaseUrl), ignoreCase = true) &&
-                    cleanSmbRelPath == existing.smbRelativePath
+                    cleanUrl == sanitizeWebDavUrl(existing.webDavBaseUrl) &&
+                    cleanUser == existing.webDavUsername && cleanSmbRelPath == existing.smbRelativePath
                 val resolvedLastSyncEpochMs = if (sameRemoteAsExisting) {
                     maxOf(config.lastSyncEpochMs, existing.lastSyncEpochMs)
                 } else {
-                    config.lastSyncEpochMs
+                    0L
                 }
 
                 val candidate = config.copy(
@@ -157,7 +157,7 @@ class UserSyncController(
                 )
 
                 if (candidate.enabled && candidate.backend != UserSyncBackend.NONE) {
-                    if (candidate.syncPassphrase.length < 8) {
+                    if (candidate.syncPassphrase.trim().length < 8) {
                         val msg = strings.str(VmStringKey.USER_SYNC_PASSPHRASE_SHORT)
                         withContext(mainImmediate) {
                             ui.update { cur ->
@@ -507,34 +507,6 @@ class UserSyncController(
                     }
                 }
                 is UserSyncResult.Success -> {
-                    val updatedCfg = configMutex.withLock {
-                        val latest = runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrNull()
-                        if (latest == null) {
-                            null
-                        } else if (configGen.get() != startConfigGen || latest != cfg) {
-                            if (!latest.isConfigured) {
-                                // User cleared or disabled sync mid-flight; preserve that without clobbering.
-                                latest
-                            } else {
-                                val sameRemote = latest.backend == cfg.backend &&
-                                    latest.webDavBaseUrl == cfg.webDavBaseUrl &&
-                                    latest.smbRelativePath == cfg.smbRelativePath
-                                val next = if (sameRemote) {
-                                    latest.copy(lastSyncEpochMs = maxOf(latest.lastSyncEpochMs, result.syncedAtEpochMs))
-                                } else {
-                                    latest
-                                }
-                                if (next != latest) {
-                                    userSyncSecretStore.setUserSyncConfig(next)
-                                }
-                                next
-                            }
-                        } else {
-                            val next = latest.copy(lastSyncEpochMs = maxOf(latest.lastSyncEpochMs, result.syncedAtEpochMs))
-                            userSyncSecretStore.setUserSyncConfig(next)
-                            next
-                        }
-                    }
                     val profileCount = result.mergedPayload.profiles.count { !it.deleted }
                     val favCount = result.mergedPayload.favorites.count { !it.deleted }
                     val summary = strings.str(VmStringKey.USER_SYNC_COUNTS, profileCount, favCount)
@@ -546,13 +518,25 @@ class UserSyncController(
                         applyFailure = strings.str(VmStringKey.USER_SYNC_RESTART_REQUIRED)
                         withContext(mainImmediate) { toasts.showToast(checkNotNull(applyFailure)) }
                     }
-                    val sameRemote = updatedCfg != null && updatedCfg.isConfigured &&
-                        updatedCfg.backend == cfg.backend &&
-                        updatedCfg.webDavBaseUrl == cfg.webDavBaseUrl &&
-                        updatedCfg.smbRelativePath == cfg.smbRelativePath
+                    // Changes have committed. Failure to persist the optional timestamp must
+                    // never skip the profile, module and access-policy refresh above.
+                    var publishedGeneration = startConfigGen
+                    val updatedCfg = runSuspendCatching {
+                        configMutex.withLock {
+                            publishedGeneration = configGen.get()
+                            val latest = userSyncSecretStore.getUserSyncConfig()
+                            if (!latest.isConfigured || !sameDestination(latest, cfg)) latest
+                            else latest.copy(lastSyncEpochMs = maxOf(latest.lastSyncEpochMs, result.syncedAtEpochMs))
+                                .also { if (it != latest) userSyncSecretStore.setUserSyncConfig(it) }
+                        }
+                    }.getOrNull()
+                    val sameRemote = updatedCfg != null && updatedCfg.isConfigured && sameDestination(updatedCfg, cfg)
                     withContext(mainImmediate) {
                         ui.update { cur ->
                             when {
+                                configGen.get() != publishedGeneration -> cur.copy(
+                                    userSyncStatus = cur.userSyncStatus.copy(isSyncing = false),
+                                )
                                 updatedCfg != null && !updatedCfg.isConfigured -> cur.copy(
                                     userSyncConfig = maskSecrets(updatedCfg),
                                     userSyncStatus = cur.userSyncStatus.copy(
@@ -590,9 +574,8 @@ class UserSyncController(
                                 else -> cur.copy(
                                     userSyncStatus = cur.userSyncStatus.copy(
                                         isSyncing = false,
-                                        lastSyncEpochMs = result.syncedAtEpochMs,
-                                        lastSyncSummary = summary,
-                                        lastSyncError = applyFailure,
+                                        lastSyncSummary = if (sameDestination(cur.userSyncConfig, cfg)) summary else cur.userSyncStatus.lastSyncSummary,
+                                        lastSyncError = applyFailure ?: strings.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE),
                                         pendingParentalRelaxations = emptyList(),
                                         pendingParentalReviewId = 0L,
                                     ),
@@ -758,6 +741,7 @@ class UserSyncController(
         runCatching { repository.setSyncConfiguredHint(config.isConfigured) }
         ui.update { cur ->
             val configured = config.isConfigured
+            val sameDestination = sameDestination(config, cur.userSyncConfig)
             cur.copy(
                 userSyncConfig = maskSecrets(config),
                 userSyncStatus = if (!configured) {
@@ -780,7 +764,8 @@ class UserSyncController(
                         isConfigured = true,
                         hasPassword = config.webDavPassword.isNotEmpty(),
                         hasPassphrase = config.syncPassphrase.isNotEmpty(),
-                        lastSyncEpochMs = maxOf(cur.userSyncStatus.lastSyncEpochMs, config.lastSyncEpochMs),
+                        lastSyncEpochMs = if (sameDestination) maxOf(cur.userSyncStatus.lastSyncEpochMs, config.lastSyncEpochMs) else config.lastSyncEpochMs,
+                        lastSyncSummary = if (sameDestination) cur.userSyncStatus.lastSyncSummary else "",
                         lastSyncError = if (clearError) null else cur.userSyncStatus.lastSyncError,
                         pendingParentalRelaxations = if (clearError) emptyList() else cur.userSyncStatus.pendingParentalRelaxations,
                         pendingParentalReviewId = if (clearError) 0L else cur.userSyncStatus.pendingParentalReviewId,
@@ -803,6 +788,10 @@ class UserSyncController(
         redactSyncError(raw, config, smbConfig).ifBlank { strings.str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH) }
 
     companion object {
+        private fun sameDestination(a: UserSyncConfig, b: UserSyncConfig) =
+            a.backend == b.backend && a.webDavBaseUrl == b.webDavBaseUrl &&
+                a.webDavUsername == b.webDavUsername && a.smbRelativePath == b.smbRelativePath
+
         private val URL_IN_TEXT_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
 
         fun sanitizeWebDavUrl(rawUrl: String): String {

@@ -149,7 +149,7 @@ class PlexSmartDownloadManager(
 
             if (rule.autoDeleteWatchedAndSynced) {
                 val watchedKeys = episodes
-                    .filter { it.viewCount > 0 || it.isWatched }
+                    .filter { it.isWatched }
                     .mapTo(HashSet()) { it.ratingKey }
                 totalPruned += syncMutex.withLock {
                     pruneWatchedAndSyncedInternal(
@@ -172,7 +172,7 @@ class PlexSmartDownloadManager(
             val maxKeep = rule.keepNextUnwatchedCount.coerceIn(1, 50)
             val keepWindow = ArrayList<PlexMediaItem>(maxKeep)
             for (ep in episodes) {
-                if (ep.viewCount > 0 || ep.isWatched) continue
+                if (ep.isWatched) continue
                 val outbox = if (serverMachineId.isNotBlank()) {
                     outboxDao.getByKey(rule.profileId, ruleUserUuid, serverMachineId, ep.ratingKey)
                 } else {
@@ -247,6 +247,11 @@ class PlexSmartDownloadManager(
                 if (isItemAllowed != null && !isItemAllowed(rule, fullEp)) {
                     continue
                 }
+
+                val priorVersion = existingPrecheck?.let {
+                    com.dialbird.app.vod.OfflineDownloadMetadataCodec.decode(it.markersJson).plexVersionKey
+                }.orEmpty()
+                if (priorVersion.isNotBlank() && priorVersion != VodDownloadManager.plexVersionKey(fullEp.primaryMedia)) continue
 
                 var quotaBreak = false
                 var wifiBreak = false

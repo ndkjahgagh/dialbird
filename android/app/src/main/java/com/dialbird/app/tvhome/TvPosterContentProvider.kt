@@ -61,6 +61,7 @@ class TvPosterContentProvider : ContentProvider() {
         internal const val FALLBACK_FILE = "fallback_banner.webp"
         private val VALID_FILE_RE = Regex("^[a-f0-9]{64}\\.webp$")
         private val fallbackLock = Any()
+        private var installedFallback: File? = null
 
         fun authority(context: Context): String = "${context.applicationContext.packageName}.tvposters"
 
@@ -69,25 +70,19 @@ class TvPosterContentProvider : ContentProvider() {
 
         private fun ensureFallbackPosterFile(context: Context, rootDir: File): File? {
             val out = File(rootDir, FALLBACK_FILE)
-            if (out.isFile && out.length() > 0L) return out
             return synchronized(fallbackLock) {
-                if (out.isFile && out.length() > 0L) return@synchronized out
+                // Refresh once per process so upgrades replace older, re-encoded cache entries.
+                if (installedFallback == out && out.isFile && out.length() > 0L) return@synchronized out
                 runCatching {
                     if (!rootDir.exists()) rootDir.mkdirs()
-                    val bmp = android.graphics.BitmapFactory.decodeResource(
-                        context.resources,
-                        com.dialbird.app.R.drawable.dialbird_banner,
-                    ) ?: return@synchronized null
                     val tmp = File.createTempFile("fallback_banner_", ".tmp", rootDir)
                     try {
                         java.io.FileOutputStream(tmp).use { fos ->
-                            val fmt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                                android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
-                            } else {
-                                @Suppress("DEPRECATION")
-                                android.graphics.Bitmap.CompressFormat.WEBP
-                            }
-                            if (!bmp.compress(fmt, 82, fos)) return@synchronized null
+                            // Resources.openRawResource also accepts file-backed drawables, including WebP.
+                            @Suppress("ResourceType")
+                            val bytes = context.resources.openRawResource(com.dialbird.app.R.drawable.dialbird_banner)
+                                .use { it.copyTo(fos) }
+                            if (bytes == 0L) return@synchronized null
                             fos.fd.sync()
                         }
                         val moved = runCatching {
@@ -108,9 +103,8 @@ class TvPosterContentProvider : ContentProvider() {
                                 true
                             }.getOrDefault(false)
                         }
-                        if (moved) out else null
+                        if (moved) out.also { installedFallback = it } else null
                     } finally {
-                        bmp.recycle()
                         if (tmp.exists()) tmp.delete()
                     }
                 }.getOrNull()

@@ -6,7 +6,6 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
 import java.io.File
-import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,8 +24,9 @@ import kotlinx.coroutines.withContext
  * `recordingDao().observe()` would never re-emit SCHEDULED -> ACTIVE -> COMPLETE transitions.
  *
  * This monitor polls `PRAGMA data_version` on a dedicated read connection (the value changes whenever any
- * *other* connection, in this process or another, commits). When it changes and the `recordings` content
- * actually differs from the last snapshot, it replays a net-zero write (sentinel upsert + delete in one
+ * *other* connection, in this process or another, commits). A persistent trigger increments a single
+ * desktop bookkeeping row alongside writes to recordings. If its revision changes, the monitor replays
+ * a net-zero write (sentinel upsert + delete in one
  * transaction) through this process's Room writer so Room's own triggers invalidate every in-process observer
  * (Recordings screen, tray counts, taskbar progress, chase play). The sentinel never becomes visible to any
  * reader because it is inserted and removed inside the same transaction.
@@ -50,7 +50,7 @@ class CrossProcessRecordingInvalidator internal constructor(
     private val mutex = Mutex()
     private var connection: SQLiteConnection? = null
     private var lastDataVersion: Long? = null
-    private var lastSignature: String? = null
+    private var lastRevision: Long? = null
 
     @Volatile
     private var closed = false
@@ -80,7 +80,7 @@ class CrossProcessRecordingInvalidator internal constructor(
      * Runs one poll. Returns true when an external change to `recordings` was detected and pushed into this
      * process's Room invalidation. The first successful poll only records the baseline.
      *
-     * The baseline ([lastDataVersion]/[lastSignature]) only advances once the change was fully handled: a transient
+     * The baseline ([lastDataVersion]/[lastRevision]) only advances once the change was fully handled: a transient
      * failure (SQLITE_BUSY/locked while reading the table or replaying the nudge) leaves it untouched, so the next
      * poll sees the same change again instead of silently swallowing that invalidation.
      */
@@ -100,18 +100,18 @@ class CrossProcessRecordingInvalidator internal constructor(
                 } ?: return false
                 if (version == lastDataVersion) return false
                 // Unreadable right now (another writer holds the lock past busy_timeout): retry on the next poll.
-                val signature = readRecordingsSignature(conn) ?: return false
-                val previous = lastSignature
-                val changed = previous != null && previous != signature
+                val revision = readRecordingsRevision(conn) ?: return false
+                val previous = lastRevision
+                val changed = previous != null && previous != revision
                 if (changed) {
                     // Held under the mutex so a concurrent poll cannot record this change as seen before it is replayed.
                     val override = nudgeOverride
                     if (override != null) override() else nudgeRoomObservers()
                 }
                 // Commits racing with the nudge must still trigger the next scan.
-                // A self-nudge has the same signature and will not recurse.
+                // A self-nudge has the same revision and will not recurse.
                 lastDataVersion = version
-                lastSignature = signature
+                lastRevision = revision
                 return changed
             } finally {
                 if (closed) {
@@ -130,6 +130,7 @@ class CrossProcessRecordingInvalidator internal constructor(
         val conn = driver.open(dbFile.absolutePath)
         try {
             conn.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
+            installRevisionTriggers(conn)
         } catch (t: Throwable) {
             conn.close()
             throw t
@@ -144,24 +145,33 @@ class CrossProcessRecordingInvalidator internal constructor(
         lastDataVersion = null
     }
 
-    private fun readRecordingsSignature(conn: SQLiteConnection): String? = runCatching {
-        val digest = MessageDigest.getInstance("SHA-256")
-        conn.prepare("SELECT * FROM recordings ORDER BY id").use { stmt ->
-            val columns = stmt.getColumnCount()
-            while (stmt.step()) {
-                for (i in 0 until columns) {
-                    if (stmt.isNull(i)) {
-                        digest.update(NULL_MARKER)
-                    } else {
-                        digest.update(stmt.getText(i).toByteArray(Charsets.UTF_8))
-                    }
-                    digest.update(FIELD_SEPARATOR)
-                }
-                digest.update(ROW_SEPARATOR)
+    // Persistent (not TEMP) triggers run on the agent's connections too. The counter rolls back
+    // with the writer transaction. Exclude our own sentinel so a nudge cannot generate a poll loop.
+    private fun installRevisionTriggers(conn: SQLiteConnection) {
+        fun execute(sql: String) = conn.prepare(sql).use { it.step() }
+        execute("BEGIN IMMEDIATE")
+        try {
+            execute("CREATE TABLE IF NOT EXISTS desktop_dvr_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+            execute("INSERT OR IGNORE INTO desktop_dvr_revision (id, revision) VALUES (1, 0)")
+            for (event in listOf("INSERT", "UPDATE", "DELETE")) {
+                val row = if (event == "DELETE") "OLD" else "NEW"
+                execute(
+                    "CREATE TRIGGER IF NOT EXISTS desktop_dvr_$event AFTER $event ON recordings " +
+                        "WHEN $row.id <> '$SENTINEL_ID' BEGIN " +
+                        "UPDATE desktop_dvr_revision SET revision = revision + 1 WHERE id = 1; END",
+                )
             }
+            execute("COMMIT")
+        } catch (error: Throwable) {
+            runCatching { execute("ROLLBACK") }
+            throw error
         }
-        digest.digest().joinToString("") { "%02x".format(it) }
-    }.getOrNull()
+    }
+
+    private fun readRecordingsRevision(conn: SQLiteConnection): Long? =
+        conn.prepare("SELECT revision FROM desktop_dvr_revision WHERE id = 1").use { stmt ->
+            if (stmt.step()) stmt.getLong(0) else null
+        }
 
     /** Fires this process's Room triggers on `recordings` without leaving any visible change behind. */
     private suspend fun nudgeRoomObservers() {
@@ -196,9 +206,6 @@ class CrossProcessRecordingInvalidator internal constructor(
 
     companion object {
         const val DEFAULT_POLL_INTERVAL_MS = 1_500L
-        private val NULL_MARKER = byteArrayOf(0)
-        private val FIELD_SEPARATOR = byteArrayOf(0x1F)
-        private val ROW_SEPARATOR = byteArrayOf(0x1E)
         internal const val SENTINEL_ID = "__dialbird_cross_process_invalidation__"
         private val SENTINEL = Recording(
             id = SENTINEL_ID,

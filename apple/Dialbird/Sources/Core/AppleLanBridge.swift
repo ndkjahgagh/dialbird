@@ -201,9 +201,7 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
               port > 0 && port <= 65535,
               let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return Self.failure(.invalidHost) }
-        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: cleanPin, allowTrustOnFirstUseProbe: false)
-        let semaphore = DispatchSemaphore(value: 0)
-        let resultBox = LockedBox<AppleCloneResponse>(Self.failure(.networkError))
+        let delegate = CloneResponseDelegate(pin: cleanPin, limit: Int(AppleCloneLimits.shared.responseBytes))
 
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -211,36 +209,61 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = "POST"
         req.setValue(pin, forHTTPHeaderField: "x-setup-pin")
-        let task = session.dataTask(with: req) { data, resp, _ in
-            defer { semaphore.signal() }
-            guard let http = resp as? HTTPURLResponse else {
-                if let observed = delegate.observedFingerprintHex, observed.uppercased() != cleanPin {
-                    resultBox.set(Self.failure(.fingerprintMismatch))
-                }
-                return
-            }
-            guard http.statusCode == 200 else {
-                resultBox.set(Self.failure(http.statusCode == 401 ? .invalidPin : .serverRejected, status: http.statusCode))
-                return
-            }
-            guard let data, data.count <= 2 * 1024 * 1024 else {
-                resultBox.set(Self.failure(data == nil ? .emptyResponse : .responseTooLarge))
-                return
-            }
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let ok = obj["ok"] as? Bool, ok,
-                  let backupJson = obj["backupJson"] as? String else {
-                resultBox.set(Self.failure(.emptyResponse))
-                return
-            }
-            resultBox.set(AppleCloneResponse(value: backupJson, failure: nil, status: Int32(http.statusCode)))
-        }
+        let task = session.dataTask(with: req)
         task.resume()
-        guard semaphore.wait(timeout: .now() + 12) == .success else { return Self.failure(.networkError) }
-        return resultBox.get() ?? Self.failure(.networkError)
+        guard delegate.completed.wait(timeout: .now() + 12) == .success else { return Self.failure(.networkError) }
+        if delegate.oversized { return Self.failure(.responseTooLarge) }
+        if let observed = delegate.pinDelegate.observedFingerprintHex, observed.uppercased() != cleanPin {
+            return Self.failure(.fingerprintMismatch)
+        }
+        guard let http = task.response as? HTTPURLResponse, task.error == nil else { return Self.failure(.networkError) }
+        guard http.statusCode == 200 else {
+            return Self.failure(http.statusCode == 401 ? .invalidPin : .serverRejected, status: http.statusCode)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: delegate.bytes) as? [String: Any],
+              let ok = obj["ok"] as? Bool, ok,
+              let backup = obj["backupJson"] as? String, !backup.isEmpty else { return Self.failure(.emptyResponse) }
+        guard backup.utf8.count <= Int(AppleCloneLimits.shared.backupBytes) else { return Self.failure(.responseTooLarge) }
+        return AppleCloneResponse(value: backup, failure: nil, status: Int32(http.statusCode))
     }
 }
 
+/// One serial delegate queue per request. Only read bytes after the completion signal.
+final class CloneResponseDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let pinDelegate: CompanionPinnedSessionDelegate
+    let completed = DispatchSemaphore(value: 0)
+    let limit: Int
+    private(set) var bytes = Data()
+    private(set) var oversized = false
+
+    init(pin: String, limit: Int) {
+        self.pinDelegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: pin)
+        self.limit = limit
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        pinDelegate.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !oversized && data.count <= limit - bytes.count else {
+            oversized = true
+            dataTask.cancel()
+            return
+        }
+        bytes.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        completed.signal()
+    }
+}
 private struct DiscoveredCompanionCloneKey: Hashable {
     var host: String
     var port: Int32

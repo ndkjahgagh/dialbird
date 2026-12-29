@@ -7,12 +7,10 @@ import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
-import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.StringArray
 import com.sun.jna.Structure
 import com.sun.jna.ptr.PointerByReference
-import com.sun.jna.win32.StdCallLibrary
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -61,10 +59,11 @@ internal open class MpvEventProperty : Structure() {
     }
 }
 
-@Structure.FieldOrder("reason", "error")
+@Structure.FieldOrder("reason", "error", "playlistEntryId")
 internal open class MpvEventEndFile(p: Pointer) : Structure(p) {
     @JvmField var reason: Int = 0
     @JvmField var error: Int = 0
+    @JvmField var playlistEntryId: Long = 0L
 
     init {
         read()
@@ -107,17 +106,6 @@ internal interface LibMpvApi : Library {
     fun mpv_render_context_render(ctx: Pointer, params: Pointer): Int
     fun mpv_render_context_report_swap(ctx: Pointer)
     fun mpv_render_context_free(ctx: Pointer)
-}
-
-internal interface Kernel32DllDir : StdCallLibrary {
-    fun SetDllDirectoryW(lpPathName: CharArray?): Boolean
-
-    companion object {
-        val INSTANCE: Kernel32DllDir? by lazy {
-            if (!Platform.isWindows()) null
-            else runCatching { Native.load("kernel32", Kernel32DllDir::class.java) }.getOrNull()
-        }
-    }
 }
 
 /**
@@ -926,6 +914,17 @@ internal object LibMpvNative {
     // Hold only the library mapping for process lifetime. Every playback session
     // still tears down its own render context, threads and mpv handle normally.
     internal fun openLibrary(file: File, os: DesktopOs = detectDesktopOs()): LibMpvApi {
+        if (os == DesktopOs.WINDOWS) {
+            // Resolve dependencies beside the verified DLL and in System32 for this load only.
+            // SetDllDirectoryW also affects unrelated libraries and child processes.
+            val searchDllLoadDir = 0x00000100
+            val searchSystem32 = 0x00000800
+            return Native.load(
+                file.absolutePath,
+                LibMpvApi::class.java,
+                mapOf(Library.OPTION_OPEN_FLAGS to (searchDllLoadDir or searchSystem32)),
+            )
+        }
         if (os != DesktopOs.LINUX) return Native.load(file.absolutePath, LibMpvApi::class.java)
         val rtldNow = 2
         val rtldNodelete = 0x1000
@@ -949,14 +948,11 @@ internal object LibMpvNative {
             }
             val dir = libFile.parentFile
             resolvedDllFile = libFile
-            if (dir != null) {
+            if (dir != null && os != DesktopOs.WINDOWS) {
                 for (jnaName in fallbackJnaLibraryNames(os)) {
                     NativeLibrary.addSearchPath(jnaName, dir.absolutePath)
                 }
                 NativeLibrary.addSearchPath(libFile.name, dir.absolutePath)
-                if (os == DesktopOs.WINDOWS) {
-                    Kernel32DllDir.INSTANCE?.SetDllDirectoryW((dir.absolutePath + "\u0000").toCharArray())
-                }
             }
             return try {
                 openLibrary(libFile, os).also {

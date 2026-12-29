@@ -3,10 +3,10 @@ package com.dialbird.app.tvhome
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
-import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -26,6 +26,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -54,12 +55,11 @@ internal object TvPosterCache {
 
     private val failedPosterUrls = ConcurrentHashMap<String, Long>()
     @Volatile private var posterNameSecret: ByteArray? = null
-    private val posterSecretLock = Any()
     private val posterDiskLock = Any()
 
     private val posterHttpClient by lazy { buildPosterClient() }
 
-    internal fun buildPosterClient(dns: okhttp3.Dns = okhttp3.Dns.SYSTEM): okhttp3.OkHttpClient {
+    internal fun buildPosterClient(dns: okhttp3.Dns? = null): okhttp3.OkHttpClient {
         return IptvHttpClient.createGuardedClient(
             upstreamDns = dns,
             defaultAllowPrivateLan = false,
@@ -93,19 +93,19 @@ internal object TvPosterCache {
             .appendPath("dialbird_banner")
             .build()
 
-    fun ensurePosterNamingMigrated(context: Context): Boolean {
+    fun ensurePosterNamingMigrated(context: Context): Boolean = synchronized(posterDiskLock) {
         val appContext = context.applicationContext
-        if (posterNameSecret != null) return false
+        if (posterNameSecret != null) return@synchronized false
         val hadKey = TvPosterFileNaming.decodeSecret(
             appContext.getSharedPreferences(POSTER_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(PREF_POSTER_NAME_SECRET, null),
         ) != null
-        return posterNamingSecret(appContext) != null && !hadKey
+        posterNamingSecret(appContext) != null && !hadKey
     }
 
     private fun posterNamingSecret(context: Context): ByteArray? {
         posterNameSecret?.let { return it }
-        return synchronized(posterSecretLock) {
+        return synchronized(posterDiskLock) {
             posterNameSecret?.let { return@synchronized it }
             val prefs = context.getSharedPreferences(POSTER_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
             TvPosterFileNaming.decodeSecret(prefs.getString(PREF_POSTER_NAME_SECRET, null))?.let { stored ->
@@ -188,6 +188,7 @@ internal object TvPosterCache {
         val builder = Request.Builder()
             .url(urlStr)
             .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+            .header("Accept", "image/*")
         val parsedUrl = urlStr.toHttpUrlOrNull()
         val plexToken = IptvHttpClient.resolvePlexArtworkToken(urlStr)
         if (plexToken != null && parsedUrl != null && (parsedUrl.isHttps || !StreamUrlResolver.isStrictHttpsCredentialsEnabled())) {
@@ -224,6 +225,49 @@ internal object TvPosterCache {
         failedPosterUrls[cleanUrl] = nowMs
     }
 
+    internal fun readPosterResponse(response: Response): ByteArray? {
+        if (response.code != 200 || response.header("Content-Range") != null) return null
+        val body = response.body
+        val contentType = body.contentType()
+        // Some IPTV servers omit MIME or send a generic binary type. The image decoder
+        // is still authoritative, and no original network bytes are persisted.
+        if (contentType != null && contentType.type != "image" &&
+            !(contentType.type == "application" && contentType.subtype == "octet-stream")
+        ) return null
+        val length = body.contentLength()
+        if (length == 0L || length > MAX_POSTER_DOWNLOAD_BYTES) return null
+        val source = body.source()
+        if (source.request(MAX_POSTER_DOWNLOAD_BYTES + 1L)) return null
+        return source.readByteArray().takeIf { it.isNotEmpty() && (length < 0L || length == it.size.toLong()) }
+    }
+
+    internal fun posterTargetSize(width: Int, height: Int): Pair<Int, Int> {
+        require(width > 0 && height > 0)
+        val scale = minOf(1.0, MAX_POSTER_WIDTH.toDouble() / width, MAX_POSTER_HEIGHT.toDouble() / height)
+        return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
+    }
+
+    internal fun decodePoster(bytes: ByteArray): Bitmap {
+        require(bytes.size.toLong() in 1..MAX_POSTER_DOWNLOAD_BYTES)
+        // ImageDecoder (API 28+) applies EXIF orientation, including mirrored variants,
+        // before reporting the display dimensions. Bound the allocation at decode time.
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+            val (w, h) = posterTargetSize(info.size.width, info.size.height)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+            decoder.setTargetSize(w, h)
+            decoder.setOnPartialImageListener { false }
+        }
+    }
+
+    private fun touchCachedPoster(file: File, nowMs: Long): Boolean = synchronized(posterDiskLock) {
+        if (!file.isFile || file.length() !in 1..MAX_ENCODED_POSTER_BYTES) return@synchronized false
+        file.setLastModified(nowMs)
+        true
+    }
+
+    fun clearPosterFailures() = failedPosterUrls.clear()
+
     private suspend fun fetchPosterBytesCancellable(
         urlStr: String,
         lanPin: LanArtworkOriginPolicy.Pin?,
@@ -238,14 +282,7 @@ internal object TvPosterCache {
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val data = runCatching {
-                        response.use { resp ->
-                            if (!resp.isSuccessful) return@use null
-                            val src = resp.body.source()
-                            if (src.request(MAX_POSTER_DOWNLOAD_BYTES + 1L)) return@use null
-                            src.readByteArray()
-                        }
-                    }.getOrNull()
+                    val data = runCatching { response.use(::readPosterResponse) }.getOrNull()
                     if (cont.isActive) cont.resume(data)
                 }
             })
@@ -266,8 +303,7 @@ internal object TvPosterCache {
             val (clean, fileName) = candidate
             if (clean in result || clean in missing) continue
             val target = File(cacheDir, fileName)
-            if (target.isFile && target.length() > 0L) {
-                runCatching { target.setLastModified(nowMs) }
+            if (touchCachedPoster(target, nowMs)) {
                 result[clean] = TvPosterContentProvider.uriFor(context, fileName)
                 continue
             }
@@ -303,11 +339,13 @@ internal object TvPosterCache {
                                 fallback = fallback,
                                 preDownloadedBytes = bytes,
                                 preValidatedUrl = downloadUrl,
+                                deferPruning = true,
                             )
                             if (resolved == fallback) recordPosterFailure(clean)
                             clean to resolved
                         }
                     }.awaitAll().forEach { (k, v) -> result[k] = v }
+                    synchronized(posterDiskLock) { prunePosterCacheLru(cacheDir) }
                 }
             }
         }
@@ -322,15 +360,15 @@ internal object TvPosterCache {
         cacheOnly: Boolean = false,
         preDownloadedBytes: ByteArray? = null,
         preValidatedUrl: String? = null,
+        deferPruning: Boolean = false,
     ): Uri {
         val candidate = preCheckPosterSyntaxAndFileName(context, rawUrl) ?: return fallback
         val (clean, fileName) = candidate
-        preResolved[clean]?.let { return it }
+        if (preResolved[clean] == fallback) return fallback
         val cacheDir = TvPosterContentProvider.posterCacheDir(context)
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val target = File(cacheDir, fileName)
-        if (target.isFile && target.length() > 0L) {
-            runCatching { target.setLastModified(System.currentTimeMillis()) }
+        if (touchCachedPoster(target, System.currentTimeMillis())) {
             return TvPosterContentProvider.uriFor(context, fileName)
         }
         if (isNegativeCachedPoster(clean)) return fallback
@@ -343,51 +381,18 @@ internal object TvPosterCache {
         }
         val bytes = preDownloadedBytes ?: runCatching {
             val req = buildPosterRequest(urlStr, candidate.lanPin)
-            posterHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val src = resp.body.source()
-                if (src.request(MAX_POSTER_DOWNLOAD_BYTES + 1L)) return@use null
-                src.readByteArray()
-            }
+            posterHttpClient.newCall(req).execute().use(::readPosterResponse)
         }.getOrNull() ?: run {
             recordPosterFailure(clean)
             return fallback
         }
         if (bytes.isEmpty()) return fallback
         val written = runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching false
-            var sample = 1
-            while (bounds.outWidth / sample > MAX_POSTER_WIDTH * 2 || bounds.outHeight / sample > MAX_POSTER_HEIGHT * 2) {
-                sample *= 2
-            }
-            val decoded = BitmapFactory.decodeByteArray(
-                bytes,
-                0,
-                bytes.size,
-                BitmapFactory.Options().apply { inSampleSize = sample },
-            ) ?: return@runCatching false
-            val finalBmp = try {
-                if (decoded.width > MAX_POSTER_WIDTH || decoded.height > MAX_POSTER_HEIGHT) {
-                    val scale = minOf(
-                        MAX_POSTER_WIDTH.toFloat() / decoded.width.toFloat(),
-                        MAX_POSTER_HEIGHT.toFloat() / decoded.height.toFloat(),
-                    )
-                    val w = (decoded.width * scale).toInt().coerceAtLeast(1)
-                    val h = (decoded.height * scale).toInt().coerceAtLeast(1)
-                    decoded.scale(w, h, filter = true).also {
-                        if (it !== decoded) decoded.recycle()
-                    }
-                } else {
-                    decoded
-                }
-            } catch (e: Throwable) {
-                decoded.recycle()
-                throw e
-            }
             val tmp = File.createTempFile("$fileName.", ".tmp", cacheDir)
+            var bitmap: Bitmap? = null
             try {
+                val finalBmp = decodePoster(bytes)
+                bitmap = finalBmp
                 FileOutputStream(tmp).use { out ->
                     val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         Bitmap.CompressFormat.WEBP_LOSSY
@@ -402,8 +407,7 @@ internal object TvPosterCache {
                     return@runCatching false
                 }
                 synchronized(posterDiskLock) {
-                    if (target.isFile && target.length() > 0L) {
-                        runCatching { target.setLastModified(System.currentTimeMillis()) }
+                    if (touchCachedPoster(target, System.currentTimeMillis())) {
                         return@synchronized true
                     }
                     val moved = runCatching {
@@ -428,27 +432,27 @@ internal object TvPosterCache {
                         tmp.delete()
                         return@synchronized false
                     }
-                    prunePosterCacheLru(cacheDir)
+                    if (!deferPruning) prunePosterCacheLru(cacheDir)
                     true
                 }
             } finally {
-                finalBmp.recycle()
+                bitmap?.recycle()
                 if (tmp.exists()) tmp.delete()
             }
         }.getOrDefault(false)
         return if (written) TvPosterContentProvider.uriFor(context, fileName) else fallback
     }
 
-    private fun prunePosterCacheLru(cacheDir: File) {
+    internal fun prunePosterCacheLru(cacheDir: File) {
         val files = cacheDir.listFiles { f ->
             f.isFile && f.name.endsWith(".webp") && f.name != "fallback_banner.webp"
         }.orEmpty()
         if (files.isEmpty()) return
-        val sorted = files.sortedByDescending { it.lastModified() }
+        val sorted = files.map { Triple(it, it.lastModified(), it.length().coerceAtLeast(0L)) }
+            .sortedByDescending { it.second }
         var keptCount = 0
         var keptBytes = 0L
-        for (file in sorted) {
-            val size = file.length().coerceAtLeast(0L)
+        for ((file, _, size) in sorted) {
             if (keptCount < MAX_CACHED_POSTERS && keptBytes + size <= MAX_POSTER_CACHE_TOTAL_BYTES) {
                 keptCount++
                 keptBytes += size

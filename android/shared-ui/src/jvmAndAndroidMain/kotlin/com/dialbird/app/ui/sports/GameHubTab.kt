@@ -5,7 +5,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,7 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
@@ -43,6 +46,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -62,6 +66,7 @@ import com.dialbird.app.sports.GameStatusCategory
 import com.dialbird.app.sports.PrimaryActionKind
 import com.dialbird.app.sports.selectHealthyFeedIndex
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -348,7 +353,7 @@ internal fun GameHubTab(
             val gridBody: @Composable () -> Unit = {
                 LazyVerticalGrid(
                     state = gridState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().desktopTvDpadFocusFallback(state.isTvDevice),
                     columns = GridCells.Adaptive(minSize = if (isPhoneCompact) 300.dp else 260.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -387,73 +392,75 @@ internal fun GameHubTab(
                         val canShowBoxScore = !state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) &&
                             g.league.isNotBlank() &&
                             (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            GameScorecard(
-                                modifier = Modifier
-                                    .focusRequester(cardFocus)
-                                    .then(restoredSportsFocus(restoreGame == g.gameId, viewModel)),
-                                game = g,
-                                unhealthyIds = state.unhealthyChannelIds,
-                                includeDateForScheduled = true,
-                                activeTimeZone = activeTimeZone,
-                                use24Hour = state.use24HourTime,
-                                primaryActionKindOverride = resolvedActions.primaryActionKind,
-                                longClickLabel = longActionLabel,
-                                onFocused = {
+                        GameScorecard(
+                            modifier = Modifier
+                                .focusRequester(cardFocus)
+                                .then(restoredSportsFocus(restoreGame == g.gameId, viewModel)),
+                            game = g,
+                            unhealthyIds = state.unhealthyChannelIds,
+                            includeDateForScheduled = true,
+                            activeTimeZone = activeTimeZone,
+                            use24Hour = state.use24HourTime,
+                            primaryActionKindOverride = resolvedActions.primaryActionKind,
+                            boxScoreAction = if (canShowBoxScore) {
+                                {
+                                    val label = stringResource(Res.string.sports_box_score_button)
+                                    DialbirdActionPill(
+                                        label = label,
+                                        contentDescription = listOf(label, g.title.ifBlank { g.shortTitle })
+                                            .filter { it.isNotBlank() }.joinToString(", "),
+                                        accentTint = DialbirdAccentText,
+                                        focusRequester = boxScorePillFocus,
+                                        onClick = {
+                                            onRecordFocusForBoxScore(boxScorePillFocus)
+                                            onOpenBoxScore(g)
+                                        },
+                                    )
+                                }
+                            } else null,
+                            longClickLabel = longActionLabel,
+                            onFocused = {
+                                focusRestore.record(cardFocus)
+                                onRecordFocusForBoxScore(cardFocus)
+                            },
+                            onLongClick = resolvedActions.longActionKind?.let { kind ->
+                                {
                                     focusRestore.record(cardFocus)
                                     onRecordFocusForBoxScore(cardFocus)
-                                },
-                                onLongClick = resolvedActions.longActionKind?.let { kind ->
-                                    {
-                                        focusRestore.record(cardFocus)
-                                        onRecordFocusForBoxScore(cardFocus)
-                                        when (kind) {
-                                            GameLongActionKind.OPTIONS -> broadcastPickerGame = g
-                                            GameLongActionKind.SET_REMINDER,
-                                            GameLongActionKind.REMOVE_REMINDER,
-                                            -> {
-                                                val topId = resolvedActions.topFeed?.channelId.orEmpty()
-                                                toggleSportsGameReminder(viewModel, state, g, topId, existingReminder, requestNotifyPermission)
-                                            }
-                                            GameLongActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    focusRestore.record(cardFocus)
-                                    onRecordFocusForBoxScore(cardFocus)
-                                    when (resolvedActions.primaryActionKind) {
-                                        PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
-                                        PrimaryActionKind.VIEW_BROADCASTS -> broadcastPickerGame = g
-                                        PrimaryActionKind.WATCH_LIVE,
-                                        PrimaryActionKind.TUNE_PREGAME,
-                                        -> viewModel.openGameInSinglePlayer(g, resolvedActions.bestFeedIndex)
-                                        PrimaryActionKind.SET_REMINDER,
-                                        PrimaryActionKind.REMOVE_REMINDER,
+                                    when (kind) {
+                                        GameLongActionKind.OPTIONS -> broadcastPickerGame = g
+                                        GameLongActionKind.SET_REMINDER,
+                                        GameLongActionKind.REMOVE_REMINDER,
                                         -> {
                                             val topId = resolvedActions.topFeed?.channelId.orEmpty()
                                             toggleSportsGameReminder(viewModel, state, g, topId, existingReminder, requestNotifyPermission)
                                         }
-                                        PrimaryActionKind.NONE -> {
-                                            if (canShowBoxScore) onOpenBoxScore(g)
-                                            else viewModel.showToast(noChannelMatchedToast)
-                                        }
+                                        GameLongActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
                                     }
-                                },
-                            )
-                            if (canShowBoxScore) {
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.sports_box_score_button),
-                                    accentTint = DialbirdAccentText,
-                                    focusRequester = boxScorePillFocus,
-                                    modifier = Modifier.align(Alignment.End),
-                                    onClick = {
-                                        onRecordFocusForBoxScore(boxScorePillFocus)
-                                        onOpenBoxScore(g)
-                                    },
-                                )
-                            }
-                        }
+                                }
+                            },
+                            onClick = {
+                                focusRestore.record(cardFocus)
+                                onRecordFocusForBoxScore(cardFocus)
+                                when (resolvedActions.primaryActionKind) {
+                                    PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
+                                    PrimaryActionKind.VIEW_BROADCASTS -> broadcastPickerGame = g
+                                    PrimaryActionKind.WATCH_LIVE,
+                                    PrimaryActionKind.TUNE_PREGAME,
+                                    -> viewModel.openGameInSinglePlayer(g, resolvedActions.bestFeedIndex)
+                                    PrimaryActionKind.SET_REMINDER,
+                                    PrimaryActionKind.REMOVE_REMINDER,
+                                    -> {
+                                        val topId = resolvedActions.topFeed?.channelId.orEmpty()
+                                        toggleSportsGameReminder(viewModel, state, g, topId, existingReminder, requestNotifyPermission)
+                                    }
+                                    PrimaryActionKind.NONE -> {
+                                        if (canShowBoxScore) onOpenBoxScore(g)
+                                        else viewModel.showToast(noChannelMatchedToast)
+                                    }
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -496,6 +503,7 @@ internal fun GameHubTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GameScorecard(
     game: GameEventItem,
@@ -510,6 +518,7 @@ internal fun GameScorecard(
     onLongClick: (() -> Unit)? = null,
     longClickLabel: String? = null,
     primaryActionKindOverride: PrimaryActionKind? = null,
+    boxScoreAction: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
@@ -575,15 +584,16 @@ internal fun GameScorecard(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
+            // A long network name must not consume the status tag's entire row.
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Row(
-                    modifier = Modifier.weight(1f, fill = false),
+                FlowRow(
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     DialbirdMetadataTag(
                         text = statusText,
@@ -608,106 +618,116 @@ internal fun GameScorecard(
                     // UI-P1-09: Use DialbirdAccentText instead of DialbirdGold directly for text (passes WCAG AA on focused dark cards).
                     Text(
                         text = networkText,
+                        modifier = Modifier.align(Alignment.CenterVertically).padding(start = 6.dp),
                         color = DialbirdAccentText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            if (isTv && awayName.isNotBlank() && homeName.isNotBlank()) {
-                // Keep both teams in the same visual order as the LTR score pair.
-                androidx.compose.runtime.CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MatchupTeam(awayName, game.awayTeam.abbreviation, Modifier.weight(1f))
-                        Text(
-                            // UI-PB-P2-6: Preserve LTR numeric score ordering inside RTL locales via bidiWrap.
-                            text = if (awayNum != null && homeNum != null) {
-                                LocaleFormatters.bidiWrap("$awayScore – $homeScore", isRtl)
-                            } else {
-                                stringResource(Res.string.common_vs)
-                            },
-                            color = DialbirdWhite,
-                            style = TabularTextStyle,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                        )
-                        MatchupTeam(homeName, game.homeTeam.abbreviation, Modifier.weight(1f))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val showBadges = isTv && maxWidth >= 220.dp * LocalDensity.current.fontScale &&
+                    awayName.isNotBlank() && homeName.isNotBlank()
+                if (showBadges) {
+                    // Keep both teams in the same visual order as the LTR score pair.
+                    androidx.compose.runtime.CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MatchupTeam(awayName, game.awayTeam.abbreviation, Modifier.weight(1f))
+                            Text(
+                                // UI-PB-P2-6: Preserve LTR numeric score ordering inside RTL locales via bidiWrap.
+                                text = if (awayNum != null && homeNum != null) {
+                                    LocaleFormatters.bidiWrap("$awayScore – $homeScore", isRtl)
+                                } else {
+                                    stringResource(Res.string.common_vs)
+                                },
+                                color = DialbirdWhite,
+                                style = TabularTextStyle,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            MatchupTeam(homeName, game.homeTeam.abbreviation, Modifier.weight(1f))
+                        }
                     }
-                }
-            } else Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (homeName.isBlank() && awayName.isBlank()) {
-                    Text(
-                        game.title, color = DialbirdWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    ScorecardTeamRow(
-                        teamName = awayName,
-                        score = awayScore,
-                        isLive = game.isLive,
-                        isLeading = awayLeading,
-                        isTrailingFinal = game.isCompleted && homeLeading,
-                    )
-                    ScorecardTeamRow(
-                        teamName = homeName,
-                        score = homeScore,
-                        isLive = game.isLive,
-                        isLeading = homeLeading,
-                        isTrailingFinal = game.isCompleted && awayLeading,
-                    )
+                } else Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (homeName.isBlank() && awayName.isBlank()) {
+                        Text(
+                            game.title, color = DialbirdWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        ScorecardTeamRow(
+                            teamName = awayName,
+                            score = awayScore,
+                            isLive = game.isLive,
+                            isLeading = awayLeading,
+                            isTrailingFinal = game.isCompleted && homeLeading,
+                        )
+                        ScorecardTeamRow(
+                            teamName = homeName,
+                            score = homeScore,
+                            isLive = game.isLive,
+                            isLeading = homeLeading,
+                            isTrailingFinal = game.isCompleted && awayLeading,
+                        )
+                    }
                 }
             }
 
             Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = actionLabel,
-                    color = when (actionKind) {
-                        PrimaryActionKind.WATCH_LIVE -> DialbirdLiveGreen
-                        PrimaryActionKind.TUNE_PREGAME,
-                        PrimaryActionKind.WATCH_REPLAY,
-                        PrimaryActionKind.VIEW_BROADCASTS,
-                        PrimaryActionKind.SET_REMINDER,
-                        PrimaryActionKind.REMOVE_REMINDER,
-                        -> DialbirdAccentText
-                        else -> DialbirdTextSubtle
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-                val detail = when {
-                    allOffline -> stringResource(Res.string.sports_feed_offline)
-                    actionKind == PrimaryActionKind.VIEW_BROADCASTS -> ""
-                    game.feeds.size > 1 -> stringResource(Res.string.sports_action_broadcasts_count, game.feeds.size)
-                    topFeed != null -> {
-                        val cand = topFeed.callSign.ifBlank { topFeed.network.ifBlank { topFeed.title } }.trim()
-                        if (cand.equals(networkText, ignoreCase = true)) "" else cand
-                    }
-                    else -> ""
-                }
-                if (detail.isNotBlank()) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = detail,
-                        color = DialbirdTextMuted,
+                        text = actionLabel,
+                        color = when (actionKind) {
+                            PrimaryActionKind.WATCH_LIVE -> DialbirdLiveGreen
+                            PrimaryActionKind.TUNE_PREGAME,
+                            PrimaryActionKind.WATCH_REPLAY,
+                            PrimaryActionKind.VIEW_BROADCASTS,
+                            PrimaryActionKind.SET_REMINDER,
+                            PrimaryActionKind.REMOVE_REMINDER,
+                            -> DialbirdAccentText
+                            else -> DialbirdTextSubtle
+                        },
                         fontSize = 11.sp,
-                        maxLines = 1,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(start = 8.dp),
                     )
+                    val detail = when {
+                        allOffline -> stringResource(Res.string.sports_feed_offline)
+                        actionKind == PrimaryActionKind.VIEW_BROADCASTS -> ""
+                        game.feeds.size > 1 -> stringResource(Res.string.sports_action_broadcasts_count, game.feeds.size)
+                        topFeed != null -> {
+                            val cand = topFeed.callSign.ifBlank { topFeed.network.ifBlank { topFeed.title } }.trim()
+                            if (cand.equals(networkText, ignoreCase = true)) "" else cand
+                        }
+                        else -> ""
+                    }
+                    if (detail.isNotBlank()) {
+                        Text(
+                            text = detail,
+                            color = DialbirdTextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (boxScoreAction != null) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { boxScoreAction() }
                 }
             }
         }
@@ -722,8 +742,10 @@ private fun MatchupTeam(name: String, abbreviation: String, modifier: Modifier =
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        val badgeSize = 44.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         Box(
-            Modifier.size(40.dp).clip(CircleShape).background(palette.pillIdle),
+            Modifier.defaultMinSize(minWidth = badgeSize, minHeight = badgeSize)
+                .clip(CircleShape).background(palette.pillIdle).padding(horizontal = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -732,6 +754,7 @@ private fun MatchupTeam(name: String, abbreviation: String, modifier: Modifier =
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         Text(

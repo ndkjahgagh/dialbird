@@ -50,7 +50,7 @@ class RecorderDeviceTest {
     private val context: Context get() = instrument.targetContext
 
     /** A fresh, one-second H.264 test card per live window. Works entirely on the test device. */
-    internal class Feed(private val ts: ByteArray) : Closeable {
+    internal class Feed(private val ts: ByteArray, private val manifest: ByteArray? = null) : Closeable {
         private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
             .also { org.junit.Assume.assumeTrue("Requires RFC1918 IPv4 interface", it != null) }!!
@@ -71,7 +71,9 @@ class RecorderDeviceTest {
                         if (path == "/recycled.m3u8") recycledRequests.incrementAndGet()
                         while (!input.readLine().isNullOrEmpty()) { /* read headers */ }
                         val seq = (SystemClock.elapsedRealtime() - start) / 1000
-                        val bytes = if (path.endsWith(".m3u8")) {
+                        val bytes = if (manifest != null && path == "/live.m3u8") {
+                            manifest
+                        } else if (path.endsWith(".m3u8")) {
                             val protection = if (path == "/protected.m3u8") "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n" else ""
                             ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:$seq\n" +
                                 "#EXT-X-DISCONTINUITY-SEQUENCE:$seq\n$protection#EXTINF:1,\n$seq.ts\n").toByteArray()

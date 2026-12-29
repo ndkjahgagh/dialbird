@@ -3,6 +3,9 @@ package com.dialbird.app.ui.vod
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +75,7 @@ import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.plex.PlexCollectionRoute
 import com.dialbird.app.plex.PlexLibrarySection
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
@@ -87,6 +91,7 @@ import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
@@ -288,6 +293,272 @@ class OnDemandAndPlexRemediationTest {
         totalBytes = totalBytes,
         status = status,
     )
+
+    @Test
+    fun hiddenEpisodeNeverSelectsItsOwnStillBackdropOrTaglessOriginal() {
+        val server = "https://jellyfin.example"
+        val episode = JellyfinItem(
+            id = "episode", name = "Finale", type = "Episode",
+            primaryImageItemId = "episode", primaryImageTag = "still", episodeStillImageTag = "still",
+            backdropImageItemId = "episode", backdropImageTag = "reveal",
+        )
+        for (wide in listOf(true, false)) {
+            assertEquals(null, episode.artworkTarget(wide, hideSpoilers = true))
+            assertEquals(null, episode.copy(primaryImageItemId = "", backdropImageItemId = "").artworkTarget(wide, true))
+            val safe = requireNotNull(episode.copy(seriesId = "series").artworkTarget(wide, true))
+            assertEquals("series", safe.itemId)
+            assertTrue(safe.tag.isBlank())
+            for (url in listOf(safe.url(server, 280), safe.url(server, 280, rawOriginal = true), safe.url(server, 280, forceJpg = true))) {
+                assertTrue(url.contains("/Items/series/Images/Primary"))
+                assertFalse(url.contains("still") || url.contains("reveal"))
+            }
+            assertEquals("episode", episode.copy(playbackPositionTicks = 10_000L).artworkTarget(wide, true)?.itemId)
+            assertEquals("episode", episode.copy(played = true).artworkTarget(wide, true)?.itemId)
+            assertEquals("episode", episode.artworkTarget(wide, false)?.itemId)
+        }
+        assertEquals("", jellyfinWatchlistPosterUrl(server, episode))
+        assertEquals("series", episode.copy(backdropImageItemId = "series").artworkTarget(true, true)?.itemId)
+    }
+
+    @Test
+    fun hiddenNextUpAndDetailMakeNoEpisodeRequestsUntilPlaybackStarts() = runComposeUiTest {
+        val host = RecordingArtworkHost(failWithDecodeError = true)
+        val server = "https://jellyfin.example"
+        var episode by mutableStateOf(
+            JellyfinItem(
+                id = "ep", name = "Finale", type = "Episode", seriesId = "series",
+                primaryImageItemId = "ep", primaryImageTag = "still", episodeStillImageTag = "still",
+                backdropImageItemId = "ep", backdropImageTag = "spoiler",
+            ),
+        )
+        setContent {
+            CompositionLocalProvider(
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    val loader = host.getOrCreateJellyfinImageLoader(null)
+                    JellyfinPosterCard(
+                        item = episode, serverUrl = server, cacheAccountKey = "test", imageLoader = loader,
+                        retryGeneration = 0, landscape = true, isNextUpShelf = true,
+                        hideUnstartedEpisodeSpoilers = true, modifier = Modifier.size(224.dp, 200.dp), onClick = {},
+                    )
+                    ProvidePlatformBackHost {
+                        JellyfinDetailDialog(
+                            item = episode, serverUrl = server, cacheAccountKey = "test", imageLoader = loader,
+                            seasons = emptyList(), selectedSeasonId = null, episodes = emptyList(), isLoading = false,
+                            hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
+                            onPlayItem = { _, _, _, _ -> }, onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+        waitUntil(timeoutMillis = 5_000) { host.requests.any { "/Items/series/" in it.data.toString() } }
+        waitForIdle()
+        assertTrue(host.requests.none { "/Items/ep/" in it.data.toString() })
+        runOnIdle { episode = episode.copy(playbackPositionTicks = 10_000L) }
+        waitUntil(timeoutMillis = 5_000) { host.requests.any { "/Items/ep/" in it.data.toString() } }
+    }
+
+    @Test
+    fun jellyfinStillStartsLoadingWhenTheScopedLoaderArrives() = runComposeUiTest {
+        val host = RecordingArtworkHost()
+        var loader by mutableStateOf<ImageLoader?>(null)
+        val episode = JellyfinItem(
+            id = "late", name = "Episode", type = "Episode", episodeStillImageTag = "still", played = true,
+        )
+        setContent {
+            CompositionLocalProvider(
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    ProvidePlatformBackHost {
+                        JellyfinDetailDialog(
+                            item = JellyfinItem("series", "Series", "Series"),
+                            serverUrl = "https://jellyfin.example", cacheAccountKey = "test", imageLoader = loader,
+                            seasons = listOf(JellyfinItem("season", "Season 1", "Season")),
+                            selectedSeasonId = "season", episodes = listOf(episode), isLoading = false,
+                            hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
+                            onPlayItem = { _, _, _, _ -> }, onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        assertTrue(host.requests.isEmpty())
+        runOnIdle { loader = host.getOrCreateJellyfinImageLoader(null) }
+        waitUntil(timeoutMillis = 5_000) { host.requests.any { "/Items/late/" in it.data.toString() } }
+    }
+
+    @Test
+    fun offlineArtworkResolvesPlexThumbAndSeparatesLibraryAccounts() {
+        val state = MainUiState(
+            plex = PlexUiState(activeBaseUrl = "https://plex.example", serverMachineId = "server", activeHomeUserUuid = "owner"),
+            jellyfin = JellyfinUiState(serverUrl = "https://jf.example", username = "viewer"),
+        )
+        val download = sampleDownload("one", VodDownloadEntity.STATUS_COMPLETED)
+            .copy(posterUrl = "/library/metadata/1/thumb/2", plexServerMachineId = "server", plexUserUuid = "owner")
+        val (url, key) = downloadArtwork(download, state)
+        assertTrue(url.startsWith("https://plex.example/photo/:/transcode?"))
+        assertTrue(key?.startsWith("plex-art:v2:") == true)
+        assertTrue(downloadArtwork(download.copy(plexUserUuid = "other"), state).first.isBlank())
+        val jellyfin = download.copy(sourceId = "jellyfin", itemKind = "jellyfin_movie", posterUrl = "https://jf.example/Items/movie/Images/Primary?tag=v2")
+        val jf = downloadArtwork(jellyfin, state)
+        assertTrue(jf.first.contains("/Items/movie/Images/Primary?tag=v2"))
+        assertTrue(jf.second?.startsWith("jf4:") == true)
+        assertNotEquals(jf.second, downloadArtwork(jellyfin, state.copy(jellyfin = state.jellyfin.copy(username = "other"))).second)
+    }
+
+    @Test
+    fun collectionRestoreWaitsForCollectionSeventyFiveOrAnExhaustedIndex() {
+        val all = (1..120).map { PlexMediaItem(it.toString(), "/$it", type = "collection", title = "Collection $it") }
+        assertEquals(null, plexCollectionRestorePosition(all.take(60), "75", true, 60, 0))
+        assertEquals(74, plexCollectionRestorePosition(all, "75", true, 120, 60))
+        val removed = all.filterNot { it.ratingKey == "75" }
+        assertEquals(null, plexCollectionRestorePosition(removed, "75", true, 120, 60))
+        assertEquals(0, plexCollectionRestorePosition(removed, "75", false, 120, 120))
+        assertEquals(-1, plexCollectionRestorePosition(emptyList(), "75", false, 0, 0))
+        assertEquals(0, plexCollectionRestorePosition(removed, "75", true, 120, 120))
+    }
+
+    @Test
+    fun focusedTvGridMovieFitsBelowTheHeaderInAShortViewport() = runComposeUiTest {
+        val host = RecordingArtworkHost()
+        val movies = (1..4).map { PlexMediaItem(it.toString(), "/$it", type = "movie", title = "Feature Film $it") }
+        var viewport by mutableStateOf(256.dp) // 512 px at the 320 dpi TV configuration
+        setContent {
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalInputModeManager provides keyboardInputModeManager,
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                LocalDensity provides Density(1f),
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    Box(Modifier.size(width = 840.dp, height = viewport)) {
+                        PlexItemsGrid(
+                            items = movies,
+                            plex = PlexUiState(),
+                            imageLoader = host.defaultImageLoader(),
+                            retryGeneration = 0,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                            hasMore = false,
+                            hideUnstartedEpisodeSpoilers = true,
+                            onLoadMore = {},
+                            onItemClick = {},
+                        )
+                    }
+                }
+            }
+        }
+        val movie = onNode(hasText("Feature Film 1") and isFocusable())
+        movie.requestFocus()
+        waitForIdle()
+        val compact = movie.assertIsFocused().assertIsDisplayed().fetchSemanticsNode()
+        assertTrue(compact.size.height * CinemaTokens.FOCUS_SCALE_ARTWORK <= viewport.value)
+        assertTrue(compact.boundsInRoot.height >= compact.size.height - 1f)
+        val compactWidth = compact.size.width
+        viewport = 440.dp
+        waitForIdle()
+        val tall = movie.assertIsFocused().fetchSemanticsNode()
+        assertTrue("Tall TV layouts should keep wide posters", tall.size.width > compactWidth)
+    }
+
+    @Test
+    fun returningToAPagedPlexCollectionRestoresTheActualTileFocus() = runComposeUiTest {
+        val host = RecordingArtworkHost()
+        val all = (1..120).map { PlexMediaItem(it.toString(), "/$it", type = "collection", title = "Collection $it") }
+        val index = PlexCollectionRoute.index("1")
+        var offset by mutableStateOf(60)
+        var restore by mutableStateOf<String?>("75")
+        var requests = 0
+        setContent {
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalInputModeManager provides keyboardInputModeManager,
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    Box(Modifier.size(width = 640.dp, height = 480.dp)) {
+                        PlexItemsGrid(
+                            items = all.take(offset),
+                            plex = PlexUiState(selectedSectionKey = index, sectionNextOffset = offset),
+                            imageLoader = host.defaultImageLoader(),
+                            retryGeneration = 0,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                            hasMore = offset < all.size,
+                            hideUnstartedEpisodeSpoilers = true,
+                            onLoadMore = {
+                                requests++
+                                offset = all.size
+                            },
+                            onItemClick = {},
+                            restoreRatingKey = restore,
+                            onRestored = { restore = null },
+                        )
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        assertEquals(1, requests)
+        assertEquals(null, restore)
+        onNode(hasText("Collection 75") and isFocusable()).assertIsDisplayed().assertIsFocused()
+    }
+
+    @Test
+    fun narrowPostersSeparateTranslatedCountsAndRatings() = runComposeUiTest {
+        val count = "12 épisodes non visionnés"
+        var width by mutableStateOf(108.dp)
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 2f), LocalIsTvDevice provides false) {
+                    VodPosterCardBase(
+                        title = "Show", subtitle = "Drama", rating = "8.5", posterUrl = "", imageLoader = null,
+                        progressFraction = 0f, isInWatchlist = true, badgeText = count,
+                        modifier = Modifier.width(width), onClick = {},
+                    )
+                }
+            }
+        }
+        for (size in listOf(108.dp, 132.dp)) {
+            runOnIdle { width = size }
+            val rating = onNodeWithText("★ 8.5", useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val badge = onNodeWithText(count, useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("rating=$rating and count=$badge", rating.bottom <= badge.top)
+        }
+    }
+
+    @Test
+    fun compactLibrarySearchRetainsInputWhileClearAppearsAtTwoHundredPercent() = runComposeUiTest {
+        var text by mutableStateOf("")
+        val field = FocusRequester()
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                    Row(Modifier.width(300.dp)) {
+                        LibrarySearchControls(
+                            draft = text, query = "", onDraft = { text = it }, onSubmit = {},
+                            fieldFocusRequester = field, up = { FocusRequester.Default }, down = { FocusRequester.Default },
+                        )
+                    }
+                }
+            }
+        }
+        val input = onNode(editableTextMatcher())
+        input.requestFocus()
+        input.performTextInput("a")
+        input.assertIsFocused().performTextInput("bc")
+        assertEquals("abc", text)
+        assertTrue(input.fetchSemanticsNode().boundsInRoot.width >= 200f)
+        onNodeWithText("Clear").assertIsDisplayed().performClick()
+        input.assertIsFocused()
+        assertEquals("", text)
+    }
 
     // ==================== P0-03: Filtered FocusRequester Guards & Container Focus ====================
 
@@ -1012,6 +1283,52 @@ class OnDemandAndPlexRemediationTest {
         } finally {
             Locale.setDefault(prevLocale)
         }
+    }
+
+    @Test
+    fun asyncSeasonsBelowLongOverviewFocusTheSelectedOffscreenChip() = runComposeUiTest {
+        val host = RecordingArtworkHost()
+        val item = JellyfinItem(
+            id = "long-series",
+            name = "Long series",
+            type = "Series",
+            overview = "A long, detailed overview of this series. ".repeat(100),
+        )
+        val seasons = (1..18).map { JellyfinItem(id = "season-$it", name = "Season $it", type = "Season") }
+        var loading by mutableStateOf(true)
+        setContent {
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalInputModeManager provides keyboardInputModeManager,
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    ProvidePlatformBackHost {
+                        JellyfinDetailDialog(
+                            item = item,
+                            serverUrl = "https://jf.example.com",
+                            cacheAccountKey = "acct",
+                            imageLoader = null,
+                            seasons = if (loading) emptyList() else seasons,
+                            selectedSeasonId = if (loading) null else "season-17",
+                            episodes = emptyList(),
+                            isLoading = loading,
+                            canToggleWatched = true,
+                            onToggleWatched = { _, _ -> true },
+                            onSelectSeason = {},
+                            onPlayItem = { _, _, _, _ -> },
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        onNode(hasText("Season 17") and isSelectable()).assertDoesNotExist()
+        loading = false
+        waitForIdle()
+        onNode(hasText("Season 17") and isSelectable()).assertIsDisplayed().assertIsSelected().assertIsFocused()
     }
 
     @Test

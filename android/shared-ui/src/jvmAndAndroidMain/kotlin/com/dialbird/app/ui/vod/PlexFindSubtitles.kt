@@ -4,10 +4,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -175,96 +179,114 @@ internal fun <T> PlexSubtitleDialogCore(
         dismissEnabled = !busy,
         maxWidth = 550.dp,
         initialFocusRequester = focus,
+        footer = {
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_cancel),
+                enabled = !busy,
+                onClick = {
+                    if (busy) return@DialbirdActionPill
+                    if (pick != null) pick = null else onDismiss()
+                },
+            )
+        },
     ) {
-        if (busy) {
-            Text(stringResource(Res.string.common_loading), color = DialbirdWhite)
-        } else {
-            val chosen = pick
-            if (chosen == null) {
-                ClubhouseTextField(
-                    value = language,
-                    onValueChange = { value ->
-                        language = value.lowercase(Locale.ROOT).filter { it in 'a'..'z' }.take(3)
-                    },
-                    label = { Text(stringResource(Res.string.common_language)) },
-                    placeholder = { Text("eng, spa, fra", color = DialbirdTextMuted) },
-                    singleLine = true,
-                    forceLtr = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DialbirdActionPill(label = forcedLabel, selected = forced, selectable = true, role = Role.Checkbox, onClick = { forced = !forced })
-                    DialbirdActionPill(label = "SDH", selected = sdh, selectable = true, role = Role.Checkbox, onClick = { sdh = !sdh })
+        val chosen = pick
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (busy) {
+                item(key = "loading", contentType = "loading") {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text(stringResource(Res.string.common_loading), color = DialbirdWhite)
+                }
+            } else if (chosen == null) {
+                item(key = "search", contentType = "search") {
+                    ClubhouseTextField(
+                        value = language,
+                        onValueChange = { value ->
+                            language = value.lowercase(Locale.ROOT).filter { it in 'a'..'z' }.take(3)
+                        },
+                        label = { Text(stringResource(Res.string.common_language)) },
+                        placeholder = { Text("eng, spa, fra", color = DialbirdTextMuted) },
+                        singleLine = true,
+                        forceLtr = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DialbirdActionPill(label = forcedLabel, selected = forced, selectable = true, role = Role.Checkbox, onClick = { forced = !forced })
+                        DialbirdActionPill(label = "SDH", selected = sdh, selectable = true, role = Role.Checkbox, onClick = { sdh = !sdh })
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_search),
+                            focusRequester = focus,
+                            enabled = language.length in 2..3,
+                            onClick = {
+                                if (!busy) {
+                                    restoreSearchFocus = true
+                                    busy = true
+                                    message = null
+                                    scope.launch {
+                                        val result = runSuspendCatching {
+                                            onSearch(language, forced, sdh)
+                                        }
+                                        offers = result.getOrNull().orEmpty()
+                                        message = when {
+                                            result.isFailure -> Res.string.plex_sub_unavailable
+                                            offers.isEmpty() -> Res.string.player_no_subtitles
+                                            else -> null
+                                        }
+                                        busy = false
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+                message?.let { status ->
+                    item(key = "status", contentType = "status") {
+                        Text(
+                            stringResource(status), color = DialbirdWhite,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+                itemsIndexed(offers, key = { _, offer -> "offer_${offer.stableKey}" }, contentType = { _, _ -> "offer" }) { index, offer ->
                     DialbirdActionPill(
-                        label = stringResource(Res.string.common_search),
-                        focusRequester = focus,
-                        enabled = language.length in 2..3,
+                        label = "${index + 1} · " + describe(offer),
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { pick = offer },
+                    )
+                }
+            } else {
+                item(key = "confirm", contentType = "confirm") {
+                    Text(stringResource(Res.string.plex_sub_confirm), color = DialbirdWhite)
+                    Text(describe(chosen), color = DialbirdWhite)
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_confirm),
+                        focusRequester = confirmFocus,
                         onClick = {
                             if (!busy) {
-                                restoreSearchFocus = true
                                 busy = true
-                                message = null
                                 scope.launch {
-                                    val result = runSuspendCatching {
-                                        onSearch(language, forced, sdh)
-                                    }
-                                    offers = result.getOrNull().orEmpty()
-                                    message = when {
-                                        result.isFailure -> Res.string.plex_sub_unavailable
-                                        offers.isEmpty() -> Res.string.player_no_subtitles
-                                        else -> null
-                                    }
+                                    val result = runSuspendCatching { onAttach(chosen.payload) }
                                     busy = false
+                                    result.onSuccess { (media, id) ->
+                                        onDismiss()
+                                        onAdded(media, id)
+                                    }.onFailure {
+                                        // Preserve search offers so the user can retry or pick another match.
+                                        pick = null
+                                        message = Res.string.plex_sub_unavailable
+                                    }
                                 }
                             }
                         },
                     )
                 }
-                LazyColumn(
-                    Modifier.fillMaxWidth().heightIn(max = 216.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    itemsIndexed(offers, key = { _, offer -> offer.stableKey }) { index, offer ->
-                        DialbirdActionPill(
-                            label = "${index + 1} · " + describe(offer),
-                            onClick = { pick = offer },
-                        )
-                    }
-                }
-            } else {
-                Text(stringResource(Res.string.plex_sub_confirm), color = DialbirdWhite)
-                Text(describe(chosen), color = DialbirdWhite)
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_confirm),
-                    focusRequester = confirmFocus,
-                    onClick = {
-                        if (!busy) {
-                            busy = true
-                            scope.launch {
-                                val result = runSuspendCatching { onAttach(chosen.payload) }
-                                busy = false
-                                result.onSuccess { (media, id) ->
-                                    onDismiss()
-                                    onAdded(media, id)
-                                }.onFailure {
-                                    // Preserve search offers so the user can retry or pick another match.
-                                    pick = null
-                                    message = Res.string.plex_sub_unavailable
-                                }
-                            }
-                        }
-                    },
-                )
             }
-            message?.let { Text(stringResource(it), color = DialbirdWhite) }
         }
-        DialbirdActionPill(
-            label = stringResource(Res.string.common_cancel),
-            enabled = !busy,
-            onClick = {
-                if (busy) return@DialbirdActionPill
-                if (pick != null) pick = null else onDismiss()
-            },
-        )
     }
 }

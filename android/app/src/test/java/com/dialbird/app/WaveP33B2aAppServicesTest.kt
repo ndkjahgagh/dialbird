@@ -427,6 +427,8 @@ class WaveP33B2aAppServicesTest {
         // M180: Stale persisted ref is cleared when CastContext initializes with no connected session.
         prefs.putLastCastRef("""{"type":"live"}""", "old-sid")
         device.onInitializedWithoutConnectedSession?.invoke()
+        assertEquals("old-sid", prefs.lastCastSessionId())
+        testScheduler.advanceTimeBy(30_001L)
         assertNull(prefs.lastCastSessionId())
         assertNull(prefs.lastCastRefJson())
         assertTrue(prefs.clearCount >= 1)

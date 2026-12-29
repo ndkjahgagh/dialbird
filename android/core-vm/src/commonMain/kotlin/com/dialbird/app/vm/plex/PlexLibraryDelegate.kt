@@ -126,12 +126,13 @@ internal class PlexLibraryDelegate(
                         }.second
                     }
                 }
-                val postSt = ctx.ui.value
                 if (!isCurrent()) return@launch
                 res.onSuccess { result ->
                     ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
-                        cur.copy(plex = cur.plex.publish(result, postSt).loading(false))
+                        // A concurrent profile change can retry this update. Filter the page
+                        // against the state being committed and never reuse an earlier snapshot.
+                        if (cur.plex.homeSessionLocked || !isCurrent()) return@update cur
+                        cur.copy(plex = cur.plex.publish(result, cur).loading(false))
                     }
                 }.onFailure { fail(ctx.scrubErrorMessage(it.message, VmStringKey.VOD_ERR_LOAD_FAILED)) }
             } finally {
@@ -484,7 +485,7 @@ internal class PlexLibraryDelegate(
         launchLoad(
             detail = false,
             request = {
-                client.fetchSectionItems(
+                client.fetchSectionListing(
                     baseUrl = baseUrl,
                     token = token,
                     clientIdentifier = clientId,
@@ -493,9 +494,9 @@ internal class PlexLibraryDelegate(
                     size = clampedLimit,
                 )
             },
-            publish = { items, state ->
+            publish = { page, state ->
                 val section = state.plex.sections.firstOrNull { it.key == PlexCollectionRoute.section(sectionKey) }
-                val allowed = items.mapNotNull { item ->
+                val allowed = page.items.mapNotNull { item ->
                     val title = item.librarySectionTitle.ifBlank { section?.title.orEmpty() }
                     if (!ctx.allowsCategory(title, state, item.contentRating)) return@mapNotNull null
                     if (PlexCollectionRoute.isIndex(sectionKey) && !item.type.equals("collection", true)) return@mapNotNull null
@@ -509,8 +510,8 @@ internal class PlexLibraryDelegate(
                 }
                 copy(
                     sectionItems = if (append) (sectionItems + allowed).distinctBy { it.ratingKey } else allowed,
-                    sectionHasMore = items.size >= clampedLimit,
-                    sectionNextOffset = safeOffset + items.size,
+                    sectionHasMore = page.hasMore,
+                    sectionNextOffset = page.nextOffset,
                     errorMessage = null,
                 )
             },

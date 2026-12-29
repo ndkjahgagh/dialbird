@@ -68,7 +68,10 @@ import androidx.compose.ui.geometry.Size
 import com.dialbird.app.ui.settings.followEditorFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -76,6 +79,7 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
@@ -85,7 +89,7 @@ import java.util.Locale
 
 internal fun plexDetailArtworkCacheKey(plex: PlexUiState, item: PlexMediaItem): String {
     val path = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
-    return PlexOwnership.artwork(plex, item, path, "detail:400x600:240x360")
+    return PlexOwnership.artwork(plex, item, path, PLEX_POSTER_RENDITION)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -186,16 +190,28 @@ internal fun PlexDetailDialog(
         visibleChildren.isNotEmpty() &&
         visibleChildren.first().isPlayableEpisode()
     var pendingDrillIsEpisode by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(pendingDrillIsEpisode, plex.isLoadingDetail, visibleChildren) {
+    LaunchedEffect(pendingDrillIsEpisode, plex.isLoadingDetail, visibleChildren, plex.errorMessage) {
         val targetIsEpisode = pendingDrillIsEpisode ?: return@LaunchedEffect
         if (plex.isLoadingDetail) return@LaunchedEffect
-        if (visibleChildren.isNotEmpty() && visibleChildren.first().isPlayableEpisode() == targetIsEpisode) {
-            withFrameNanos { }
-            val childStart = listState.layoutInfo.totalItemsCount - visibleChildren.size
-            if (childStart >= 0) listState.scrollToItem(childStart)
-            withFrameNanos { }
-            runCatching { drillFocus.requestFocus() }
+        if (plex.errorMessage != null) {
+            pendingDrillIsEpisode = null
+            primaryActionFocus.requestFocusSafely()
+            return@LaunchedEffect
         }
+        // The click, loading flag and new children can arrive in three different
+        // snapshots. The preceding row must not consume the pending focus.
+        if (visibleChildren.firstOrNull()?.isPlayableEpisode() != targetIsEpisode) return@LaunchedEffect
+        withFrameNanos { }
+        val childStart = listState.layoutInfo.totalItemsCount - visibleChildren.size
+        if (childStart >= 0) listState.scrollToItem(childStart)
+        repeat(3) {
+            withFrameNanos { }
+            if (drillFocus.requestFocusSafely()) {
+                pendingDrillIsEpisode = null
+                return@LaunchedEffect
+            }
+        }
+        primaryActionFocus.requestFocusSafely()
         pendingDrillIsEpisode = null
     }
     val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
@@ -233,6 +249,8 @@ internal fun PlexDetailDialog(
                 (plex.serverMachineId.isBlank() || it.serverMachineId == plex.serverMachineId)
         }
     }
+    val hideHeaderSummary = state.hideUnstartedEpisodeSpoilers &&
+        item.type.equals("episode", ignoreCase = true) && !item.isWatched && item.viewOffsetMs <= 0L
     val artworkPath = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
     val detailArtworkKey = remember(
         plex.artworkScope,
@@ -272,17 +290,17 @@ internal fun PlexDetailDialog(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    VodPosterArtwork(
+                        if (!hideHeaderSummary) VodPosterArtwork(
                         title = item.title,
                         posterUrl = plexItemArtworkUrl(plex, item),
                         imageLoader = imageLoader,
                         retryGeneration = retryGeneration,
-                        decodeWidthPx = 240,
-                        decodeHeightPx = 360,
+                        decodeWidthPx = 280,
+                        decodeHeightPx = 420,
                         cacheKey = detailArtworkKey,
                         isJellyfinArtwork = false,
                         modifier = Modifier
-                            .width(120.dp)
+                            .fillMaxWidth(0.28f)
                             .aspectRatio(2f / 3f)
                             .clip(DialbirdShapeCard),
                     )
@@ -312,10 +330,6 @@ internal fun PlexDetailDialog(
                                 DialbirdMetadataTag(text = badge, tint = DialbirdAccentText)
                             }
                         }
-                        val hideHeaderSummary = state.hideUnstartedEpisodeSpoilers &&
-                            item.type.equals("episode", ignoreCase = true) &&
-                            !item.isWatched &&
-                            item.viewOffsetMs <= 0L
                         if (hideHeaderSummary) {
                             Text(
                                 text = stringResource(Res.string.vod_episode_spoiler_hidden),
@@ -327,8 +341,7 @@ internal fun PlexDetailDialog(
                                 text = item.summary,
                                 color = DialbirdTextMuted,
                                 fontSize = 13.sp,
-                                maxLines = 5,
-                                overflow = TextOverflow.Ellipsis,
+
                             )
                         }
                     }
@@ -823,14 +836,15 @@ internal fun PlexDetailDialog(
                                         modifier = Modifier.matchParentSize(),
                                     )
                                     if (epProgress > 0.01f) {
-                                        val trackColor = DialbirdCardDivider
-                                        val fillColor = DialbirdLiveGreen
+                                        val trackColor = CinemaGlassDarkPalette.overlayScrimStrong
+                                        val fillColor = CinemaGlassDarkPalette.accent
                                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomStart)
                                                     .fillMaxWidth()
                                                     .height(3.dp)
+                                                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(epProgress, 0f..1f) }
                                                     .drawBehind {
                                                         drawRect(trackColor)
                                                         drawRect(fillColor, size = Size(size.width * epProgress, size.height))
@@ -880,11 +894,11 @@ internal fun PlexDetailDialog(
                                     tint = DialbirdGold,
                                 )
                             } else if (child.isWatched) {
-                                DialbirdMetadataTag("✓", DialbirdLiveGreen)
+                                DialbirdMetadataTag(stringResource(Res.string.vod_watched), DialbirdLiveGreen)
                             }
                             val durMin = (child.durationMs / 60_000L).takeIf { it > 0L }
                             if (durMin != null) {
-                                Text(text = stringResource(Res.string.common_minutes_short, durMin.toInt()), color = DialbirdTextMuted, fontSize = 12.sp)
+                                Text(text = stringResource(Res.string.common_minutes_short, durMin.toInt()), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 12.sp)
                             }
                         }
                     }

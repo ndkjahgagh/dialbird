@@ -18,23 +18,33 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Decides when the receiver stopped playing the media we loaded. */
-internal class UnattendedMediaTracker(private val expectedHash: String) {
+internal class UnattendedMediaTracker(
+    private val expectedHash: String,
+    private val expectedNonce: String = "",
+) {
     private var seenPlaying = false
 
-    fun isOurs(playerState: Int, remoteHash: String): Boolean =
+    fun isOurs(playerState: Int, remoteHash: String, remoteNonce: String = ""): Boolean =
         playerState != MediaStatus.PLAYER_STATE_IDLE &&
-            (expectedHash.isEmpty() || remoteHash.isEmpty() || remoteHash == expectedHash)
+            (expectedHash.isEmpty() || remoteHash.isEmpty() || remoteHash == expectedHash) &&
+            (expectedNonce.isEmpty() || remoteNonce.isEmpty() || remoteNonce == expectedNonce)
 
     /** A status from before our load arrived must not count as the end of it. */
-    fun isFinished(playerState: Int, remoteHash: String): Boolean {
+    fun isFinished(playerState: Int, remoteHash: String, remoteNonce: String = ""): Boolean {
         if (playerState == MediaStatus.PLAYER_STATE_UNKNOWN) return false
-        if (isOurs(playerState, remoteHash)) {
+        if (isOurs(playerState, remoteHash, remoteNonce)) {
             seenPlaying = true
             return false
         }
         return seenPlaying
     }
 }
+
+internal fun matchesUnattendedSession(expectedId: String?, currentId: String?, sameInstance: Boolean): Boolean =
+    if (expectedId.isNullOrBlank() || currentId.isNullOrBlank()) sameInstance else expectedId == currentId
+
+private fun MediaStatus.loadNonce(): String =
+    mediaInfo?.customData?.optString("loadNonce").orEmpty()
 
 private fun MediaStatus.contentHash(): String {
     val info = mediaInfo ?: return ""
@@ -48,41 +58,80 @@ internal class GmsUnattendedCastSession(
     ref: CastTargetRef,
     private val onFinished: (sessionEnded: Boolean) -> Unit,
 ) : UnattendedCastSession {
-    private val tracker = UnattendedMediaTracker(ref.contentHash)
+    private val tracker = UnattendedMediaTracker(ref.contentHash, ref.loadNonce)
+    private val sessionId = session.sessionId
+    private var observedSession: CastSession? = session
+    private var closed = false
     private var client: RemoteMediaClient? = null
 
     private val mediaCallback = object : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() = checkStatus()
     }
 
+    private fun owns(session: CastSession): Boolean =
+        !closed && matchesUnattendedSession(sessionId, session.sessionId, session === observedSession)
+
     private val sessionListener = object : CastSessionEvents() {
-        override fun onSessionEnded(session: CastSession, error: Int) = onFinished(true)
-        override fun onSessionResumeFailed(session: CastSession, error: Int) = onFinished(true)
-        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) = observe(session)
+        override fun onSessionEnded(session: CastSession, error: Int) {
+            if (owns(session)) onFinished(true)
+        }
+
+        override fun onSessionResumeFailed(session: CastSession, error: Int) {
+            if (owns(session)) onFinished(true)
+        }
+
+        override fun onSessionStarted(session: CastSession, sessionId: String) {
+            if (!closed && !owns(session)) onFinished(true)
+        }
+
+        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
+            if (closed) return
+            if (owns(session)) observe(session) else onFinished(true)
+        }
     }
 
     init {
-        sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
-        observe(session)
+        try {
+            sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
+            observe(session)
+        } catch (failure: Exception) {
+            close()
+            throw failure
+        }
     }
 
     private fun observe(session: CastSession) {
         client?.unregisterCallback(mediaCallback)
-        client = session.remoteMediaClient?.also { it.registerCallback(mediaCallback) }
-        client?.mediaStatus?.let { tracker.isFinished(it.playerState, it.contentHash()) }
+        observedSession = session
+        client = session.remoteMediaClient
+        client?.registerCallback(mediaCallback)
+        checkStatus()
     }
 
     private fun checkStatus() {
+        if (closed) return
         val status = client?.mediaStatus ?: return
-        if (tracker.isFinished(status.playerState, status.contentHash())) onFinished(false)
+        if (tracker.isFinished(status.playerState, status.contentHash(), status.loadNonce())) onFinished(false)
     }
 
-    override fun end() = onMain { sessions.endCurrentSession(true) }
+    override fun end() = onMain {
+        // A recording can enqueue this from another thread while the user switches routes.
+        // endCurrentSession acts on the manager's current route, so check ownership here.
+        val active = sessions.currentCastSession ?: return@onMain
+        if (!owns(active)) return@onMain
+        val status = active.remoteMediaClient?.mediaStatus
+        if (status == null || tracker.isOurs(status.playerState, status.contentHash(), status.loadNonce())) {
+            sessions.endCurrentSession(true)
+        }
+    }
 
     override fun close() = onMain {
-        sessions.removeSessionManagerListener(sessionListener, CastSession::class.java)
-        client?.unregisterCallback(mediaCallback)
+        if (closed) return@onMain
+        closed = true
+        runCatching { sessions.removeSessionManagerListener(sessionListener, CastSession::class.java) }
+        runCatching { client?.unregisterCallback(mediaCallback) }
         client = null
+        observedSession = null
     }
 
     private fun onMain(action: () -> Unit) {
@@ -115,7 +164,8 @@ internal suspend fun connectPersistedCastSession(
         }
         val status = client?.mediaStatus
         // Without a status the matching session ID is the best evidence that our stream still runs.
-        if (status != null && !UnattendedMediaTracker(ref.contentHash).isOurs(status.playerState, status.contentHash())) {
+        val tracker = UnattendedMediaTracker(ref.contentHash, ref.loadNonce)
+        if (status != null && !tracker.isOurs(status.playerState, status.contentHash(), status.loadNonce())) {
             return@runSuspendCatching null
         }
         val watcher: CastSessionWatcher = { onFinished ->

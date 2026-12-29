@@ -60,6 +60,9 @@ object PlexSmbProber {
         }
     }
 
+    internal fun verifiedRead(verify: Boolean, growing: Boolean, length: Long, bytes: Int): Boolean =
+        bytes >= 0 && (!verify || bytes > 0 || (growing && length == 0L))
+
     @OptIn(UnstableApi::class)
     suspend fun probeOffMain(
         uriString: String,
@@ -121,7 +124,7 @@ object PlexSmbProber {
                         val verified = if (verifyReadByte && len != 0L) {
                             session.readAt(0L, ByteArray(1), 0, 1)
                         } else 0
-                        if (verified < 0) {
+                        if (!verifiedRead(verifyReadByte, parsed.isDvrAuthority, len, verified)) {
                             PlexSmbProbeResult.Unreachable("SMB file unreadable", "UNREADABLE")
                         } else {
                             PlexSmbProbeResult.Reachable(fileLengthBytes = len, verifiedBytes = verified)
@@ -148,7 +151,7 @@ object PlexSmbProber {
                 suspendCancellableCoroutine<PlexSmbProbeResult> { cont ->
                     cont.invokeOnCancellation {
                         timedOutOrCancelled.set(true)
-                        closeSession()
+                        smbCloseExecutor.execute { closeSession() }
                         future.cancel(true)
                     }
                     future.whenComplete { res, err ->
@@ -172,7 +175,7 @@ object PlexSmbProber {
             }
             if (result == null) {
                 timedOutOrCancelled.set(true)
-                closeSession()
+                smbCloseExecutor.execute { closeSession() }
                 future.cancel(true)
                 return@withContext PlexSmbProbeResult.Unreachable(
                     reason = "SMB probe timed out after ${boundedTimeoutMs}ms",

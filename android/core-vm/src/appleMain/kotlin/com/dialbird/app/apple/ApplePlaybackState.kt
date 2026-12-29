@@ -37,16 +37,18 @@ object ApplePlaybackState {
         }
 
     /** Bounded query over auto-record-eligible channels avoiding bridging 40k items on @MainActor. */
-    fun searchPermittedChannels(
+    @Throws(Exception::class)
+    suspend fun searchPermittedChannels(
         store: DialbirdStore,
         state: MainUiState,
         query: String,
         limit: Int = 120,
-    ): List<ChannelEntity> {
+    ): List<ChannelEntity> = withContext(Dispatchers.Default) {
         val cap = limit.coerceAtLeast(1)
         val q = query.trim()
         val out = ArrayList<ChannelEntity>(minOf(cap, 120))
         for (channel in state.allEnabledChannels) {
+            ensureActive()
             if (SourceType.playsOnlyInApp(channel.sourceId)) continue
             if (q.isNotEmpty() &&
                 !channel.title.contains(q, ignoreCase = true) &&
@@ -56,7 +58,7 @@ object ApplePlaybackState {
             out.add(channel)
             if (out.size >= cap) break
         }
-        return out
+        out
     }
 
     suspend fun groupingPeers(

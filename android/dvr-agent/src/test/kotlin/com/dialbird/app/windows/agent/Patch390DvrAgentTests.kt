@@ -323,6 +323,13 @@ class Patch390DvrAgentTests {
             val discovered = scheduler.listScheduledRecordingIds()
             assertEquals(setOf(diskId, "rec_orphan_1"), discovered)
 
+            // Reuse requires both a live job and its durable plist, checked in one batch.
+            syncCommands.clear()
+            assertTrue(scheduler.reusableRecordingIds(discovered).isEmpty())
+            assertEquals(listOf(listOf("launchctl", "list")), syncCommands)
+            File(agentsDir, "$loadedOrphanLabel.plist").writeText("<plist/>")
+            assertEquals(setOf("rec_orphan_1"), scheduler.reusableRecordingIds(discovered))
+
             // Self-cleanup must skip synchronous bootout while scheduling detached post-exit bootout.
             syncCommands.clear()
             scheduler.xpcServiceNameProvider = { loadedOrphanLabel }

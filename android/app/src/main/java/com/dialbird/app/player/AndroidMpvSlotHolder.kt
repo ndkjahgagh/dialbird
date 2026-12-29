@@ -24,6 +24,7 @@ internal data class AndroidMpvOpenEnvSnapshot(
     val audioProbe: DirectAudioProbeResult,
     val memoryTier: DeviceMemoryTier,
     val hwdecCodecs: String,
+    val allowGpuNext: Boolean,
 )
 
 internal data class AndroidMpvVideoMetricsSnapshot(
@@ -58,10 +59,11 @@ internal class AndroidMpvSlotHolder(
     var audioProbe: DirectAudioProbeResult,
     override val mpv: MPVLib,
     override val nativeExecutor: MpvSerialExecutor,
+    val allowGpuNext: Boolean,
     var channelId: String = "",
     var streamUrl: String = "",
     var isLive: Boolean = true,
-    override var isMultiView: Boolean = false,
+    var isMultiView: Boolean = false,
     var playWhenReady: Boolean = true,
     // M121: Separate caller/user play intent from engine-made pause transitions (initial observe / resume-seek pause).
     var desiredPlayWhenReady: Boolean = playWhenReady,
@@ -83,14 +85,14 @@ internal class AndroidMpvSlotHolder(
     var outputEpoch: Long = 0L,
     @Volatile var voPassesSubPropUnsupported: Boolean = false,
     @Volatile var voPassesUnsupported: Boolean = false,
-    @Volatile var videoPtsUnsupported: Boolean = false,
+    @Volatile var supportsVideoPts: Boolean? = null,
     @Volatile var dhdr10PlusUnsupported: Boolean = false,
     val videoOutputGuard: VideoOutputGuard = VideoOutputGuard(timingProbe = true),
     var hasMediaItem: Boolean = false,
     var videoWidth: Int = 0,
     var videoHeight: Int = 0,
     var videoFps: Int = 0,
-    override var videoFpsFloat: Float = 0f,
+    var videoFpsFloat: Float = 0f,
     var displayAspectRatio: Float = 16f / 9f,
     var hdrFormat: String = "SDR",
     var dolbyVisionProfile: Int = 0,
@@ -122,18 +124,19 @@ internal class AndroidMpvSlotHolder(
     var smbFallbackAttempted: Boolean = false,
     @Volatile var dohSession: MpvDohRouter.Session? = null,
     var closingDohSession: MpvDohRouter.Session? = null,
+    val subtitleSessions: MutableList<MpvDohRouter.Session> = mutableListOf(),
     var audioStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
     var bluetoothAudioActive: Boolean = false,
     var memoryTier: DeviceMemoryTier = DeviceMemoryTier.STANDARD,
     var enableMediaSession: Boolean = false,
     var mediaSession: MediaSession? = null,
     var sessionPlayer: MpvSessionPlayer? = null,
-    override var lastAppliedSurfaceFrameRate: Float = 0f,
     var openJob: Job? = null,
     var externalSubtitlesApplied: Boolean = false,
     var swFallbackJob: Job? = null,
     var telemetryJob: Job? = null,
     var audioRoutingUpdateJob: Job? = null,
+    var pendingAudioRouting: Boolean = false,
     var swFallbackAttempted: Boolean = false,
     val smoothnessDetector: MpvSmoothnessDetector = MpvSmoothnessDetector(),
     @Volatile var stoppingIntentionally: Boolean = false,
@@ -177,9 +180,6 @@ internal class AndroidMpvSlotHolder(
     @Volatile var loadfileElapsedMs: Long = -1L,
     @Volatile var zapPhaseLogged: Boolean = false,
 ) : MpvSurfaceTarget, MpvCacheTarget {
-    override val afrMode: AfrMode
-        get() = engineConfig.afrMode
-
     override fun isDisposedOrDestroying(): Boolean = released || nativeExecutor.isDisposedOrDestroying
 
     override fun applyCacheLimits(limits: MpvCacheLimits) {

@@ -111,6 +111,8 @@ extension LiveGuideView {
             catalogRevision: st.catalogRevision,
             channelsCount: Int(st.visibleChannelCount),
             favoriteIds: st.favoriteChannelIds,
+            favoriteOrder: st.favoriteOrderIds,
+            hiddenUnhealthy: st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds,
             section: st.activeSection.name,
             favoritesOnly: st.tvGuideFavoritesOnly,
             replaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
@@ -154,6 +156,7 @@ extension LiveGuideView {
         visibleById.reserveCapacity(wantedIds.count)
         var missing = Set<String>()
         for id in wantedIds {
+            if !st.showUnhealthyFeeds && st.unhealthyChannelIds.contains(id) { continue }
             if let pos = cachedChannelIndex[id], cachedChannels.indices.contains(pos) {
                 visibleById[id] = cachedChannels[pos]
             } else if !cacheCoversAllVisible {

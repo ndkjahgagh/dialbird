@@ -410,8 +410,10 @@ class DesktopOsBridgesHardeningTest {
             assertEquals("Bearer ultra-secret-token", observedAuth.get())
             assertEquals("plex-secret-42", observedPlexToken.get())
 
+            assertNotNull("an external stream must expose per-session idle time", prepared.idleDurationMs())
             // Launch failure immediately unregisters the short-lived proxy session
             assertFalse(DesktopExternalPlayer.launchPrepared(prepared) { null })
+            assertNull(prepared.idleDurationMs())
             val afterUnreg = URI(prepared.proxySessionUrl!!).toURL().openConnection() as HttpURLConnection
             try {
                 assertTrue("Unregistered proxy session must reject subsequent fetches", afterUnreg.responseCode in 400..499)
@@ -422,6 +424,43 @@ class DesktopOsBridgesHardeningTest {
             proxy.close()
             upstream.stop(0)
             StreamUrlResolver.setStrictHttpsCredentialsEnabled(prevStrict)
+        }
+    }
+
+    @Test
+    fun fastExitKeepsAProxyWhenShortRequestsCompleteBetweenPolls() {
+        val checks = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val scheduler = object : java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): java.util.concurrent.ScheduledFuture<*> {
+                checks.add(command)
+                return super.schedule(Runnable {}, 1L, TimeUnit.DAYS)
+            }
+        }
+        var now = 0L
+        var lastSegment = 0L
+        var revoked = false
+        val prepared = DesktopExternalPlayer.PreparedLaunch(
+            command = listOf("wrapper"),
+            proxySessionUrl = "http://127.0.0.1/stream",
+            unregisterProxySession = { revoked = true },
+            idleDurationMs = { now - lastSegment },
+        )
+        try {
+            assertTrue(DesktopExternalPlayer.launchPrepared(prepared, scheduler, { now }) {
+                ControllableProcess(stayAlive = false)
+            })
+            fun poll() = checkNotNull(checks.poll(5L, TimeUnit.SECONDS)).run()
+            // The wrapper has exited. Every GET completes between polls.
+            val firstCheck = checkNotNull(checks.poll(5L, TimeUnit.SECONDS))
+            now = 210_000L
+            lastSegment = 209_000L
+            firstCheck.run()
+            assertFalse(revoked)
+            now += 180_000L
+            poll()
+            assertTrue(revoked)
+        } finally {
+            scheduler.shutdownNow()
         }
     }
 
@@ -789,6 +828,35 @@ class DesktopOsBridgesHardeningTest {
     // ==================== VP1-DSK-12: Linux MPRIS2 Backend & Cross-OS Dark Mode Monitor ====================
 
     @Test
+    fun linuxMprisRaiseRequiresARegisteredHandlerAndNeverRoutesAsPlayback() {
+        for (enabled in listOf(false, true)) {
+            val input = PipedOutputStream()
+            val process = ControllableProcess(customStdout = PipedInputStream(input), exitOnStdinClose = true)
+            val events = CopyOnWriteArrayList<String>()
+            val finished = CountDownLatch(1)
+            val backend = MprisDbusBackend(
+                processStarter = { cmd ->
+                    assertEquals(enabled, "--allow-raise" in cmd)
+                    process
+                },
+                onRaise = if (enabled) ({ events.add("raise") }) else null,
+            )
+            try {
+                input.write("READY\n".toByteArray())
+                input.flush()
+                assertTrue(backend.attach(1L) { events.add("button:$it"); finished.countDown() })
+                input.write("RAISE\nBTN:PLAY\n".toByteArray())
+                input.flush()
+                assertTrue(finished.await(2, TimeUnit.SECONDS))
+                assertEquals(if (enabled) listOf("raise", "button:0") else listOf("button:0"), events)
+            } finally {
+                backend.close()
+                input.close()
+            }
+        }
+    }
+
+    @Test
     fun linuxMprisDbusBackendHandshakesPublishesJsonAndRoutesButtons() {
         assertEquals(0, MprisDbusBackend.parseMprisEventLine("BTN:PLAY", currentlyPlaying = false))
         assertEquals(1, MprisDbusBackend.parseMprisEventLine("BTN:PAUSE", currentlyPlaying = true))
@@ -1044,6 +1112,10 @@ class DesktopOsBridgesHardeningTest {
             assertEquals(4, enumerateCalls.get())
             assertEquals(mode4k16bit60, activeModeByDevice[display1])
             assertEquals(mode4k24, activeModeByDevice[display2])
+            assertFalse(manager.updateForPlayback(req.copy(videoFpsFloat = 0f)))
+            assertEquals(mode4k24, activeModeByDevice[display2])
+            assertTrue(manager.updateForPlayback(req.copy(videoFpsFloat = 50f)))
+            assertEquals(mode4k60, activeModeByDevice[display2])
         } finally {
             manager.close()
         }

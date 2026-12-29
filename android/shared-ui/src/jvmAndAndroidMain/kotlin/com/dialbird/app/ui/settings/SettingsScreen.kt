@@ -22,7 +22,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
+
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +58,7 @@ import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
+import com.dialbird.app.ui.LocalReturnToFamily
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.ProfileEditorDialog
@@ -163,12 +164,23 @@ fun SettingsScreen(
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val isAndroidPlatform = PlatformSystemInfo.sdkInt > 0
+    val returnToFamily = if (isAndroidPlatform) LocalReturnToFamily.current else null
+    val familyLabel = if (returnToFamily != null) stringResource(Res.string.family_exit_library) else null
     val isTouchMode = !state.isTvDevice && LocalInputModeManager.current.inputMode == InputMode.Touch
     val launchDvrFolderPicker = LocalLaunchDvrFolderPicker.current
     val focusRestore = rememberTvFocusRestoreScope()
     val gridState = rememberLazyGridState()
     val jumpScope = rememberCoroutineScope()
     val syncDrafts = rememberUserSyncDrafts(state.userSyncConfig, state.activeProfile.id)
+    // A lazy card may be disposed just by scrolling. Clear diagnostics only when leaving Settings.
+    androidx.compose.runtime.DisposableEffect(viewModel) {
+        onDispose {
+            val diagnostics = viewModel.channelDiagnostics30sFlow.value
+            if (!diagnostics.isRunning && diagnostics.error != null) {
+                viewModel.dismissChannelDiagnostics30s()
+            }
+        }
+    }
 
     val cardAnchorRequesters = remember { SettingsCardId.entries.associateWith { FocusRequester() } }
     var lastMarkedCard by remember { mutableStateOf<SettingsCardId?>(null) }
@@ -255,6 +267,8 @@ fun SettingsScreen(
             title = stringResource(Res.string.parental_on_title),
             body = stringResource(Res.string.parental_on_body),
             actionLabel = stringResource(Res.string.parental_unlock_settings),
+            secondaryActionLabel = familyLabel,
+            onSecondaryAction = returnToFamily,
             onAction = {
                 focusRestore.mark(unlockKey)
                 activeModal = SettingsModal.Pin
@@ -275,6 +289,8 @@ fun SettingsScreen(
                     stringResource(Res.string.profiles_kids_locked_no_pin_body)
                 },
                 actionLabel = stringResource(Res.string.profiles_unlock_kids_settings),
+                secondaryActionLabel = familyLabel,
+                onSecondaryAction = returnToFamily,
                 onAction = {
                     focusRestore.mark(kidsUnlockKey)
                     if (pinRequired) {
@@ -330,6 +346,9 @@ fun SettingsScreen(
         if (hiddenChannels.isEmpty()) {
             focusRestore.evict("hidden_manage")
             if (activeModal == SettingsModal.AllHiddenChannels) {
+                // The last card and its Manage button are gone. Mount its nearest surviving neighbour.
+                lastMarkedCard = SettingsCardId.NETWORK_DIAGNOSTICS
+                if (state.isTvDevice) gridState.scrollToItem(SettingsCardId.NETWORK_DIAGNOSTICS.gridIndex)
                 activeModal = null
             }
         }
@@ -355,7 +374,7 @@ fun SettingsScreen(
             Res.string.settings_cat_guide_mv to SettingsCardId.GUIDE_MV,
             Res.string.nav_on_demand to SettingsCardId.ON_DEMAND,
             (if (state.enabledModules.plex) Res.string.settings_cat_plex_av else Res.string.settings_cat_av) to SettingsCardId.PLEX_AV,
-            Res.string.settings_speed_test_title to SettingsCardId.NETWORK_DIAGNOSTICS,
+            Res.string.settings_network_diagnostics_title to SettingsCardId.NETWORK_DIAGNOSTICS,
         )
     }
 
@@ -376,6 +395,7 @@ fun SettingsScreen(
             onDismiss = { activeModal = null; searchQuery = ""; unavailable = false },
             isAndroidPlatform = isAndroidPlatform,
             hasHiddenChannels = hiddenChannels.isNotEmpty(),
+            isTvDevice = state.isTvDevice,
         )
     }
 
@@ -387,10 +407,12 @@ fun SettingsScreen(
     }
 
     // P1-11: Support both Touch-mode scroll+BringIntoView arrival (with highlight) and TV/Keyboard focus arrival.
-    LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough, isAndroidPlatform, isTouchMode, hiddenChannels.size) {
+    LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough, isAndroidPlatform, isTouchMode, state.isTvDevice, hiddenChannels.size) {
         val target = pendingJump ?: return@LaunchedEffect
         val cardIndex = target.cardId.gridIndex
-        val arrived = target.available(state.enabledModules, passthrough, isAndroidPlatform, hiddenChannels.isNotEmpty()) && withTimeoutOrNull(4_000L) {
+        val arrived = target.available(
+            state.enabledModules, passthrough, isAndroidPlatform, hiddenChannels.isNotEmpty(), isTvDevice = state.isTvDevice,
+        ) && withTimeoutOrNull(4_000L) {
             gridState.scrollToItem(cardIndex)
             snapshotFlow { gridState.layoutInfo.visibleItemsInfo.any { it.index == cardIndex } }.first { it }
             withFrameNanos { }
@@ -420,7 +442,8 @@ fun SettingsScreen(
         val gridColumns = if (state.isTvDevice || isPhoneCompact || maxWidth < 860.dp) GridCells.Fixed(1) else GridCells.Adaptive(420.dp)
         Column(
             modifier = Modifier
-                .then(if (cappedWidth != null) Modifier.widthIn(max = cappedWidth.dp).fillMaxWidth() else Modifier.fillMaxSize()),
+                .then(if (cappedWidth != null) Modifier.widthIn(max = cappedWidth.dp) else Modifier)
+                .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             var requestedCategory by remember { mutableStateOf<SettingsCardId?>(null) }
@@ -480,7 +503,7 @@ fun SettingsScreen(
 
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LazyRow(
-                    modifier = Modifier.fillMaxWidth().focusGroup().selectableGroup(),
+                    modifier = Modifier.fillMaxWidth().focusGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     item(key = "settings_search") {
@@ -490,6 +513,11 @@ fun SettingsScreen(
                         ) {
                             markFocus("settings_search", SettingsCardId.MODULES)
                             activeModal = SettingsModal.Search
+                        }
+                    }
+                    if (returnToFamily != null && familyLabel != null) {
+                        item(key = "settings_family_library") {
+                            DialbirdActionPill(label = familyLabel, onClick = returnToFamily)
                         }
                     }
                     items(categoryAnchors, key = { "cat_${it.second.gridKey}_${it.first.key}" }, contentType = { "settings_cat" }) { (labelRes, cardId) ->
@@ -827,8 +855,8 @@ fun SettingsScreen(
             onDismiss = { activeModal = null },
         )
 
-        SettingsModal.Feedback -> FeedbackDialog { activeModal = null }
-        SettingsModal.Privacy -> PrivacyPolicyDialog { activeModal = null }
+        SettingsModal.Feedback -> FeedbackDialog(state) { activeModal = null }
+        SettingsModal.Privacy -> PrivacyPolicyDialog(state) { activeModal = null }
         SettingsModal.Licenses -> OpenSourceLicensesDialog { activeModal = null }
 
         is SettingsModal.SourceEditor -> {

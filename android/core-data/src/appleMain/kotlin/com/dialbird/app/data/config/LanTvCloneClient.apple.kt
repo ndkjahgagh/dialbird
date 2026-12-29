@@ -30,3 +30,9 @@ internal actual fun platformDecimalDigitOrNull(ch: Char): Int? {
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class LanTvCloneClientBase actual constructor()
+
+/** Transport and decoded limits are deliberately distinct for an escaped clone response. */
+object AppleCloneLimits {
+    val responseBytes: Int get() = LanTvCloneClient.MAX_RESPONSE_BYTES
+    val backupBytes: Int get() = ConfigBackupCodec.MAX_BACKUP_BYTES
+}

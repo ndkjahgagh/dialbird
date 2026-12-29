@@ -15,6 +15,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.store.ParentalSessionCoordinator
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.followRuleId
 import com.dialbird.app.vm.core.VmStringKey
@@ -88,7 +89,10 @@ internal class FollowAndWatchlistDelegate(
             nowMs = now,
             commit = false,
         )
-        ctx.ui.update { it.copy(vodWatchlist = updated) }
+        ctx.ui.update { current ->
+            if (current.activeProfile.id != st.activeProfile.id) current
+            else current.copy(vodWatchlist = ParentalSessionCoordinator.visibleWatchlist(updated, current))
+        }
         return added
     }
 
@@ -150,7 +154,7 @@ internal class FollowAndWatchlistDelegate(
             nowMs = now,
             commit = false,
         )
-        ctx.ui.update { it.copy(followedProgrammes = updated) }
+        ctx.ui.update { if (it.activeProfile.id == st.activeProfile.id) it.copy(followedProgrammes = updated) else it }
         val retained = updated.mapTo(hashSetOf()) { it.id }
         val withdrawn = st.followedProgrammes.filterNot { it.id in retained }
         withdrawn.forEach { ctx.host.forgetFollowAlerts(it.id) }
@@ -175,7 +179,7 @@ internal class FollowAndWatchlistDelegate(
             nowMs = ctx.nowMs(),
             commit = false,
         )
-        ctx.ui.update { it.copy(followedProgrammes = updated) }
+        ctx.ui.update { if (it.activeProfile.id == st.activeProfile.id) it.copy(followedProgrammes = updated) else it }
         val retained = updated.mapTo(hashSetOf()) { it.id }
         val withdrawn = st.followedProgrammes.filterNot { it.id in retained }
         withdrawn.forEach { ctx.host.forgetFollowAlerts(it.id) }

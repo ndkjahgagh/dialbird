@@ -10,6 +10,10 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
@@ -220,10 +224,14 @@ internal class JellyfinPlaybackSessionDelegate(
     }
 
     fun cancelPendingJellyfinPlaybackPlan() {
+        cancelPlanOnly()
+        clearMediaSegments()
+    }
+
+    fun cancelPlanOnly() {
         ctx.jellyfinPlaybackPlanGen.incrementAndGet()
         ctx.jellyfinPlaybackPlanJob?.cancel()
         ctx.jellyfinPlaybackPlanJob = null
-        clearMediaSegments()
     }
 
     fun cancelPendingEpisodeQueue() {
@@ -693,6 +701,48 @@ internal class JellyfinPlaybackSessionDelegate(
             delay(OUTBOX_FLUSH_DELAY_MS)
             flushOfflineProgress()
         }
+    }
+
+    /** Explicit toggles follow any in-flight flush. Retire only rows owned by this profile/server/user. */
+    suspend fun setWatchedAndRetireProgress(
+        cfg: JellyfinConfig,
+        profileId: String,
+        item: JellyfinItem,
+        loadedChildIds: Set<String>,
+        send: suspend () -> Boolean,
+    ): Boolean = outboxMutex.withLock {
+        val db = ctx.dbProvider?.invoke()
+        if (db == null) return@withLock send()
+        val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl)
+        val user = cfg.userId.trim()
+        val id = item.id.trim()
+        val matches = db.vodDownloadDao().getForProfile(profileId).filter { dl ->
+            if (dl.sourceId != "jellyfin") return@filter false
+            val owner = OfflineDownloadMetadataCodec.decode(dl.markersJson)
+            if (owner.userIdentity != user || PlexOfflineOutboxSyncer.jellyfinServerId(owner.serverIdentity) != serverId) {
+                return@filter false
+            }
+            dl.itemId == id || dl.itemId in loadedChildIds ||
+                (item.type.equals("Series", true) && dl.seriesId == id) ||
+                (item.type.equals("Season", true) && item.seriesId.isNotBlank() && dl.seriesId == item.seriesId &&
+                    item.seasonNumber != null && dl.seasonNumber == item.seasonNumber)
+        }
+        val keys = loadedChildIds + id + matches.map { it.itemId }
+        val outbox = db.plexOfflineProgressOutboxDao()
+        val pending = keys.mapNotNull { outbox.getByKey(profileId, user, serverId, it) }
+            .filter { it.syncedAtEpochMs == null }
+        if (!send()) return@withLock false
+        db.runInWriteTransaction {
+            val progress = db.playbackProgressDao()
+            for (row in pending) {
+                outbox.markSyncedIfRevisionMatches(
+                    profileId, user, serverId, row.ratingKey, row.updatedAtEpochMs, vmCurrentTimeMs(),
+                )
+            }
+            for (key in keys) progress.deleteByKey("jellyfin:$key", profileId)
+            for (dl in matches) progress.deleteByKey(PlaybackProgressEntity.buildKey("offline_vod", dl.downloadId), profileId)
+        }
+        true
     }
 
     fun flushOfflineProgress() {

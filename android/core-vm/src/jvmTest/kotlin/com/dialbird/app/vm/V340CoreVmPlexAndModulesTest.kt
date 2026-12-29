@@ -891,7 +891,7 @@ class V340CoreVmPlexAndModulesTest {
                 markedWatched = true,
             )
             currentNowMs = 2_005_000L
-            // Subsequent partial progress must NOT clear locally watched flag
+            // A later partial rewatch must retain its resume position without a stale completion event.
             controller.queueOfflineProgress(
                 ratingKey = "777",
                 positionMs = 120_000L,
@@ -900,16 +900,17 @@ class V340CoreVmPlexAndModulesTest {
             )
             val queued = db.plexOfflineProgressOutboxDao().getPending()
             assertEquals(1, queued.size)
-            assertTrue(queued.single().markedWatched)
+            assertFalse(queued.single().markedWatched)
+            assertEquals(120_000L, queued.single().positionMs)
 
-            // Come back online & flush -> replays timeline + scrobble and marks synced
+            // Reconnect and replay the new position without ending the rewatch.
             isOnline = true
             timelineCalls.clear()
             scrobbleCalls.clear()
             val flushed = controller.flushOfflineProgressOutbox()
             assertEquals(1, flushed)
             assertTrue(timelineCalls.any { "ratingKey=777" in it })
-            assertTrue(scrobbleCalls.any { "key=777" in it })
+            assertFalse(scrobbleCalls.any { "key=777" in it })
             assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
         } finally {
             withContext(NonCancellable) {

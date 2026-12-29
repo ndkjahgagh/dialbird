@@ -6,18 +6,31 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
+import java.awt.AWTEvent
 import java.awt.GraphicsEnvironment
+import java.awt.Toolkit
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.event.KeyEvent as AwtKeyEvent
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-private object JvmKeyRepeatTracker {
+// X11 encodes a held key as a release and press with the same timestamp.
+// Suppress only the artificial release, never a real second press or another window's event.
+private fun isX11AutoRepeatPair(release: AwtKeyEvent, next: AWTEvent?): Boolean =
+    release.id == AwtKeyEvent.KEY_RELEASED && next is AwtKeyEvent &&
+        next.id == AwtKeyEvent.KEY_PRESSED &&
+        release.`when` == next.`when` && release.keyCode == next.keyCode &&
+        release.keyLocation == next.keyLocation &&
+        // AWT can retarget the released event to the focus owner before the
+        // following native press has been retargeted from its source window.
+        (release.source === next.source || (next.source is java.awt.Window &&
+            javax.swing.SwingUtilities.getWindowAncestor(release.component) === next.source))
+
+internal object JvmKeyRepeatTracker {
     private const val MAX_SEEN_EVENTS = 64
     private val lock = Any()
     private val pressedRepeatCounts = HashMap<Long, Int>()
-    private val pressedByAwtCode = HashMap<Int, Long>()
     private val seenEventOrder = ArrayDeque<Any>(MAX_SEEN_EVENTS)
     private val seenEvents = IdentityHashMap<Any, Int>()
     private val awtHookInstalled = AtomicBoolean(false)
@@ -26,26 +39,35 @@ private object JvmKeyRepeatTracker {
         if (!awtHookInstalled.compareAndSet(false, true)) return
         runCatching {
             if (!GraphicsEnvironment.isHeadless()) {
+                val toolkit = Toolkit.getDefaultToolkit()
+                val isX11 = toolkit.javaClass.name.startsWith("sun.awt.X11.")
                 KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(
-                    KeyEventDispatcher { awtEvent ->
-                        if (awtEvent.id == AwtKeyEvent.KEY_RELEASED) {
-                            synchronized(lock) {
-                                pressedByAwtCode.remove(awtEvent.keyCode)?.let { composeCode ->
-                                    pressedRepeatCounts.remove(composeCode)
-                                }
-                                if (awtEvent.keyCode == AwtKeyEvent.VK_ESCAPE) {
-                                    pressedRepeatCounts.remove(Key.Escape.keyCode)
-                                    pressedRepeatCounts.remove(Key.Back.keyCode)
-                                } else if (awtEvent.keyCode == AwtKeyEvent.VK_ENTER) {
-                                    pressedRepeatCounts.remove(Key.Enter.keyCode)
-                                    pressedRepeatCounts.remove(Key.NumPadEnter.keyCode)
-                                }
-                            }
-                        }
-                        false
+                    KeyEventDispatcher { event ->
+                        if (event.id != AwtKeyEvent.KEY_RELEASED) return@KeyEventDispatcher false
+                        handleAwtRelease(event, if (isX11) toolkit.systemEventQueue.peekEvent() else null)
                     },
                 )
             }
+        }
+    }
+
+    fun handleAwtRelease(event: AwtKeyEvent, next: AWTEvent?): Boolean {
+        // Compose wraps the raw event on desktop. Match its native key/location
+        // packing instead of casting KeyEvent.nativeKeyEvent to java.awt.KeyEvent.
+        val location = if (event.keyLocation == AwtKeyEvent.KEY_LOCATION_UNKNOWN) {
+            AwtKeyEvent.KEY_LOCATION_STANDARD
+        } else event.keyLocation
+        val code = Key(nativeKeyCode = event.keyCode, nativeKeyLocation = location).keyCode
+        synchronized(lock) {
+            if (code in pressedRepeatCounts && isX11AutoRepeatPair(event, next)) return true
+            pressedRepeatCounts.remove(code)
+            if (event.keyCode == AwtKeyEvent.VK_ESCAPE) {
+                pressedRepeatCounts.remove(Key.Back.keyCode)
+            } else if (event.keyCode == AwtKeyEvent.VK_ENTER) {
+                pressedRepeatCounts.remove(Key.Enter.keyCode)
+                pressedRepeatCounts.remove(Key.NumPadEnter.keyCode)
+            }
+            return false
         }
     }
 
@@ -53,19 +75,16 @@ private object JvmKeyRepeatTracker {
         ensureAwtReleaseHook()
         val code = event.key.keyCode
         val native = event.nativeKeyEvent
-        val awtCode = (native as? AwtKeyEvent)?.keyCode
         synchronized(lock) {
             seenEvents[native]?.let { return it }
             val count = when (event.type) {
                 KeyEventType.KeyDown -> {
                     val next = pressedRepeatCounts[code]?.plus(1) ?: 0
                     pressedRepeatCounts[code] = next
-                    if (awtCode != null) pressedByAwtCode[awtCode] = code
                     next
                 }
                 KeyEventType.KeyUp -> {
                     pressedRepeatCounts.remove(code)
-                    if (awtCode != null) pressedByAwtCode.remove(awtCode)
                     0
                 }
                 else -> 0
@@ -83,10 +102,8 @@ private object JvmKeyRepeatTracker {
     fun observeKeyUp(event: KeyEvent) {
         if (event.type != KeyEventType.KeyUp) return
         val code = event.key.keyCode
-        val awtCode = (event.nativeKeyEvent as? AwtKeyEvent)?.keyCode
         synchronized(lock) {
             pressedRepeatCounts.remove(code)
-            if (awtCode != null) pressedByAwtCode.remove(awtCode)
         }
     }
 
@@ -94,14 +111,12 @@ private object JvmKeyRepeatTracker {
         synchronized(lock) {
             pressedRepeatCounts.remove(Key.Escape.keyCode)
             pressedRepeatCounts.remove(Key.Back.keyCode)
-            pressedByAwtCode.remove(AwtKeyEvent.VK_ESCAPE)
         }
     }
 
     fun resetPressedKeys() {
         synchronized(lock) {
             pressedRepeatCounts.clear()
-            pressedByAwtCode.clear()
         }
     }
 }
@@ -170,9 +185,10 @@ actual fun KeyEvent.isSpaceKey(): Boolean = key == Key.Spacebar
 actual fun KeyEvent.isFKey(): Boolean = key == Key.F
 actual fun KeyEvent.isGKey(): Boolean = key == Key.G
 actual fun KeyEvent.isMKey(): Boolean = key == Key.M
-actual fun KeyEvent.isPlusKey(): Boolean = key == Key.Equals || key == Key.NumPadAdd
+actual fun KeyEvent.isPlusKey(): Boolean = key == Key.Plus || key == Key.Equals || key == Key.NumPadAdd
 actual fun KeyEvent.isMinusKey(): Boolean = key == Key.Minus || key == Key.NumPadSubtract
-actual fun KeyEvent.isDeleteKey(): Boolean = key == Key.Backspace || key == Key.Delete
+// The shared shortcut removes the preceding character. Forward Delete belongs to the native editor.
+actual fun KeyEvent.isDeleteKey(): Boolean = key == Key.Backspace
 
 actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? {
     JvmKeyRepeatTracker.observeKeyUp(this)
@@ -193,7 +209,11 @@ actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? {
 
 actual fun KeyEvent.dialbirdKeyChar(): DialbirdKeyCharResult {
     val cp = utf16CodePoint
-    return if (cp > 0 && !Character.isISOControl(cp) && Character.isValidCodePoint(cp)) {
+    // AWT reports CHAR_UNDEFINED for keys which do not generate text. It
+    // passes both isValidCodePoint and isISOControl checks, as do lone surrogates.
+    return if (cp > 0 && cp != AwtKeyEvent.CHAR_UNDEFINED.code && cp !in 0xd800..0xdfff &&
+        !Character.isISOControl(cp) && Character.isValidCodePoint(cp)
+    ) {
         DialbirdKeyCharResult.Printable(String(Character.toChars(cp)))
     } else {
         DialbirdKeyCharResult.None

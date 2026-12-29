@@ -71,6 +71,19 @@ import kotlin.test.assertTrue
 
 /** Dedicated P0/P1 regression tests for [OfflineDownloadPolicy] and [VodDownloadController]. */
 class VodDownloadControllerRemediationTest {
+    @Test
+    fun wifiRuleMustBeEnabledAndMatchBothServerAndProfile() {
+        val row = VodDownloadEntity(
+            downloadId = "dl", sourceId = "plex", itemKind = "plex_episode", itemId = "episode",
+            seriesId = "42", title = "Episode", streamRef = "", localPath = "", status = "PAUSED",
+            plexServerMachineId = "A",
+        )
+        val rule = com.dialbird.app.data.db.PlexDownloadRuleEntity(serverMachineId = "A", seriesRatingKey = "42")
+        assertTrue(requiresWifiOnResume(row, listOf(rule)))
+        assertFalse(requiresWifiOnResume(row, listOf(rule.copy(enabled = false), rule.copy(serverMachineId = "B"),
+            rule.copy(profileId = "other"))))
+    }
+
 
     private class FakeUi(initial: MainUiState) : UiStateAccess {
         val flow = MutableStateFlow(initial)

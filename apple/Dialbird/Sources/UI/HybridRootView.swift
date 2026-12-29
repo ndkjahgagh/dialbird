@@ -15,6 +15,14 @@ struct AppleCompactNavLayout: Equatable {
 }
 
 enum AppleNavPolicy {
+    // Keep data-only browsers in the same SwiftUI branch. Guide and Multi-View
+    // must release their live surfaces before the full-screen player takes over.
+    static func keepShell(section: NavSection, playerOpen: Bool, profileBlocked: Bool) -> Bool {
+        if !playerOpen { return true }
+        guard !profileBlocked else { return false }
+        return section == .home || section == .sports || section == .vodLibrary
+    }
+
     static func visibleSections(for st: MainUiState) -> [AppleNavItem] {
         visibleSections(
             modules: st.enabledModules,
@@ -113,10 +121,107 @@ enum AppleNavPolicy {
     }
 }
 
+struct DialbirdToastBanner: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    let toast: ToastState
+
+    var body: some View {
+        let dark = theme.darkOverlayTheme
+        HStack(spacing: 12) {
+            Text(toast.message)
+                .font(DialbirdTheme.font(13, weight: .medium))
+                .foregroundStyle(dark.overlayText)
+            if let action = toast.action {
+                Button(action.label) {
+                    model.store.invokeToastAction()
+                }
+                .font(DialbirdTheme.font(13, weight: .bold))
+                .foregroundStyle(dark.accentText)
+                .buttonStyle(.dialbirdPillFocus)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Capsule().fill(dark.overlayCard))
+        .overlay(Capsule().strokeBorder(dark.overlayBorder, lineWidth: 1))
+        .environment(\.dialbirdTheme, dark)
+    }
+}
+
+#if os(tvOS)
+private struct PlaybackLaunchFocusKey: EnvironmentKey {
+    static let defaultValue: FocusState<UUID?>.Binding? = nil
+}
+
+private extension EnvironmentValues {
+    var playbackLaunchFocus: FocusState<UUID?>.Binding? {
+        get { self[PlaybackLaunchFocusKey.self] }
+        set { self[PlaybackLaunchFocusKey.self] = newValue }
+    }
+}
+
+private struct PlaybackLaunchFocus: ViewModifier {
+    @Environment(\.playbackLaunchFocus) private var focus
+    @State private var id = UUID()
+
+    func body(content: Content) -> some View {
+        if let focus {
+            content.focused(focus, equals: id)
+        } else {
+            content
+        }
+    }
+}
+#endif
+
+extension View {
+    @ViewBuilder
+    func playbackLaunchFocus() -> some View {
+        #if os(tvOS)
+        modifier(PlaybackLaunchFocus())
+        #else
+        self
+        #endif
+    }
+}
+
+private struct PlaybackNavigationShell<Content: View>: View {
+    let covered: Bool
+    @ViewBuilder let content: () -> Content
+    #if os(tvOS)
+    @FocusState private var focusedLaunch: UUID?
+    @State private var lastLaunch: UUID?
+    #endif
+
+    var body: some View {
+        content()
+            .opacity(covered ? 0 : 1)
+            .disabled(covered)
+            .allowsHitTesting(!covered)
+            .accessibilityHidden(covered)
+            #if os(tvOS)
+            .environment(\.playbackLaunchFocus, $focusedLaunch)
+            .onChange(of: focusedLaunch) { _, id in
+                if !covered, let id { lastLaunch = id }
+            }
+            .task(id: covered) {
+                guard !covered, let lastLaunch else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                focusedLaunch = lastLaunch
+            }
+            #endif
+    }
+}
+
 struct HybridRootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    #if !os(tvOS)
+    @Environment(\.verticalSizeClass) private var vSizeClass
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @State private var railCollapsed = false
     @State private var showMoreNavSheet = false
@@ -157,7 +262,7 @@ struct HybridRootView: View {
         #if os(tvOS)
         return false
         #else
-        return hSizeClass == .compact
+        return hSizeClass == .compact || vSizeClass == .compact
         #endif
     }
 
@@ -175,30 +280,57 @@ struct HybridRootView: View {
             if st.showOnboardingOverlay {
                 OnboardingView()
                     .transition(.opacity)
-            } else if st.singlePlayer.isSinglePlayerOpen {
-                PlayerOverlayView()
-            } else if useCompactBottomTabs {
-                compactPhoneShell(st)
             } else {
-                railDesktopTvShell(st)
+                let playing = shell.isSinglePlayerOpen
+                if AppleNavPolicy.keepShell(
+                    section: shell.activeSection, playerOpen: playing,
+                    profileBlocked: shell.showProfilePicker || shell.isProfileSelectionRequired
+                ) {
+                    PlaybackNavigationShell(covered: playing) {
+                        if useCompactBottomTabs {
+                            compactPhoneShell(st)
+                        } else {
+                            railDesktopTvShell(st)
+                        }
+                    }
+                    .id(shell.activeProfile.id)
+                }
+                if playing { PlayerOverlayView() }
             }
 
             VStack(spacing: 10) {
-                if st.enabledModules.iptvLive, let banner = st.activeReminderBanner {
-                    reminderBannerView(banner)
-                }
-                if st.enabledModules.effectiveSports, let alert = st.activeScoreAlert {
-                    scoreAlertBannerView(alert)
+                if !st.singlePlayer.isSinglePlayerOpen && !st.showOnboardingOverlay && !st.showProfilePicker {
+                    if st.enabledModules.iptvLive, let banner = st.activeReminderBanner {
+                        reminderBannerView(banner)
+                    }
+                    if st.enabledModules.effectiveSports, let alert = st.activeScoreAlert {
+                        scoreAlertBannerView(alert)
+                    }
                 }
                 if let toast = model.toastState {
-                    toastView(toast)
+                    DialbirdToastBanner(toast: toast)
                 }
             }
+            #if os(tvOS)
+            .focusSection()
+            #endif
             .environment(\.dialbirdTheme, overlayTheme)
             .environment(\.colorScheme, .dark)
             .padding(.horizontal, 20)
             .padding(.bottom, useCompactBottomTabs && !st.singlePlayer.isSinglePlayerOpen && !st.showOnboardingOverlay ? 68 : 24)
         }
+        #if os(tvOS)
+        .alert(model.loc("settings_backup_restore_dialog_title"), isPresented: Binding(
+            get: { model.showCatalogRecovery }, set: { model.showCatalogRecovery = $0 }
+        )) {
+            Button(model.loc("tv_clone_import_title")) {
+                model.store.openOnboardingWizard(step: .playlist)
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {}
+        } message: {
+            Text(model.loc("apple_catalog_missing"))
+        }
+        #endif
         .environment(\.dialbirdTheme, theme)
         .environment(\.locale, model.activeLocale)
         .environment(\.layoutDirection, model.activeLayoutDirection)
@@ -242,6 +374,9 @@ struct HybridRootView: View {
                 .environment(\.dialbirdTheme, theme)
                 .environment(\.locale, model.activeLocale)
                 .environment(\.layoutDirection, model.activeLayoutDirection)
+        }
+        .onChange(of: shell.isSinglePlayerOpen) { _, playing in
+            if playing { showMoreNavSheet = false }
         }
         .sheet(isPresented: $showMoreNavSheet) {
             compactMoreSheet(st)
@@ -336,6 +471,7 @@ struct HybridRootView: View {
                 .padding(.vertical, 6)
             }
             #if os(tvOS)
+            .scrollClipDisabled()
             .defaultFocus($tvFocusedSection, st.activeSection)
             #endif
 
@@ -386,7 +522,7 @@ struct HybridRootView: View {
                             .foregroundStyle(theme.textSubtle)
                             .lineLimit(2)
                     } else if st.enabledModules.plex {
-                        Text(st.plex.isConfigured ? st.plex.serverName : model.loc("plex_not_connected"))
+                        Text(model.plexSlice.plex.isConfigured ? model.plexSlice.plex.serverName : model.loc("plex_not_connected"))
                             .font(DialbirdTheme.font(11, weight: .regular))
                             .foregroundStyle(theme.textSubtle)
                             .lineLimit(2)
@@ -428,7 +564,7 @@ struct HybridRootView: View {
                         .padding(.vertical, 4)
                         .foregroundStyle(selected ? theme.accentText : theme.textMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                     .accessibilityLabel(model.loc(item.titleKey))
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
@@ -449,7 +585,7 @@ struct HybridRootView: View {
                         .padding(.vertical, 4)
                         .foregroundStyle(moreSelected ? theme.accentText : theme.textMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                     .accessibilityLabel(model.loc("common_more"))
                     .accessibilityAddTraits(moreSelected ? [.isSelected] : [])
                 }
@@ -514,7 +650,7 @@ struct HybridRootView: View {
                 WatchNowHomeView()
             }
         case .multiView:
-            if st.enabledModules.iptvLive {
+            if st.enabledModules.iptvLive && st.multiViewBudget.isMultiViewSupported {
                 MultiViewView()
             } else {
                 WatchNowHomeView()
@@ -564,7 +700,7 @@ struct HybridRootView: View {
                 Text(model.loc("nav_reminder_tune_now"))
                     .foregroundStyle(dark.onAccent)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.dialbirdPrimary)
             .tint(dark.accent)
 
             Button(model.loc("common_dismiss")) {
@@ -602,28 +738,6 @@ struct HybridRootView: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
-    }
-
-    @ViewBuilder
-    private func toastView(_ toast: ToastState) -> some View {
-        let dark = overlayTheme
-        HStack(spacing: 12) {
-            Text(toast.message)
-                .font(DialbirdTheme.font(13, weight: .medium))
-                .foregroundStyle(dark.overlayText)
-            if let action = toast.action {
-                Button(action.label) {
-                    model.store.invokeToastAction()
-                }
-                .font(DialbirdTheme.font(13, weight: .bold))
-                .foregroundStyle(dark.accentText)
-                .buttonStyle(.dialbirdPillFocus)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Capsule().fill(dark.overlayCard))
-        .overlay(Capsule().strokeBorder(dark.overlayBorder, lineWidth: 1))
     }
 
     private func isTabHighlighted(_ tab: NavSection, active: NavSection) -> Bool {

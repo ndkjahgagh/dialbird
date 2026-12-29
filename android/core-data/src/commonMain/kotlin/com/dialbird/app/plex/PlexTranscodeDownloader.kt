@@ -21,6 +21,7 @@ import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.data.platformUsableSpaceBytes
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.vod.ConcurrentDownloadCoordinator
+import com.dialbird.app.vod.DownloadPromotion
 import com.dialbird.app.vod.HttpRangeTransferEngine
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.OfflineSidecarFetcher
@@ -126,10 +127,17 @@ class PlexTranscodeDownloader(
         // Controlled transcode streams request container=mpegts, so persist as .ts.
         val existing = dao.getById(cleanId)
         if (existing != null) {
+            val priorVersion = OfflineDownloadMetadataCodec.decode(existing.markersJson).plexVersionKey
+            require(priorVersion.isEmpty() || priorVersion == VodDownloadManager.plexVersionKey(item.primaryMedia)) {
+                VodDownloadManager.ERR_PLEX_VERSION_MISSING
+            }
             require(existing.profileId == profileId.ifBlank { UserProfileEntity.DEFAULT_ID } &&
                 existing.itemId == item.ratingKey && existing.itemKind == itemKind &&
                 existing.plexServerMachineId == plexServerMachineId && existing.plexUserUuid == plexUserUuid &&
                 existing.downloadMode == mode.name) { "A different Plex download owns this file" }
+        }
+        if (existing != null && !ConcurrentDownloadCoordinator.hasActiveTransfer(transferKey(cleanId))) {
+            DownloadPromotion.recover(dao, fileSystem, normalizedDir, existing, nowMs())?.let { return it }
         }
         val existingPath = existing?.let {
             OfflineSidecarFetcher.rebasePathIntoDir(
@@ -174,6 +182,7 @@ class PlexTranscodeDownloader(
         val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
             markersJsonOrEmpty = markersJson,
             markers = item.markers,
+            plexVersionKey = VodDownloadManager.plexVersionKey(item.primaryMedia),
             contentRating = resolvedRating,
             ratingKnown = resolvedRatingKnown,
             serverIdentity = plexServerMachineId,
@@ -308,6 +317,7 @@ class PlexTranscodeDownloader(
     ): VodDownloadEntity {
         val rawEntry = dao.getById(cleanId)
             ?: throw IllegalArgumentException("Unknown VOD download id: $cleanId")
+        DownloadPromotion.recover(dao, fileSystem, normalizedDir, rawEntry, nowMs())?.let { return it }
         val (entry, rebasedPath) = com.dialbird.app.vod.OfflineSidecarFetcher.rebaseEntryForDownload(
             entry = rawEntry,
             normalizedDir = normalizedDir,
@@ -320,6 +330,10 @@ class PlexTranscodeDownloader(
         require(targetPath.parent == normalizedDir) { "Download target outside downloads directory" }
         if (entry.status == VodDownloadEntity.STATUS_COMPLETED && fileSystem.exists(targetPath)) {
             return entry
+        }
+        val priorVersion = OfflineDownloadMetadataCodec.decode(entry.markersJson).plexVersionKey
+        require(priorVersion.isEmpty() || priorVersion == VodDownloadManager.plexVersionKey(item.primaryMedia)) {
+            VodDownloadManager.ERR_PLEX_VERSION_MISSING
         }
         fileSystem.createDirectories(normalizedDir)
 
@@ -378,7 +392,6 @@ class PlexTranscodeDownloader(
         val clientId = config.clientIdentifier.ifBlank { "dialbird" }
         val allowPrivateLan = resolveAllowPrivateLan(cleanBase, routeTier)
 
-        var transcodeStarted = false
         var startRequestDispatched = false
         var completedMedia: VodDownloadEntity? = null
         val createdSidecars = mutableListOf<Path>()
@@ -664,12 +677,16 @@ class PlexTranscodeDownloader(
                 withContext(NonCancellable) { dao.upsert(paused) }
                 return paused
             }
-            startRequestDispatched = true
-            if (preflightTranscodeDecision(decisionUrl, cleanBase, headers, allowPrivateLan)) {
-                transcodeStarted = true
+            try {
+                preflightTranscodeDecision(decisionUrl, cleanBase, headers, allowPrivateLan)
+            } catch (cancelled: CancellationException) {
+                // The server may have registered a session before cancellation.
+                startRequestDispatched = true
+                throw cancelled
             }
+            // A timeout or error reading the playlist does not tell us whether PMS started.
+            startRequestDispatched = true
             val masterText = fetchPlaylistText(startUrl, cleanBase, headers, allowPrivateLan)
-            transcodeStarted = true
             val variantUrl = extractVariantPlaylistUrl(startUrl, masterText, mode.bitrateKbps)
             val (mediaPlaylistUrl, initialMediaText) = if (variantUrl != null) {
                 validatePlaylistOrSegmentUrl(variantUrl, cleanBase, allowPrivateLan)
@@ -935,17 +952,15 @@ class PlexTranscodeDownloader(
                 return paused
             }
 
+            partSink?.flush()
             closePartSink()
-            moveAtomically(partPath, targetPath)
-            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-            val finalSize = fileSystem.metadata(targetPath).size ?: currentDownloaded
+            val finalSize = currentDownloaded
             val media = entry.copy(
                 bytesDownloaded = finalSize, totalBytes = finalSize,
                 status = VodDownloadEntity.STATUS_COMPLETED, errorDetail = "", updatedAtEpochMs = nowMs(),
             )
             withContext(NonCancellable) {
-                dao.upsert(media)
-                completedMedia = media
+                completedMedia = DownloadPromotion.commit(dao, fileSystem, targetPath, media)
             }
 
             // M91: Rebuild or rebase subtitle sidecar URLs onto the active route origin before fetching.
@@ -985,6 +1000,7 @@ class PlexTranscodeDownloader(
                 posterSourceUrl = posterSourceUrl,
                 trustedOriginUrl = cleanBase,
                 remainingQuotaBytes = remainingQuotaForSidecars,
+                networkAllowed = { !wifiOnly || isWifiConnected() },
                 onFileCreated = { createdSidecars.add(it) },
             )
 
@@ -1009,10 +1025,6 @@ class PlexTranscodeDownloader(
                 for (path in createdSidecars) runCatching { fileSystem.delete(path, mustExist = false) }
                 throw c
             }
-            if (startRequestDispatched) {
-                // Request was in-flight on PMS when cancelled; guarantee server session teardown.
-                transcodeStarted = true
-            }
             if (isCancelRequested(transferKey)) {
                 runCatching { fileSystem.delete(partPath, mustExist = false) }
                 runCatching { fileSystem.delete(ckptPath, mustExist = false) }
@@ -1028,6 +1040,7 @@ class PlexTranscodeDownloader(
             }
             throw c
         } catch (t: Throwable) {
+            if (t is DownloadPromotion.Pending) throw t
             closePartSink()
             if (completedMedia != null) {
                 for (path in createdSidecars) runCatching { fileSystem.delete(path, mustExist = false) }
@@ -1100,19 +1113,21 @@ class PlexTranscodeDownloader(
         } finally {
             closePartSink()
             try {
-                if (transcodeStarted) {
+                if (startRequestDispatched) {
                     withContext(NonCancellable) {
-                        runSuspendCatching {
-                            plexClient.stopTranscodeSession(
-                                baseUrl = cleanBase,
-                                token = token,
-                                clientIdentifier = clientId,
-                                sessionIdentifier = effectiveSessionIdentifier,
-                                platform = platform,
-                                platformVersion = platformVersion,
-                                device = device,
-                                deviceName = deviceName,
-                            )
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            runSuspendCatching {
+                                plexClient.stopTranscodeSession(
+                                    baseUrl = cleanBase,
+                                    token = token,
+                                    clientIdentifier = clientId,
+                                    sessionIdentifier = effectiveSessionIdentifier,
+                                    platform = platform,
+                                    platformVersion = platformVersion,
+                                    device = device,
+                                    deviceName = deviceName,
+                                )
+                            }
                         }
                     }
                 }
@@ -1181,6 +1196,10 @@ class PlexTranscodeDownloader(
                 if (fresh.status != VodDownloadEntity.STATUS_DOWNLOADING &&
                     fresh.status != VodDownloadEntity.STATUS_QUEUED
                 ) {
+                    return@withClaim
+                }
+                if (DownloadPromotion.recover(dao, fileSystem, normalizedDir, fresh, nowMs()) != null) {
+                    reconciled++
                     return@withClaim
                 }
                 val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
@@ -1439,6 +1458,17 @@ class PlexTranscodeDownloader(
                 }
                 if (maxStorageBytes > 0L && resp.contentLength > 0L && otherUsedBytesProvider() + totalWritten + resp.contentLength > maxStorageBytes) {
                     throw QuotaExceededException()
+                }
+                if (HttpRangeTransferEngine.isSuspiciousNonMediaContentType(resp.contentType)) {
+                    throw IOException("Non-media Plex segment response")
+                }
+                // Peek across short network reads before touching the checkpointed sink.
+                val prefix = resp.source.peek().run {
+                    request(64L)
+                    readByteArray(minOf(buffer.size, 64L))
+                }
+                if (HttpRangeTransferEngine.isNonMediaPayloadPrefix(prefix, prefix.size)) {
+                    throw IOException("Invalid Plex media segment")
                 }
                 val scratch = Buffer()
                 while (true) {

@@ -35,11 +35,19 @@ struct SavedRecordingTarget: Identifiable {
 /// `AirPlayRoutePickerRepresentable`, audio/subtitle track sheet, aspect-mode toggle, and auto-hiding
 /// overlay chrome (`A-MOD-2` #3, `A-BUG-5`).
 struct SavedRecordingPlayerSheet: View {
-    private enum PlayerFocusTarget: Hashable {
+    enum PlayerFocusTarget: Hashable {
+        case back
         case playPause
         case videoSurface
         case skipCommercial
         case retry
+
+        static func target(controls: Bool, tracks: Bool, failed: Bool, commercial: Bool) -> Self? {
+            guard !tracks else { return nil }
+            if failed { return .retry }
+            if commercial { return .skipCommercial }
+            return controls ? .playPause : .videoSurface
+        }
     }
 
     @Environment(AppModel.self) private var model
@@ -67,11 +75,19 @@ struct SavedRecordingPlayerSheet: View {
     @State private var handledAdMarkerStarts: Set<Int64> = []
     @State private var phase: SavedRecordingPlaybackPhase = .loading
     @State private var isOpening = true
+    @State private var recordingCues: [TextCue] = []
     @State private var openFailed = false
-    @State private var lastPartPositionMs: Int64 = 0
+    // Resume bookkeeping must not invalidate the whole HUD every half-second.
+    private final class ResumeClock { var lastPartPositionMs: Int64 = 0 }
+    @State private var resumeClock = ResumeClock()
     @State private var didPersistEnded = false
     #if os(tvOS)
     @FocusState private var focusedArea: PlayerFocusTarget?
+
+    private var preferredFocus: PlayerFocusTarget? {
+        PlayerFocusTarget.target(controls: showControls, tracks: showTracksSheet,
+                                 failed: phase == .failed, commercial: activeAdPromptMarker != nil)
+    }
     #endif
 
     private var currentPartAdMarkers: [AdBreakMarker] {
@@ -171,6 +187,10 @@ struct SavedRecordingPlayerSheet: View {
             }
             #endif
 
+            if phase == .playing && !isOpening && !hasClosed {
+                PlayerCaptionLayer(cues: recordingCues, state: st, showControls: showControls)
+            }
+
             if showControls || phase == .failed {
                 VStack(spacing: 0) {
                     // Top bar
@@ -207,7 +227,12 @@ struct SavedRecordingPlayerSheet: View {
                                 isScrubbing: $isScrubbing,
                                 onCommitScrub: { commitScrub() },
                                 onTogglePlayPause: { togglePlayPause() },
-                                onFocusActivity: { scheduleOsdAutoHide() }
+                                onFocusActivity: { scheduleOsdAutoHide() },
+                                onVerticalMove: { destination in
+                                    #if os(tvOS)
+                                    focusedArea = destination == .back ? .back : .playPause
+                                    #endif
+                                }
                             )
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 10) {
@@ -225,7 +250,7 @@ struct SavedRecordingPlayerSheet: View {
                 .environment(\.colorScheme, .dark)
             }
 
-            if st.showStatsForNerds, model.playbackEngine.hasSlot(slotId: 0) {
+            if st.showStatsForNerds, !showControls, phase != .failed, model.playbackEngine.hasSlot(slotId: 0) {
                 let snap = model.playbackEngine.acquireSlot(slotId: 0).snapshotDiagnostics()
                 VStack {
                     HStack {
@@ -241,7 +266,7 @@ struct SavedRecordingPlayerSheet: View {
                     }
                     Spacer()
                 }
-                .padding(.top, showControls ? 86 : 20)
+                .padding(.top, 20)
                 .padding(.horizontal, 20)
                 .allowsHitTesting(false)
             }
@@ -257,12 +282,10 @@ struct SavedRecordingPlayerSheet: View {
                             let slot = model.playbackEngine.acquireSlot(slotId: 0)
                             slot.seekTo(positionMs: adMarker.endMs)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(dark.accent)
                         #if os(tvOS)
                         .focused($focusedArea, equals: .skipCommercial)
-                        .onAppear { focusedArea = .skipCommercial }
-                        .onDisappear { if phase != .failed { focusedArea = .videoSurface } }
                         #endif
                         Button(model.loc("common_close")) {
                             handledAdMarkerStarts.insert(adMarker.startMs)
@@ -279,9 +302,31 @@ struct SavedRecordingPlayerSheet: View {
 
             phaseOverlay
         }
+        #if os(iOS)
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+        #endif
+        #if os(tvOS)
+        .task(id: preferredFocus) {
+            guard let target = preferredFocus else { return }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            guard !Task.isCancelled, preferredFocus == target, !hasClosed else { return }
+            focusedArea = target
+        }
+        #endif
         .overlay(alignment: .bottom) { toastOverlay }
+        .onChange(of: showControls) { _, visible in
+            guard visible, !isScrubbing, !hasClosed, model.playbackEngine.hasSlot(slotId: 0) else { return }
+            let slot = model.playbackEngine.acquireSlot(slotId: 0)
+            let position = slot.currentPositionMs()?.int64Value ?? resumeClock.lastPartPositionMs
+            if let duration = slot.durationMs()?.int64Value, duration > 0 { totalDurMs = duration }
+            currentPosMs = max(0, totalDurMs > 0 ? min(position, totalDurMs) : position)
+            scrubPosMs = Double(currentPosMs)
+        }
         .sheet(isPresented: $showTracksSheet) {
-            recordingTracksSheet
+            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                recordingTracksSheet
+            }
         }
         .task(id: currentPartIndex) {
             let markers = currentPartAdMarkers
@@ -289,6 +334,10 @@ struct SavedRecordingPlayerSheet: View {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled && !hasClosed else { break }
                 let slotState = model.playbackEngine.slotState(slotId: 0)
+                if let slotState, !isOpening, isPaused == slotState.playWhenReady {
+                    isPaused = !slotState.playWhenReady
+                    scheduleOsdAutoHide()
+                }
                 let current = SavedRecordingPlaybackPhase.resolve(
                     status: slotState?.status,
                     isBuffering: slotState?.isBuffering ?? false,
@@ -296,6 +345,16 @@ struct SavedRecordingPlayerSheet: View {
                     openFailed: openFailed
                 )
                 if phase != current { phase = current }
+                // Only read the current recording's own cues. The normal player
+                // may still have a prior title in its independent store flow.
+                let nextCues: [TextCue]
+                if current == .playing, let slotState, slotState.channelId == target.id,
+                   !slotState.cues.isEmpty, !model.isMpvActiveOnPrimarySlot {
+                    nextCues = slotState.cues
+                } else {
+                    nextCues = []
+                }
+                if recordingCues != nextCues { recordingCues = nextCues }
                 if let next = current.nextPart(after: currentPartIndex, partCount: target.urls.count) {
                     switchPart(to: next)
                     break
@@ -312,13 +371,13 @@ struct SavedRecordingPlayerSheet: View {
                 let pos = slot.currentPositionMs()?.int64Value ?? 0
                 let dur = slot.durationMs()?.int64Value ?? 0
                 if current == .playing && pos > 0 {
-                    lastPartPositionMs = pos
+                    resumeClock.lastPartPositionMs = pos
                 }
                 if showControls || isScrubbing {
                     if dur > 0 && totalDurMs != dur { totalDurMs = dur }
                     if !isScrubbing && currentPosMs != pos {
                         currentPosMs = pos
-                        scrubPosMs = Double(pos)
+                        scrubPosMs = Double(max(0, dur > 0 ? min(pos, dur) : pos))
                     }
                 }
                 let mode = model.currentState.commercialSkipMode
@@ -376,9 +435,6 @@ struct SavedRecordingPlayerSheet: View {
         .onChange(of: scenePhase) { _, newScenePhase in
             if newScenePhase != .active && !hasClosed {
                 persistCurrentProgress()
-                if newScenePhase == .background && !isPaused {
-                    isPaused = true
-                }
             }
         }
         #if os(tvOS)
@@ -400,12 +456,18 @@ struct SavedRecordingPlayerSheet: View {
         Button {
             closePlayback()
         } label: {
-            Image(systemName: "chevron.left.circle.fill")
+            Image(systemName: "chevron.backward.circle.fill")
                 .font(.system(size: 26))
+                .frame(minWidth: 44, minHeight: 44)
                 .foregroundStyle(dark.overlayText)
         }
         .accessibilityLabel(model.loc("common_close"))
         .buttonStyle(.dialbirdFocus(cornerRadius: 16))
+        #if os(tvOS)
+        .focused($focusedArea, equals: .back)
+        #elseif os(iOS)
+        .keyboardShortcut(.escape, modifiers: [])
+        #endif
 
         Text(target.title)
             .font(DialbirdTheme.font(17, weight: .bold))
@@ -425,7 +487,7 @@ struct SavedRecordingPlayerSheet: View {
     @ViewBuilder
     private func topBarTrailing(state st: MainUiState, dark: DialbirdTheme) -> some View {
         #if !os(tvOS)
-        if st.supportsHandheldPip && model.playbackEngine.canStartPictureInPicture(slotId: 0) {
+        if st.supportsHandheldPip && model.isPictureInPictureAvailable {
             Button {
                 scheduleOsdAutoHide()
                 model.playbackEngine.togglePictureInPicture(slotId: 0)
@@ -437,7 +499,7 @@ struct SavedRecordingPlayerSheet: View {
         if ParentalGate.shared.allowsExternalHandoff(rules: st.effectiveParentRules),
            model.playbackEngine.allowsAirPlayVideo(slotId: 0) {
             AirPlayRoutePickerRepresentable()
-                .frame(width: 32, height: 32)
+                .frame(width: 44, height: 44)
         }
         #endif
     }
@@ -456,6 +518,8 @@ struct SavedRecordingPlayerSheet: View {
         .buttonStyle(.dialbirdPillFocus)
         #if os(tvOS)
         .focused($focusedArea, equals: .playPause)
+        #elseif os(iOS)
+        .keyboardShortcut(.space, modifiers: [])
         #endif
 
         Button {
@@ -464,14 +528,20 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: "-15s", icon: "gobackward.15")
         }
         .buttonStyle(.dialbirdPillFocus)
+        #if os(iOS)
+        .keyboardShortcut(.leftArrow, modifiers: [])
+        #endif
 
         let jumpSec = Int64(max(15, st.commercialJumpSec))
         Button {
             seekRelative(deltaMs: jumpSec * 1_000)
         } label: {
-            DialbirdPill(title: "+\(jumpSec)s", icon: "goforward.30")
+            DialbirdPill(title: "+\(jumpSec)s", icon: jumpSec == 30 ? "goforward.30" : "goforward")
         }
         .buttonStyle(.dialbirdPillFocus)
+        #if os(iOS)
+        .keyboardShortcut(.rightArrow, modifiers: [])
+        #endif
 
         if target.urls.count > 1 {
             if currentPartIndex > 0 {
@@ -552,8 +622,14 @@ struct SavedRecordingPlayerSheet: View {
                     }
                 }
                 Section(model.loc("player_captions_subtitles")) {
-                    Button(model.loc("player_captions_off_disable")) {
+                    Button {
                         model.playbackEngine.acquireSlot(slotId: 0).selectTrack(type: .text, trackId: nil)
+                    } label: {
+                        HStack {
+                            Text(model.loc("player_captions_off_disable"))
+                            Spacer()
+                            if !subtitleTracks.contains(where: \.isSelected) { Image(systemName: "checkmark") }
+                        }
                     }
                     ForEach(subtitleTracks, id: \.trackId) { track in
                         Button {
@@ -621,12 +697,10 @@ struct SavedRecordingPlayerSheet: View {
                     Text(model.loc("common_retry"))
                         .foregroundStyle(dark.onAccent)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
                 .tint(dark.accent)
                 #if os(tvOS)
                 .focused($focusedArea, equals: .retry)
-                .onAppear { focusedArea = .retry }
-                .onDisappear { focusedArea = .videoSurface }
                 #endif
                 Button(model.loc("common_close")) {
                     closePlayback()
@@ -664,7 +738,7 @@ struct SavedRecordingPlayerSheet: View {
 
     private func retryCurrentPart() {
         isPaused = false
-        openPart(index: currentPartIndex, useSavedStartPos: false, resumeAtMs: lastPartPositionMs)
+        openPart(index: currentPartIndex, useSavedStartPos: false, resumeAtMs: resumeClock.lastPartPositionMs)
     }
 
     private func openPart(index: Int, useSavedStartPos: Bool, resumeAtMs: Int64 = 0) {
@@ -677,6 +751,7 @@ struct SavedRecordingPlayerSheet: View {
         openPartGeneration &+= 1
         let expectedGen = openPartGeneration
         isOpening = true
+        recordingCues = []
         openFailed = false
         didPersistEnded = false
         phase = .loading
@@ -706,9 +781,9 @@ struct SavedRecordingPlayerSheet: View {
             }
             return resumeAtMs > 0 ? KotlinLong(value: resumeAtMs) : nil
         }()
-        lastPartPositionMs = startMs?.int64Value ?? 0
-        currentPosMs = lastPartPositionMs
-        scrubPosMs = Double(lastPartPositionMs)
+        resumeClock.lastPartPositionMs = startMs?.int64Value ?? 0
+        currentPosMs = resumeClock.lastPartPositionMs
+        scrubPosMs = Double(currentPosMs)
         let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
             recordingId: target.id,
             startPositionMs: startMs,
@@ -722,6 +797,7 @@ struct SavedRecordingPlayerSheet: View {
                 }
                 return
             }
+            model.playbackEngine.setSubUseMargins(st.subUseMargins)
             let handle = model.playbackEngine.acquireSlot(slotId: 0)
             do {
                 try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
@@ -757,13 +833,14 @@ struct SavedRecordingPlayerSheet: View {
     private func togglePlayPause() {
         guard phase != .failed else { return }
         let slot = model.playbackEngine.acquireSlot(slotId: 0)
-        if isPaused {
+        let shouldResume = model.playbackEngine.slotState(slotId: 0).map { !$0.playWhenReady } ?? isPaused
+        if shouldResume {
             slot.play()
         } else {
             slot.pause()
             persistCurrentProgress()
         }
-        isPaused.toggle()
+        isPaused = !shouldResume
         scheduleOsdAutoHide()
     }
 

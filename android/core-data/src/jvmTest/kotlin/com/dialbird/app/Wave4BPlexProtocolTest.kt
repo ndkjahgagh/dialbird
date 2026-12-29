@@ -563,10 +563,10 @@ class Wave4BPlexProtocolTest {
 
             // Server A ("srv-A") and blank ("") MUST NEVER have been replayed against Server B!
             assertTrue(timelineRequests.none { "ratingKey=101" in it || "ratingKey=102" in it })
-            // Server B ratingKey=200 replayed once with the newer revision (time=150000) AND sticky scrobble!
+            // Server B ratingKey=200 replayed once with the newer revision (time=150000) without applying the older completion to the rewatch.
             assertEquals(1, timelineRequests.count { "ratingKey=200" in it })
             assertTrue(timelineRequests.single { "ratingKey=200" in it }.contains("time=150000"))
-            assertEquals(1, scrobbleRequests.count { "key=200" in it })
+            assertEquals(0, scrobbleRequests.count { "key=200" in it })
             // ratingKey=201 had newer server offset (600s > 100s) -> skipped timeline overwrite and marked synced
             assertTrue(timelineRequests.none { "ratingKey=201" in it })
             assertTrue(dao.getPending().filter { it.serverMachineId == "srv-B" }.isEmpty())

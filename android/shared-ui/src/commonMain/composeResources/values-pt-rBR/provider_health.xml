@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="provider_health_metric">%1$s: %2$s</string>
     <string name="provider_health_title">Saúde do provedor</string>
     <string name="provider_health_fallback">Provedor</string>
     <string name="provider_health_hint">Somente esta sessão. Os testes não reproduzem vídeo. Capacidade de gravação deste dispositivo.</string>

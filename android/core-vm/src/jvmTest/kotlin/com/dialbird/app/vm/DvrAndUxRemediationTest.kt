@@ -689,7 +689,7 @@ class DvrAndUxRemediationTest {
                     Response.Builder()
                         .request(req)
                         .protocol(Protocol.HTTP_1_1)
-                        .code(200)
+                        .code(if (req.url.encodedPath.endsWith("/no-head")) 503 else 200)
                         .message("OK")
                         .body(ByteArray(0).toResponseBody(null))
                         .build()
@@ -788,6 +788,13 @@ class DvrAndUxRemediationTest {
             assertNotNull(large)
             assertEquals(15L, large.latencyMs)
             assertTrue(kotlin.math.abs(15.07 - large.downloadMbps) < 0.02, "Expected ~15.07 Mbps, got ${large.downloadMbps}")
+
+            // A failed HEAD uses the successful GET's first byte, not its 100 ms transfer time.
+            controller.runNetworkSpeedTest("https://speed.example.invalid/no-head", "Fallback").join()
+            assertNull(ui.value.speedTest.error)
+            val fallback = assertNotNull(ui.value.speedTest.lastResult)
+            assertEquals(200L, fallback.latencyMs)
+            assertEquals(large.downloadMbps, fallback.downloadMbps)
 
             // 3. Empty 0-byte body must still fail cleanly.
             mode.set(2)

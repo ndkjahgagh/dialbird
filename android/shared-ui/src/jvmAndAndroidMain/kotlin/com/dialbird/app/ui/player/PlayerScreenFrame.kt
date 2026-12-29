@@ -74,7 +74,7 @@ internal fun PlayerProgressPollerLeaf(
     isTabletopMode: Boolean,
     progressState: PlayerProgressState,
     onAutoSkipSegment: (MediaSegmentType) -> Unit,
-    onSeekDiscontinuity: () -> Unit,
+    onSeekDiscontinuity: (Long) -> Unit,
 ) {
     val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateMultiplatform()
     val needsProgressPolling = (
@@ -90,6 +90,7 @@ internal fun PlayerProgressPollerLeaf(
         sp.activeEpisodeId,
         sp.isLiveStream,
         sp.isPaused,
+        sp.playbackSpeed,
         liveTimeshiftSec,
         jellyfinSkipMode,
         sp.supportsSkipSegments,
@@ -101,6 +102,7 @@ internal fun PlayerProgressPollerLeaf(
             sp.activeEpisodeId,
             sp.isLiveStream,
             sp.isPaused,
+            sp.playbackSpeed,
             liveTimeshiftSec,
             jellyfinSkipMode,
             sp.supportsSkipSegments,
@@ -130,7 +132,7 @@ internal fun PlayerProgressPollerLeaf(
                         isPaused = sp.isPaused,
                     )
                 ) {
-                    onSeekDiscontinuity()
+                    onSeekDiscontinuity(nowWallMs)
                 }
                 lastPosMs = safePos
                 lastWallMs = nowWallMs
@@ -147,7 +149,6 @@ internal fun PlayerProgressPollerLeaf(
                 ) {
                     val skippedSeg = viewModel.evaluateJellyfinAutoSkipAtPosition(safePos)
                     if (skippedSeg != null) {
-                        onSeekDiscontinuity()
                         onAutoSkipSegment(skippedSeg.type)
                     }
                 }
@@ -201,6 +202,7 @@ internal fun PlaybackFrame(
     onTabletopChanged: (Boolean) -> Unit = {},
     foldingStateOverride: PlatformFoldingState? = null,
     useFoldingOverride: Boolean = false,
+    videoBackdrop: @Composable BoxScope.() -> Unit = {},
     videoOverlays: @Composable BoxScope.() -> Unit = {},
     content: @Composable BoxScope.() -> Unit,
 ) {
@@ -213,6 +215,9 @@ internal fun PlaybackFrame(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                // Consume the unhandled status, navigation, cutout and IME edges
+                // once for all Cast surfaces, including the guide and recents.
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .then(modifier),
             content = content,
         )
@@ -275,6 +280,7 @@ internal fun PlaybackFrame(
                 // UI-P0-05: Video overlays (captions, buffering, error recovery, clock, stats) stay over the top video pane.
                 Box(Modifier.fillMaxWidth().height(videoHeightDp)) {
                     movableVideoSurface()
+                    videoBackdrop()
                     Box(
                         modifier = Modifier
                             .matchParentSize()
@@ -297,6 +303,7 @@ internal fun PlaybackFrame(
             }
         } else {
             movableVideoSurface()
+            videoBackdrop()
             if (showScrims) {
                 Box(Modifier.matchParentSize().background(ModernOsdScrim))
             }

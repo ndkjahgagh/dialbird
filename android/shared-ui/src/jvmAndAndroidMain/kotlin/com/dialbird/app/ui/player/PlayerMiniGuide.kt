@@ -43,7 +43,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.semantics.heading
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -451,6 +454,7 @@ internal fun PlayerMiniGuide(
             .width(drawerWidth).fillMaxHeight()
             .clip(drawerShape)
             .background(PlayerSheetBackdrop)
+            .pointerInput(Unit) { detectTapGestures(onTap = { }, onDoubleTap = { }) }
             .border(1.dp, PlayerBorderSubtle, drawerShape)
             .focusGroup()
             .onPreviewKeyEvent { ev ->
@@ -473,7 +477,7 @@ internal fun PlayerMiniGuide(
         ) {
             Text(
                 stringResource(Res.string.player_mini_guide),
-                Modifier.weight(1f).padding(end = 8.dp),
+                Modifier.weight(1f).padding(end = 8.dp).semantics { heading() },
                 color = PlayerWhite,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
@@ -513,14 +517,12 @@ internal fun PlayerMiniGuide(
                 itemsIndexed(groupChannels, key = { _, ch -> "mg_${ch.channelId}" }, contentType = { _, _ -> "mg_channel" }) { idx, ch ->
                     val isCurrent = ch.channelId == activeChannelId
                     val chProgs = previewRows[ch.channelId] ?: epgByChannelId[ch.channelId].orEmpty()
-                    var previewFocused by remember(ch.channelId) { mutableStateOf(false) }
                     val currentProg by remember(chProgs, nowSecState) {
                         derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(chProgs, nowSecState.value).first }
                     }
                     DialbirdDoubleRingCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged { previewFocused = it.hasFocus }
                             .let { if (idx == activeIdx) it.focusRequester(focusReq) else it }
                             .then(
                                 if (useSideDrawer) {
@@ -595,8 +597,8 @@ internal fun PlayerMiniGuide(
                                         )
                                     }
                                 }
-                                // Touch and pointer users must be able to preview without tuning.
-                                if (previewFocused || !useSideDrawer) {
+                                // Keep row height independent of transient TV focus.
+                                if (chProgs.isNotEmpty() || !useSideDrawer) {
                                     val upcoming by remember(chProgs, nowSecState, currentProg) {
                                         derivedStateOf {
                                             miniGuideUpcoming(chProgs, currentProg?.endEpochSec ?: nowSecState.value)
@@ -672,6 +674,7 @@ internal fun PlayerRecentChannelsStrip(
             .fillMaxWidth()
             .clip(PlayerRecentSheetShape)
             .background(PlayerSheetBackdrop)
+            .pointerInput(Unit) { detectTapGestures(onTap = { }, onDoubleTap = { }) }
             .border(1.dp, PlayerBorderSubtle, PlayerRecentSheetShape)
             .onPreviewKeyEvent { ev ->
                 if (ev.isEscapeKey()) {
@@ -691,7 +694,12 @@ internal fun PlayerRecentChannelsStrip(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(stringResource(Res.string.player_recent_channels), color = PlayerAccent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(
+                stringResource(Res.string.player_recent_channels),
+                modifier = Modifier.weight(1f).semantics { heading() },
+                color = PlayerAccent, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
             DialbirdActionPill(stringResource(Res.string.common_close), focusRequester = recentCloseFocus, onClick = onDismiss)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDividerHairline))
@@ -742,14 +750,14 @@ internal fun PlayerRecentChannelsStrip(
                                         text = currentRecProg?.title?.ifBlank { null }
                                             ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket),
                                         color = PlayerTextSubtle,
-                                        fontSize = 10.sp,
+                                        fontSize = if (LocalIsTvDevice.current) 14.sp else 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                             currentRecProg?.takeIf { it.endEpochSec > it.startEpochSec }?.let { prog ->
-                                val barFill = PlayerAccent
+                                val barFill = if (isActiveRec) PlayerLiveGreen else PlayerAccent
                                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                     Box(
                                         modifier = Modifier

@@ -189,7 +189,7 @@ class WebDavSyncTransport(
         relativePath: String,
         content: String,
         expectedEtag: String? = null,
-        createOnly: Boolean = false,
+        createOnly: Boolean? = null,
         expectedLastModified: String? = null,
     ) {
         val endpoint = validateEndpoint(config)
@@ -197,6 +197,10 @@ class WebDavSyncTransport(
         val strongExpectedEtag = expectedEtag?.trim()
             ?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
         val cleanExpectedLastModified = expectedLastModified?.trim()?.takeIf { it.isNotEmpty() }
+        val creating = createOnly ?: (expectedEtag == null && expectedLastModified == null)
+        if (!creating && strongExpectedEtag == null && cleanExpectedLastModified == null) {
+            throw IOException("WebDAV server supplied no version for this file. Enable strong ETags or Last-Modified before syncing.")
+        }
         if (segments.size > 1 && strongExpectedEtag == null && cleanExpectedLastModified == null) {
             ensureCollection(config, segments.dropLast(1))
         }
@@ -207,10 +211,10 @@ class WebDavSyncTransport(
         }
         val baseHeaders = authHeaders(config, endpoint)
         val headers = when {
-            createOnly -> baseHeaders + ("If-None-Match" to "*")
+            creating -> baseHeaders + ("If-None-Match" to "*")
             strongExpectedEtag != null -> baseHeaders + ("If-Match" to strongExpectedEtag)
             cleanExpectedLastModified != null -> baseHeaders + ("If-Unmodified-Since" to cleanExpectedLastModified)
-            else -> baseHeaders
+            else -> error("Missing WebDAV write condition")
         }
         val resp = execute(
             HttpRequestSpec(

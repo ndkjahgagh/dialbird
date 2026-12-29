@@ -4,7 +4,8 @@ import androidx.compose.runtime.Composable
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.ActiveSeriesEpisodeOption
-import com.dialbird.app.ChannelDiagnostics30sState
+import androidx.compose.runtime.getValue
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
@@ -31,7 +32,6 @@ internal fun PlayerModalDialogsHost(
     prevAdjacentEpisode: ActiveSeriesEpisodeOption?,
     nextAdjacentEpisode: ActiveSeriesEpisodeOption?,
     audioSyncState: PlayerAudioSyncUiState,
-    diag30s: ChannelDiagnostics30sState,
     uiState: PlayerScreenUiState,
     sessionState: PlayerSessionUiState,
     progressState: PlayerProgressState,
@@ -206,8 +206,9 @@ internal fun PlayerModalDialogsHost(
             onSelectSpeed = viewModel::setPlaybackSpeed,
             onSelectAudioGainPercent = { pct -> viewModel.setAudioGainPercent(pct) },
             onSelectEnginePreference = { pref ->
-                viewModel.setPlaybackEnginePreference(pref, activeChannel?.channelId)
-                viewModel.retryCurrentStream(forceSoftwareDecoder = false, resumePlayback = !sp.isPaused)
+                if (viewModel.changePlaybackEnginePreference(pref, activeChannel?.channelId)) {
+                    viewModel.retryCurrentStream(forceSoftwareDecoder = false, resumePlayback = !sp.isPaused)
+                }
             },
             onSelectPlexPlaybackMode = { mode ->
                 applyPlexPlaybackModeInPlayer(viewModel, mode)
@@ -325,6 +326,7 @@ internal fun PlayerModalDialogsHost(
     }
 
     if (showChannelDiag30sModal) {
+        val diag30s by viewModel.channelDiagnostics30sFlow.collectAsStateMultiplatform()
         ChannelDiagnostics30sDialog(
             diag = diag30s,
             onCancel = viewModel::cancelChannelDiagnostics30s,

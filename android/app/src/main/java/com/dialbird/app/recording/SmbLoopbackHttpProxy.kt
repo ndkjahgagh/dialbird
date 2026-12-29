@@ -30,6 +30,7 @@ class SmbLoopbackHttpProxy(
     sessionOpener = sessionOpener,
     sessionIdleTtlMs = sessionIdleTtlMs,
     startAcceptThread = startAcceptThread,
+    closeExecutor = smbCloseExecutor,
 ) {
     // Kept synchronized with core acceptLoop state for ShardBRegressionTest reflection hooks.
     @Suppress("unused")

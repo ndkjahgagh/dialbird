@@ -293,6 +293,23 @@ enum DialbirdTimeFormatter {
         }
     }
 
+    static func programWindow(
+        startSec: Int64, endSec: Int64, use24Hour: Bool, timeZone: TimeZone, locale: Locale
+    ) -> String {
+        let start = startSec.multipliedReportingOverflow(by: 1_000)
+        let end = endSec.multipliedReportingOverflow(by: 1_000)
+        guard !start.overflow, !end.overflow else { return "" }
+        let from = formatDateAndTime(epochMs: start.partialValue, use24Hour: use24Hour, timeZone: timeZone, locale: locale)
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let sameDay = calendar.isDate(Date(timeIntervalSince1970: TimeInterval(startSec)),
+                                      inSameDayAs: Date(timeIntervalSince1970: TimeInterval(endSec)))
+        let to = sameDay
+            ? formatClockTime(epochSec: endSec, use24Hour: use24Hour, timeZone: timeZone, locale: locale)
+            : formatDateAndTime(epochMs: end.partialValue, use24Hour: use24Hour, timeZone: timeZone, locale: locale)
+        return "\(from) – \(to)"
+    }
+
     static func formatDuration(ms: Int64) -> String {
         let totalSec = max(0, ms / 1000)
         let hours = totalSec / 3600

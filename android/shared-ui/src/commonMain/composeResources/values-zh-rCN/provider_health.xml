@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="provider_health_metric">%1$s：%2$s</string>
     <string name="provider_health_title">服务商状态</string>
     <string name="provider_health_fallback">服务商</string>
     <string name="provider_health_hint">只统计本次会话。检测不会播放视频。录制容量仅限本设备。</string>

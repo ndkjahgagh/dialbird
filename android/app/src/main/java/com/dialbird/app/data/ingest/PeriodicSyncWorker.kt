@@ -86,6 +86,7 @@ class PeriodicSyncWorker(
             runCatching { cancel(applicationContext) }
             return Result.success()
         }
+        if (!networkAllowed(prefs)) return Result.retry()
         val db = DialbirdDatabase.getInstance(applicationContext)
         // M203: Defer background EPG/playlist sync while local video/Cast playback OR an active local
         // recording is running, using a delayed OneTimeWorkRequest instead of burning WorkManager retries.
@@ -150,6 +151,7 @@ class PeriodicSyncWorker(
         var plexFailed = false
         var didPlexWork = false
         if (flags.plexEnabled && plexCfg.isConfigured) {
+            if (!networkAllowed(prefs)) return Result.retry()
             didPlexWork = true
             val plexPass = runSuspendCatching { runPlexSyncAndSmartDownloads(prefs, db, plexCfg) }
             plexPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
@@ -334,11 +336,12 @@ class PeriodicSyncWorker(
         } else primary
         if (isStopped) return IptvSyncPassOutcome(summary, didLegacyMigration || summary.syncedSources > 0 || summary.failedSources > 0)
         // Also refresh due extra standalone XMLTV feeds during periodic background sync (D-L7, P25).
-        var extraEpgSynced = false
+        val dueFeeds = enabledExtraEpgs.filter { dueExtraEpgIds == null || it.id in dueExtraEpgIds }
+        var extraSuccessCount = 0
         var extraEpgDbUpdated = false
         if (duePlan.action != LaunchSyncAction.NONE && (dueExtraEpgIds == null || dueExtraEpgIds.isNotEmpty())) {
             val extraEpgRefresh = runSuspendCatching {
-                val extraSources = enabledExtraEpgs.filter { dueExtraEpgIds == null || it.id in dueExtraEpgIds }
+                val extraSources = dueFeeds
                 if (extraSources.isNotEmpty()) {
                     val extraById = extraSources.associateBy { it.id }
                     val inputs = extraSources.mapNotNull { src ->
@@ -354,7 +357,6 @@ class PeriodicSyncWorker(
                     for (r in results) {
                         val prev = extraById[r.id]
                         val succeeded = r.error.isNullOrBlank()
-                        if (succeeded) extraEpgSynced = true
                         extraEpgDbUpdated = true
                         if (prev != null) repo.recordExtraEpgOutcome(r.id, prev.name, nowSec, r.error)
                         db.extraEpgSourceDao().updateSyncMeta(
@@ -364,6 +366,7 @@ class PeriodicSyncWorker(
                             programCount = if (succeeded) r.programCount else (prev?.programCount ?: 0),
                             lastError = r.error,
                         )
+                        if (succeeded) extraSuccessCount++
                     }
                 }
             }
@@ -501,6 +504,7 @@ class PeriodicSyncWorker(
                         effectiveGuideIds = autoDvrEffectiveGuideIds,
                     )
                     val evalResult = AutoDvrRuleEvaluator.evaluateAndSchedule(
+                        guideDb = db,
                         context = applicationContext,
                         rules = autoDvrRules,
                         upcomingPrograms = shiftedPrograms,
@@ -539,7 +543,7 @@ class PeriodicSyncWorker(
 
         // Keep the fast-startup playlist/channel + EPG summary cache warm after background syncs,
         // skipping full 150k-channel DB rebuilds on no-op ticks when the cached snapshot is still fresh (`R6`).
-        val didSyncAnyData = summary.syncedSources > 0 || extraEpgSynced
+        val didSyncAnyData = summary.syncedSources > 0 || extraSuccessCount > 0
         val startupCacheRefresh = runSuspendCatching {
             val profileCacheDisallowed = activeProfile == null || (
                 activeProfile.isKidsProfile ||
@@ -672,10 +676,22 @@ class PeriodicSyncWorker(
             }
         }
         startupCacheRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        return IptvSyncPassOutcome(summary, didWriteDb)
+        val due = if (duePlan.action == LaunchSyncAction.NONE) 0 else dueFeeds.size
+        return IptvSyncPassOutcome(withStandaloneOutcomes(summary, due, extraSuccessCount), didWriteDb)
     }
 
+    private fun networkAllowed(prefs: android.content.SharedPreferences): Boolean =
+        prefs.getBoolean("sync_on_metered", false) || runCatching {
+            applicationContext.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered == false
+        }.getOrDefault(false)
+
     companion object {
+        internal fun withStandaloneOutcomes(base: SyncSummary, due: Int, succeeded: Int): SyncSummary =
+            base.copy(
+                syncedSources = base.syncedSources + succeeded,
+                failedSources = base.failedSources + (due - succeeded).coerceAtLeast(0),
+            )
+
         private const val WORK_NAME = "dialbird_periodic_sync"
         private const val WORK_NAME_DEFERRED = "dialbird_periodic_sync_deferred"
         internal const val PREF_BG_SYNC_DEFER_COUNT = "bg_sync_defer_count"
@@ -859,6 +875,9 @@ class PeriodicSyncWorker(
                 .setConstraints(constraints)
                 .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, RETRY_BACKOFF_MINUTES, TimeUnit.MINUTES)
                 .build()
+            if (forceUpdate && prefs.getInt(PREF_BG_SYNC_DEFER_COUNT, 0) > 0) {
+                enqueueDeferredSync(appCtx, allowMetered = metered)
+            }
             WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
                 WORK_NAME,
                 if (forceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,

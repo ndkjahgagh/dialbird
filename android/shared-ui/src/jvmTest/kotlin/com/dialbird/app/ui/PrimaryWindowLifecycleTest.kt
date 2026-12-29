@@ -22,6 +22,14 @@ class PrimaryWindowLifecycleTest {
             val events = mutableListOf<String>()
             fun send(frame: Frame, type: Int) = frame.dispatchEvent(WindowEvent(frame, type))
             try {
+                runOnUiThread {
+                    // This case exercises a mounted, visible window. Keep it offscreen and non-focusable.
+                    primary.isAutoRequestFocus = false
+                    primary.focusableWindowState = false
+                    primary.isUndecorated = true
+                    primary.setBounds(-10_000, -10_000, 1, 1)
+                    primary.isVisible = true
+                }
                 setContent {
                     if (observing.value) {
                         CompositionLocalProvider(LocalDesktopPrimaryWindow provides primary) {

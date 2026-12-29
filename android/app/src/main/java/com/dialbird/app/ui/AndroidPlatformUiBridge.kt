@@ -10,15 +10,14 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
-import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
-import android.view.WindowManager
+import androidx.compose.runtime.remember
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
@@ -43,6 +42,11 @@ import com.dialbird.app.cast.DialbirdCastButton
 import com.dialbird.app.data.config.ParentalBiometricKey
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.activeLocale
@@ -59,6 +63,30 @@ tailrec fun Context.findHostActivity(): Activity? = when (this) {
     else -> null
 }
 
+/** Own only overrides made during this playback session. Other window owners may intervene. */
+internal class WindowBrightnessSession {
+    private var original: Float? = null
+    private var applied: Float? = null
+
+    fun beginOrUpdate(current: Float, next: Float) {
+        if (current != applied) original = current
+        applied = next
+    }
+
+    fun restore(current: Float): Float? {
+        val result = original.takeIf { current == applied }
+        original = null
+        applied = null
+        return result
+    }
+
+    companion object {
+        // OEM settings outside Android's published 8-bit range have no portable denominator.
+        fun systemFraction(level: Int): Float =
+            if (level in 0..255) (level / 255f).coerceAtLeast(0.05f) else 0.5f
+    }
+}
+
 class AndroidPlatformUiBridge(
     context: Context,
     private val hostActivity: Activity?,
@@ -70,10 +98,17 @@ class AndroidPlatformUiBridge(
 
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private val initialWindowBrightness: Float =
-        hostActivity?.window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private val brightness = WindowBrightnessSession()
 
     override val versionName: String = BuildConfig.VERSION_NAME
+    override val supportsSavedPip: Boolean get() = (hostActivity as? MainActivity)?.supportsSavedPip() == true
+    override fun setSavedPipPlayer(player: PlatformSavedRecordingPlayer, attached: Boolean) {
+        (hostActivity as? MainActivity)?.setSavedPipPlayer(player, attached)
+    }
+
+    override fun enterSavedPip() {
+        (hostActivity as? MainActivity)?.enterPip()
+    }
 
     override fun activeLocale(): Locale = DialbirdLocales.activeLocale(appContext)
 
@@ -111,6 +146,9 @@ class AndroidPlatformUiBridge(
             appContext.contentResolver.persistedUriPermissions.any { it.uri == parsed && it.isReadPermission }
         }.getOrDefault(false)
     }
+
+    override fun playlistDocumentName(uriString: String): String? =
+        queryPlaylistDocumentName(appContext, uriString)
 
     override fun takePersistableReadPermission(uriString: String): Boolean {
         if (!isGrantableDocumentReference(uriString)) return false
@@ -158,6 +196,26 @@ class AndroidPlatformUiBridge(
          */
         internal fun isGrantableDocumentReference(uriString: String): Boolean =
             uriString.isNotBlank() && LocalPlaylistReference.isContentUri(uriString)
+
+        /** For display only. Retain the original granted URI for all reads and permissions. */
+        internal fun queryPlaylistDocumentName(context: Context, uriString: String): String? {
+            if (!isGrantableDocumentReference(uriString)) return null
+            return try {
+                context.contentResolver.query(
+                    uriString.toUri(), arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+                )?.use { cursor ->
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (column < 0 || !cursor.moveToFirst()) return@use null
+                    // Do not allow provider-supplied newlines or direction overrides to disguise a suffix.
+                    cursor.getString(column)?.filterNot {
+                        it.isISOControl() || it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069'
+                    }?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            } catch (_: RuntimeException) {
+                // The grant may disappear between selection and display.
+                null
+            }
+        }
 
         internal fun validateExternalHttpUrl(url: String): String? {
             val trimmed = url.trim()
@@ -298,20 +356,27 @@ class AndroidPlatformUiBridge(
         if (winBri >= 0f) return winBri.coerceIn(0.02f, 1f)
         val sys = runCatching {
             Settings.System.getInt(appContext.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
-        }.getOrDefault(128)
-        return (sys / 255f).coerceIn(0.05f, 1f)
+        }.getOrDefault(-1)
+        return WindowBrightnessSession.systemFraction(sys)
     }
 
     override fun setScreenBrightnessFraction(fraction: Float) {
+        if (!fraction.isFinite()) return
         val clamped = fraction.coerceIn(0.02f, 1f)
         hostActivity?.window?.let { win ->
-            win.attributes = win.attributes.apply { screenBrightness = clamped }
+            val attrs = win.attributes
+            brightness.beginOrUpdate(attrs.screenBrightness, clamped)
+            attrs.screenBrightness = clamped
+            win.attributes = attrs
         }
     }
 
     override fun restoreScreenBrightness() {
         hostActivity?.window?.let { win ->
-            win.attributes = win.attributes.apply { screenBrightness = initialWindowBrightness }
+            val attrs = win.attributes
+            val restored = brightness.restore(attrs.screenBrightness) ?: return
+            attrs.screenBrightness = restored
+            win.attributes = attrs
         }
     }
 
@@ -335,20 +400,23 @@ class AndroidPlatformUiBridge(
         }.getOrDefault("")
 
     override suspend fun prefillMultipartTimeline(timeline: MultipartTimeline, uriStrings: List<String>) {
-        super.prefillMultipartTimeline(timeline, uriStrings)
-        if (uriStrings.size < 2) return
-        for ((index, raw) in uriStrings.withIndex()) {
-            if (!raw.startsWith("content:", ignoreCase = true)) continue
-            val duration = runCatching {
-                val retriever = android.media.MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(appContext, Uri.parse(raw))
-                    retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                } finally {
-                    retriever.release()
-                }
-            }.getOrNull()
-            if (duration != null) timeline.updatePartDuration(index, duration)
+        withContext(Dispatchers.IO) {
+            super@AndroidPlatformUiBridge.prefillMultipartTimeline(timeline, uriStrings)
+            if (uriStrings.size < 2) return@withContext
+            for ((index, raw) in uriStrings.withIndex()) {
+                ensureActive()
+                if (!raw.startsWith("content:", ignoreCase = true)) continue
+                val duration = runCatching {
+                    val retriever = android.media.MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(appContext, raw.toUri())
+                        retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                    } finally {
+                        retriever.release()
+                    }
+                }.getOrNull()
+                if (duration != null) timeline.updatePartDuration(index, duration)
+            }
         }
     }
 }
@@ -366,6 +434,33 @@ class AndroidPlatformArtworkHost(
     override fun evictJellyfinDiskCacheKeysAsync(keys: Collection<String>) {
         AndroidArtworkLoaders.evictJellyfinDiskCacheKeysAsync(appContext, keys)
     }
+}
+
+internal enum class CastArtworkSource { DEFAULT, JELLYFIN, NONE }
+
+internal fun castArtworkSource(url: String, protected: Boolean, origin: HttpUrl?): CastArtworkSource {
+    if (url.isBlank()) return CastArtworkSource.NONE
+    if (!protected) return CastArtworkSource.DEFAULT
+    val image = url.toHttpUrlOrNull() ?: return CastArtworkSource.NONE
+    if (origin == null || !IptvHttpClient.sameOrigin(image, origin)) return CastArtworkSource.NONE
+    return CastArtworkSource.JELLYFIN
+}
+
+internal data class CastRemoteState(
+    val cast: CastSessionUiState,
+    val jellyfinPlayback: Boolean,
+    val server: String,
+    val sessionRevision: Int,
+)
+
+internal fun castRemoteState(state: com.dialbird.app.MainUiState): CastRemoteState {
+    val jellyfin = state.singlePlayer.isJellyfinPlayback
+    return CastRemoteState(
+        cast = state.cast,
+        jellyfinPlayback = jellyfin,
+        server = if (jellyfin && state.jellyfin.isConfigured) state.jellyfin.serverUrl else "",
+        sessionRevision = if (jellyfin) state.jellyfin.sessionRevision else 0,
+    )
 }
 
 class AndroidCastUiDelegate(
@@ -390,9 +485,11 @@ class AndroidCastUiDelegate(
         onOpenRemote: () -> Unit,
         modifier: Modifier,
     ) {
-        val state by store.uiState.collectAsStateMultiplatform()
+        val cast = remember(store) {
+            store.uiState.map { it.cast }.distinctUntilChanged()
+        }.collectAsStateMultiplatform(initial = null).value ?: return
         CastMiniControllerBar(
-            castState = state.cast,
+            castState = cast,
             onOpenRemote = onOpenRemote,
             onTogglePlayPause = { store.toggleCastPlayPause() },
             onDisconnect = { store.disconnectCast() },
@@ -416,14 +513,26 @@ class AndroidCastUiDelegate(
         onOpenSleepTimer: () -> Unit,
         onCloseToMiniController: () -> Unit,
     ) {
-        val state by store.uiState.collectAsStateMultiplatform()
+        val state = remember(store) {
+            store.uiState.map(::castRemoteState).distinctUntilChanged()
+        }.collectAsStateMultiplatform(initial = null).value ?: return
+        val host = rememberPlatformArtworkHost()
+        val artwork = logoUrl.ifBlank { state.cast.activeArtworkUrl }.trim()
+        val loader = remember(store, host, artwork, state.jellyfinPlayback, state.server, state.sessionRevision) {
+            val origin = if (state.server.isNotBlank()) store.jellyfinServerHttpOrigin() else null
+            when (castArtworkSource(artwork, state.jellyfinPlayback, origin)) {
+                CastArtworkSource.DEFAULT -> host.defaultImageLoader()
+                CastArtworkSource.JELLYFIN -> host.getOrCreateJellyfinImageLoader(origin)
+                CastArtworkSource.NONE -> null
+            }
+        }
         CastRemotePlayerOverlay(
             castState = state.cast,
             progressFlow = viewModel.castProgress,
             channelTitle = channelTitle,
             channelSubtitle = channelSubtitle,
-            logoUrl = logoUrl,
-            isLive = isLive,
+            logoUrl = artwork,
+            artworkLoader = loader,
             hasFeedOptions = hasFeedOptions,
             feedOptionsCount = feedOptionsCount,
             onOpenRoutePicker = onOpenRoutePicker,

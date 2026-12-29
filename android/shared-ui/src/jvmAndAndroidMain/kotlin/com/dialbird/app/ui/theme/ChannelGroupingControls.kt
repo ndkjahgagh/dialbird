@@ -84,7 +84,7 @@ internal fun ChannelGroupingControls(
             ClubhouseTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text(stringResource(Res.string.guide_ctx_backup_search), color = DialbirdTextMuted, fontSize = 12.sp) },
+                label = { Text(stringResource(Res.string.guide_ctx_backup_search)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -95,6 +95,7 @@ internal fun ChannelGroupingControls(
                 val resource = if (edit is ChannelGrouping.Edit.Split) Res.string.feed_group_split else Res.string.feed_group_merge
                 DialbirdActionPill(
                     label = stringResource(resource, backupChannelLabel(peer, providers, isRtl)),
+                    maxLines = 3,
                     selected = pending == edit,
                     modifier = Modifier.fillMaxWidth(),
                     accentTint = DialbirdGold,

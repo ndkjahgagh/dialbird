@@ -47,6 +47,11 @@ enum RecurringRuleFormat {
         return calendar.standaloneWeekdaySymbols[day % 7]
     }
 
+    static func weekdayList(_ days: Set<Int>, locale: Locale) -> String {
+        let ordered = weekOrder(locale: locale).filter(days.contains).map { weekdayName($0, locale: locale) }
+        return ordered.formatted(.list(type: .and).locale(locale))
+    }
+
     static func clock(_ minutes: Int, use24Hour: Bool, locale: Locale) -> String {
         DialbirdTimeFormatter.formatClockTime(epochSec: Int64(minutes) * 60, use24Hour: use24Hour, timeZone: utc, locale: locale)
     }
@@ -74,8 +79,8 @@ enum RecurringRuleFormat {
             dayText = localize("recurring_every_day", [])
         } else if chosen == Set(1...5) {
             dayText = localize("recurring_weekdays", [])
-        } else if let only = chosen.first {
-            dayText = weekdayName(only, locale: locale)
+        } else if !chosen.isEmpty {
+            dayText = weekdayList(chosen, locale: locale)
         } else {
             return ""
         }
@@ -121,7 +126,7 @@ struct RecurringScheduleSection: View {
     @Binding var end: Int
     let problem: RecurringRuleFormat.Problem?
 
-    private var use24Hour: Bool { model.uiState.use24HourTime }
+    private var use24Hour: Bool { model.shellSlice.use24HourTime }
 
     var body: some View {
         let locale = model.activeLocale

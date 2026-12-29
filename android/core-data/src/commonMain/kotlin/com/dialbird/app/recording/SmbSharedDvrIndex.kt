@@ -136,7 +136,26 @@ object SmbSharedDvrIndex {
         return runCatching { json.decodeFromString<SharedNasDvrIndex>(trimmed) }.getOrNull()
     }
 
-    fun encodeIndex(index: SharedNasDvrIndex): String = json.encodeToString(index)
+    fun encodeIndex(index: SharedNasDvrIndex): String {
+        val limit = 2 * 1024 * 1024
+        val full = json.encodeToString(index)
+        if (full.length <= limit && full.encodeToByteArray().size <= limit) return full
+        // Keep every recording and rating. Commercial markers are optional. Fit
+        // complete marker sets, starting with the most recently updated entries.
+        val rows = index.entries.map { it.copy(adMarkersJson = null) }.toMutableList()
+        var remaining = limit - json.encodeToString(index.copy(entries = rows)).encodeToByteArray().size
+        require(remaining >= 0) { "Shared DVR metadata exceeds the NAS index limit" }
+        for (i in rows.indices.sortedByDescending { rows[it].updatedAtMs }) {
+            val original = index.entries[i]
+            val markers = original.adMarkersJson ?: continue
+            val cost = json.encodeToString(markers).encodeToByteArray().size - 4
+            if (cost <= remaining) {
+                rows[i] = original
+                remaining -= cost
+            }
+        }
+        return json.encodeToString(index.copy(entries = rows))
+    }
 
     fun readIndex(config: SmbDvrConfig): SharedNasDvrIndex? {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return null

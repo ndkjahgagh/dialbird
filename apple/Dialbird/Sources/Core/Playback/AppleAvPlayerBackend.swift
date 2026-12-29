@@ -9,7 +9,8 @@ extension ApplePlayerSlotHandle {
     #if !os(tvOS)
     func setPipActiveFlag(_ active: Bool) {
         stateLock.lock()
-        let wasActive = pipActiveFlag
+        let wasActive = pipActiveFlag || pipStarting
+        pipStarting = false
         pipActiveFlag = active
         stateLock.unlock()
         if slotId == 0 && wasActive && !active {
@@ -27,7 +28,9 @@ extension ApplePlayerSlotHandle {
         stateLock.lock()
         let pip = pipController
         let cachedFlag = pipActiveFlag
+        let starting = pipStarting
         stateLock.unlock()
+        if starting { return true }
         if Thread.isMainThread, let pip {
             let active = pip.isPictureInPictureActive
             setPipActiveFlag(active)
@@ -54,15 +57,20 @@ extension ApplePlayerSlotHandle {
         return (automaticallyWaitsToMinimizeStalling: true, preferredForwardBufferDuration: 0)
     }
 
+    static func primaryPipEligible(slotId: Int32, isMultiView: Bool?) -> Bool {
+        slotId == 0 && isMultiView == false
+    }
+
     #if !os(tvOS)
     func canStartPictureInPicture() -> Bool {
-        guard currentBackend() == .avPlayer,
+        guard currentBackend() == .avPlayer, engine?.externalHandoffAllowed?() == true,
               AVPictureInPictureController.isPictureInPictureSupported() else { return false }
         if Thread.isMainThread {
             stateLock.lock()
             let pip = pipController
+            let primary = Self.primaryPipEligible(slotId: cachedSlotId, isMultiView: currentConfig?.isMultiView)
             stateLock.unlock()
-            return pip?.isPictureInPicturePossible ?? false
+            return primary && pip?.isPictureInPicturePossible == true
         }
         return false
     }
@@ -76,7 +84,7 @@ extension ApplePlayerSlotHandle {
             guard let pip else { return }
             if pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
-            } else if pip.isPictureInPicturePossible {
+            } else if self.canStartPictureInPicture() {
                 pip.startPictureInPicture()
             }
         }
@@ -84,30 +92,50 @@ extension ApplePlayerSlotHandle {
 
     func setupPipIfSupported(layer: AVPlayerLayer) {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+        stateLock.lock()
+        let primary = Self.primaryPipEligible(slotId: cachedSlotId, isMultiView: currentConfig?.isMultiView)
+        stateLock.unlock()
+        guard primary, AVPictureInPictureController.isPictureInPictureSupported() else {
             stateLock.lock()
             let oldPip = pipController
             pipController = nil
             pipDelegate = nil
             pipActiveFlag = false
+            pipStarting = false
+            let observer = pipAvailabilityObserver
+            pipAvailabilityObserver = nil
             stateLock.unlock()
+            observer?.invalidate()
             oldPip?.delegate = nil
+            oldPip?.canStartPictureInPictureAutomaticallyFromInline = false
+            if oldPip?.isPictureInPictureActive == true { oldPip?.stopPictureInPicture() }
+            if oldPip != nil { engine?.onPipAvailabilityChanged?() }
             return
         }
         stateLock.lock()
         let currentPip = pipController
         stateLock.unlock()
+        let autoStart = engine?.externalHandoffAllowed?() == true
+        currentPip?.canStartPictureInPictureAutomaticallyFromInline = autoStart
         if currentPip?.playerLayer !== layer {
             let controller = AVPictureInPictureController(playerLayer: layer)
             let delegate = PipStateDelegate(owner: self)
             controller?.delegate = delegate
+            controller?.canStartPictureInPictureAutomaticallyFromInline = autoStart
+            let observer = controller?.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
+                self?.engine?.onPipAvailabilityChanged?()
+            }
             let isActive = controller?.isPictureInPictureActive ?? false
             stateLock.lock()
             let displacedPip = pipController
+            let previousObserver = pipAvailabilityObserver
+            pipAvailabilityObserver = observer
+            pipStarting = false
             pipDelegate = delegate
             pipController = controller
             pipActiveFlag = isActive
             stateLock.unlock()
+            previousObserver?.invalidate()
             displacedPip?.delegate = nil
         }
     }
@@ -232,6 +260,7 @@ extension ApplePlayerSlotHandle {
         let bufferPolicy = Self.avPlayerBufferingPolicy(isLive: config.isLive)
         let asset = AVURLAsset(url: loadUrl, options: Self.assetOptions(headers: headers))
         let item = AVPlayerItem(asset: asset)
+        item.textStyleRules = engine?.avCaptionRules()
         item.preferredForwardBufferDuration = bufferPolicy.preferredForwardBufferDuration
         // M236: Honor ABR policy on AVPlayer (Force Max lifts peak bitrate caps).
         if config.engineConfig.abrPolicy == .forceMax {
@@ -284,9 +313,6 @@ extension ApplePlayerSlotHandle {
                     generation: expectedGeneration, playing: playing,
                     buffering: buffering, playbackStarted: playing
                 )
-                self.stateLock.lock()
-                let urlSnapshot = self.currentUrl
-                self.stateLock.unlock()
                 self.engine?.updateSlotPlaybackStatus(
                     slotId: self.slotId,
                     status: playing ? .ready : (buffering ? .buffering : .ready),
@@ -296,7 +322,7 @@ extension ApplePlayerSlotHandle {
                 )
                 self.updateNowPlayingInfo(isPlaying: playing)
                 if playing {
-                    self.engine?.updateSlotFirstFrame(slotId: self.slotId, streamUrl: urlSnapshot)
+                    self.sampleAvFirstOutput(generation: expectedGeneration)
                 }
             }
         }
@@ -367,12 +393,9 @@ extension ApplePlayerSlotHandle {
 
         if let renderView {
             let bgOnly = (engine?.backgroundAudioOnly == true)
-            renderView.avPlayerLayer.isHidden = bgOnly
-            let desiredPlayer = bgOnly ? nil : player
-            if renderView.avPlayerLayer.player !== desiredPlayer {
-                renderView.avPlayerLayer.player = desiredPlayer
-            }
+            renderView.presentAvPlayer(bgOnly ? nil : player, visible: !bgOnly)
             renderView.setAvAspect(aspectSnapshot)
+            observeDisplayReadiness(renderView.avPlayerLayer, generation: expectedGeneration)
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         }
 
@@ -403,6 +426,47 @@ extension ApplePlayerSlotHandle {
         updateNowPlayingInfo(isPlaying: shouldPlay)
     }
 
+    func observeDisplayReadiness(_ layer: AVPlayerLayer, generation: UInt64) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let installed = observedDisplayLayer === layer && displayReadyObserver != nil
+        stateLock.unlock()
+        guard !installed else { return }
+        let observer = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            Self.runOnMainAsync { [weak self, weak layer] in
+                guard let self, let layer, self.currentBoundRenderView()?.avPlayerLayer === layer else { return }
+                self.sampleAvFirstOutput(generation: generation)
+            }
+        }
+        stateLock.lock()
+        guard openGeneration == generation else {
+            stateLock.unlock()
+            observer.invalidate()
+            return
+        }
+        let previous = displayReadyObserver
+        displayReadyObserver = observer
+        observedDisplayLayer = layer
+        stateLock.unlock()
+        previous?.invalidate()
+    }
+
+    // A ready item or an advancing audio clock alone does not imply a decoded video frame.
+    func sampleAvFirstOutput(generation: UInt64) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard currentBackend() == .avPlayer,
+              let engine, let state = engine.slotState(slotId: slotId), !state.firstFrameRendered,
+              state.isPlaying, !state.isBuffering, isCurrentGeneration(generation),
+              let player = currentAvPlayerRef(), player.timeControlStatus == .playing,
+              let item = player.currentItem, item.status == .readyToPlay else { return }
+        let layer = currentBoundRenderView()?.avPlayerLayer
+        let displayed = layer?.player === player && layer?.isReadyForDisplay == true
+        let audioOnly = item.presentationSize == .zero &&
+            item.tracks.contains { $0.assetTrack?.mediaType == .audio } &&
+            !item.tracks.contains { $0.assetTrack?.mediaType == .video }
+        guard displayed || audioOnly || engine.backgroundAudioOnly || player.isExternalPlaybackActive else { return }
+        engine.reportFirstOutput(slotId: slotId, generation: state.prepGen, streamUrl: state.currentStreamUrl)
+    }
     private func handleAvItemStatusChange(_ item: AVPlayerItem, expectedGeneration: UInt64) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard isCurrentGeneration(expectedGeneration) else { return }
@@ -416,7 +480,6 @@ extension ApplePlayerSlotHandle {
             engine?.updateSlotSeekable(slotId: slotId, isSeekable: !item.seekableTimeRanges.isEmpty)
             refreshAvTracks(item: item, expectedGeneration: expectedGeneration)
             stateLock.lock()
-            let urlSnapshot = currentUrl
             let audio = selectedAudioOverride
             let subtitle = selectedSubtitleOverride
             stateLock.unlock()
@@ -426,14 +489,16 @@ extension ApplePlayerSlotHandle {
             if let subtitle, subtitle == "no" || subtitle.hasPrefix("av:sub:") {
                 selectAvPlayerTrack(type: .text, trackId: subtitle)
             }
+            let control = currentAvPlayerRef()?.timeControlStatus
+            let waiting = control == .waitingToPlayAtSpecifiedRate
             engine?.updateSlotPlaybackStatus(
                 slotId: slotId,
-                status: .ready,
-                isPlaying: currentAvPlayerRef()?.rate ?? 0 > 0,
-                isBuffering: false,
+                status: waiting ? .buffering : .ready,
+                isPlaying: control == .playing,
+                isBuffering: waiting,
                 isConnecting: false
             )
-            engine?.updateSlotFirstFrame(slotId: slotId, streamUrl: urlSnapshot)
+            sampleAvFirstOutput(generation: expectedGeneration)
         case .failed:
             reportAvError(item.error as NSError?, item: item, expectedGeneration: expectedGeneration)
         default:
@@ -498,11 +563,11 @@ extension ApplePlayerSlotHandle {
                     displayAspectRatio: Float(effectiveSize.width / effectiveSize.height),
                     hdrFormat: metrics.hdr
                 )
-                self.applyDisplayCriteriaAfrIfNeeded(fps: metrics.fps, hdrFormat: metrics.hdr, width: w, height: h)
+                self.applyDisplayCriteriaAfrIfNeeded(
+                    fps: metrics.fps, hdrFormat: metrics.hdr, width: w, height: h,
+                    expectedGeneration: expectedGeneration, sourceDescription: metrics.description
+                )
             }
-            self.stateLock.lock()
-            let doviMode = self.currentConfig?.engineConfig.doviProfile7Mode.name ?? ""
-            self.stateLock.unlock()
             let tel = AppleStreamFormatClassifier.classify(
                 gamma: metrics.hdr,
                 videoCodec: metrics.videoSubType,
@@ -515,8 +580,7 @@ extension ApplePlayerSlotHandle {
                 aspectRatio: (w > 0 && h > 0) ? Float(Double(w) / Double(h)) : 0,
                 width: w,
                 height: h,
-                fps: metrics.fps,
-                doviConversionMode: doviMode
+                fps: metrics.fps
             )
             self.engine?.updateFormatTelemetry(slotId: self.slotId, tel, bumpRevision: w > 0 && h > 0)
         }
@@ -528,6 +592,7 @@ extension ApplePlayerSlotHandle {
         hdr: String,
         videoSubType: String,
         naturalSize: CGSize,
+        description: CMVideoFormatDescription?,
         audioCodec: String,
         audioTitle: String,
         audioChannels: Int32,
@@ -537,6 +602,7 @@ extension ApplePlayerSlotHandle {
         var hdr = "SDR"
         var videoSubType = ""
         var trackSize: CGSize = .zero
+        var sourceDescription: CMVideoFormatDescription?
         // M136: For HLS assets, AVURLAsset exposes no tracks; fall back to AVPlayerItem.tracks[].assetTrack.
         var videoTrack: AVAssetTrack? = nil
         var liveTrackFps: Float = 0
@@ -558,16 +624,16 @@ extension ApplePlayerSlotHandle {
                 trackSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
             }
             if let descs = try? await videoTrack.load(.formatDescriptions), let desc = descs.first {
-                let subType = CMFormatDescriptionGetMediaSubType(desc)
-                videoSubType = Self.fourCCString(subType)
-                if let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any],
-                   let transfer = exts[kCVImageBufferTransferFunctionKey as String] as? String {
+                sourceDescription = desc
+                videoSubType = Self.fourCCString(CMFormatDescriptionGetMediaSubType(desc))
+                if ["dvh1", "dvhe", "dvav", "dva1", "dav1"].contains(videoSubType.lowercased()) {
+                    hdr = "Dolby Vision"
+                } else if let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any],
+                          let transfer = exts[kCVImageBufferTransferFunctionKey as String] as? String {
                     if transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) {
                         hdr = "HLG"
                     } else if transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
-                        // 'dvh1' / 'dvhe' / 'dvav' / 'dva1' indicate Dolby Vision
-                        let isDv = (subType == 0x64766831 || subType == 0x64766865 || subType == 0x64766176 || subType == 0x64766131)
-                        hdr = isDv ? "Dolby Vision" : "HDR10"
+                        hdr = "HDR10"
                     }
                 }
             }
@@ -576,8 +642,9 @@ extension ApplePlayerSlotHandle {
         var audioTitle = ""
         var audioChannels: Int32 = 2
         var audioSampleRateHz: Int32 = 48000
-        if let audioTracks = try? await item.asset.loadTracks(withMediaType: .audio),
-           let aTrack = audioTracks.first {
+        let audioTracks = try? await item.asset.loadTracks(withMediaType: .audio)
+        let enabledAudio = item.tracks.first { $0.isEnabled && $0.assetTrack?.mediaType == .audio }
+        if let aTrack = enabledAudio?.assetTrack ?? audioTracks?.first {
             if let descs = try? await aTrack.load(.formatDescriptions), let desc = descs.first {
                 audioCodec = Self.fourCCString(CMFormatDescriptionGetMediaSubType(desc))
                 if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
@@ -590,7 +657,7 @@ extension ApplePlayerSlotHandle {
            let selected = item.currentMediaSelection.selectedMediaOption(in: group) {
             audioTitle = selected.displayName
         }
-        return (nominalFps > 0 ? nominalFps : 0, hdr, videoSubType, trackSize, audioCodec, audioTitle, audioChannels, audioSampleRateHz)
+        return (nominalFps > 0 ? nominalFps : 0, hdr, videoSubType, trackSize, sourceDescription, audioCodec, audioTitle, audioChannels, audioSampleRateHz)
     }
 
     private static func fourCCString(_ code: FourCharCode) -> String {
@@ -707,7 +774,7 @@ extension ApplePlayerSlotHandle {
                             rawLabel: opt.displayName,
                             channelCount: 2,
                             mimeType: "",
-                            isDefault: idx == 0,
+                            isDefault: opt == audioGroup.defaultOption,
                             trackId: "av:audio:\(idx)"
                         )
                     )
@@ -731,7 +798,7 @@ extension ApplePlayerSlotHandle {
                             rawLabel: opt.displayName,
                             channelCount: 0,
                             mimeType: "",
-                            isDefault: idx == 0,
+                            isDefault: opt == textGroup.defaultOption,
                             trackId: "av:sub:\(idx)",
                             isForced: isForced,
                             isHearingImpaired: isHearingImpaired
@@ -769,25 +836,34 @@ extension ApplePlayerSlotHandle {
         fps: Float,
         hdrFormat: String,
         width: Int32 = 1920,
-        height: Int32 = 1080
+        height: Int32 = 1080,
+        expectedGeneration: UInt64,
+        sourceDescription: CMVideoFormatDescription? = nil
     ) {
         #if os(tvOS)
+        guard slotId == 0 else { return }
         stateLock.lock()
         let cfg = currentConfig
         stateLock.unlock()
-        guard slotId == 0,
-              let cfg,
-              cfg.engineConfig.afrMode != .off,
-              fps > 1.0 else { return }
-        if let scope = engine?.afrScopeProvider?() {
-            if scope == .vodOnly && cfg.isLive { return }
-            if scope == .liveOnly && !cfg.isLive { return }
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        let scope = engine?.afrScopeProvider?()
+        guard let cfg, cfg.engineConfig.afrMode != .off, !cfg.isMultiView,
+              !(scope == .vodOnly && cfg.isLive), !(scope == .liveOnly && !cfg.isLive),
+              fps.isFinite, fps > 1.0, fps < 1000 else {
+            clearDisplayCriteriaAfrIfNeeded(expectedGeneration: expectedGeneration)
+            return
         }
 
         let primaries: CFString
         let transfer: CFString
         let matrix: CFString
         let normalizedHdr = hdrFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedHdr.contains("dolby") && sourceDescription == nil {
+            // libmpv has no Dolby Vision sample description. A synthetic PQ
+            // description would incorrectly force HDR10. Return control to tvOS.
+            clearDisplayCriteriaAfrIfNeeded(expectedGeneration: expectedGeneration)
+            return
+        }
         if normalizedHdr == "hlg" || normalizedHdr.contains("hlg") {
             primaries = kCMFormatDescriptionColorPrimaries_ITU_R_2020
             transfer = kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG
@@ -795,8 +871,7 @@ extension ApplePlayerSlotHandle {
         } else if normalizedHdr == "hdr10"
             || normalizedHdr == "hdr10+"
             || normalizedHdr == "hdr"
-            || normalizedHdr.contains("hdr10")
-            || normalizedHdr.contains("dolby") {
+            || normalizedHdr.contains("hdr10") {
             primaries = kCMFormatDescriptionColorPrimaries_ITU_R_2020
             transfer = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
             matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
@@ -811,21 +886,25 @@ extension ApplePlayerSlotHandle {
             kCMFormatDescriptionExtension_TransferFunction: transfer,
             kCMFormatDescriptionExtension_YCbCrMatrix: matrix,
         ]
-        var formatDesc: CMVideoFormatDescription?
-        let status = CMVideoFormatDescriptionCreate(
-            allocator: kCFAllocatorDefault,
-            codecType: kCMVideoCodecType_HEVC,
-            width: Int32(max(width, 1920)),
-            height: Int32(max(height, 1080)),
-            extensions: extDict as CFDictionary,
-            formatDescriptionOut: &formatDesc
-        )
-        guard status == noErr, let desc = formatDesc else { return }
+        var formatDesc = sourceDescription
+        if formatDesc == nil {
+            let status = CMVideoFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                codecType: kCMVideoCodecType_HEVC,
+                width: max(width, 1),
+                height: max(height, 1),
+                extensions: extDict as CFDictionary,
+                formatDescriptionOut: &formatDesc
+            )
+            guard status == noErr else { return }
+        }
+        guard let desc = formatDesc else { return }
 
         // M149: Cache last applied AFR key so identical rate/dynamic range never triggers a redundant HDMI mode switch.
-        let afrKey = "\(Int32((fps * 100.0).rounded()))|\(normalizedHdr)"
+        let afrKey = "\(Int32((fps * 100.0).rounded()))|\(normalizedHdr)|\(width)x\(height)"
         stateLock.lock()
-        let expectedGen = openGeneration
+        guard openGeneration == expectedGeneration else { stateLock.unlock(); return }
+        let expectedGen = expectedGeneration
         if lastAppliedAfrKey == afrKey {
             pendingAfr = nil
             stateLock.unlock()
@@ -872,14 +951,21 @@ extension ApplePlayerSlotHandle {
         #endif
     }
 
-    func clearDisplayCriteriaAfrIfNeeded() {
+    func clearDisplayCriteriaAfrIfNeeded(expectedGeneration: UInt64? = nil) {
         #if os(tvOS)
         guard cachedSlotId == 0 else { return }
         stateLock.lock()
+        if let expectedGeneration, expectedGeneration != openGeneration {
+            stateLock.unlock()
+            return
+        }
+        let hadCriteria = lastAppliedAfrKey != nil || pendingAfr != nil
         lastAppliedAfrKey = nil
         pendingAfr = nil
         stateLock.unlock()
-        Self.runOnMainAsync {
+        guard hadCriteria else { return }
+        Self.runOnMainAsync { [weak self] in
+            if let self, let expectedGeneration, !self.isCurrentGeneration(expectedGeneration) { return }
             for scene in UIApplication.shared.connectedScenes {
                 guard let ws = scene as? UIWindowScene else { continue }
                 for window in ws.windows {

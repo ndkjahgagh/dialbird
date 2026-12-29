@@ -127,6 +127,7 @@ class WaveP34ASchedulersTest {
         val oldAgent = tempFolder.newFile("old-agent")
         val desired = mapOf("rec1" to System.currentTimeMillis() + 600_000L)
         var enabled = true
+        var active = true
         var listedTimer = ""
         val commands = mutableListOf<List<String>>()
         fun scheduler(agent: File) = LinuxSystemdScheduler(
@@ -134,7 +135,7 @@ class WaveP34ASchedulersTest {
             commandRunner = { cmd ->
                 commands.add(cmd)
                 when {
-                    "list-units" in cmd -> Result.success(listedTimer)
+                    "list-units" in cmd -> Result.success(if (active || "--state=active" !in cmd) listedTimer else "")
                     "list-unit-files" in cmd -> Result.success("$listedTimer " + if (enabled) "enabled" else "disabled")
                     else -> Result.success("")
                 }
@@ -167,6 +168,9 @@ class WaveP34ASchedulersTest {
         enabled = false
         verifyRepair(original)
         enabled = true
+        active = false
+        verifyRepair(original)
+        active = true
         assertTrue(oldAgent.delete())
         val moved = scheduler(tempFolder.newFile("new-agent"))
         verifyRepair(moved)
@@ -189,7 +193,9 @@ class WaveP34ASchedulersTest {
             agentExeOverride = fakeAgent,
             commandRunner = { cmd ->
                 commands.add(cmd)
-                if ("list-unit-files" in cmd) {
+                if ("--state=active" in cmd) {
+                    Result.success(cmd.filter { it.endsWith(".timer") }.joinToString("\n") { "$it loaded active waiting" })
+                } else if ("list-unit-files" in cmd) {
                     Result.success(cmd.filter { it.endsWith(".timer") }.reversed().joinToString("\n") {
                         if (it == disabledTimer) "$it disabled enabled" else "$it enabled disabled"
                     })

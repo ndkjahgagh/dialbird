@@ -123,6 +123,8 @@ data class VodWatchlistItem(
     val addedAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
+    /** Null means this legacy entry has no verified provider classification. */
+    val isAdult: Boolean? = null,
 )
 
 /** Generic Apple names and typed Compose names refer to the same library item. */

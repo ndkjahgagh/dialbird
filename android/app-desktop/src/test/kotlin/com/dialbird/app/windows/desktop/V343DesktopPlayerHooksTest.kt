@@ -514,6 +514,22 @@ class V343DesktopPlayerHooksTest {
         assertFalse(controls.isBackendAttached)
         assertEquals("closing clears the OS media session", WindowsSystemMediaControls.MediaState(active = false), applied.last())
 
+        var attachCloses = 0
+        val throwsDuringAttach = WindowsSystemMediaControls(
+            onButton = {},
+            backendFactory = {
+                object : WindowsSystemMediaControls.Backend {
+                    override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean = error("partial attach")
+                    override fun apply(state: WindowsSystemMediaControls.MediaState) = Unit
+                    override fun close() { attachCloses++ }
+                }
+            },
+        )
+        throwsDuringAttach.updateHandle(42L, WindowsSystemMediaControls.MediaState(active = true))
+        throwsDuringAttach.awaitIdle()
+        throwsDuringAttach.close()
+        assertEquals(1, attachCloses)
+
         // A native failure disables the bridge for the session instead of throwing into the UI.
         var failingCreated = 0
         val failing = WindowsSystemMediaControls(

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">परिवार के वीडियो</string>
+    <string name="family_lib_intro">ऑफ़लाइन देखने के लिए वीडियो चुनें।</string>
+    <string name="family_lib_empty">कोई वयस्क इस डिवाइस से और वीडियो जोड़ सकता है।</string>
+    <string name="family_lib_privacy">निजता</string>
+    <string name="family_lib_parent">माता-पिता के लिए</string>
+    <string name="family_lib_manage">परिवार के वीडियो चुनें</string>
+    <string name="family_lib_instructions">सिर्फ़ वे MP4 वीडियो चुनें जिन्हें आपने बच्चों के लिए जाँच लिया है। Dialbird इस डिवाइस पर निजी कॉपी रखता है। कॉपी हटाने से मूल फ़ाइल नहीं हटती। अधिकतम 12 वीडियो, हर एक 512 MB तक और कुल 2 GB तक।</string>
+    <string name="family_lib_add">वीडियो जोड़ें</string>
+    <string name="family_lib_done">हो गया</string>
+    <string name="family_lib_busy">वीडियो अपडेट किए जा रहे हैं…</string>
+    <string name="family_lib_added">वीडियो जोड़ दिया गया।</string>
+    <string name="family_lib_removed">कॉपी हटा दी गई।</string>
+    <string name="family_lib_failed">लाइब्रेरी अपडेट नहीं हुई। खाली जगह जाँचें और इस डिवाइस पर मौजूद MP4 चुनें।</string>
+    <string name="family_lib_no_picker">इस डिवाइस पर फ़ाइल चुनने की सुविधा उपलब्ध नहीं है।</string>
+    <string name="family_lib_number">वीडियो %1$d</string>
+    <string name="family_lib_remove">हटाएँ</string>
+    <string name="family_lib_remove_number">वीडियो %1$d हटाएँ</string>
+    <string name="family_lib_sample">झील पर सूर्यास्त</string>
+    <string name="family_lib_error">इस डिवाइस पर यह वीडियो नहीं चल सकता।</string>
+    <string name="family_lib_back">वापस</string>
+    <string name="family_lib_rewind">10 सेकंड पीछे जाएँ</string>
+    <string name="family_lib_forward">10 सेकंड आगे जाएँ</string>
+    <string name="family_lib_play">चलाएँ</string>
+    <string name="family_lib_pause">रोकें</string>
+    <string name="family_lib_replay">फिर चलाएँ</string>
+</resources>

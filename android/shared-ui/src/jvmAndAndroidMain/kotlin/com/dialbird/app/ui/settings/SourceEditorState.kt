@@ -3,6 +3,8 @@ package com.dialbird.app.ui.settings
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -17,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +31,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
@@ -156,6 +162,7 @@ fun UserAgentPresetRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SourceTextField(
     value: String,
@@ -167,21 +174,40 @@ internal fun SourceTextField(
     placeholder: @Composable (() -> Unit)? = null,
     supportingText: @Composable (() -> Unit)? = null,
     isError: Boolean = false,
+    rejection: SourceFieldRejection? = null,
     colors: androidx.compose.material3.TextFieldColors = editorFieldColors(),
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     forceLtr: Boolean = false,
 ) {
+    val reveal = remember { BringIntoViewRequester() }
+    LaunchedEffect(rejection) {
+        if (rejection != null) {
+            withFrameNanos { }
+            reveal.bringIntoView()
+        }
+    }
     ClubhouseTextField(
         value = value,
-        onValueChange = onValueChange,
-        modifier = modifier,
+        onValueChange = { next ->
+            if (next != value) rejection?.onEdited?.invoke()
+            onValueChange(next)
+        },
+        modifier = modifier.bringIntoViewRequester(reveal),
         enabled = enabled,
         singleLine = singleLine,
         label = label,
         placeholder = placeholder,
-        supportingText = supportingText,
-        isError = isError,
+        supportingText = if (rejection == null) supportingText else {
+            {
+                Text(
+                    rejection.message, color = DialbirdRose, fontSize = 12.sp,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+        },
+        isError = isError || rejection != null,
+        errorMessage = rejection?.message,
         colors = colors,
         keyboardOptions = keyboardOptions,
         visualTransformation = visualTransformation,
@@ -203,10 +229,19 @@ internal fun Modifier.followEditorFocus(width: Dp, height: Dp): Modifier {
     return this.bringIntoViewRequester(requester).onFocusChanged { focused = it.hasFocus }
 }
 
+// Android TV's pivot can scroll a visible field and its caret to competing positions.
+// Use the default minimum displacement for the editor, including the IME and error reveal.
+@OptIn(ExperimentalFoundationApi::class)
+private object SourceFormScrollSpec : BringIntoViewSpec
+
 // Keep the same field composition during rotation so the focused editor and IME survive.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SourceFormLayout(sideActions: Boolean, modifier: Modifier, content: @Composable () -> Unit) {
-    Layout(modifier = modifier, content = content) { children, bounds ->
+    Layout(
+        modifier = modifier,
+        content = { CompositionLocalProvider(LocalBringIntoViewSpec provides SourceFormScrollSpec, content = content) },
+    ) { children, bounds ->
         val width = bounds.maxWidth
         val height = bounds.maxHeight
         val gap = 8.dp.roundToPx()

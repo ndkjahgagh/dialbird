@@ -1,11 +1,19 @@
 import SwiftUI
 import DialbirdCore
 
+private struct GuideCatchupRequest: Equatable {
+    let channel: ChannelEntity
+    let programme: EpgProgramEntity?
+    let profileId: String
+    let showOnDemand: Bool
+    let downloadIds: Set<String>
+}
+
 /// Inspector pane, compact preview bar, and per-channel options sheet split from `LiveGuideView` (`A-MOD-1`, `A-PARITY-2`).
 extension LiveGuideView {
     @ViewBuilder
     func inspectorPane(channel ch: ChannelEntity, state st: MainUiState, selectedProgram: EpgProgramEntity?) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+        let nowSec = guideNowSec
         // Bounded 24-hour window around now/selected programme instead of bridging all 7 days eagerly.
         let centerSec = selectedProgram?.startEpochSec ?? nowSec
         let progs = AppleModelBuilders.shared.programsInWindowForChannel(
@@ -17,7 +25,10 @@ extension LiveGuideView {
         let targetProg = selectedProgram
             ?? AppleModelBuilders.shared.nowAndNextProgram(state: st, channelId: ch.channelId, nowSec: nowSec).current
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
-        let catchupTaskKey = "\(ch.channelId)|\(targetProg?.startEpochSec ?? 0)|\(st.activeProfile.id)|\(st.vodDownloads.count)"
+        let catchupTaskKey = GuideCatchupRequest(
+            channel: ch, programme: targetProg, profileId: st.activeProfile.id,
+            showOnDemand: model.shellSlice.showOnDemandTab, downloadIds: model.catalogSlice.downloadIds
+        )
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -41,6 +52,7 @@ extension LiveGuideView {
                                     .padding(4)
                             }
                             .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                            .environment(\.dialbirdTheme, theme.darkOverlayTheme)
                             .accessibilityLabel(model.loc("a11y_stop_preview"))
                         }
                     }
@@ -89,8 +101,7 @@ extension LiveGuideView {
                                 overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
                             )
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                        .buttonStyle(.dialbirdPrimary)
 
                         Button(model.loc("guide_watch_live")) {
                             showCompactInspector = false
@@ -109,8 +120,7 @@ extension LiveGuideView {
                             scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                         }
                         .disabled(recordingPending)
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                        .buttonStyle(.dialbirdPrimary)
 
                         Button(model.loc("guide_watch_live")) {
                             showCompactInspector = false
@@ -136,8 +146,7 @@ extension LiveGuideView {
                                 guideProgramStartSec: targetProg.map { KotlinLong(value: $0.startEpochSec) }
                             )
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                        .buttonStyle(.dialbirdPrimary)
                     }
 
                     if !st.isMutationRestricted {
@@ -163,7 +172,7 @@ extension LiveGuideView {
                 }
 
                 if let prog = targetProg {
-                    let isFollowed = st.followedProgrammes.contains {
+                    let isFollowed = model.catalogSlice.followedProgrammes.contains {
                         !$0.deleted &&
                         $0.titleQuery.caseInsensitiveCompare(prog.title) == .orderedSame &&
                         ($0.channelId == nil || $0.channelId == ch.channelId)
@@ -181,7 +190,7 @@ extension LiveGuideView {
                                     .font(DialbirdTheme.font(12))
                                     .foregroundStyle(theme.textMuted)
                             }
-                            ScrollView(.horizontal, showsIndicators: false) {
+                            DialbirdShelf {
                                 HStack(spacing: 8) {
                                     Button {
                                         _ = model.store.toggleFollowProgramme(
@@ -233,7 +242,7 @@ extension LiveGuideView {
 
                                     if eligibility.canSetReminder {
                                         let reminder = ReminderLookup.forProgram(
-                                            channelId: ch.channelId, startEpochSec: prog.startEpochSec, in: st.reminders
+                                            channelId: ch.channelId, startEpochSec: prog.startEpochSec, in: model.catalogSlice.reminders
                                         )
                                         Button(model.loc(reminder == nil ? "guide_set_reminder" : "guide_cancel_reminder")) {
                                             if let reminder {
@@ -262,7 +271,7 @@ extension LiveGuideView {
                     Text(model.loc("nav_tv_guide"))
                         .font(DialbirdTheme.font(13, weight: .bold))
                         .foregroundStyle(theme.textMuted)
-                    ForEach(Array(progs.prefix(12).enumerated()), id: \.offset) { _, prog in
+                    ForEach(progs.prefix(12), id: \.startEpochSec) { prog in
                         Button {
                             inspectedChannel = ch
                             inspectedProgram = prog
@@ -288,7 +297,7 @@ extension LiveGuideView {
         }
         .task(id: catchupTaskKey) {
             canArchiveCatchup = false
-            guard let prog = targetProg else { return }
+            guard catchupTaskKey.showOnDemand, let prog = targetProg else { return }
             let ok = (try? await model.store.canSaveCatchup(channel: ch, program: prog))?.boolValue == true
             if !Task.isCancelled { canArchiveCatchup = ok }
         }
@@ -296,7 +305,7 @@ extension LiveGuideView {
 
     @ViewBuilder
     func compactChannelListPreviewBar(channel ch: ChannelEntity, state st: MainUiState) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+        let nowSec = guideNowSec
         let cur = AppleModelBuilders.shared.nowAndNextProgram(state: st, channelId: ch.channelId, nowSec: nowSec).current
         let isPreviewing = st.guidePreviewChannelId == ch.channelId
 
@@ -399,32 +408,34 @@ extension LiveGuideView {
 
                 // A-PARITY-2: Per-channel EPG offset, custom EPG TVG ID, backup channel & order controls.
                 Section(model.loc("guide_ctx_epg_offset_min", Int64(channelEpgOffsetInput))) {
-                    HStack(spacing: 8) {
-                        Button("-60m") {
-                            channelEpgOffsetInput = max(-720, channelEpgOffsetInput - 60)
-                            model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
+                    DialbirdShelf {
+                        HStack(spacing: 8) {
+                            Button("-60m") {
+                                channelEpgOffsetInput = max(-720, channelEpgOffsetInput - 60)
+                                model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
+                            }
+                            .buttonStyle(.bordered)
+                            Button("-30m") {
+                                channelEpgOffsetInput = max(-720, channelEpgOffsetInput - 30)
+                                model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
+                            }
+                            .buttonStyle(.bordered)
+                            Button(model.loc("common_reset")) {
+                                channelEpgOffsetInput = 0
+                                model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: 0)
+                            }
+                            .buttonStyle(.bordered)
+                            Button("+30m") {
+                                channelEpgOffsetInput = min(720, channelEpgOffsetInput + 30)
+                                model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
+                            }
+                            .buttonStyle(.bordered)
+                            Button("+60m") {
+                                channelEpgOffsetInput = min(720, channelEpgOffsetInput + 60)
+                                model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
-                        Button("-30m") {
-                            channelEpgOffsetInput = max(-720, channelEpgOffsetInput - 30)
-                            model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
-                        }
-                        .buttonStyle(.bordered)
-                        Button(model.loc("common_reset")) {
-                            channelEpgOffsetInput = 0
-                            model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: 0)
-                        }
-                        .buttonStyle(.bordered)
-                        Button("+30m") {
-                            channelEpgOffsetInput = min(720, channelEpgOffsetInput + 30)
-                            model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
-                        }
-                        .buttonStyle(.bordered)
-                        Button("+60m") {
-                            channelEpgOffsetInput = min(720, channelEpgOffsetInput + 60)
-                            model.store.setChannelEpgOffset(channelId: ch.channelId, offsetMinutes: Int32(channelEpgOffsetInput))
-                        }
-                        .buttonStyle(.bordered)
                     }
 
                     TextField(model.loc("guide_ctx_custom_epg_id"), text: $customEpgTvgIdInput)
@@ -642,8 +653,7 @@ extension LiveGuideView {
                                         pendingGroupingChoice = nil
                                         groupingExpanded = false
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(theme.accent)
+                                    .buttonStyle(.dialbirdPrimary)
                                 }
                             }
                         }

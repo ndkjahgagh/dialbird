@@ -23,6 +23,7 @@ class LanOnboardingCallbacks(
     val editorHandler: LanPlaylistEditorHandler?,
     /** Editor page HTML, or null when the platform does not bundle it (the `/editor` route then answers 404). */
     val editorHtmlProvider: () -> String?,
+    val onCloneTransferComplete: (Long) -> Unit = {},
 )
 
 /** What the LAN onboarding domain needs from DialbirdStore. Never called from construction. */

@@ -1,6 +1,7 @@
 package com.dialbird.app.ui.multiview
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,13 +85,18 @@ internal fun LiveMatchPickerDialog(
         title = "${stringResource(Res.string.multiview_pick_live_match)} · ${stringResource(Res.string.multiview_tile_number, slotIndex + 1)}",
         onDismissRequest = onDismiss,
         maxWidth = 520.dp,
-        initialFocusRequester = firstFocus,
+        initialFocusRequester = firstFocus.takeIf { uniqueGames.isNotEmpty() },
+        autoFocusCloseOnTv = true,
     ) {
+        if (uniqueGames.isEmpty()) {
+            Text(stringResource(Res.string.sports_no_events_title), color = DialbirdTextMuted, fontSize = 14.sp)
+            return@AdaptiveDialogScaffold
+        }
         LazyColumn(
             modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            itemsIndexed(uniqueGames, key = { _, g -> g.gameId }) { idx, game ->
+            itemsIndexed(uniqueGames, key = { _, g -> g.gameId }, contentType = { _, _ -> "live_match" }) { idx, game ->
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let {
                         if (idx == 0) it.focusRequester(firstFocus) else it
@@ -281,6 +289,17 @@ internal fun MultiViewPickerOverlay(
             if (swapTileIndex == null) addAll(initialChannels.take(maxSelectable))
         }
     }
+    // Reconcile against the complete roster, independent of the temporary search filter.
+    androidx.compose.runtime.LaunchedEffect(channels, picked) {
+        val ids = picked.map { it.channelId }
+        val eligible = withContext(Dispatchers.Default) {
+            channels.asSequence().filter { it.channelId in ids }.associateBy { it.channelId }
+        }
+        if (picked.map { it.channelId } == ids) {
+            picked.clear()
+            picked.addAll(ids.mapNotNull { eligible[it] })
+        }
+    }
     var query by remember { mutableStateOf("") }
     // UI-P0-09: Debounce & offload O(20k) playlist filtering to Dispatchers.Default.
     val filtered by produceState(initialValue = channels, channels, query) {
@@ -341,17 +360,7 @@ internal fun MultiViewPickerOverlay(
                 val existingTileIdx = if (swapTileIndex != null) {
                     initialChannels.indexOfFirst { it.channelId == ch.channelId }.takeIf { it >= 0 && it != swapTileIndex }
                 } else null
-                DialbirdDoubleRingCard(
-                    onClick = {
-                        if (swapTileIndex != null) {
-                            if (existingTileIdx == null) onLaunch(listOf(ch))
-                        } else if (isSelected) {
-                            picked.removeAll { it.channelId == ch.channelId }
-                        } else if (picked.size < maxSelectable) {
-                            picked.add(ch)
-                        }
-                    },
-                ) {
+                val option: @Composable () -> Unit = {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -374,6 +383,19 @@ internal fun MultiViewPickerOverlay(
                             DialbirdMetadataTag(stringResource(Res.string.multiview_tile_number, existingTileIdx + 1), DialbirdAccentText)
                         }
                     }
+                }
+                if (existingTileIdx != null || (swapTileIndex == null && !isSelected && picked.size >= maxSelectable)) {
+                    Box(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { disabled() }) { option() }
+                } else {
+                    DialbirdDoubleRingCard(
+                        onClick = {
+                            when {
+                                swapTileIndex != null -> onLaunch(listOf(ch))
+                                isSelected -> picked.removeAll { it.channelId == ch.channelId }
+                                picked.size < maxSelectable -> picked.add(ch)
+                            }
+                        },
+                    ) { option() }
                 }
             }
         }

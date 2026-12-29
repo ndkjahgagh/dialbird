@@ -20,6 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -37,16 +41,20 @@ import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+import java.time.Instant
+import java.time.LocalDate
 import java.util.Locale
 import java.util.TimeZone
 
@@ -71,6 +79,11 @@ internal fun ProgramDetailHost(
 ) {
     val canMutate = !state.isMutationRestricted
     val dvrEnabled = state.enabledModules.effectiveDvr
+    val followed = state.followedProgrammes.firstOrNull { rule ->
+        !rule.deleted && program.title.isNotBlank() &&
+            rule.titleQuery.equals(program.title.trim(), ignoreCase = true) &&
+            (rule.channelId.isNullOrBlank() || rule.channelId == channel.channelId)
+    }
     ProgramDetailDialog(
         channel = channel,
         program = program,
@@ -96,11 +109,7 @@ internal fun ProgramDetailHost(
         showAsInspector = showAsInspector,
         allowCatchup = allowCatchup,
         isSyntheticCatchupEligible = isSyntheticCatchupEligible,
-        isFollowedProgramme = program.title.isNotBlank() && state.followedProgrammes.any { rule ->
-            !rule.deleted &&
-                rule.titleQuery.equals(program.title.trim(), ignoreCase = true) &&
-                (rule.channelId.isNullOrBlank() || rule.channelId == channel.channelId)
-        },
+        isFollowedProgramme = followed != null,
         canRecord = dvrEnabled && canMutate,
         canFollowProgramme = canMutate,
         canManageReminders = canMutate,
@@ -138,7 +147,8 @@ internal fun ProgramDetailHost(
         },
         onToggleFollowProgramme = {
             if (canMutate) {
-                viewModel.toggleFollowProgramme(
+                if (followed != null) viewModel.removeFollowedProgramme(followed.id)
+                else viewModel.toggleFollowProgramme(
                     title = program.title,
                     channelId = channel.channelId,
                     channelName = channel.title,
@@ -229,49 +239,42 @@ fun ProgramDetailDialog(
         )
     }
     val initialFocusKind = actionPlan.initialFocusAction?.kind
-    var confirmedTarget by remember(channel.channelId, program) { mutableStateOf<GuideRecordingMatch?>(null) }
-    val match = remember(channel, program, recordings, dispatcharrRecordings) {
-        findGuideRecording(channel, program, recordings, dispatcharrRecordings)
-    }
+    val recordingFocus = remember { FocusRequester() }
+    val match = actionPlan.recordingMatch
     val canManageTarget = canRecord && match != null && (
         (match.local != null && onManageLocal != null) || (match.server != null && onManageServer != null)
     )
-    if (canManageTarget && match != null && confirmedTarget == match) {
-        val active = match.status == GuideProgramRecordingStatus.RECORDING
-        DialbirdConfirmDialog(
-            title = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_dialog_title),
-            body = match.local?.title ?: match.server?.title?.ifBlank { program.title } ?: program.title,
-            confirmLabel = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_schedule),
-            cancelLabel = stringResource(Res.string.recordings_keep),
-            destructive = true,
-            onConfirm = {
-                confirmedTarget = null
-                match.local?.let { onManageLocal?.invoke(it) }
-                match.server?.let { onManageServer?.invoke(it) }
-                onDismiss()
-            },
-            onDismiss = { confirmedTarget = null },
+    // Invalidate a pending destructive action on a replacement, reschedule or privilege change,
+    // but keep it open across progress updates to the same recording.
+    var confirming by remember(
+        channel.sourceId, channel.channelId, program.startEpochSec, program.endEpochSec,
+        canManageTarget, match?.status, match?.local?.sourceId, match?.local?.id,
+        match?.local?.startMs, match?.local?.endMs, match?.server?.sourceId, match?.server?.accountScope,
+        match?.server?.id, match?.server?.startEpochSec, match?.server?.endEpochSec,
+    ) { mutableStateOf(false) }
+    val today = Instant.ofEpochSecond(nowSec).atZone(activeTimeZone.toZoneId()).toLocalDate()
+    val timeRange = remember(
+        program.startEpochSec, program.endEpochSec, today, activeTimeZone, activeLocale, use24Hour, isRtl,
+    ) {
+        formatGuideDetailRange(
+            program.startEpochSec, program.endEpochSec, activeTimeZone, activeLocale, use24Hour, isRtl, today,
         )
-        return
     }
-
-    val day = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM, activeLocale).apply {
-        timeZone = activeTimeZone
-    }
-    val programDay = day.format(java.util.Date(program.startEpochSec * 1000L))
-    val datePrefix = if (programDay == day.format(java.util.Date(nowSec * 1000L))) "" else "$programDay · "
-    val timeRange = datePrefix + LocaleFormatters.bidiWrap(
-        "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
-        isRtl,
-    )
 
     AdaptiveDialogScaffold(
         title = program.title.ifBlank { channel.title },
         onDismissRequest = onDismiss,
         maxWidth = if (showAsInspector) 360.dp else 520.dp,
-        initialFocusRequester = primaryFocus,
+        initialFocusRequester = if (initialFocusKind == GuideProgramActionKind.VIEW_RECORDING_STATUS) {
+            recordingFocus
+        } else primaryFocus,
         alignEnd = showAsInspector,
     ) {
+        RestoreFocusOnOverlayDismiss(
+            overlayOpen = confirming,
+            restoreTarget = recordingFocus,
+            fallbackTarget = primaryFocus,
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -295,13 +298,14 @@ fun ProgramDetailDialog(
                     )
                     Text(
                         text = timeRange,
+                        style = TabularTextStyle,
                         color = DialbirdTextMuted,
                         fontSize = 11.sp,
                     )
                 }
             }
             if (actionPlan.replayEligibility == GuideProgramReplayEligibility.EXPIRED) {
-                Text(stringResource(Res.string.guide_outside_catchup_window), color = DialbirdTextMuted)
+                Text(stringResource(Res.string.guide_outside_catchup_window), color = DialbirdTextMuted, fontSize = 13.sp)
             }
             if (program.description.isNotBlank()) {
                 Text(program.description, color = DialbirdTextMuted, fontSize = 13.sp, lineHeight = if (isTallScript) 22.sp else 19.sp)
@@ -372,10 +376,10 @@ fun ProgramDetailDialog(
                             }
                             DialbirdActionPill(
                                 label = stringResource(labelRes),
-                                focusRequester = req,
+                                focusRequester = recordingFocus,
                                 selected = action.isPrimary,
                                 accentTint = if (actionPlan.recordingStatus == GuideProgramRecordingStatus.RECORDING) palette.error else palette.accent,
-                                onClick = { if (canManageTarget) confirmedTarget = match else onViewRecording() },
+                                onClick = { if (canManageTarget) confirming = true else onViewRecording() },
                             )
                         }
                         GuideProgramActionKind.SCHEDULE_RECORDING -> {
@@ -408,23 +412,21 @@ fun ProgramDetailDialog(
                             DialbirdActionPill(
                                 label = stringResource(Res.string.guide_cancel_reminder),
                                 focusRequester = req,
-                                selected = true,
+                                selected = action.isPrimary,
                                 accentTint = palette.accent,
                                 onClick = { onToggleReminder(actionPlan.existingReminder) },
                             )
                         }
-                        GuideProgramActionKind.FOLLOW_PROGRAMME -> {
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.guide_follow_programme),
-                                selected = false,
-                                accentTint = DialbirdAccentText,
-                                onClick = onToggleFollowProgramme,
-                            )
-                        }
+                        GuideProgramActionKind.FOLLOW_PROGRAMME,
                         GuideProgramActionKind.UNFOLLOW_PROGRAMME -> {
+                            val followed = action.kind == GuideProgramActionKind.UNFOLLOW_PROGRAMME
                             DialbirdActionPill(
-                                label = stringResource(Res.string.guide_following_programme),
-                                selected = true,
+                                label = stringResource(
+                                    if (followed) Res.string.guide_following_programme else Res.string.guide_follow_programme,
+                                ),
+                                modifier = Modifier.semantics { toggleableState = ToggleableState(followed) },
+                                role = Role.Checkbox,
+                                selected = action.isPrimary,
                                 accentTint = DialbirdAccentText,
                                 onClick = onToggleFollowProgramme,
                             )
@@ -446,4 +448,54 @@ fun ProgramDetailDialog(
             }
         }
     }
+
+    // Keep the detail window, its scroll position and focus targets mounted under the confirmation.
+    if (confirming && canManageTarget && match != null) {
+        val active = match.status == GuideProgramRecordingStatus.RECORDING
+        val start = match.local?.startMs?.div(1000L) ?: match.server?.startEpochSec ?: program.startEpochSec
+        val end = match.local?.endMs?.div(1000L) ?: match.server?.endEpochSec ?: program.endEpochSec
+        val range = remember(start, end, activeTimeZone, activeLocale, use24Hour, isRtl) {
+            formatGuideDetailRange(start, end, activeTimeZone, activeLocale, use24Hour, isRtl)
+        }
+        val title = (match.local?.title ?: match.server?.title).orEmpty().ifBlank { program.title }
+        DialbirdConfirmDialog(
+            title = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_dialog_title),
+            body = "$title\n$range",
+            confirmLabel = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_schedule),
+            cancelLabel = stringResource(Res.string.recordings_keep),
+            destructive = true,
+            onConfirm = {
+                if (confirming) {
+                    confirming = false
+                    match.local?.let { onManageLocal?.invoke(it) }
+                    match.server?.let { onManageServer?.invoke(it) }
+                    onDismiss()
+                }
+            },
+            onDismiss = { confirming = false },
+        )
+    }
+}
+
+/** A confirmation always names its date. Details may omit today's date but must show midnight crossings. */
+internal fun formatGuideDetailRange(
+    startSec: Long,
+    endSec: Long,
+    timeZone: TimeZone,
+    locale: Locale,
+    use24Hour: Boolean,
+    isRtl: Boolean,
+    today: LocalDate? = null,
+): String {
+    val zone = timeZone.toZoneId()
+    val startDay = Instant.ofEpochSecond(startSec).atZone(zone).toLocalDate()
+    val endDay = Instant.ofEpochSecond(endSec).atZone(zone).toLocalDate()
+    fun endpoint(seconds: Long, includeDate: Boolean): String {
+        val clock = formatEpochClock(seconds, timeZone, use24Hour, locale)
+        return if (includeDate) "${LocaleFormatters.formatFullDate(seconds * 1000L, zone, locale)} · $clock" else clock
+    }
+    return LocaleFormatters.bidiWrap(
+        "${endpoint(startSec, startDay != today)} – ${endpoint(endSec, endDay != startDay)}",
+        isRtl,
+    )
 }

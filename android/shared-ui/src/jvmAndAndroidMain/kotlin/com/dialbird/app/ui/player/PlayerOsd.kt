@@ -10,11 +10,15 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -110,14 +114,16 @@ internal fun PlayerTopOsdHeader(
     onHeightMeasured: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .onGloballyPositioned { coords ->
                 onHeightMeasured(coords.size.height)
             }
+            .verticalScroll(rememberScrollState())
             .fillMaxWidth()
             .padding(horizontal = if (state.isTvDevice) 12.dp else 16.dp, vertical = 14.dp),
     ) {
+        val narrow = maxWidth < 480.dp * LocalDensity.current.fontScale
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -128,7 +134,7 @@ internal fun PlayerTopOsdHeader(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.Top,
             ) {
-                if (activeChannel != null) {
+                if (activeChannel != null && !narrow) {
                     Box(modifier = Modifier.padding(top = 2.dp)) {
                         ChannelBadgeOrLogo(
                             channel = activeChannel,
@@ -197,8 +203,12 @@ internal fun PlayerTopOsdHeader(
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (state.isTvDevice || state.showCornerClock) {
+            FlowRow(
+                modifier = if (narrow) Modifier.widthIn(max = this@BoxWithConstraints.maxWidth * 0.45f) else Modifier,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!narrow && (state.isTvDevice || state.showCornerClock)) {
                     PlayerOsdClockPill(
                         activeTimeZone = activeTimeZone,
                         use24Hour = state.use24HourTime,
@@ -291,6 +301,7 @@ internal fun PlayerBottomOsdBar(
             .onGloballyPositioned { coords ->
                 onBoundsMeasured(coords.size.height, coords.parentLayoutCoordinates?.size?.height ?: 0)
             }
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = if (state.isTvDevice) 12.dp else 16.dp, vertical = 14.dp)
             .then(if (useCapsule) Modifier.widthIn(max = HybridTvPlaybackCapsuleWidth) else Modifier)
             .fillMaxWidth()
@@ -309,7 +320,7 @@ internal fun PlayerBottomOsdBar(
         val showTvFocusableTimeline by remember(state.isTvDevice, sp.isLiveStream, state.liveTimeshiftSec, sp.isSeekable, progressState) {
             derivedStateOf {
                 state.isTvDevice && (
-                    (!sp.isLiveStream && progressState.durationMs > 0L) ||
+                    (!sp.isLiveStream && sp.isSeekable && progressState.durationMs > 0L) ||
                         (sp.isLiveStream && state.liveTimeshiftSec > 0 && sp.isSeekable)
                     )
             }
@@ -338,7 +349,7 @@ internal fun PlayerBottomOsdBar(
             trickplayImageLoader = trickplayImageLoader,
             trickplayCacheScope = trickplayCacheScope,
             onSeekTo = onSeekTo,
-            onSeekRelative = { deltaMs, label -> onSeekRelative(deltaMs, label) },
+            onSeekRelative = { deltaMs, label -> onSeekRelative(deltaMs, label.takeIf { it.isNotEmpty() }) },
             onInteraction = onBumpOsdTimer,
             coalescedSeekTargetMs = coalescedSeekTargetMs,
             onCoalescedSeekStep = onCoalescedSeekStep,
@@ -411,7 +422,7 @@ internal fun PlayerBottomOsdBar(
                     }
                 }
 
-                if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
+                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             DialbirdActionPill(label = seekMinus15Label) {
@@ -637,23 +648,19 @@ internal fun PlayerBottomOsdBar(
                     }
                 }
             }
-            if (osdRowScroll.canScrollBackward) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .width(28.dp)
-                        .height(48.dp)
-                        .background(if (isRtl) PlayerOsdFadeRight else PlayerOsdFadeLeft),
-                )
-            }
-            if (osdRowScroll.canScrollForward) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .width(28.dp)
-                        .height(48.dp)
-                        .background(if (isRtl) PlayerOsdFadeLeft else PlayerOsdFadeRight),
-                )
+            Box(Modifier.matchParentSize()) {
+                if (osdRowScroll.canScrollBackward) {
+                    Box(
+                        Modifier.align(Alignment.CenterStart).width(28.dp).fillMaxHeight()
+                            .background(if (isRtl) PlayerOsdFadeRight else PlayerOsdFadeLeft),
+                    )
+                }
+                if (osdRowScroll.canScrollForward) {
+                    Box(
+                        Modifier.align(Alignment.CenterEnd).width(28.dp).fillMaxHeight()
+                            .background(if (isRtl) PlayerOsdFadeLeft else PlayerOsdFadeRight),
+                    )
+                }
             }
         }
     }

@@ -5,6 +5,22 @@ import XCTest
 @testable import Dialbird
 
 final class AppleTransportSafetyTests: XCTestCase {
+    func testCloneEnvelopeAndPinnedRouteBudgets() throws {
+        let limits = AppleCloneLimits.shared
+        XCTAssertGreaterThan(limits.responseBytes, limits.backupBytes)
+        let body = CloneResponseDelegate(pin: String(repeating: "0", count: 64), limit: 8)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: try XCTUnwrap(URL(string: "https://example.invalid")))
+        body.urlSession(session, dataTask: task, didReceive: Data(count: 8))
+        XCTAssertFalse(body.oversized)
+        body.urlSession(session, dataTask: task, didReceive: Data(count: 1))
+        XCTAssertTrue(body.oversized)
+        XCTAssertEqual(body.bytes.count, 8)
+        let short = ApplePinnedHttpPolicy(host: "example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.1"], connectTimeoutMs: 100)
+        let long = ApplePinnedHttpPolicy(host: "example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.1"], connectTimeoutMs: 8000)
+        XCTAssertNotEqual(short?.cacheKey, long?.cacheKey)
+    }
     func testPinnedRouteAllowsOnlyTheVettedOriginAndAddresses() throws {
         let policy = try XCTUnwrap(ApplePinnedHttpPolicy(
             host: "guide.example",

@@ -18,8 +18,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.graphicsLayer
+import com.dialbird.app.ui.theme.badgeColors
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
@@ -78,8 +78,20 @@ fun takeGraphemes(text: String, count: Int): String {
     var end = bi.first()
     var seen = 0
     while (seen < count) {
-        val next = bi.next()
+        var next = bi.next()
         if (next == BreakIterator.DONE) break
+        // Older desktop JDKs can split joined emoji, skin tones and country flags.
+        while (next < text.length) {
+            val before = text.codePointBefore(next)
+            val after = text.codePointAt(next)
+            val flagPair = before in 0x1F1E6..0x1F1FF && after in 0x1F1E6..0x1F1FF &&
+                text.codePointCount(end, next) == 1
+            if (!flagPair && before != 0x200D && after != 0x200D && after !in 0x1F3FB..0x1F3FF &&
+                after !in 0xFE00..0xFE0F && after !in 0xE0020..0xE007F) break
+            val following = bi.next()
+            if (following == BreakIterator.DONE) break
+            next = following
+        }
         end = next
         seen++
     }
@@ -98,12 +110,12 @@ fun LocalVectorBadge(
     val cleanCode = remember(code) { extractBadgeCode(code, maxGraphemes = 4, fallback = "TV") }
     val bgColor = remember(primaryHex, cleanCode) { parseHexColor(primaryHex) ?: defaultNetworkColor(cleanCode) }
     val explicitRing = remember(accentHex) { parseHexColor(accentHex) }
-    val textColor = if (bgColor.luminance() > 0.35f) Color(0xFF061820) else Color.White
+    val colors = remember(bgColor) { badgeColors(bgColor) }
     val density = LocalDensity.current
     // Size typography proportionally to the fixed badge box so 1.5x-2.0x fontScale never clips it.
     // Dp.toSp() already divides by fontScale, preserving exact dp height inside the badge.
     val badgeFontSize = with(density) {
-        val ratio = if (cleanCode.length >= 4) 0.25f else 0.30f
+        val ratio = if (cleanCode.length >= 4) 0.20f else 0.27f
         (size * ratio).toSp()
     }
 
@@ -115,8 +127,8 @@ fun LocalVectorBadge(
                 val corner = CornerRadius(radius, radius)
                 val bgBrush = Brush.verticalGradient(
                     colors = listOf(
-                        lerp(bgColor, Color.White, 0.10f),
-                        lerp(bgColor, Color.Black, 0.14f),
+                        colors.top,
+                        colors.bottom,
                     ),
                 )
                 val sw = if (explicitRing != null) {
@@ -151,7 +163,7 @@ fun LocalVectorBadge(
     ) {
         Text(
             text = cleanCode,
-            color = textColor,
+            color = colors.ink,
             fontFamily = LocalDialbirdSansFontFamily.current ?: FontFamily.SansSerif,
             fontSize = badgeFontSize,
             fontWeight = FontWeight.Bold,
@@ -480,9 +492,11 @@ fun DialbirdFavoriteStarGlyph(filled: Boolean, tint: Color, size: Dp = 18.dp) {
 /** Crisp speaker glyph replacing Unicode emoji in Multi-View and audio indicators (UI-P2-07). */
 @Composable
 fun DialbirdSpeakerGlyph(tint: Color, size: Dp = 14.dp) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Spacer(
         modifier = Modifier
             .size(size)
+            .graphicsLayer { scaleX = if (rtl) -1f else 1f }
             .drawWithCache {
                 val w = this.size.width
                 val h = this.size.height
@@ -530,11 +544,11 @@ fun DialbirdReplayGlyph(tint: Color, size: Dp = 14.dp) {
             .drawWithCache {
                 val w = this.size.width
                 val h = this.size.height
-                val stroke = Stroke(width = (w * 0.13f).coerceAtLeast(1.dp.toPx()), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val stroke = Stroke(width = (w * 0.11f).coerceAtLeast(1.dp.toPx()), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val arrow = Path().apply {
-                    moveTo(w * 0.16f, h * 0.18f)
-                    lineTo(w * 0.16f, h * 0.48f)
-                    lineTo(w * 0.44f, h * 0.48f)
+                    moveTo(w * 0.12f, h * 0.21f)
+                    lineTo(w * 0.16f, h * 0.50f)
+                    lineTo(w * 0.43f, h * 0.40f)
                 }
                 onDrawBehind {
                     drawArc(

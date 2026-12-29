@@ -70,7 +70,7 @@ extension SettingsView {
                         Button(model.loc("settings_speed_test_run")) {
                             _ = model.store.runNetworkSpeedTest(targetUrl: nil, targetLabel: nil)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
                     }
                 }
@@ -123,11 +123,15 @@ extension SettingsView {
                                 set: { selectedDiagChannelId = $0 }
                             ),
                             searchProvider: { q in
-                                AppleModelBuilders.shared.searchVisibleChannels(
-                                    state: model.currentState,
-                                    query: q,
-                                    limit: Int32(AppleChannelSearch.defaultLimit)
-                                )
+                                let snapshot = UncheckedSendable(value: model.currentState)
+                                let limit = Int32(AppleChannelSearch.defaultLimit)
+                                let work = Task.detached(priority: .userInitiated) {
+                                    UncheckedSendable(value: AppleModelBuilders.shared.searchVisibleChannels(
+                                        state: snapshot.value, query: q, limit: limit
+                                    ))
+                                }
+                                let rows = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+                                return Task.isCancelled ? [] : rows.value
                             },
                             titleResolver: { id in
                                 model.store.visibleChannel(channelId: id, state: model.currentState)?.title
@@ -151,7 +155,7 @@ extension SettingsView {
                                     )
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
                             .tint(theme.accent)
                             .disabled(activeChId.isEmpty)
                         }
@@ -198,6 +202,21 @@ extension SettingsView {
         }
     }
 }
+
+#if os(tvOS)
+private struct LicenseReadingBlock<Content: View>: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.dialbirdTheme) private var theme
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isFocused ? theme.focusRing : .clear, lineWidth: 3))
+            .accessibilityAddTraits(.isStaticText)
+    }
+}
+#endif
 
 struct LicensesSheet: View {
     @Environment(AppModel.self) private var model
@@ -323,14 +342,14 @@ struct LicensesSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     #if os(tvOS)
-                    Button(action: {}) {
+                    LicenseReadingBlock {
                         Text(model.loc("settings_licenses_intro"))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
+                    .focusable()
                     #else
                     Text(model.loc("settings_licenses_intro"))
                         .font(.subheadline)
@@ -339,12 +358,12 @@ struct LicensesSheet: View {
 
                     ForEach(entries) { entry in
                         #if os(tvOS)
-                        Button(action: {}) {
+                        LicenseReadingBlock {
                             Text(entry.file)
                                 .font(.headline)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
+                        .focusable()
                         #else
                         Text(entry.file)
                             .font(.headline)
@@ -352,13 +371,13 @@ struct LicensesSheet: View {
 
                         ForEach(entry.chunks) { chunk in
                             #if os(tvOS)
-                            Button(action: {}) {
+                            LicenseReadingBlock {
                                 Text(chunk.text)
                                     .font(.caption2.monospaced())
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
+                            .focusable()
                             #else
                             Text(chunk.text)
                                 .font(.caption2.monospaced())

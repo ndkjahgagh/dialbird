@@ -3,8 +3,6 @@ package com.dialbird.app.windows.desktop.player
 import com.sun.jna.CallbackReference
 import com.sun.jna.Memory
 import com.sun.jna.Native
-import com.sun.jna.NativeLibrary
-import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.StringArray
 import com.sun.jna.ptr.PointerByReference
@@ -227,10 +225,6 @@ class V343DesktopGlReadbackOrientationTest {
         val lib = candidates.firstNotNullOfOrNull { dir -> names.map { File(dir, it) }.firstOrNull { it.isFile } }
         assumeTrue("no staged libmpv binary (checked $candidates)", lib != null)
         lib!!
-        NativeLibrary.addSearchPath(lib.name, lib.parentFile.absolutePath)
-        if (Platform.isWindows()) {
-            Kernel32DllDir.INSTANCE?.SetDllDirectoryW((lib.parentFile.absolutePath + "\u0000").toCharArray())
-        }
         return runCatching { LibMpvNative.openLibrary(lib) }
             .getOrElse { assumeTrue("libmpv failed to load: ${it.message}", false); error("unreachable") }
     }

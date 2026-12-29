@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -50,6 +51,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
@@ -61,6 +63,8 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.app.vod.VodKind
@@ -317,7 +321,8 @@ fun OnDemandScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!isPhoneCompact) {
+            val wideHeader = LocalWindowInfo.current.containerSize.width >= with(LocalDensity.current) { 900.dp.roundToPx() }
+            if (!isPhoneCompact && headerTakesEntry && (state.isTvDevice || wideHeader)) {
                 Text(
                     text = stringResource(Res.string.vod_library_heading),
                     color = palette.textPrimary,
@@ -336,6 +341,7 @@ fun OnDemandScreen(
                     modifier = Modifier
                         .weight(1f)
                         .selectableGroup()
+                        .observeLibraryEntry(primarySourceFocus)
                         .focusRequester(primarySourceFocus)
                         .focusGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -490,7 +496,7 @@ fun OnDemandScreen(
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_refresh),
                     focusRequester = refreshRequester,
-                    modifier = Modifier.focusProperties {
+                    modifier = Modifier.observeLibraryEntry(refreshRequester).focusProperties {
                         start = if (headerTakesEntry) FocusRequester.Default else (navigationFocusRequester ?: FocusRequester.Cancel)
                         end = FocusRequester.Cancel
                         down = when {
@@ -565,7 +571,9 @@ fun OnDemandScreen(
                 jfImageLoader = jfImageLoader,
                 retryGeneration = artworkRetryGen,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
-                upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                upFocusRequester = effectiveBodyUpFocusRequester,
+                upFocusResolver = effectiveBodyUpFocusResolver,
+                state = state,
                 onOpenContinueWatching = { viewModel.openUnifiedContinueWatchingItem(it) },
                 onOpenWatchlistItem = { entry -> viewModel.openWatchlistEntry(entry) },
                 onRemoveWatchlistItem = { entry -> viewModel.toggleVodWatchlist(entry) },
@@ -579,7 +587,8 @@ fun OnDemandScreen(
                 jfImageLoader = jfImageLoader,
                 retryGeneration = artworkRetryGen,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
-                upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                upFocusRequester = effectiveBodyUpFocusRequester,
+                upFocusResolver = effectiveBodyUpFocusResolver,
                 onChoosePlexProfile = if (showPlex) {
                     {
                         userSelectedDownloads = false
@@ -601,7 +610,8 @@ fun OnDemandScreen(
                 isPhoneCompact = isPhoneCompact,
                 focusRestore = focusRestore,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
-                upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                    upFocusRequester = effectiveBodyUpFocusRequester,
+                    upFocusResolver = effectiveBodyUpFocusResolver,
                 navigationFocusRequester = navigationFocusRequester,
                 onOpenDownloadsTab = if (headerTakesEntry) ({ userSelectedDownloads = true }) else null,
             )
@@ -722,13 +732,7 @@ fun OnDemandScreen(
             buildJellyfinCacheAccountKey(state.activeProfile.id, state.jellyfin.serverUrl, state.jellyfin.username)
         }
         val jfInWatchlist = remember(detailItem, state.vodWatchlist) { viewModel.isInJellyfinWatchlist(detailItem) }
-        val jfWatchlistPoster = remember(
-            state.jellyfin.serverUrl,
-            detailItem.id,
-            detailItem.primaryImageItemId,
-            detailItem.primaryImageType,
-            detailItem.primaryImageTag,
-        ) {
+        val jfWatchlistPoster = remember(state.jellyfin.serverUrl, detailItem) {
             jellyfinWatchlistPosterUrl(state.jellyfin.serverUrl, detailItem)
         }
         JellyfinDetailDialog(
@@ -795,8 +799,10 @@ fun OnDemandScreen(
             detail = detail,
             imageLoader = defaultImageLoader,
             retryGeneration = artworkRetryGen,
+            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
             isLoading = state.iptvVod.isLoadingDetail,
             progressByKey = state.progressByKey,
+            watchedThresholdPercent = state.watchedThresholdPercent,
             tmdbMeta = vodTmdbMeta,
             downloads = state.vodDownloads,
             canDownload = !state.isMutationRestricted && OfflineDownloadPolicy.allowsEnqueue(
@@ -879,22 +885,58 @@ internal fun VodPersonFilterBanner(
     }
 }
 
-internal class LibrarySearchTarget {
+internal class LibrarySearchTarget(val entryRequester: FocusRequester? = null) {
     var open by mutableStateOf<(() -> Unit)?>(null)
     var pending by mutableStateOf(false)
+
+    // While providers exchange controls, an absent or ambiguous target must fall
+    // back to normal spatial focus search instead of forcing a stale requester.
+    internal var entryCount by mutableIntStateOf(0)
+    val entryAttached: Boolean get() = entryCount == 1
+}
+
+@Composable
+internal fun Modifier.observeLibraryEntry(requester: FocusRequester?, enabled: Boolean = true): Modifier {
+    val target = LocalLibrarySearch.current
+    return if (enabled && requester != null && target != null && target.entryRequester === requester) {
+        then(LibraryEntryElement(target))
+    } else this
+}
+
+private data class LibraryEntryElement(val target: LibrarySearchTarget) : ModifierNodeElement<LibraryEntryNode>() {
+    override fun create() = LibraryEntryNode(target)
+    override fun update(node: LibraryEntryNode) = node.moveTo(target)
+}
+
+private class LibraryEntryNode(private var target: LibrarySearchTarget) : Modifier.Node() {
+    override fun onAttach() { target.entryCount++ }
+    override fun onDetach() { target.entryCount-- }
+
+    fun moveTo(next: LibrarySearchTarget) {
+        if (target === next) return
+        if (isAttached) target.entryCount--
+        target = next
+        if (isAttached) target.entryCount++
+    }
 }
 
 internal val LocalLibrarySearch = androidx.compose.runtime.staticCompositionLocalOf<LibrarySearchTarget?> { null }
 
 @Composable
-internal fun FocusLibrarySearch(field: FocusRequester) {
+internal fun FocusLibrarySearch(field: FocusRequester, fallback: FocusRequester) {
     val target = LocalLibrarySearch.current ?: return
-    LaunchedEffect(target, field, target.pending) {
-        if (target.pending) {
-            // Downloads can remove the field altogether. Wait until its replacement is attached.
+    LaunchedEffect(target, field, fallback, target.pending) {
+        if (!target.pending) return@LaunchedEffect
+        // Downloads can replace the field. Leave the request pending if this
+        // effect is cancelled so the replacement can consume it.
+        repeat(3) {
             withFrameNanos { }
-            field.requestFocus()
-            target.pending = false
+            if (field.requestFocusSafely()) {
+                target.pending = false
+                return@LaunchedEffect
+            }
         }
+        fallback.requestFocusSafely()
+        target.pending = false
     }
 }

@@ -549,7 +549,11 @@ internal class CompanionScheduleHandler(
     ): ScheduleOutcome = runBlocking {
         // Opt #6: perform read-only catalog, policy, fallback validation, and vault account grouping
         // BEFORE acquiring SQLite's IMMEDIATE write lock (already serialized under scheduleLock).
-        val matchedChannel = resolveCompanionChannel(db, body)
+        val direct = db.channelDao().getById(body.channelId)
+        val matchedChannel = resolveCompanionChannel(db, body, direct)
+        if (direct != null && matchedChannel == null) {
+            return@runBlocking ScheduleOutcome.Conflict("Channel identity changed. Sync sources before scheduling")
+        }
         val access = loadPolicy(db)
         if (!access.canScheduleAllowedChannel || !access.allowsChannel(matchedChannel) ||
             (fallbackUrl != null && access.hasChannelRestrictions)
@@ -1185,17 +1189,25 @@ internal class CompanionScheduleHandler(
     private suspend fun resolveCompanionChannel(
         db: DialbirdDatabase,
         body: CompanionScheduleRequest,
+        direct: ChannelEntity?,
     ): ChannelEntity? {
         val channelDao = db.channelDao()
-        channelDao.getById(body.channelId)?.let { return it }
         val feed = body.feedKey.trim()
         if (feed.isNotEmpty()) {
-            channelDao.getFirstEnabledByCanonicalKey(feed)?.let { return it }
-            // A8: Match a 3.8.0 feed key sent by an unrefreshed companion client against recomputed rows.
-            val enabledRows = channelDao.getAllEnabledChannels()
-            enabledRows.firstOrNull { it.sourceId == body.sourceId && ChannelFeedKeys.matchesLegacyOrCurrent(it, feed) }?.let { return it }
-            enabledRows.firstOrNull { it.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(it) == feed }?.let { return it }
+            if (direct != null && ChannelFeedKeys.isBookedChannel(direct, body.channelId, body.sourceId, feed)) return direct
+            // A recycled id must never outrank the stable feed, even with a supplied fallback URL.
+            val matches = channelDao.getAllEnabledChannels().filter {
+                it.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(it) == feed
+            }
+            val preferred = matches.filter { it.sourceId == body.sourceId }.ifEmpty { matches }
+            return preferred.firstOrNull()?.takeIf {
+                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
+            }
         }
+        if (direct != null && direct.sourceId == body.sourceId &&
+            (body.tvgId.isBlank() || direct.tvgId.equals(body.tvgId.trim(), ignoreCase = true)) &&
+            (body.channelTitle.isBlank() || companionTitlesMatch(direct.title, body.channelTitle))
+        ) return direct
         val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
         if (tvg.isNotEmpty()) {
             channelDao.getFirstEnabledByTvgIdLower(tvg)?.let { return it }

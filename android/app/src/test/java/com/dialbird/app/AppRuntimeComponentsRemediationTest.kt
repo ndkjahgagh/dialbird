@@ -115,6 +115,15 @@ class AppRuntimeComponentsRemediationTest {
     }
 
     @Test
+    fun languageSelectionWinsWhileAndroidThirteenStillReturnsThePreviousLocale() {
+        assertEquals("fr", AppLocaleContext.choosePlatformTag("ar", "fr", migrated = true, pending = "fr"))
+        assertEquals("", AppLocaleContext.choosePlatformTag("ar", "", migrated = true, pending = ""))
+        assertEquals("ar", AppLocaleContext.choosePlatformTag("ar", "fr", migrated = true))
+        assertEquals("", AppLocaleContext.choosePlatformTag("", "fr", migrated = true))
+        assertEquals("fr", AppLocaleContext.choosePlatformTag("", "fr", migrated = false))
+    }
+
+    @Test
     fun localeSupportFallsBackToStoredTagOnApi33WhenPlatformAndAppCompatListsAreEmpty() {
         // Cold background process on Android 13-16 where LocaleManager & AppCompat return null
         assertEquals(

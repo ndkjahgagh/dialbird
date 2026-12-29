@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -42,6 +43,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.family.FamilyEntry
+import com.dialbird.app.family.FamilySession
+import com.dialbird.app.ui.LocalAdultSession
+import com.dialbird.app.ui.LocalReturnToFamily
+import com.dialbird.app.reminder.ReminderAlarmReceiver
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.ExternalPlayerLauncher
 import com.dialbird.app.player.VideoAspectMode
@@ -51,6 +57,8 @@ import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.LocalShowCastPicker
+import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
@@ -99,6 +107,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         val themeDarkStartMin: Int = 20 * 60,
         val useDeviceLocalTimezone: Boolean = true,
         val manualTimezoneId: String = "",
+        val appLanguageTag: String = "",
         val parentalUnlocked: Boolean = false,
     )
 
@@ -120,6 +129,38 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     )
 
     private val viewModel: MainViewModel by viewModels()
+    private val family: FamilySession by viewModels()
+    private var playerStarted = false
+    private var restarting = false
+
+    // Finish the previous task, including its ViewModelStore, rather than drawing
+    // an access screen over a still-interactive adult playback session.
+    private fun restartIfStale(incoming: Intent? = null): Boolean {
+        if (restarting) return true
+        if (!family.stale(android.os.SystemClock.elapsedRealtime())) return false
+        restartAtGate(incoming)
+        return true
+    }
+
+    private fun restartAtGate(incoming: Intent? = null, library: Boolean = false) {
+        if (restarting) return
+        restarting = true
+        val restart = Intent.makeRestartActivityTask(componentName)
+        // Never copy caller flags, ClipData, grants, or a prior session's intent.
+        if (incoming != null && (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            restart.action = incoming.action
+            restart.data = incoming.data
+            for (key in listOf(
+                android.provider.MediaStore.EXTRA_MEDIA_FOCUS, android.provider.MediaStore.EXTRA_MEDIA_TITLE,
+                android.app.SearchManager.QUERY, Intent.EXTRA_TEXT,
+                ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN, ReminderAlarmReceiver.EXTRA_REMINDER_ID,
+                ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID, ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID,
+            )) incoming.getStringExtra(key)?.let { restart.putExtra(key, it) }
+        }
+        if (library) restart.putExtra("com.dialbird.app.SHOW_OFFLINE_LIBRARY", true)
+        startActivity(restart)
+        finish()
+    }
 
     private val isTvDevice: Boolean by lazy {
         val uiModeMgr = getSystemService(UiModeManager::class.java)
@@ -148,11 +189,13 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     private val displayRevalidateSeqState = mutableIntStateOf(0)
 
     // Registered before STARTED (property initialization) so ActivityResultLaunchers are always attached.
-    private val deepLinkRouter = DeepLinkAndSearchRouter(
-        activity = this,
-        viewModelProvider = { viewModel },
-        isTvDeviceProvider = { isTvDevice },
-    )
+    private val deepLinkRouter by lazy {
+        DeepLinkAndSearchRouter(
+            activity = this,
+            viewModelProvider = { viewModel },
+            isTvDeviceProvider = { isTvDevice },
+        )
+    }
 
     private val afrController: AfrDisplayController by lazy {
         AfrDisplayController(
@@ -191,6 +234,11 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     fun enterPip() = pipController.enterPip()
 
+    internal fun supportsSavedPip(): Boolean = pipController.isPipEnabledForCurrentDevice()
+
+    internal fun setSavedPipPlayer(player: com.dialbird.app.ui.PlatformSavedRecordingPlayer, attached: Boolean) =
+        pipController.setSavedPlayer(player, attached)
+
     private fun queryVoiceSearchAvailable(): Boolean = runCatching {
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(packageManager) != null
     }.getOrDefault(false)
@@ -202,7 +250,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
-        com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
         motionEnabledState.value = readMotionEnabled()
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -222,16 +269,50 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         } else {
             showSystemBars()
         }
+        // The offline surface owns no player store, provider, Cast, voice or external
+        // intent handlers. No launcher extra can request the adult route.
+        if (!family.adult) {
+            setContent {
+                val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+                val locale = remember(configuration) { DialbirdLocales.activeLocale(this@MainActivity) }
+                val localized = remember(configuration, locale) { Configuration(configuration).apply { setLocale(locale) } }
+                CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalConfiguration provides localized,
+                    LocalAdultSession provides false,
+                    LocalIsTvDevice provides isTvDevice,
+                    LocalMotionEnabled provides motionEnabledState.value,
+                ) {
+                    DialbirdAppTheme(locale = locale) {
+                        FamilyEntry(
+                            startInLibrary = intent.getBooleanExtra("com.dialbird.app.SHOW_OFFLINE_LIBRARY", false),
+                            onOpen = {
+                                if (!family.adult && !isFinishing && !restarting) {
+                                    family.adult = true
+                                    family.pendingLaunch = true
+                                    recreate()
+                                }
+                            },
+                            onExit = { finish() },
+                        )
+                    }
+                }
+            }
+            return
+        }
+        playerStarted = true
+        com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
         viewModel.configureDeviceFormFactor(
             isTv = isTvDevice,
             pipSupported = supportsHandheldPip,
         )
         deepLinkRouter.restoreInstanceState(savedInstanceState)
         deepLinkRouter.observeExternalPlayerLaunchEvents()
-        if (savedInstanceState == null) {
+        if (savedInstanceState == null || family.pendingLaunch) {
+            family.pendingLaunch = false
             deepLinkRouter.handleIncomingIntent(intent, isNewIntent = false)
         }
         pipController.registerReceivers()
+        val initialAfrSignal = afrSignal(viewModel.playbackEngine.slots.value[0])
 
         setContent {
             val initialState = remember(viewModel) { viewModel.uiState.value }
@@ -274,13 +355,15 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
             val menuHoldFromUi = playbackWindow.menuHoldFromUi
             val pipRestrictionKey = playbackWindow.pipRestrictionKey
             val isMultiViewVideoActive = playbackWindow.isMultiViewVideoActive
-            val activeHdrFormat by remember(viewModel) {
+            val activeSignal by remember(viewModel) {
                 viewModel.playbackEngine.slots
-                    .map { slots -> slots[0]?.hdrFormat?.ifBlank { "SDR" } ?: "SDR" }
+                    .map { slots -> afrSignal(slots[0]) }
                     .distinctUntilChanged()
             }.collectAsStateWithLifecycle(
-                initialValue = viewModel.playbackEngine.slots.value[0]?.hdrFormat?.ifBlank { "SDR" } ?: "SDR",
+                initialValue = initialAfrSignal,
             )
+            val activeHdrFormat = activeSignal.hdrFormat
+            val isRadio = activeSignal.radioChannelId == pipRestrictionKey.activeChannelId
             val hasWindowFocus = hasWindowFocusState.value
             val isResumed = isActivityResumedState.value
             val displayRevalidateSeq = displayRevalidateSeqState.intValue
@@ -315,6 +398,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 videoFpsFloat,
                 afrSwitchDelayMs,
                 activeHdrFormat,
+                isRadio,
                 afrMenuHold,
                 displayRevalidateSeq,
             ) {
@@ -330,7 +414,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
                 }
-                val afrActiveForStream = isSingleOpen && !isInPip && !isCasting && afrScope.appliesTo(isLivePlayback)
+                val afrActiveForStream = isSingleOpen && !isRadio && !isInPip && !isCasting && afrScope.appliesTo(isLivePlayback)
                 afrController.applyTrueAfrMode(
                     afrMode = afrMode,
                     videoFpsFloat = if (afrActiveForStream) videoFpsFloat else 0f,
@@ -422,16 +506,17 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 viewModel.uiState.map { it.isTvDevice }.distinctUntilChanged()
             }.collectAsStateWithLifecycle(initialValue = isTvDevice)
 
-            // Compose resources require an exact region for Brazilian Portuguese and Simplified Chinese.
-            val resourceConfig = remember(localConfig) {
-                val locale = localConfig.locales[0]
-                val resolved = com.dialbird.app.i18n.DialbirdLocales.byTag(locale.toLanguageTag())
-                if (resolved?.tag == "pt-BR" || resolved?.tag == "zh-CN") {
-                    Configuration(localConfig).apply { setLocale(java.util.Locale.forLanguageTag(resolved.tag)) }
-                } else localConfig
+            val locale = remember(themeSlice.appLanguageTag, localConfig) {
+                DialbirdLocales.activeLocale(this@MainActivity)
+            }
+            val resourceConfig = remember(localConfig, locale) {
+                Configuration(localConfig).apply { setLocale(locale) }
             }
             CompositionLocalProvider(
                 androidx.compose.ui.platform.LocalConfiguration provides resourceConfig,
+                LocalAdultSession provides true,
+                LocalVideoSurfaceFrameRates provides afrController.videoSurfaceFrameRates,
+                LocalReturnToFamily provides { restartAtGate(library = true) },
                 LocalLaunchVoiceSearch provides voiceSearchInvoker,
                 LocalIsVoiceSearchAvailable provides isVoiceSearchAvailableState.value,
                 LocalLaunchDvrFolderPicker provides dvrFolderInvoker,
@@ -441,7 +526,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 LocalMotionEnabled provides motionEnabledState.value,
                 com.dialbird.app.ui.theme.LocalCanForceOrientation provides canForceOrientation,
             ) {
-                DialbirdAppTheme(palette = activePalette) {
+                DialbirdAppTheme(palette = activePalette, locale = locale) {
                     val resolvedCanvas = com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas
                     // Sync Android window background to resolved Cinema Glass canvas.
                     LaunchedEffect(resolvedCanvas, useDarkSystemBars, isSinglePlayerOpen, isTvImmersiveMultiView) {
@@ -450,7 +535,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                         } else {
                             resolvedCanvas.toArgb()
                         }
-                        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bgArgb))
+                        window.setBackgroundDrawable(bgArgb.toDrawable())
                         val ctrl = WindowCompat.getInsetsController(window, window.decorView)
                         ctrl.isAppearanceLightStatusBars = !useDarkSystemBars
                         ctrl.isAppearanceLightNavigationBars = !useDarkSystemBars
@@ -486,12 +571,14 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        deepLinkRouter.saveInstanceState(outState)
+        if (playerStarted) deepLinkRouter.saveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (restartIfStale(intent)) return
         setIntent(intent)
+        if (!playerStarted) return
         deepLinkRouter.handleIncomingIntent(intent, isNewIntent = true)
     }
 
@@ -515,6 +602,9 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onStart() {
         super.onStart()
+        if (restartIfStale()) return
+        family.stoppedAt = null
+        if (!playerStarted) return
         if (!timeZoneReceiverRegistered) {
             androidx.core.content.ContextCompat.registerReceiver(
                 this,
@@ -535,6 +625,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onResume() {
         super.onResume()
+        if (!playerStarted || restarting) return
         syncSystemTimeZoneRevision()
         isActivityResumedState.value = true
         hasWindowFocusState.value = window?.decorView?.hasWindowFocus() ?: true
@@ -553,7 +644,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onPause() {
         isActivityResumedState.value = false
-        pipController.onPause()
+        if (playerStarted) pipController.onPause()
         super.onPause()
     }
 
@@ -563,6 +654,13 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations && !isFinishing && !restarting && !isInPictureInPictureMode) {
+            family.stoppedAt = android.os.SystemClock.elapsedRealtime()
+        }
+        if (!playerStarted) {
+            super.onStop()
+            return
+        }
         if (timeZoneReceiverRegistered) {
             runCatching { unregisterReceiver(timeZoneChangeReceiver) }
             timeZoneReceiverRegistered = false
@@ -575,6 +673,10 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     }
 
     override fun onDestroy() {
+        if (!playerStarted) {
+            super.onDestroy()
+            return
+        }
         deepLinkRouter.cancelPendingSearch()
         afrController.unregisterDisplayListener()
         thermalMonitor.unregister()
@@ -583,6 +685,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!playerStarted || restarting) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN) {
             com.dialbird.app.data.ingest.CalmWorkGate.recordUserInput(
                 event.eventTime.takeIf { it > 0L } ?: android.os.SystemClock.uptimeMillis(),
@@ -596,23 +699,32 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        pipController.onUserLeaveHint()
+        if (playerStarted && !restarting) pipController.onUserLeaveHint()
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
     override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
         super.onPictureInPictureUiStateChanged(pipState)
-        pipController.onPictureInPictureUiStateChanged(pipState)
+        if (playerStarted && !restarting) pipController.onPictureInPictureUiStateChanged(pipState)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         com.dialbird.app.i18n.AppLocaleContext.invalidateCache()
+        if (hasPipFeature && !isInPictureInPictureMode && playerStarted && !restarting) {
+            // Re-push PiP bounds after decor relayout so portrait/landscape rotation never keeps
+            // a stale AOSP mSourceRectHint when no live video rect is active.
+            window?.decorView?.post {
+                if (!isDestroyed && !isFinishing && !isInPictureInPictureMode && playerStarted && !restarting) {
+                    pipController.updatePipParams()
+                }
+            }
+        }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        pipController.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (playerStarted && !restarting) pipController.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     }
 
     private fun hideSystemBars() {
@@ -689,7 +801,15 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         val preferVod: Boolean,
     )
 
+    internal data class AfrSignal(val hdrFormat: String, val radioChannelId: String?)
+
     companion object {
+        // Distinguish audio-only playback from a TV tune that has not reported its FPS yet.
+        internal fun afrSignal(slot: com.dialbird.app.player.api.PlayerSlotState?): AfrSignal = AfrSignal(
+            hdrFormat = slot?.hdrFormat?.ifBlank { "SDR" } ?: "SDR",
+            radioChannelId = slot?.takeIf { it.isRadio && !it.firstFrameRendered }?.channelId,
+        )
+
         internal const val PREF_AFR_MODE_WHITELIST = AfrDisplayController.PREF_AFR_MODE_WHITELIST
         internal const val PREF_AFR_ALLOWED_RESOLUTIONS = AfrDisplayController.PREF_AFR_ALLOWED_RESOLUTIONS
         internal const val PREF_AFR_ALLOWED_REFRESH_RATES = AfrDisplayController.PREF_AFR_ALLOWED_REFRESH_RATES
@@ -865,6 +985,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 themeDarkStartMin = state.themeDarkStartMin,
                 useDeviceLocalTimezone = state.useDeviceLocalTimezone,
                 manualTimezoneId = state.manualTimezoneId,
+                appLanguageTag = state.appLanguageTag,
                 parentalUnlocked = state.parent.enabled && state.parent.unlocked,
             )
     }

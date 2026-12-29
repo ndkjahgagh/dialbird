@@ -44,6 +44,8 @@ import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
 import com.dialbird.app.LocalizedBackupRestoreException
 import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.PreferencesEditor
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.ModuleUpgradeSignals
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
@@ -144,6 +146,20 @@ private data class BackupExtensions(
 internal class BackupRestoreService(
     private val store: DialbirdStore,
 ) {
+    // Collect the existing preference codecs' editor blocks and make one synchronous write.
+    internal class RestorePreferences(private val delegate: PreferencesStore) : PreferencesStore by delegate {
+        private val changes = mutableListOf<PreferencesEditor.() -> Unit>()
+
+        override fun edit(commit: Boolean, block: PreferencesEditor.() -> Unit): Boolean {
+            changes.add(block)
+            return true
+        }
+
+        fun persist(): Boolean = delegate.edit(commit = true) {
+            for (change in changes) change()
+        }
+    }
+
     suspend fun exportBackupJson(includeCredentials: Boolean, passphrase: String? = null): String =
         withContext(store.ioDispatcher) {
             val st = store.uiStateHolder.value
@@ -260,13 +276,13 @@ internal class BackupRestoreService(
         )
         val allProfileFavorites = store.db.favoriteDao().getAllAcrossProfiles()
         val allProfiles = store.db.userProfileDao().getAll()
-        val plexConfigForBackup = runCatching { store.plexSecretStore.getPlexConfig() }.getOrNull()?.takeIf {
+        val plexConfigForBackup = store.plexSecretStore.getPlexConfig().takeIf {
             it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
         }
-        val tmdbConfigForBackup = runCatching { store.tmdbSecretStore.getTmdbConfig() }.getOrNull()?.takeIf {
+        val tmdbConfigForBackup = store.tmdbSecretStore.getTmdbConfig().takeIf {
             it.enabled || it.apiReadAccessToken.isNotBlank()
         }
-        val userSyncConfigForBackup = runCatching { store.userSyncSecretStore.getUserSyncConfig() }.getOrNull()?.takeIf {
+        val userSyncConfigForBackup = store.userSyncSecretStore.getUserSyncConfig().takeIf {
             it.enabled || it.backend != UserSyncBackend.NONE
         }
         val uxSettingsForBackup = UxPreferencesStore.readUxSettings(store.prefs)
@@ -665,6 +681,8 @@ internal class BackupRestoreService(
         var preparedCommit: (suspend () -> Unit)? = null
         var shouldReloadProfilesAfterCommit = false
         var shouldReinitUserSyncAfterCommit = false
+        val changedFilterIds = mutableSetOf<String>()
+        var databaseCommitted = false
         store.sync.cancelSyncJob()
         withContext(store.ioDispatcher) {
             DialbirdStore.runAtomicBackupCommit(
@@ -707,7 +725,8 @@ internal class BackupRestoreService(
                                 } else {
                                     (cleanSec.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
                                 }
-                                val preservedStorageKey = runCatching { store.secretStore.getSecrets(source.id).streamStorageKey }.getOrDefault("")
+                                val existingSec = store.secretStore.getSecrets(source.id)
+                                val preservedStorageKey = existingSec.streamStorageKey
                                 val normalizedHdhr = if (sType == SourceType.HDHOMERUN && cleanSec.hdhomerunHost.isNotBlank()) {
                                     HdHomeRunClient.normalizeBase(cleanSec.hdhomerunHost)
                                 } else ""
@@ -715,7 +734,6 @@ internal class BackupRestoreService(
                                     DispatcharrUrls.normalizeBaseUrl(cleanSec.dispatcharrUrl)
                                 } else null
                                 val existing = existingPlaylistById[source.id]
-                                val existingSec = runCatching { store.secretStore.getSecrets(source.id) }.getOrNull()
                                 val targetClassification = if (isDispatcharrSrc) ClassificationMode.CURATED_PASSTHROUGH else ClassificationMode.fromString(source.classificationMode)
                                 val targetUnmatched = if (isDispatcharrSrc) true else source.includeUnmatchedGroups
                                 val targetReplays = if (isDispatcharrSrc) false else source.includeSportsReplayVod
@@ -727,8 +745,7 @@ internal class BackupRestoreService(
                                     existing.includeSportsReplayVod == targetReplays &&
                                     SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson) &&
                                     sourceFilterUnchanged(source, savedSourceFilters)
-                                val sameEpgIdentity = existingSec != null &&
-                                    existingSec.playlistUrl.trim() == cleanSec.playlistUrl.trim() &&
+                                val sameEpgIdentity = existingSec.playlistUrl.trim() == cleanSec.playlistUrl.trim() &&
                                     existingSec.epgUrl.trim() == cleanSec.epgUrl.trim() &&
                                     existingSec.exportHeaderName == cleanSec.exportHeaderName &&
                                     existingSec.exportHeaderValue == StreamUrlResolver.sanitizeHeaderValue(cleanSec.exportHeaderValue) &&
@@ -742,7 +759,7 @@ internal class BackupRestoreService(
                                     existingSec.dispatcharrProfile.trim() == cleanSec.dispatcharrProfile.trim().ifEmpty { normalizedDispatcharr?.profileFromPath.orEmpty() }
                                 val resolvedScope = if (sameAllFilters && sameEpgIdentity) {
                                     preserveMetaAndValidatorsIds.add(source.id)
-                                    existingSec!!.epgCacheScope
+                                    existingSec.epgCacheScope
                                 } else ""
                                 source.id to cleanSec.copy(
                                     configuredMaxConnections = requestedConn,
@@ -772,14 +789,15 @@ internal class BackupRestoreService(
                                 SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson) &&
                                 sourceFilterUnchanged(s, savedSourceFilters)
                             if (sameAllFilters) return@mapNotNull null
-                            val existingSec = runCatching { store.secretStore.getSecrets(s.id) }.getOrNull() ?: return@mapNotNull null
+                            if (s.enabled) changedFilterIds.add(s.id)
+                            val existingSec = store.secretStore.getSecrets(s.id)
                             if (existingSec.epgCacheScope.isEmpty()) return@mapNotNull null
                             s.id to existingSec.copy(epgCacheScope = "")
                         }.toMap()
                     }
                     val rawSecretSnapshotBefore = store.secretStore.rawSecretSnapshot(replacements.keys)
                     val previousParsedSecrets = replacements.keys.associateWith { id ->
-                        runCatching { store.secretStore.getSecrets(id) }.getOrNull()
+                        store.secretStore.getSecrets(id).takeIf { id in existingPlaylistIds || id in rawSecretSnapshotBefore }
                     }
 
                     val existingExtraUrls = store.secretStore.allExtraEpgUrls()
@@ -791,11 +809,11 @@ internal class BackupRestoreService(
                     val previousExtraExisting = extraEpgReplacements.keys.filter { it in existingExtraUrls }.associateWith { existingExtraUrls[it].orEmpty() }
                     val newlyAddedExtraKeys = extraEpgReplacements.keys.filter { it !in existingExtraUrls }
 
-                    val previousSmb = runCatching { store.smbSecretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
-                    val previousJellyfin = runCatching { store.jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
-                    val previousPlex = runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-                    val previousTmdb = runCatching { store.tmdbSecretStore.getTmdbConfig() }.getOrDefault(TmdbConfig())
-                    val previousUserSync = runCatching { store.userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
+                    val previousSmb = store.smbSecretStore.getSmbDvrConfig()
+                    val previousJellyfin = store.jellyfinSecretStore.getJellyfinConfig()
+                    val previousPlex = store.plexSecretStore.getPlexConfig()
+                    val previousTmdb = store.tmdbSecretStore.getTmdbConfig()
+                    val previousUserSync = store.userSyncSecretStore.getUserSyncConfig()
                     // H08: Only overwrite existing Plex/TMDB/UserSync configs when the backup actually contains a configured section.
                     val incomingPlex = payload.plexConfig?.takeIf {
                         it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
@@ -969,6 +987,7 @@ internal class BackupRestoreService(
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
                             }
+                            databaseCommitted = true
                             // Restored rows can enable or disable an extra guide that already has programmes.
                             if (payload.extraEpgSources.isNotEmpty()) SyncRepository.invalidateGuideProjection()
                             if (nextJellyfin != null) {
@@ -1094,7 +1113,7 @@ internal class BackupRestoreService(
                         val safeTvGuideGridMode = st.tvGuideGridMode ?: curState.tvGuideGridMode
 
                         val onboardingDone = st.onboardingCompleted || payload.sources.isNotEmpty()
-                        val plexCfgAfterRestore = runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+                        val plexCfgAfterRestore = nextPlex ?: previousPlex
                         val hasDbSourcesAfterRestore = runSuspendCatching { store.db.playlistSourceDao().getAll().isNotEmpty() }.getOrDefault(false)
                         val hasDbDvrAfterRestore = runSuspendCatching {
                             store.db.recordingDao().getAll().isNotEmpty() || store.db.autoDvrRuleDao().getAll().isNotEmpty()
@@ -1120,7 +1139,6 @@ internal class BackupRestoreService(
                         )
                         val prevModulesBeforeRestore = curState.enabledModules
 
-                        store.storePlatform.syncStrictHttpsPref(safeStrictHttps)
                         val restoredOffsets = buildMap {
                             putAll(curState.sourceCatchupOffsets)
                             for (src in payload.sources) {
@@ -1149,7 +1167,8 @@ internal class BackupRestoreService(
                         val regionsCopy = restoredMarkets.selectedRegions.toHashSet()
                         val metrosCopy = restoredMarkets.selectedMetros.toHashSet()
                         val leaguesCopy = restoredMarkets.enabledLeagues?.toHashSet()
-                        store.prefs.edit {
+                        val stagedPrefs = RestorePreferences(store.prefs)
+                        stagedPrefs.edit {
                             putBoolean("use_device_local_timezone", st.useDeviceLocalTimezone)
                             putString("manual_timezone_id", st.manualTimezoneId.trim())
                             putBoolean("use_24h_time", st.use24HourTime)
@@ -1243,7 +1262,7 @@ internal class BackupRestoreService(
                             } else null
                         val restoreNowMs = store.storePlatform.currentTimeMs()
                         uxToRestore?.let { ux ->
-                            UxPreferencesStore.writeUxSettings(store.prefs, ux, restoreNowMs)
+                            UxPreferencesStore.writeUxSettings(stagedPrefs, ux, restoreNowMs)
                         }
                         if (payload.vodWatchlist.isNotEmpty()) {
                             val existingWatchlist = UxPreferencesStore.readVodWatchlist(store.prefs, profileId = null, includeDeleted = true)
@@ -1260,7 +1279,7 @@ internal class BackupRestoreService(
                                     )
                                 }
                             }
-                            UxPreferencesStore.replaceVodWatchlistAll(store.prefs, mergedWatchlist.values.toList())
+                            UxPreferencesStore.replaceVodWatchlistAll(stagedPrefs, mergedWatchlist.values.toList())
                         }
                         if (payload.followedProgrammes.isNotEmpty()) {
                             val existingFollowed = UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = null, includeDeleted = true)
@@ -1277,13 +1296,13 @@ internal class BackupRestoreService(
                                     )
                                 }
                             }
-                            UxPreferencesStore.replaceFollowedProgrammesAll(store.prefs, mergedFollowed.values.toList())
+                            UxPreferencesStore.replaceFollowedProgrammesAll(stagedPrefs, mergedFollowed.values.toList())
                         }
                         // M28: Restore manual channel groupings, saved guide searches, and score-alert settings.
                         for ((rawPid, links) in payload.channelGroupings) {
                             val pid = rawPid.trim()
                             if (pid.isEmpty()) continue
-                            ChannelGrouping.fromLinksOrNull(links)?.save(store.prefs, pid)
+                            ChannelGrouping.fromLinksOrNull(links)?.save(stagedPrefs, pid)
                         }
                         val restoreGuideSearchJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
                         for ((rawPid, searches) in payload.guideSearches) {
@@ -1301,22 +1320,24 @@ internal class BackupRestoreService(
                             }.filter { it.valid() }
                                 .distinctBy { it.name.trim().lowercase() }
                                 .take(SavedGuideSearches.MAX_COUNT)
-                            store.prefs.edit(commit = true) {
+                            stagedPrefs.edit() {
                                 if (cleaned.isEmpty()) remove("guide_searches_v1_$pid")
                                 else putString("guide_searches_v1_$pid", restoreGuideSearchJson.encodeToString(cleaned))
                             }
                         }
                         payload.scoreAlertsEnabled?.let { enabled ->
-                            store.resolvedSportsPrefs.putScoreAlertsEnabled(enabled)
-                            store.prefs.edit(commit = true) { putBoolean("score_alerts_enabled", enabled) }
+                            stagedPrefs.edit() { putBoolean("score_alerts_enabled", enabled) }
                         }
                         payload.scoreAlertsSpoilerSafe?.let { spoilerSafe ->
-                            store.resolvedSportsPrefs.putScoreAlertsSpoilerSafe(spoilerSafe)
-                            store.prefs.edit(commit = true) { putBoolean("score_alerts_spoiler_safe", spoilerSafe) }
+                            stagedPrefs.edit() { putBoolean("score_alerts_spoiler_safe", spoilerSafe) }
                         }
                         if (restoredModulesConfigured) {
-                            store.settings.persistEnabledAppModules(effectiveRestoredModules, configured = true)
+                            ModuleGatingPolicy.persistModules(stagedPrefs, effectiveRestoredModules, configured = true)
                         }
+                        check(stagedPrefs.persist())
+                        store.storePlatform.syncStrictHttpsPref(safeStrictHttps)
+                        payload.scoreAlertsEnabled?.let { store.resolvedSportsPrefs.putScoreAlertsEnabled(it) }
+                        payload.scoreAlertsSpoilerSafe?.let { store.resolvedSportsPrefs.putScoreAlertsSpoilerSafe(it) }
                         if (payload.profiles.isNotEmpty()) {
                             shouldReloadProfilesAfterCommit = true
                         }
@@ -1397,7 +1418,14 @@ internal class BackupRestoreService(
                         )
                     }
                 },
-                commitUnderLocks = { preparedCommit?.invoke() },
+                commitUnderLocks = {
+                    try {
+                        preparedCommit?.invoke()
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException || !databaseCommitted) throw failure
+                        failBackupValidation(store.str(VmStringKey.ERR_BACKUP_PARTIAL_RESTORE), failure)
+                    }
+                },
             )
         }
 
@@ -1599,10 +1627,13 @@ internal class BackupRestoreService(
                 store.settings.reprojectForDisplaySettings()
                 store.sync.reschedulePeriodicSyncAsync(forceUpdate = true)
                 val finalMods = store.uiStateHolder.value.enabledModules
-                if (finalMods.iptvLive && payload.includesCredentials && payload.sources.any { it.enabled }) {
+                if (finalMods.iptvLive && ((payload.includesCredentials && payload.sources.any { it.enabled }) ||
+                        changedFilterIds.isNotEmpty())
+                ) {
                     store.jobs.launchTracked(store.parentScope) {
                         store.sync.cancelSyncJob()
-                        store.sync.syncAllSources()
+                        if (payload.includesCredentials) store.sync.syncAllSources()
+                        else store.sync.syncSources(changedFilterIds)
                     }
                 } else if (finalMods.effectiveDvr && payload.autoDvrRules.isNotEmpty()) {
                     store.jobs.launchTracked(store.parentScope) { store.dvr.evaluateAutoDvrRules() }
@@ -1748,7 +1779,7 @@ internal class BackupRestoreService(
                     userAgent = s.userAgent.trim(),
                     epgOffsetMinutes = s.epgOffsetMinutes.coerceIn(-720, 720),
                     enabled = s.enabled,
-                    lastSyncEpochSec = if (preserveExistingMeta) existing?.lastSyncEpochSec ?: 0L else 0L,
+                    lastSyncEpochSec = if (preservePlaylistValidators) existing?.lastSyncEpochSec ?: 0L else 0L,
                     lastSyncReadCount = if (preservePlaylistValidators) existing?.lastSyncReadCount ?: -1 else -1,
                     lastSyncChannelCount = if (preserveExistingMeta) existing?.lastSyncChannelCount ?: 0 else 0,
                     lastSyncEpgCount = if (preserveExistingMeta) existing?.lastSyncEpgCount ?: 0 else 0,

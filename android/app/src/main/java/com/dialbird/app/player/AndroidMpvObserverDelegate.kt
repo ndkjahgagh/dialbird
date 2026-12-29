@@ -25,6 +25,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+// The bundled mpv does not advertise video-pts. Only use it on engines that explicitly
+// provide it; playback-time can advance on audio alone and is not a video output signal.
+internal fun advertisesVideoPts(properties: String?): Boolean =
+    properties?.splitToSequence(',', '\n')?.any { it.trim() == "video-pts" } == true
+
 /**
  * Manages `MPVLib` event/log observers, property observation wiring, audio/video output stall
  * sampling, first-frame latching, and smoothness fallback telemetry for [AndroidMpvPlaybackEngine].
@@ -307,6 +312,7 @@ internal class AndroidMpvObserverDelegate(
         holder.isBuffering = false
         val wantPlayAfterLoad = holder.desiredPlayWhenReady
         holder.playWhenReady = wantPlayAfterLoad
+        if (wantPlayAfterLoad) audioDelegate.resumeAudioRoute(holder)
         holder.isPlaying = wantPlayAfterLoad
         holder.status = SlotPlaybackStatus.READY
         holder.errorCode = PlaybackErrorCode.NONE
@@ -591,17 +597,16 @@ internal class AndroidMpvObserverDelegate(
             } else {
                 null
             }
-            val videoPtsMs = if (token == null && !holder.videoPtsUnsupported) {
-                val pts = runCatching { mpv.getPropertyDouble("video-pts") }.getOrNull()
-                if (pts == null) {
-                    if (estFrame != null && estFrame > 0L) holder.videoPtsUnsupported = true
-                    null
-                } else {
-                    pts.takeIf { it.isFinite() && it > 0.0 }?.let { (it * 1_000.0).toLong() }
-                }
-            } else {
-                null
-            }
+            val videoPtsMs = if (token == null && (estFrame ?: 0L) <= 0L) {
+                val supported = holder.supportsVideoPts ?: advertisesVideoPts(
+                    runCatching { mpv.getPropertyString("property-list") }.getOrNull(),
+                ).also { holder.supportsVideoPts = it }
+                if (supported) {
+                    runCatching { mpv.getPropertyDouble("video-pts") }.getOrNull()
+                        ?.takeIf { it.isFinite() && it > 0.0 }
+                        ?.let { (it * 1_000.0).toLong() }
+                } else null
+            } else null
             VideoOutputSample(
                 token = token,
                 estimatedFrameNumber = estFrame,

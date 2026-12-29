@@ -9,6 +9,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -16,6 +18,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
@@ -34,12 +37,20 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.ui.browse.AllChannelsScreen
+import com.dialbird.app.ui.browse.BindReorderFocusEffect
+import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
+import com.dialbird.app.ui.browse.ReorderFocusTarget
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.vod.FocusLibrarySearch
+import com.dialbird.app.ui.vod.LibrarySearchTarget
+import com.dialbird.app.ui.vod.LocalLibrarySearch
+import com.dialbird.app.ui.vod.OnDemandScreen
+import com.dialbird.app.ui.vod.observeLibraryEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -75,6 +86,159 @@ class ChannelListPreviewUiTest {
 
     @Test
     @OptIn(InternalComposeUiApi::class)
+    fun undefinedDesktopKeysDoNotInsertTextAndUnicodeRemainsPrintable() {
+        fun result(code: Int) =
+            KeyEvent(key = Key.F11, type = KeyEventType.KeyDown, codePoint = code).dialbirdKeyChar()
+
+        assertEquals(DialbirdKeyCharResult.None, result(java.awt.event.KeyEvent.CHAR_UNDEFINED.code))
+        assertEquals(DialbirdKeyCharResult.None, result('\n'.code))
+        assertEquals(DialbirdKeyCharResult.None, result(0xd800))
+        assertEquals(DialbirdKeyCharResult.Printable("é"), result('é'.code))
+        assertEquals(DialbirdKeyCharResult.Printable("📺"), result(0x1f4fa))
+    }
+
+    @Test
+    fun libraryEntryTracksOnlyTheMountedProviderAndFallsBackOnDetach() = runComposeUiTest {
+        val entry = FocusRequester()
+        val nested = FocusRequester()
+        val fallback = FocusRequester()
+        val tracker = LibrarySearchTarget(entry)
+        val stage = mutableStateOf("first")
+        val enabled = mutableStateOf(true)
+        setContent {
+            CompositionLocalProvider(LocalLibrarySearch provides tracker) {
+                DialbirdAppTheme {
+                    androidx.compose.foundation.layout.Column {
+                        androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(fallback)) {
+                            androidx.compose.material3.Text("Header")
+                        }
+                        androidx.compose.material3.Button(
+                            onClick = {}, modifier = Modifier.observeLibraryEntry(nested).focusRequester(nested),
+                        ) { androidx.compose.material3.Text("Body") }
+                        if (stage.value.isNotEmpty()) androidx.compose.runtime.key(stage.value) {
+                            androidx.compose.material3.Button(
+                                onClick = {}, enabled = enabled.value,
+                                modifier = Modifier.observeLibraryEntry(entry, enabled.value).focusRequester(entry),
+                            ) { androidx.compose.material3.Text(stage.value) }
+                        }
+                    }
+                }
+            }
+        }
+        fun checkEntry(expected: String?) {
+            waitForIdle()
+            runOnIdle {
+                assertEquals(expected != null, tracker.entryAttached)
+                val target = if (tracker.entryAttached) entry else fallback
+                assertTrue(target.requestFocusSafely())
+            }
+            onNodeWithText(expected ?: "Header").assertIsFocused()
+        }
+        checkEntry("first")
+        runOnIdle { enabled.value = false }
+        checkEntry(null)
+        runOnIdle { enabled.value = true }
+        checkEntry("first")
+        runOnIdle { stage.value = "" }
+        checkEntry(null)
+        runOnIdle { stage.value = "replacement" }
+        checkEntry("replacement")
+    }
+
+    @Test
+    fun libraryEntryMovesBetweenSourceHeaderAndPlexSignIn() = runComposeUiTest {
+        withChannelListUiEnv(emptyList(), isTvDevice = true) { store, _ ->
+            val entry = FocusRequester()
+            val tracker = LibrarySearchTarget(entry)
+            val plexOnly = mutableStateOf(false)
+            val visible = mutableStateOf(true)
+            val state = store.uiState.value.copy(isTvDevice = true, activeSection = NavSection.VOD_LIBRARY)
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalLibrarySearch provides tracker,
+                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        val modules = state.enabledModules.copy(
+                            iptvLive = false, sportsHub = false, dvrRecordings = false,
+                            iptvVod = !plexOnly.value, plex = true, jellyfin = false,
+                        )
+                        if (visible.value) OnDemandScreen(
+                            state.copy(enabledModules = modules), store,
+                            isPhoneCompact = false, contentEntryFocusRequester = entry,
+                        )
+                    }
+                }
+            }
+            for (single in listOf(false, true, false)) {
+                runOnIdle { plexOnly.value = single }
+                waitForIdle()
+                runOnIdle {
+                    assertTrue(tracker.entryAttached)
+                    assertTrue(entry.requestFocusSafely())
+                }
+                onNode(isFocused()).assertIsDisplayed()
+            }
+            runOnIdle { visible.value = false }
+            waitForIdle()
+            runOnIdle { assertFalse(tracker.entryAttached) }
+        }
+    }
+
+    @Test
+    fun libraryShortcutFallsBackToMountedHeaderAndCanFocusReplacementSearch() = runComposeUiTest {
+        val search = LibrarySearchTarget().apply { pending = true }
+        val server = mutableStateOf("first")
+        val header = FocusRequester()
+        val mounted = mutableStateOf(false)
+        setContent {
+            CompositionLocalProvider(LocalLibrarySearch provides search) {
+                DialbirdAppTheme {
+                    androidx.compose.runtime.key(server.value) {
+                        val field = remember { FocusRequester() }
+                        FocusLibrarySearch(field, header)
+                        if (mounted.value) {
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = server.value, onValueChange = {}, modifier = Modifier.focusRequester(field),
+                            )
+                        }
+                    }
+                    androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(header)) {
+                        androidx.compose.material3.Text("Library home")
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        onNodeWithText("Library home").assertIsFocused()
+        runOnIdle {
+            assertFalse(search.pending)
+            mounted.value = true
+            search.pending = true
+        }
+        waitForIdle()
+        onNode(hasSetTextAction()).assertIsFocused()
+        runOnIdle {
+            assertFalse(search.pending)
+            server.value = "replacement"
+            search.pending = true
+        }
+        waitForIdle()
+        onNode(hasText("replacement") and hasSetTextAction()).assertIsFocused()
+        runOnIdle {
+            assertFalse(search.pending)
+            mounted.value = false
+            search.pending = true
+        }
+        waitForIdle()
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        onNodeWithText("Library home").assertIsFocused()
+        runOnIdle { assertFalse(search.pending) }
+    }
+
+    @Test
+    @OptIn(InternalComposeUiApi::class)
     fun desktopCtrlFFocusesAllChannelsFromRailAndReleasesOnNavigation() = runComposeUiTest {
         val search = DesktopDirectorySearch()
         val ctrlF = KeyEvent(key = Key.F, type = KeyEventType.KeyDown, isCtrlPressed = true)
@@ -105,6 +269,136 @@ class ChannelListPreviewUiTest {
             store.selectSection(NavSection.FAVORITES)
             waitUntil(timeoutMillis = 5_000) { search.target == null }
             runOnIdle { assertFalse(search.handleKeyEvent(ctrlF)) }
+        }
+    }
+
+    @Test
+    fun shortTvSearchShowsProgramMatchesWithoutChannelNameMatches() = runComposeUiTest {
+        val channel = ChannelEntity(
+            channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts",
+            title = "Alpha", visibility = "visible",
+        )
+        val now = System.currentTimeMillis() / 1000
+        val event = EpgProgramEntity(
+            sourceId = "src-ui", tvgIdLower = channel.channelId, title = "Evening Match",
+            startEpochSec = now + 600, endEpochSec = now + 1800,
+        )
+        withChannelListUiEnv(listOf(channel), isTvDevice = true) { store, _ ->
+            val state = store.uiState.value.copy(
+                visibleChannels = listOf(channel), hasLoadedCatalog = true,
+                directorySearchQuery = "Evening", ftsSearchChannelIds = emptySet(),
+                epgSearchResults = listOf(com.dialbird.app.EpgSearchResult(channel, event)),
+            )
+            val height = mutableStateOf(396)
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.requiredSize(864.dp, height.value.dp)) { AllChannelsScreen(state, store) }
+                    }
+                }
+            }
+            val result = onNode(hasText(event.title) and hasClickAction())
+            for (available in listOf(396, 519, 520, 521, 649, 650, 651)) {
+                runOnIdle { height.value = available }
+                waitForIdle()
+                result.assertIsDisplayed().requestFocus()
+                result.assertIsFocused()
+            }
+        }
+    }
+
+    @Test
+    fun reorderRestoresMountedFallbackWhenMovedChannelDisappears() = runComposeUiTest {
+        val fallback = FocusRequester()
+        val missing = FocusRequester()
+        var consumed = false
+        setContent {
+            DialbirdAppTheme {
+                BindReorderFocusEffect(
+                    orderedKeys = listOf("other"), target = ReorderFocusTarget("removed", 1, 0),
+                    focusRequester = missing, fallback = fallback, onConsumed = { consumed = true },
+                )
+                androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(fallback)) {
+                    androidx.compose.material3.Text("Back to groups")
+                }
+            }
+        }
+        waitForIdle()
+        onNodeWithText("Back to groups").assertIsFocused()
+        runOnIdle { assertTrue(consumed) }
+    }
+
+    @Test
+    fun movingAChannelToTheEndKeepsFocusOnItsRemainingAction() = runComposeUiTest {
+        val channels = listOf("Alpha", "Bravo").map { name ->
+            ChannelEntity(
+                channelId = name, sourceId = "src-ui", streamRef = "https://example.invalid/$name.ts",
+                title = name, bucket = "Local", visibility = "visible",
+            )
+        }
+        withChannelListUiEnv(channels, isTvDevice = true) { store, _ ->
+            val input = mutableStateOf(store.uiState.value.copy(
+                visibleChannels = channels, allEnabledChannels = channels, buckets = listOf("Local"),
+            ))
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        BrowseGroupsAndOrderDialog(
+                            state = input.value, viewModel = store, reorderGroupName = "Local",
+                            onChangeReorderGroup = {}, onDismiss = {},
+                        )
+                    }
+                }
+            }
+            val move = "Move Alpha down"
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasContentDescription(move)).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithContentDescription(move).requestFocus()
+            onNodeWithContentDescription(move).assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            // Apply the next catalog projection independently of database timing.
+            runOnIdle { input.value = input.value.copy(visibleChannels = channels.reversed()) }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasContentDescription("Move Alpha up") and isFocused()).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithText("No visible channels in this group.").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun shortTvFavoritesRetainsRecentChannelsAndSavedChannelsTogether() = runComposeUiTest {
+        val channels = listOf("Alpha", "Bravo").map { name ->
+            ChannelEntity(
+                channelId = name, sourceId = "src-ui", streamRef = "https://example.invalid/$name.ts",
+                title = name, visibility = "visible",
+            )
+        }
+        withChannelListUiEnv(channels, favorites = listOf("Bravo"), isTvDevice = true, initialSection = NavSection.FAVORITES) { store, _ ->
+            val input = store.uiState.value.copy(
+                visibleChannels = channels, allEnabledChannels = channels, hasLoadedCatalog = true,
+                favoriteOrderIds = listOf("Bravo"), favoriteChannelIds = setOf("Bravo"),
+                recentChannelIds = listOf("Alpha"), previewInGuide = false,
+            )
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.requiredSize(864.dp, 396.dp)) { FavoritesScreen(input, store) }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Recently Watched").assertIsDisplayed()
+            onNode(hasText("Alpha") and hasClickAction()).assertIsDisplayed()
+            onNode(hasText("Bravo") and hasClickAction()).assertIsDisplayed()
         }
     }
 

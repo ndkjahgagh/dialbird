@@ -6,25 +6,28 @@ import coil3.SingletonImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
+import coil3.memoryCacheMaxSizePercentWhileInBackground
 import coil3.request.allowHardware
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.request.maxBitmapSize
 import coil3.size.Precision
 import coil3.size.Size
+import com.dialbird.app.DialbirdApplication
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.player.DeviceProfile
 import com.dialbird.app.ui.dialbirdOkHttpFetcherFactory
+import com.dialbird.app.ui.removeArtworkKeys
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import okio.Path.Companion.toOkioPath
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -54,7 +57,12 @@ object AndroidArtworkLoaders {
     var isCoilImageLoaderInitialized: Boolean = false
         private set
 
+    // Account publication and disk I/O never share a lock. In particular, a slow
+    // journal clear or directory scan must not stall UI calls to jellyfinImageLoader.
     private val jellyfinLoaderLock = Any()
+    private val jellyfinDiskLock = Any()
+    private var lastJellyfinCacheRoot: File? = null
+    private var openJellyfinDisk: Pair<Any, DiskCache>? = null
     @OptIn(ExperimentalCoroutinesApi::class)
     private val diskCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
@@ -63,18 +71,23 @@ object AndroidArtworkLoaders {
         val pinnedOrigin: HttpUrl,
         val cacheDir: File,
         val userScope: String,
+        val identity: Any,
     )
 
-    @Volatile
-    private var pendingJellyfinCacheCleanup: Job? = null
 
     @Volatile
     private var jellyfinLoaderEntry: JellyfinLoaderEntry? = null
 
-    fun trimJellyfinImageMemoryCache(@Suppress("UNUSED_PARAMETER") level: Int) {
-        jellyfinLoaderEntry?.loader?.memoryCache?.let { cache ->
-            runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
-        }
+    internal fun imageTrimTarget(level: Int, maxSize: Long): Long? = when {
+        DialbirdApplication.shouldClearImageCaches(level) -> 0L
+        DialbirdApplication.shouldTrimHalfImageCache(level) -> maxSize.coerceAtLeast(0L) / 2L
+        else -> null
+    }
+
+    fun trimJellyfinImageMemoryCache(level: Int) {
+        val cache = jellyfinLoaderEntry?.loader?.memoryCache ?: return
+        val target = imageTrimTarget(level, cache.maxSize) ?: return
+        if (target == 0L) cache.clear() else cache.trimToSize(target)
     }
 
     fun clearJellyfinImageMemoryCache() {
@@ -91,8 +104,20 @@ object AndroidArtworkLoaders {
         IptvHttpClient.clearPlexArtworkAuth()
     }
 
-    fun setJellyfinUserScope(userScope: String?) {
-        currentJellyfinUserScope = userScope?.trim().orEmpty()
+    fun setJellyfinArtworkAuth(origin: ParsedHttpUrl, authHeader: String) {
+        synchronized(jellyfinLoaderLock) {
+            IptvHttpClient.setJellyfinArtworkAuth(origin.toString(), authHeader)
+            val nextScope = authHeader.trim()
+            val previous = jellyfinLoaderEntry
+            currentJellyfinUserScope = nextScope
+            if (previous != null && (previous.userScope != nextScope ||
+                    IptvHttpClient.resolveJellyfinArtworkAuthHeader(previous.pinnedOrigin.toString()) != nextScope)
+            ) {
+                jellyfinLoaderEntry = null
+                previous.loader.shutdown()
+                scheduleJellyfinCachePurgeAsync(previous.cacheDir.parentFile ?: return, previous.cacheDir)
+            }
+        }
     }
 
     /**
@@ -148,35 +173,31 @@ object AndroidArtworkLoaders {
         return targets.values.toList()
     }
 
-    private fun scheduleJellyfinCachePurgeAsync(
-        appCtx: Context,
-        retiredDir: File?,
-        activeDirName: String? = null,
-    ): Job {
-        val prev = pendingJellyfinCacheCleanup
-        val scheduledEntry = jellyfinLoaderEntry
-        val job = diskCleanupScope.launch {
-            prev?.join()
-            val retiredTargets = synchronized(jellyfinLoaderLock) {
-                // A newer account schedules its own purge. Keep selection and rotation
-                // under the same lock as loader creation, then remove trash outside it.
-                if (scheduledEntry !== jellyfinLoaderEntry) return@launch
+    // Called under jellyfinDiskLock, before opening a directory or rotating it away.
+    // Coil 3's ImageLoader.shutdown() cancels work but does not close its DiskCache.
+    private fun closeRetiredDisk() {
+        val (owner, disk) = openJellyfinDisk ?: return
+        if (owner !== jellyfinLoaderEntry?.identity) {
+            disk.shutdown()
+            openJellyfinDisk = null
+        }
+    }
+
+    private fun scheduleJellyfinCachePurgeAsync(cacheRoot: File, retiredDir: File?) {
+        diskCleanupScope.launch {
+            val targets = synchronized(jellyfinDiskLock) {
+                closeRetiredDisk()
                 collectRetiredJellyfinCacheDirs(
-                    cacheRoot = appCtx.cacheDir,
+                    cacheRoot = cacheRoot,
                     retiredDir = retiredDir,
-                    activeDirName = scheduledEntry?.cacheDir?.name ?: activeDirName,
+                    activeDirName = jellyfinLoaderEntry?.cacheDir?.name,
                 )
             }
-            for (target in retiredTargets) {
-                if (target.name == jellyfinLoaderEntry?.cacheDir?.name) continue
-                if (target.exists()) {
-                    runCatching { target.deleteRecursively() }
-                }
-            }
+            // Only uniquely rotated trash paths can reach this asynchronous delete.
+            for (target in targets) runCatching { target.deleteRecursively() }
         }
-        pendingJellyfinCacheCleanup = job
-        return job
     }
+
 
     @OptIn(ExperimentalCoilApi::class)
     fun evictJellyfinDiskCacheKeysAsync(
@@ -187,16 +208,15 @@ object AndroidArtworkLoaders {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .toList()
+            .toSet()
         if (cleanKeys.isEmpty()) return
-        val loader = jellyfinLoaderEntry?.loader ?: return
-        for (k in cleanKeys) {
-            runCatching { loader.memoryCache?.remove(MemoryCache.Key(k)) }
-        }
+        val entry = jellyfinLoaderEntry ?: return
+        entry.loader.memoryCache?.removeArtworkKeys(cleanKeys)
         diskCleanupScope.launch {
-            val disk = loader.diskCache ?: return@launch
-            for (k in cleanKeys) {
-                runCatching { disk.remove(k) }
+            val disk = entry.loader.diskCache ?: return@launch
+            synchronized(jellyfinDiskLock) {
+                if (entry !== jellyfinLoaderEntry) return@launch
+                for (key in cleanKeys) runCatching { disk.remove(key) }
             }
         }
     }
@@ -208,16 +228,23 @@ object AndroidArtworkLoaders {
      * Empties artwork caches. A disk cache that a loader has open is cleared through that loader, because deleting its
      * directory would break the cache journal until restart. Call off Main.
      */
+    @OptIn(ExperimentalCoilApi::class)
     fun clearArtworkCaches(context: Context) {
         val appCtx = context.applicationContext
         clearLoaderCaches(SingletonImageLoader.get(appCtx), File(appCtx.cacheDir, MAIN_DISK_CACHE_DIR))
-        val retired = synchronized(jellyfinLoaderLock) {
-            val entry = jellyfinLoaderEntry
-            if (entry != null) clearLoaderCaches(entry.loader, entry.cacheDir)
+        val entry = jellyfinLoaderEntry
+        // Initialize the lazy cache outside our disk lock to avoid opposing lock order.
+        val disk = entry?.loader?.diskCache
+        val retired = synchronized(jellyfinDiskLock) {
+            closeRetiredDisk()
+            if (entry != null && entry === jellyfinLoaderEntry) {
+                entry.loader.memoryCache?.clear()
+                if (disk != null) disk.clear() else entry.cacheDir.deleteRecursively()
+            }
             collectRetiredJellyfinCacheDirs(
                 cacheRoot = appCtx.cacheDir,
                 retiredDir = null,
-                activeDirName = entry?.cacheDir?.name,
+                activeDirName = jellyfinLoaderEntry?.cacheDir?.name,
             )
         }
         for (dir in retired) runCatching { dir.deleteRecursively() }
@@ -238,17 +265,9 @@ object AndroidArtworkLoaders {
             currentJellyfinUserScope = ""
             val prevEntry = jellyfinLoaderEntry
             jellyfinLoaderEntry = null
-            if (prevEntry != null) {
-                runCatching { prevEntry.loader.memoryCache?.clear() }
-                runCatching { prevEntry.loader.shutdown() }
-            }
-            if (appCtx != null) {
-                scheduleJellyfinCachePurgeAsync(
-                    appCtx = appCtx,
-                    retiredDir = prevEntry?.cacheDir,
-                    activeDirName = null,
-                )
-            }
+            prevEntry?.loader?.shutdown()
+            val root = appCtx?.cacheDir ?: prevEntry?.cacheDir?.parentFile ?: lastJellyfinCacheRoot
+            if (root != null) scheduleJellyfinCachePurgeAsync(root, prevEntry?.cacheDir)
         }
     }
 
@@ -256,14 +275,7 @@ object AndroidArtworkLoaders {
     fun jellyfinImageLoader(context: Context, allowedOrigin: HttpUrl?): ImageLoader? {
         if (allowedOrigin == null) return null
         if (!StreamUrlResolver.isSafeHttpUrl(allowedOrigin.toString())) return null
-        val activeScope = currentJellyfinUserScope
-        val entry = jellyfinLoaderEntry
-        if (entry != null &&
-            entry.userScope == activeScope &&
-            IptvHttpClient.sameOrigin(entry.pinnedOrigin, allowedOrigin)
-        ) {
-            return entry.loader
-        }
+
         val appCtx = context.applicationContext
         val created: ImageLoader
         synchronized(jellyfinLoaderLock) {
@@ -275,6 +287,8 @@ object AndroidArtworkLoaders {
             ) {
                 return curEntry.loader
             }
+            lastJellyfinCacheRoot = appCtx.cacheDir
+            val identity = Any()
             val newCacheDir = stableJellyfinCacheDir(appCtx.cacheDir, allowedOrigin, lockedScope)
             if (curEntry != null) {
                 runCatching { curEntry.loader.memoryCache?.clear() }
@@ -282,10 +296,18 @@ object AndroidArtworkLoaders {
             }
             created = ImageLoader.Builder(appCtx)
                 .components {
-                    add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) })
+                    add(dialbirdOkHttpFetcherFactory {
+                        IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin, authHeaderProvider = {
+                            synchronized(jellyfinLoaderLock) {
+                                if (identity !== jellyfinLoaderEntry?.identity) throw IOException("Retired artwork loader")
+                                IptvHttpClient.resolveJellyfinArtworkAuthHeader(allowedOrigin.toString())
+                            }
+                        })
+                    })
                 }
                 .allowHardware(true)
-                .allowRgb565(true)
+                .allowRgb565(false)
+                .memoryCacheMaxSizePercentWhileInBackground(0.25)
                 .precision(Precision.INEXACT)
                 .maxBitmapSize(Size(MAX_DECODED_ARTWORK_WIDTH_PX, MAX_DECODED_ARTWORK_HEIGHT_PX))
                 .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(3))
@@ -301,23 +323,20 @@ object AndroidArtworkLoaders {
                         maxCapBytes = 40L * 1024L * 1024L,
                         minFreeBytes = 200L * 1024L * 1024L,
                     )
-                    if (diskCapBytes > 0L) {
-                        DiskCache.Builder()
+                    synchronized(jellyfinDiskLock) {
+                        closeRetiredDisk()
+                        if (diskCapBytes <= 0L || identity !== jellyfinLoaderEntry?.identity) null
+                        else DiskCache.Builder()
                             .directory(newCacheDir.toOkioPath())
                             .maxSizeBytes(diskCapBytes)
                             .build()
-                    } else {
-                        null
+                            .also { openJellyfinDisk = identity to it }
                     }
                 }
                 .crossfade(false)
                 .build()
-            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin, newCacheDir, lockedScope)
-            scheduleJellyfinCachePurgeAsync(
-                appCtx = appCtx,
-                retiredDir = curEntry?.cacheDir,
-                activeDirName = newCacheDir.name,
-            )
+            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin, newCacheDir, lockedScope, identity)
+            scheduleJellyfinCachePurgeAsync(appCtx.cacheDir, curEntry?.cacheDir)
         }
         return created
     }
@@ -352,8 +371,9 @@ object AndroidArtworkLoaders {
                     null
                 }
             }
-            .allowRgb565(true)
+            .allowRgb565(false)
             .allowHardware(true)
+            .memoryCacheMaxSizePercentWhileInBackground(0.25)
             .precision(Precision.INEXACT)
             .maxBitmapSize(Size(MAX_DECODED_ARTWORK_WIDTH_PX, MAX_DECODED_ARTWORK_HEIGHT_PX))
             .crossfade(false)

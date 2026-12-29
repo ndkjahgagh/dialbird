@@ -286,6 +286,10 @@ class IptvPlayerPool(
         internal val forceTemporalDecimation: Boolean
             get() = thermalForceDecimation || dropBurstForceDecimation
         @Volatile internal var hlsDiscontinuityStallSeen: Boolean = false
+        @Volatile internal var hdr10PlusFrameFormat: Format? = null
+
+        internal fun hasFrameHdr10Plus(format: Format?): Boolean =
+            format != null && hdr10PlusFrameFormat == format
         @Volatile internal var lastAspectMode: VideoAspectMode = VideoAspectMode.FIT
         internal var transport: ViewerTransport? = null
         @Volatile internal var lastEngineConfig: PlayerEngineConfig = PlayerEngineConfig()
@@ -373,7 +377,8 @@ class IptvPlayerPool(
     val supportsJellyfinFfmpegAudio: Boolean by lazy { isFfmpegAudioAvailable() }
     val supportsSoftwareVideoOrAudioDecoding: Boolean by lazy { supportsJellyfinFfmpegAudio || hasSoftwareVideoDecoder() }
 
-    internal var underMemoryPressure = false
+    @Volatile internal var memoryTrimLevel = 0
+    internal val underMemoryPressure: Boolean get() = memoryTrimLevel > 0
     internal val clearTrimMemoryRunnable = Runnable { ext_clearMemoryPressureInternal() }
     internal val externalLoadControlRefs = mutableListOf<WeakReference<DynamicAdaptiveLoadControl>>()
 
@@ -818,7 +823,8 @@ class IptvPlayerPool(
         ): Boolean = IptvPlayerErrorClassifier.isCodecResourceExhausted(error, errorCode, isAudioError, isHttpError, isMultiView)
         internal fun isMedia3PinnedForCodecStepDown(
             slotIndex: Int, isMultiView: Boolean, request: ResolvedPlaybackRequest?, engineConfig: PlayerEngineConfig,
-        ): Boolean = IptvPlayerErrorClassifier.isMedia3PinnedForCodecStepDown(slotIndex, isMultiView, request, engineConfig)
+            isLive: Boolean = false,
+        ): Boolean = IptvPlayerErrorClassifier.isMedia3PinnedForCodecStepDown(slotIndex, isMultiView, request, engineConfig, isLive)
         internal fun nextResolutionStepDownTier(
             currentTier: VideoResolutionTier?, observedHeight: Int = 0, isMultiView: Boolean = false, displayMaxHeight: Int = 0,
         ): VideoResolutionTier? = IptvPlayerErrorClassifier.nextResolutionStepDownTier(currentTier, observedHeight, isMultiView, displayMaxHeight)

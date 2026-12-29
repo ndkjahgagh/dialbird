@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.theme.DialbirdActionPill
 
 /**
@@ -44,14 +45,14 @@ internal fun ChannelPickerDialog(
             modifier = Modifier.heightIn(max = maxListHeight),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            itemsIndexed(channels, key = { _, ch -> ch.channelId }) { index, ch ->
+            itemsIndexed(channels, key = { _, ch -> ch.channelId }, contentType = { _, _ -> "channel_choice" }) { index, ch ->
                 val provider = sourceNamesById[ch.sourceId]
                 DialbirdActionPill(
                     label = listOfNotNull(
                         ch.channelNumber?.toString(),
                         ch.title,
                         provider,
-                        ch.bucket.takeIf { it.isNotBlank() },
+                        DialbirdStringMappers.localizedBucketLabel(ch.bucket).takeIf { it.isNotBlank() },
                     ).distinct().joinToString(" · "),
                     modifier = Modifier.fillMaxWidth(),
                     focusRequester = first.takeIf { index == 0 },

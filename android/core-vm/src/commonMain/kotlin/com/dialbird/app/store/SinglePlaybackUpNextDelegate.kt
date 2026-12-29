@@ -6,7 +6,6 @@ import com.dialbird.app.player.UpNextPlaybackPolicy
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.ActivePlaybackTarget
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.plex.seekPreviewPath
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -110,7 +109,7 @@ internal class SinglePlaybackUpNextDelegate(
                     channelPrograms = store.uiStateHolder.value.epgByChannelId[target.channel.channelId].orEmpty(),
                     current = target.program,
                     nowEpochSec = nowEpochSec,
-                    isCatchupAvailable = { StreamUrlResolver.isCatchupAvailable(target.channel, it, nowEpochSec) },
+                    isCatchupAvailable = { playback.canOfferCatchup(target.channel, it, nowEpochSec) },
                 ) ?: return
                 playback.openCatchupProgram(
                     channel = target.channel,

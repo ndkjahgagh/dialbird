@@ -78,18 +78,51 @@ object WindowsRecordingStorage {
         val safDocumentUri: String?,
     )
 
+    internal class MediaSnapshot<T>(val value: T, empty: Boolean, private val created: Long = System.nanoTime()) {
+        private val ttlNanos = if (empty) 2_000_000_000L else 30_000_000_000L
+        fun fresh(now: Long = System.nanoTime()): Boolean = now - created in 0L until ttlNanos
+    }
+
     private val terminalBytesCacheLock = Any()
-    private val terminalBytesCache = object : LinkedHashMap<TerminalBytesCacheKey, Long>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, Long>?): Boolean =
+    private val terminalBytesCache = object : LinkedHashMap<TerminalBytesCacheKey, MediaSnapshot<Long>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<Long>>?): Boolean =
             size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
     }
-    private val terminalPartCountCache = object : LinkedHashMap<TerminalBytesCacheKey, Int>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, Int>?): Boolean =
+    private val terminalPartCountCache = object : LinkedHashMap<TerminalBytesCacheKey, MediaSnapshot<Int>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<Int>>?): Boolean =
             size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
+    }
+
+    private val streamParts = object : LinkedHashMap<TerminalBytesCacheKey, MediaSnapshot<List<File>>>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<List<File>>>?,
+        ): Boolean = size > 64
+    }
+
+    /** Only the part index is cached. The handler still verifies ownership and containment on every request. */
+    internal fun streamPartsForRequest(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        prefs: PreferencesStore,
+    ): List<File> {
+        val roots = computeStorageRootPaths(paths, prefs)
+        val key = TerminalBytesCacheKey(
+            paths.rootDir.absolutePath, roots.configuredRoot.absolutePath,
+            recording.id, recording.status, recording.safDocumentUri,
+        )
+        synchronized(terminalBytesCacheLock) {
+            streamParts[key]?.takeIf { it.fresh() }?.let { return it.value }
+        }
+        val files = resolveLocalPlayableFiles(recording, paths, roots)
+        synchronized(terminalBytesCacheLock) {
+            streamParts[key] = MediaSnapshot(files, files.isEmpty() || recording.status !in TERMINAL_MEDIA_CACHE_STATUSES)
+        }
+        return files
     }
 
     internal fun invalidateCachedLocalMediaBytes(recordingId: String) {
         synchronized(terminalBytesCacheLock) {
+            streamParts.keys.removeIf { it.recordingId == recordingId }
             terminalBytesCache.keys.removeIf { it.recordingId == recordingId }
             terminalPartCountCache.keys.removeIf { it.recordingId == recordingId }
         }
@@ -600,6 +633,25 @@ object WindowsRecordingStorage {
         )
     }
 
+    /** Prior destinations grant playback access only beneath this recording's verified folder. */
+    fun savedPlaybackRoots(
+        paths: WindowsPlatformPaths,
+        prefs: PreferencesStore,
+        recordingId: String,
+    ): List<File> {
+        val roots = computeStorageRootPaths(paths, prefs)
+        val safeId = sanitizeRecordingId(recordingId)
+        return buildList {
+            add(roots.configuredRoot)
+            if (!isValidSafeId(safeId)) return@buildList
+            for (root in roots.recordingRoots) {
+                val dir = root.resolve(safeId).normalize()
+                if (dir.parent != root || roots.protectedRoots.any { it.startsWith(dir) }) continue
+                if (dir.toFile().isDirectory && isUnlinkedEntry(dir.toFile())) add(dir.toFile())
+            }
+        }
+    }
+
     internal fun isVerifiedPerRecordingDir(
         dir: File,
         recording: Recording,
@@ -799,17 +851,20 @@ object WindowsRecordingStorage {
             val found = collectPlayableFilesInDir(dir)
             if (found.isNotEmpty()) return found
         }
-        // Pre-upgrade recordings without a stored URI can still be played. Do not extend
-        // candidateRecordingDirs for this fallback, since deletion also uses that list.
-        if (recording.safDocumentUri.isNullOrBlank() && paths.asDesktopPaths().usesPackagedMediaDefaults) {
-            val legacy = paths.asDesktopPaths().legacyMediaDirsForPlayback().firstOrNull { it.name == "Recordings" }
-            val safeId = sanitizeRecordingId(recording.id)
-            if (legacy != null && isValidSafeId(safeId)) {
-                val dir = legacy.resolve(safeId)
-                if (isVerifiedPerRecordingDir(dir, recording, roots)) return collectPlayableFilesInDir(dir)
-            }
-        }
-        return emptyList()
+        return legacyPlaybackDir(recording, paths, roots)?.let(::collectPlayableFilesInDir).orEmpty()
+    }
+
+    // Keep this read-only fallback separate from candidateRecordingDirs, which also drives deletion.
+    private fun legacyPlaybackDir(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
+    ): File? {
+        if (!recording.safDocumentUri.isNullOrBlank() || !paths.asDesktopPaths().usesPackagedMediaDefaults) return null
+        val legacy = paths.asDesktopPaths().legacyMediaDirsForPlayback().firstOrNull { it.name == "Recordings" } ?: return null
+        val safeId = sanitizeRecordingId(recording.id)
+        if (!isValidSafeId(safeId)) return null
+        return legacy.resolve(safeId).takeIf { isVerifiedPerRecordingDir(it, recording, roots) }
     }
 
     internal fun localPlayablePartCount(
@@ -830,13 +885,13 @@ object WindowsRecordingStorage {
         }
         if (cacheKey != null) {
             synchronized(terminalBytesCacheLock) {
-                terminalPartCountCache[cacheKey]?.let { return it }
+                terminalPartCountCache[cacheKey]?.takeIf { it.fresh() }?.let { return it.value }
             }
         }
         val count = resolveLocalPlayableFiles(recording, paths, roots).size
         if (cacheKey != null) {
             synchronized(terminalBytesCacheLock) {
-                terminalPartCountCache[cacheKey] = count
+                terminalPartCountCache[cacheKey] = MediaSnapshot(count, count == 0)
             }
         }
         return count
@@ -901,14 +956,14 @@ object WindowsRecordingStorage {
         }
         if (cacheKey != null) {
             synchronized(terminalBytesCacheLock) {
-                terminalBytesCache[cacheKey]?.let { return it }
+                terminalBytesCache[cacheKey]?.takeIf { it.fresh() }?.let { return it.value }
             }
         }
 
         val computed = computeLocalMediaBytes(recording, paths, roots)
         if (cacheKey != null) {
             synchronized(terminalBytesCacheLock) {
-                terminalBytesCache[cacheKey] = computed
+                terminalBytesCache[cacheKey] = MediaSnapshot(computed, computed == 0L)
             }
         }
         return computed
@@ -924,6 +979,7 @@ object WindowsRecordingStorage {
             val mediaBytes = sumMediaBytesInDirectory(dir)
             if (mediaBytes > 0L) return mediaBytes
         }
+        legacyPlaybackDir(recording, paths, roots)?.let { if (it.isDirectory) return sumMediaBytesInDirectory(it) }
         val direct = parseLocalDirectoryPath(recording.safDocumentUri)
         return if (direct != null &&
             direct.isFile &&

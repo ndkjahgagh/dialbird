@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +38,7 @@ import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
@@ -57,6 +59,24 @@ internal class UserSyncDrafts(config: UserSyncConfig) {
     val allowLanHttp = mutableStateOf(config.webDavAllowPrivateLanHttp)
     val smbPath = mutableStateOf(config.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" })
     val passphrase = mutableStateOf("")
+    private var pendingReviewId: Long = 0L
+    private val approvalErrorState = mutableStateOf<String?>(null)
+
+    fun approvalErrorFor(reviewId: Long): String? =
+        if (pendingReviewId == reviewId) approvalErrorState.value else null
+
+    fun setApprovalErrorFor(reviewId: Long, message: String?) {
+        pendingReviewId = reviewId
+        approvalErrorState.value = message
+    }
+
+    fun hasChanges(config: UserSyncConfig): Boolean =
+        selectedBackend.value != (if (config.enabled) config.backend else UserSyncBackend.NONE) ||
+            webDavUrl.value.trim() != config.webDavBaseUrl || webDavUser.value.trim() != config.webDavUsername ||
+            allowLanHttp.value != config.webDavAllowPrivateLanHttp || webDavPass.value.isNotEmpty() ||
+            passphrase.value.isNotEmpty() ||
+            smbPath.value.trim().ifBlank { "DialbirdSync/dialbird-sync.json" } !=
+            config.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" }
 }
 
 /** Unsaved input survives a completed sync, which republishes the same settings with a new timestamp. */
@@ -100,6 +120,7 @@ internal fun UserSyncSettingsCard(
     var smbPath by drafts.smbPath
     var passphraseDraft by drafts.passphrase
     val busy = isSaving || syncStatus.isSyncing || syncStatus.isTesting
+    val dirty = drafts.hasChanges(syncConfig)
 
     RestoreFocusOnOverlayDismiss(
         overlayOpen = confirmClearSync,
@@ -285,13 +306,13 @@ internal fun UserSyncSettingsCard(
             )
             DialbirdActionPill(
                 label = stringResource(if (syncStatus.isTesting) Res.string.source_dispatcharr_testing else Res.string.settings_user_sync_test_btn),
-                enabled = syncStatus.isConfigured && !busy,
+                enabled = syncStatus.isConfigured && !busy && !dirty,
                 accentTint = DialbirdAccentText,
                 onClick = onTestConnection,
             )
             DialbirdActionPill(
                 label = stringResource(if (syncStatus.isSyncing) Res.string.common_syncing else Res.string.settings_user_sync_now_btn),
-                enabled = syncStatus.isConfigured && !busy,
+                enabled = syncStatus.isConfigured && !busy && !dirty,
                 accentTint = DialbirdLiveGreen,
                 onClick = onSyncNow,
             )
@@ -309,14 +330,17 @@ internal fun UserSyncSettingsCard(
         if (syncStatus.pendingParentalRelaxations.isNotEmpty()) {
             val reviewId = syncStatus.pendingParentalReviewId
             var pin by remember(reviewId) { mutableStateOf("") }
-            var approvalError by remember(reviewId) { mutableStateOf<String?>(null) }
+            val approvalError = drafts.approvalErrorFor(reviewId)
             val canApprove = hasParentOrAdminPin || syncPinOwner != null
             val canSubmit = !busy && reviewId > 0L && pin.length in 4..8 && pin.all { it in '0'..'9' }
             Text(
                 text = stringResource(Res.string.sync_review_title),
                 color = DialbirdGold,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                modifier = Modifier.semantics {
+                    heading()
+                    liveRegion = LiveRegionMode.Polite
+                },
             )
             for (change in syncStatus.pendingParentalRelaxations) {
                 val action = when (change.kind) {
@@ -326,7 +350,11 @@ internal fun UserSyncSettingsCard(
                     SyncParentalRelaxationKind.CHANGE_PROFILE_PIN -> Res.string.sync_review_pin
                     SyncParentalRelaxationKind.WIDEN_KIDS_SCOPE -> Res.string.sync_review_scope
                 }
-                Text(stringResource(action, LocaleFormatters.bidiWrap(change.profileName, isRtl)))
+                Text(
+                    text = stringResource(action, LocaleFormatters.bidiWrap(change.profileName, isRtl)),
+                    color = DialbirdWhite,
+                    fontSize = 13.sp,
+                )
             }
             Text(
                 when {
@@ -335,6 +363,7 @@ internal fun UserSyncSettingsCard(
                     else -> stringResource(Res.string.sync_review_setup)
                 },
                 color = DialbirdTextMuted,
+                fontSize = 13.sp,
             )
             if (canApprove) {
                 ClubhouseTextField(
@@ -350,7 +379,14 @@ internal fun UserSyncSettingsCard(
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                approvalError?.let { Text(it, color = DialbirdRose) }
+                approvalError?.let {
+                    Text(
+                        it,
+                        color = DialbirdRose,
+                        fontSize = 13.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (canApprove) {
@@ -363,11 +399,13 @@ internal fun UserSyncSettingsCard(
                             isSaving = true
                             val submitted = pin
                             pin = ""
-                            approvalError = null
+                            drafts.setApprovalErrorFor(reviewId, null)
                             scope.launch {
                                 try {
                                     val result = onConfirmProfileSync(submitted, reviewId)
-                                    if (result is UserSyncResult.Failed) approvalError = result.reason
+                                    if (result is UserSyncResult.Failed) {
+                                        drafts.setApprovalErrorFor(reviewId, result.reason)
+                                    }
                                 } finally {
                                     isSaving = false
                                 }
@@ -381,7 +419,7 @@ internal fun UserSyncSettingsCard(
                     accentTint = DialbirdAccentText,
                     onClick = {
                         pin = ""
-                        approvalError = null
+                        drafts.setApprovalErrorFor(reviewId, null)
                         onDismissProfileSync(reviewId)
                     },
                 )
@@ -417,7 +455,7 @@ internal fun UserSyncSettingsCard(
         if (syncStatus.lastSyncSummary.isNotBlank()) {
             Text(text = syncStatus.lastSyncSummary, color = DialbirdLiveGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
-        syncStatus.testMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+        syncStatus.testMessage?.takeIf { !dirty && it.isNotBlank() }?.let { msg ->
             val msgColor = when (syncStatus.testOk) {
                 true -> DialbirdLiveGreen
                 false -> DialbirdRose

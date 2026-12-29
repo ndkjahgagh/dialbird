@@ -239,12 +239,14 @@ internal class PlexPlaybackDelegate(
     }
 
     /**
-     * A finished original names its source file, unless the reference is sealed. A transcoded copy names its
-     * version only through its ID. One with an older ID could be any version, so it does not stand in for a choice.
+     * Prefer a recorded Plex part identity, then legacy version IDs or original URLs.
      */
     private fun isCopyOfAnotherVersion(row: VodDownloadEntity, item: PlexMediaItem, chosenPartId: Long): Boolean {
+        val chosen = item.media.firstOrNull { version -> version.parts.any { it.id == chosenPartId } } ?: return false
+        val recorded = OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey
+        if (recorded.isNotEmpty()) return recorded != VodDownloadManager.plexVersionKey(chosen)
         if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
-            if (item.media.size < 2 || item.media.none { version -> version.parts.any { it.id == chosenPartId } }) return false
+            if (item.media.size < 2 && !VodDownloadManager.isOtherPlexTranscodeVersion(row)) return false
             return VodDownloadManager.plexTranscodeVersion(row, item.media)?.parts?.any { it.id == chosenPartId } != true
         }
         val source = row.streamRef.substringBefore('?')
@@ -317,7 +319,7 @@ internal class PlexPlaybackDelegate(
         )
         // A chosen version streams while the server is reachable, even when another version is downloaded.
         val chosenPartId = if (ctx.activeEndpoint == null) null else synchronized(ctx.transcodeSessionLock) {
-            ctx.explicitSelectedPartIds[item.ratingKey]
+            ctx.explicitSelectedPartIds[item.ratingKey] ?: part?.id ?: item.primaryPart?.id
         }
         val offlineDl = if (ignoreOffline) null else withContext(ctx.ioDispatcher) {
             val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {

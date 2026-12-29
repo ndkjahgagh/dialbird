@@ -23,6 +23,7 @@ import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.DvrScheduleFailure
 import com.dialbird.app.vm.core.VmAtomicBoolean
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CancellationException
@@ -40,6 +41,7 @@ internal class LocalDvrDelegate(
     private val ctx: DvrSharedContext,
 ) {
     private val nasSyncing = VmAtomicBoolean(false)
+    private val folderChoice = VmAtomicLong(0L)
     private val trashLock = Mutex()
     private val trashRevision = MutableStateFlow(0L)
 
@@ -153,6 +155,7 @@ internal class LocalDvrDelegate(
 
     fun setDvrSafTreeUri(uri: String?) {
         if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        val choice = folderChoice.incrementAndGet()
         if (uri.isNullOrBlank()) {
             ctx.platform.clearSafTreeUri()
             ctx.ui.update { it.copy(dvrSafTreeUri = null, dvrSafFolderLabel = null) }
@@ -167,18 +170,26 @@ internal class LocalDvrDelegate(
         ctx.launchDvr(ctx.ioDispatcher) {
             val writable = ctx.platform.isSafTreeWritable(cleanUri) ||
                 (ctx.platform.persistSafTreeUri(cleanUri) && ctx.platform.isSafTreeWritable(cleanUri))
-            if (!writable) {
-                ctx.showToast(ctx.str(VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE))
-                return@launchDvr
+            // The owner thread serializes the commit with reset and new selections.
+            val committed = withContext(ctx.mainImmediate) {
+                if (choice != folderChoice.get() || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    false
+                } else if (!writable) {
+                    ctx.showToast(ctx.str(VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE))
+                    false
+                } else {
+                    ctx.platform.saveSafTreeUri(cleanUri)
+                    ctx.ui.update { it.copy(dvrSafTreeUri = cleanUri, dvrSafFolderLabel = null) }
+                    true
+                }
             }
-            if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
-            ctx.platform.saveSafTreeUri(cleanUri)
+            if (!committed) return@launchDvr
             val label = ctx.platform.describeConfiguredTree()
             withContext(ctx.mainImmediate) {
-                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@withContext
-                ctx.ui.update { it.copy(dvrSafTreeUri = cleanUri, dvrSafFolderLabel = label) }
+                if (choice != folderChoice.get() || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@withContext
+                ctx.ui.update { it.copy(dvrSafFolderLabel = label) }
+                ctx.showToast(ctx.str(VmStringKey.ERR_DVR_FOLDER_SET, label ?: ctx.str(VmStringKey.ERR_DVR_EXTERNAL_STORAGE_LABEL)))
             }
-            ctx.showToast(ctx.str(VmStringKey.ERR_DVR_FOLDER_SET, label ?: ctx.str(VmStringKey.ERR_DVR_EXTERNAL_STORAGE_LABEL)))
         }
     }
 

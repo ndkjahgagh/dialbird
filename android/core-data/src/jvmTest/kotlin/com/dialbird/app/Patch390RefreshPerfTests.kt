@@ -114,7 +114,7 @@ class Patch390RefreshPerfTests {
             }
             val db = DialbirdDatabase.buildJvmDatabase(dbFile)
             try {
-                assertEquals(listOf("20"), queryTexts(db, "PRAGMA user_version"))
+                assertEquals(listOf("21"), queryTexts(db, "PRAGMA user_version"))
                 val epgIndexes = queryTexts(
                     db,
                     "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL",

@@ -23,6 +23,26 @@ import kotlin.test.Test
 import kotlin.test.assertTrue
 
 class BodyCancellationTest {
+    @Test fun textOnlyDoesNotRetainBytesOrConsumeFailureBodies() = runBlocking {
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val ok = chain.request().url.encodedPath == "/ok"
+            Response.Builder().request(chain.request()).code(if (ok) 200 else 404)
+                .message("fixture").protocol(Protocol.HTTP_1_1)
+                .body(Buffer().writeUtf8(if (ok) "hello" else "failure".repeat(100)).asResponseBody()).build()
+        }.build()
+        try {
+            val client = IptvHttpClient(http)
+            for (path in listOf("ok", "missing")) {
+                val result = client.executeRawAsync(HttpRequestSpec("https://fixture.invalid/$path",
+                    registerWithSyncRequests = false, successTextOnly = true, maxResponseBytes = 5L))
+                assertTrue(result.bodyBytes.isEmpty())
+                assertTrue(result.bodyText == if (path == "ok") "hello" else "")
+            }
+        } finally {
+            http.dispatcher.executorService.shutdown()
+        }
+    }
+
     private class StalledBody : Source {
         val reading = CountDownLatch(1)
         val cancelled = CountDownLatch(1)

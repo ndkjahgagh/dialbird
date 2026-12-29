@@ -1,6 +1,232 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "apple_downloads_foreground": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Dialbird open to finish downloads. Resume paused transfers here."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mantén Dialbird abierto para completar las descargas. Puedes reanudar aquí las descargas en pausa."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请保持 Dialbird 开启，直到下载完成。你可以在这里继续已暂停的下载。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "डाउनलोड पूरे होने तक Dialbird खुला रखें। रुके हुए डाउनलोड यहाँ से फिर शुरू करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أبقِ Dialbird مفتوحًا حتى تكتمل التنزيلات. يمكنك استئناف التنزيلات المتوقفة مؤقتًا هنا."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mantenha o Dialbird aberto até concluir os downloads. Retome aqui os downloads pausados."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gardez Dialbird ouvert pour terminer les téléchargements. Reprenez ici les téléchargements en pause."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lass Dialbird geöffnet, bis die Downloads abgeschlossen sind. Pausierte Downloads kannst du hier fortsetzen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tieni aperto Dialbird per completare i download. Qui puoi riprendere quelli in pausa."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Houd Dialbird open tot de downloads klaar zijn. Hervat hier gepauzeerde downloads."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pozostaw aplikację Dialbird otwartą do zakończenia pobierania. Tutaj możesz wznowić wstrzymane pobieranie."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İndirmeler tamamlanana kadar Dialbird’ü açık tutun. Duraklatılan indirmelere buradan devam edebilirsiniz."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロードが完了するまで Dialbird を開いたままにしてください。一時停止中のダウンロードはここで再開できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다운로드가 완료될 때까지 Dialbird를 열어 두세요. 일시 정지한 다운로드는 여기에서 재개할 수 있습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Залиште Dialbird відкритим до завершення завантажень. Тут можна відновити призупинені завантаження."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Låt Dialbird vara öppet tills hämtningarna är klara. Återuppta pausade hämtningar här."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αφήστε το Dialbird ανοιχτό μέχρι να ολοκληρωθούν οι λήψεις. Συνεχίστε εδώ τις λήψεις που διακόπηκαν προσωρινά."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Оставьте Dialbird открытым до завершения загрузок. Здесь можно возобновить приостановленные загрузки."
+          }
+        }
+      }
+    },
+    "apple_unhide_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some channels could not be restored."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudieron restaurar algunos canales."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分频道无法恢复。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कुछ चैनल बहाल नहीं किए जा सके।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذّرت استعادة بعض القنوات."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível restaurar alguns canais."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de rétablir certaines chaînes."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einige Sender konnten nicht wiederhergestellt werden."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile ripristinare alcuni canali."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sommige zenders konden niet worden hersteld."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie udało się przywrócić niektórych kanałów."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bazı kanallar geri yüklenemedi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のチャンネルを復元できませんでした。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 채널을 복원할 수 없습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося відновити деякі канали."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vissa kanaler kunde inte återställas."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν ήταν δυνατή η επαναφορά ορισμένων καναλιών."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось восстановить некоторые каналы."
+          }
+        }
+      }
+    },
     "apple_catalog_missing": {
       "extractionState": "manual",
       "localizations": {
@@ -20320,6 +20546,119 @@
           "stringUnit": {
             "state": "translated",
             "value": "Недопустимые метаданные лиг команд в резервной копии"
+          }
+        }
+      }
+    },
+    "err_backup_partial_restore": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only part of the backup was restored. Some settings could not be saved. Check available storage and try again."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solo se restauró parte de la copia de seguridad. No se pudieron guardar algunos ajustes. Comprueba el espacio disponible e inténtalo de nuevo."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "备份仅恢复了一部分。部分设置无法保存。请检查可用存储空间后重试。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "बैकअप का केवल कुछ हिस्सा बहाल हुआ। कुछ सेटिंग सेव नहीं हो सकीं। उपलब्ध स्टोरेज जाँचें और फिर कोशिश करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تمت استعادة جزء من النسخة الاحتياطية فقط. تعذر حفظ بعض الإعدادات. تحقق من مساحة التخزين المتاحة ثم أعد المحاولة."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apenas parte do backup foi restaurada. Não foi possível salvar algumas configurações. Verifique o espaço disponível e tente novamente."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La sauvegarde a été partiellement restaurée. Certains réglages n’ont pas pu être enregistrés. Vérifiez l’espace disponible et réessayez."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Sicherung wurde nur teilweise wiederhergestellt. Einige Einstellungen konnten nicht gespeichert werden. Prüfe den verfügbaren Speicherplatz und versuche es erneut."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il backup è stato ripristinato solo in parte. Non è stato possibile salvare alcune impostazioni. Controlla lo spazio disponibile e riprova."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De reservekopie is slechts gedeeltelijk teruggezet. Sommige instellingen konden niet worden opgeslagen. Controleer de beschikbare opslagruimte en probeer het opnieuw."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Przywrócono tylko część kopii zapasowej. Nie udało się zapisać niektórych ustawień. Sprawdź ilość wolnego miejsca i spróbuj ponownie."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yedek yalnızca kısmen geri yüklendi. Bazı ayarlar kaydedilemedi. Kullanılabilir depolama alanını kontrol edip tekrar deneyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップの一部しか復元できませんでした。一部の設定を保存できませんでした。空き容量を確認して、もう一度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "백업의 일부만 복원되었습니다. 일부 설정을 저장할 수 없습니다. 사용 가능한 저장 공간을 확인하고 다시 시도하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Резервну копію відновлено лише частково. Не вдалося зберегти деякі налаштування. Перевірте обсяг вільного місця та повторіть спробу."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Säkerhetskopian återställdes bara delvis. Vissa inställningar kunde inte sparas. Kontrollera tillgängligt lagringsutrymme och försök igen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αποκαταστάθηκε μόνο μέρος του αντιγράφου ασφαλείας. Δεν ήταν δυνατή η αποθήκευση ορισμένων ρυθμίσεων. Ελέγξτε τον διαθέσιμο χώρο αποθήκευσης και δοκιμάστε ξανά."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Резервная копия восстановлена лишь частично. Некоторые настройки не удалось сохранить. Проверьте свободное место и повторите попытку."
           }
         }
       }
@@ -78029,7 +78368,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "https://dialbird.app/privacy"
+            "value": "https://dialbird.pages.dev/privacy"
           }
         }
       }
@@ -154653,119 +154992,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "将回看保存到 DVR"
-          }
-        }
-      }
-    },
-    "parental_biometric_toggle_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "الفتح البيومتري للرقابة الأبوية"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biometrische Entsperrung der Kindersicherung"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Βιομετρικό ξεκλείδωμα γονικού ελέγχου"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biometric Parental Unlock"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Desbloqueo parental biométrico"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Déverrouillage parental biométrique"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "बायोमेट्रिक पैरेंटल अनलॉक"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sblocco biometrico del controllo parentale"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ペアレンタルコントロールの生体認証ロック解除"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "자녀 보호 생체 인식 잠금 해제"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biometrisch ontgrendelen van ouderlijk toezicht"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biometryczne odblokowanie kontroli rodzicielskiej"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Desbloqueio parental por biometria"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Биометрическая разблокировка родительского контроля"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biometrisk upplåsning för föräldrakontroll"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Biyometrik Ebeveyn Kilidi Açma"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Біометричне розблокування батьківського контролю"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "生物识别解锁家长控制"
           }
         }
       }

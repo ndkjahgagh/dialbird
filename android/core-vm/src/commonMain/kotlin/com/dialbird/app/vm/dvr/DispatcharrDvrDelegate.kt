@@ -13,10 +13,10 @@ import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
 import com.dialbird.app.data.ingest.DispatcharrHttpException
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
-import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.app.vm.DispatcharrProgress
@@ -41,8 +41,10 @@ internal class DispatcharrDvrDelegate(
     @Volatile private var rawDispatcharrRecordings: List<DispatcharrServerRecording> = emptyList()
     private val dispatcharrRefreshGate = DispatcharrRefreshGate()
     private val dispatcharrConfiguredCache = SynchronizedVmMap<String, Boolean>()
-    private val recordingScopes = SynchronizedVmMap<String, String>()
     private val bookmarkLock = Mutex()
+    private val scheduleLock = Mutex()
+    private data class Booking(val account: String, val channelId: Int, val from: Long, val to: Long)
+    private val pendingWindows = LinkedHashMap<Booking, Pair<Long, Long>>()
     private val openPlaybackGen = VmAtomicLong(0L)
     @Volatile private var currentPlayback: Pair<String, Any>? = null
     @Volatile private var dispatcharrRefreshJob: Job? = null
@@ -55,7 +57,6 @@ internal class DispatcharrDvrDelegate(
         dispatcharrRefreshJob?.cancel()
         dispatcharrRefreshJob = null
         rawDispatcharrRecordings = emptyList()
-        recordingScopes.clear()
         dispatcharrConfiguredCache.clear()
         currentPlayback = null
         openPlaybackGen.incrementAndGet()
@@ -135,7 +136,6 @@ internal class DispatcharrDvrDelegate(
             if (sourceId != null) {
                 add(sourceId)
             } else {
-                addAll(recordingScopes.snapshot().keys)
                 rawDispatcharrRecordings.forEach { add(it.sourceId) }
                 addAll(ctx.ui.value.dispatcharrRecordings.map { it.sourceId })
                 addAll(ctx.ui.value.dispatcharrDvrPrivilegesBySource.keys)
@@ -151,14 +151,19 @@ internal class DispatcharrDvrDelegate(
             } else {
                 null
             }
-            val oldScope = recordingScopes[key]
+            val oldScope = rawDispatcharrRecordings.firstOrNull { it.sourceId == key }?.accountScope
             val scopeChanged = oldScope != null && current != null &&
                 oldScope != DispatcharrProgress.scope(key, current)
             if (!activeDispatcharr || current == null || !DispatcharrDvrClient.hasDvrCredentials(current) || scopeChanged) {
-                if (oldScope != null) recordingScopes.remove(key, oldScope) else recordingScopes.remove(key)
                 // Recording IDs repeat across servers, so rows from the old/disabled/deleted one must not stay actionable.
                 droppedIds.add(key)
             }
+        }
+        if (sourceId != null || droppedIds.isNotEmpty()) {
+            // A multi-server batch may already contain rows read before this edit.
+            dispatcharrRefreshGate.reset()
+            dispatcharrRefreshJob?.cancel()
+            ctx.ui.update { it.copy(isSyncingDispatcharrDvr = false) }
         }
         if (droppedIds.isNotEmpty()) {
             dropDispatcharrSources(droppedIds)
@@ -209,6 +214,7 @@ internal class DispatcharrDvrDelegate(
     fun canAccessDispatcharrRecording(
         rec: DispatcharrServerRecording,
         state: MainUiState = ctx.ui.value,
+        catalog: CatalogIndex? = null,
     ): Boolean {
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         if (effRules.restricted && !ParentalGate.allowsVodCategory(rec.title, effRules)) {
@@ -217,7 +223,7 @@ internal class DispatcharrDvrDelegate(
         val hasProfileFilters = !state.activeProfile.allowedGroupsJson.isNullOrBlank() ||
             !state.activeProfile.countryFilterJson.isNullOrBlank()
         if (!effRules.restricted && !hasProfileFilters) return true
-        val index = ctx.host.catalogIndex().ifEmpty(state.allEnabledChannels)
+        val index = catalog ?: ctx.host.catalogIndex().ifEmpty(state.allEnabledChannels)
         val normName = ParentalGate.normalizeTitleForMatch(rec.channelName)
         val matches = if (normName.isNotEmpty()) {
             index.byNormTitle[normName]?.filter { it.sourceId == rec.sourceId }.orEmpty()
@@ -228,9 +234,7 @@ internal class DispatcharrDvrDelegate(
             if (byDet != null) {
                 listOf(byDet)
             } else {
-                index.channels.filter { ch ->
-                    ch.sourceId == rec.sourceId && DispatcharrUrls.channelKeyFromStreamUrl(ch.streamRef) == expectedXcKey
-                }
+                index.dispatcharrChannels(rec.sourceId, expectedXcKey)
             }
         } else {
             emptyList()
@@ -288,7 +292,6 @@ internal class DispatcharrDvrDelegate(
                         val authRevoked = exc is DispatcharrHttpException && (exc.code == 401 || exc.code == 403)
                         if (authRevoked) {
                             privMap[src.id] = DispatcharrDvrPrivilege.NONE
-                            recordingScopes.remove(src.id)
                         } else {
                             val latest = runCatching { provider.getSecrets(src.id) }.getOrNull()
                             if (latest != null && sameDispatcharrIdentity(tokenTracker.requestSecrets, latest) &&
@@ -320,8 +323,8 @@ internal class DispatcharrDvrDelegate(
                             if (latest != null && sameDispatcharrIdentity(tokenTracker.requestSecrets, latest) &&
                                 latest.dispatcharrApiToken == tokenTracker.persistedToken
                             ) {
-                                recs.addAll(rows)
-                                recordingScopes[src.id] = DispatcharrProgress.scope(src.id, latest)
+                                val account = DispatcharrProgress.scope(src.id, latest)
+                                rows.mapTo(recs) { it.copy(accountScope = account) }
                             } else {
                                 privMap.remove(src.id)
                             }
@@ -331,7 +334,6 @@ internal class DispatcharrDvrDelegate(
                             val authRevoked = exc is DispatcharrHttpException && (exc.code == 401 || exc.code == 403)
                             if (authRevoked) {
                                 privMap[src.id] = DispatcharrDvrPrivilege.NONE
-                                recordingScopes.remove(src.id)
                             } else {
                                 val latest = runCatching { provider.getSecrets(src.id) }.getOrNull()
                                 if (latest != null && sameDispatcharrIdentity(tokenTracker.requestSecrets, latest) &&
@@ -348,7 +350,7 @@ internal class DispatcharrDvrDelegate(
                 if (transientFailedSourceIds.isNotEmpty()) {
                     val carriedSourceIds = transientFailedSourceIds.filterTo(HashSet()) { id ->
                         val latest = runCatching { provider.getSecrets(id) }.getOrNull()
-                        latest != null && recordingScopes[id] == DispatcharrProgress.scope(id, latest)
+                        latest != null && priorRaw.firstOrNull { it.sourceId == id }?.accountScope == DispatcharrProgress.scope(id, latest)
                     }
                     for (existing in priorRaw) {
                         if (existing.sourceId in carriedSourceIds) {
@@ -357,18 +359,28 @@ internal class DispatcharrDvrDelegate(
                     }
                 }
                 val sorted = recs.sortedByDescending { it.startEpochSec }
-                withContext(ctx.mainImmediate) {
-                    if (!dispatcharrRefreshGate.isCurrent(token) || !ctx.ui.value.enabledModules.effectiveDvr) return@withContext
-                    rawDispatcharrRecordings = sorted
-                    ctx.ui.update { cur ->
-                        val filtered = sorted.filter { canAccessDispatcharrRecording(it, cur) }
-                        cur.copy(
-                            dispatcharrDvrPrivilegesBySource = privMap,
-                            dispatcharrRecordings = filtered,
-                            isSyncingDispatcharrDvr = false,
-                        )
+                while (dispatcharrRefreshGate.isCurrent(token)) {
+                    val snapshot = ctx.ui.value
+                    val index = ctx.host.catalogIndex().ifEmpty(snapshot.allEnabledChannels)
+                    val filtered = sorted.filter { canAccessDispatcharrRecording(it, snapshot, index) }
+                    val published = withContext(ctx.mainImmediate) {
+                        val cur = ctx.ui.value
+                        if (!dispatcharrRefreshGate.isCurrent(token) || !cur.enabledModules.effectiveDvr) return@withContext true
+                        if (cur.activeProfile != snapshot.activeProfile || cur.parent != snapshot.parent ||
+                            cur.catalogRevision != snapshot.catalogRevision || cur.sources !== snapshot.sources ||
+                            cur.channelPrefs !== snapshot.channelPrefs) return@withContext false
+                        rawDispatcharrRecordings = sorted
+                        ctx.ui.update { state ->
+                            state.copy(
+                                dispatcharrDvrPrivilegesBySource = privMap,
+                                dispatcharrRecordings = filtered,
+                                isSyncingDispatcharrDvr = false,
+                            )
+                        }
+                        if (!silent && firstError != null) ctx.showToast(firstError!!)
+                        true
                     }
-                    if (!silent && firstError != null) ctx.showToast(firstError!!)
+                    if (published) break
                 }
             } catch (c: CancellationException) {
                 throw c
@@ -453,36 +465,59 @@ internal class DispatcharrDvrDelegate(
                     onTokenRefreshed = tokenTracker.onTokenRefreshed,
                 )
                 val serverChannelId = DispatcharrChannelMatcher.resolveServerChannelId(rawChannel, serverChannels)
+                    ?: DispatcharrChannelMatcher.resolveServerChannelId(rawChannel, ctx.dispatcharrDvrClient.fetchServerChannels(
+                        cfg, tokenTracker.requestSecrets, state.defaultUserAgent, forceRefresh = true,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                    ))
                     ?: return@withContext ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_CHANNEL_MATCH)
-                val paddedStartMs = (startMs - (prePaddingMin.coerceAtLeast(0) * 60_000L)).coerceAtLeast(ctx.nowMs() - 10_000L)
-                val paddedEndMs = (endMs + (postPaddingMin.coerceAtLeast(0) * 60_000L)).coerceAtLeast(paddedStartMs + 60_000L)
-                val paddedStartSec = paddedStartMs / 1000L
-                val paddedEndSec = paddedEndMs / 1000L
-                val afterSecrets = runCatching { provider.getSecrets(rawChannel.sourceId) }.getOrDefault(tokenTracker.requestSecrets)
-                val latestState = ctx.ui.value
-                val latestEff = latestState.effectiveParentRules
-                if (!sameDispatcharrIdentity(secrets, afterSecrets) ||
-                    !ControllerAccessPolicy.allowsDvrMutation(latestState) ||
-                    !ctx.channelAllowedForState(rawChannel, latestState, latestEff) ||
-                    (latestEff.restricted && !ParentalGate.allowsVodCategory(title, latestEff))
-                ) {
-                    return@withContext ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                scheduleLock.withLock {
+                    // The previous booking can spend several seconds waiting for a server response.
+                    // Re-check the owner, account and policy after acquiring the lock.
+                    val currentSecrets = runCatching { provider.getSecrets(rawChannel.sourceId) }.getOrNull()
+                        ?: return@withContext ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                    val latestState = ctx.ui.value
+                    val latestEff = latestState.effectiveParentRules
+                    val account = DispatcharrProgress.scope(rawChannel.sourceId, secrets)
+                    if (!sameDispatcharrIdentity(secrets, currentSecrets) ||
+                        account != DispatcharrProgress.scope(rawChannel.sourceId, currentSecrets) ||
+                        latestState.activeProfile.id != state.activeProfile.id ||
+                        latestState.sources.none { it.id == rawChannel.sourceId && it.enabled && it.sourceType == SourceType.DISPATCHARR.name } ||
+                        !ControllerAccessPolicy.allowsDvrMutation(latestState) ||
+                        !ctx.channelAllowedForState(rawChannel, latestState, latestEff) ||
+                        (latestEff.restricted && !ParentalGate.allowsVodCategory(title, latestEff))
+                    ) {
+                        return@withContext ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                    }
+                    if (currentSecrets.dispatcharrApiToken != tokenTracker.persistedToken) {
+                        tokenTracker = tokenRefreshCallback(rawChannel.sourceId, currentSecrets)
+                    }
+                    val key = Booking(
+                        account, serverChannelId,
+                        startMs - prePaddingMin.coerceAtLeast(0) * 60_000L,
+                        endMs + postPaddingMin.coerceAtLeast(0) * 60_000L,
+                    )
+                    val now = ctx.nowMs()
+                    pendingWindows.keys.removeAll { it.to < now }
+                    if (pendingWindows.size >= 128 && key !in pendingWindows) pendingWindows.remove(pendingWindows.keys.first())
+                    val window = pendingWindows.getOrPut(key) {
+                        val paddedStartMs = key.from.coerceAtLeast(now - 10_000L)
+                        val paddedEndMs = key.to.coerceAtLeast(paddedStartMs + 60_000L)
+                        paddedStartMs / 1000L to paddedEndMs / 1000L
+                    }
+                    ctx.dispatcharrDvrClient.scheduleRecording(
+                        cfg = cfg,
+                        secrets = tokenTracker.requestSecrets,
+                        channelId = serverChannelId,
+                        title = title.ifBlank { channel.title },
+                        startEpochSec = window.first,
+                        endEpochSec = window.second,
+                        sourceId = rawChannel.sourceId,
+                        sourceName = srcName,
+                        userAgent = state.defaultUserAgent,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                    )
+                    pendingWindows.remove(key)
                 }
-                if (afterSecrets.dispatcharrApiToken != tokenTracker.persistedToken) {
-                    tokenTracker = tokenRefreshCallback(rawChannel.sourceId, afterSecrets)
-                }
-                ctx.dispatcharrDvrClient.scheduleRecording(
-                    cfg = cfg,
-                    secrets = tokenTracker.requestSecrets,
-                    channelId = serverChannelId,
-                    title = title.ifBlank { channel.title },
-                    startEpochSec = paddedStartSec,
-                    endEpochSec = paddedEndSec,
-                    sourceId = rawChannel.sourceId,
-                    sourceName = srcName,
-                    userAgent = state.defaultUserAgent,
-                    onTokenRefreshed = tokenTracker.onTokenRefreshed,
-                )
                 refreshDispatcharrDvr(silent = true)
                 ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST))
                 null
@@ -506,13 +541,15 @@ internal class DispatcharrDvrDelegate(
             return
         }
         val provider = ctx.sourceSecretProvider ?: return
+        val owner = ctx.ui.value.activeProfile.id
         val expected = dispatcharrProgressId(rec)
-        if (expected == null) {
+        if (expected == null || rec !in ctx.ui.value.dispatcharrRecordings) {
             ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
             return
         }
         ctx.launchDvr(ctx.ioDispatcher) {
-            if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) || !canAccessDispatcharrRecording(rec)) return@launchDvr
+            if (owner != ctx.ui.value.activeProfile.id || rec !in ctx.ui.value.dispatcharrRecordings ||
+                ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) || !canAccessDispatcharrRecording(rec)) return@launchDvr
             val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@launchDvr
             if (DispatcharrProgress.id(DispatcharrProgress.scope(rec.sourceId, secrets), rec) != expected) {
                 ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
@@ -584,7 +621,7 @@ internal class DispatcharrDvrDelegate(
     fun observeDispatcharrProgress(profileId: String) = ctx.db.playbackProgressDao().observeDispatcharr(profileId)
 
     fun dispatcharrProgressId(rec: DispatcharrServerRecording): String? =
-        recordingScopes[rec.sourceId]?.let { DispatcharrProgress.id(it, rec) }
+        rec.accountScope.takeIf { it.isNotEmpty() }?.let { DispatcharrProgress.id(it, rec) }
 
     fun visibleDispatcharrProgressId(rec: DispatcharrServerRecording, profileId: String): String? =
         dispatcharrProgressId(rec)?.takeIf { stillAllowed(rec, profileId, it) }
@@ -597,7 +634,7 @@ internal class DispatcharrDvrDelegate(
             (privilege == DispatcharrDvrPrivilege.MANAGE || privilege == DispatcharrDvrPrivilege.VIEW) &&
             state.sources.any { it.id == rec.sourceId && it.enabled && it.sourceType == SourceType.DISPATCHARR.name } &&
             state.dispatcharrRecordings.any {
-                it.sourceId == rec.sourceId && it.id == rec.id &&
+                it.sourceId == rec.sourceId && it.id == rec.id && it.accountScope == rec.accountScope &&
                     it.channelId == rec.channelId && it.startEpochSec == rec.startEpochSec && DispatcharrProgress.canPlay(it)
             } &&
             dispatcharrProgressId(rec) == id && canAccessDispatcharrRecording(rec, state) &&
@@ -638,8 +675,7 @@ internal class DispatcharrDvrDelegate(
                 rec,
                 agent,
                 tokenTracker.onTokenRefreshed,
-            )
-                ?: return@runSuspendCatching null
+            )?.copy(accountScope = rec.accountScope) ?: return@runSuspendCatching null
             if (!DispatcharrProgress.canPlay(fresh) || !stillAllowed(fresh, profileId, id)) return@runSuspendCatching null
             val media = resolveDispatcharrRecordingPlayback(fresh) ?: return@runSuspendCatching null
             bookmarkLock.withLock {

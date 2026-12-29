@@ -171,6 +171,7 @@ class SmbSessionPool(
     private val maxTotalIdle: Int = DEFAULT_MAX_TOTAL_IDLE,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val enableBackgroundReaper: Boolean = true,
+    private val closeExecutor: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() },
 ) : Closeable {
 
     init {
@@ -183,14 +184,16 @@ class SmbSessionPool(
         val routeKey: String,
         val session: SmbReadSession,
         val returnedAtMs: Long,
-        val routeGeneration: Long,
+        val config: SmbDvrConfig,
+        val path: String,
     )
 
     inner class Lease internal constructor(
         val routeKey: String,
         val session: SmbReadSession,
         val reused: Boolean,
-        internal val routeGeneration: Long,
+        internal val config: SmbDvrConfig,
+        internal val path: String,
     ) : Closeable {
         private val broken = AtomicBoolean(false)
         private val released = AtomicBoolean(false)
@@ -211,27 +214,41 @@ class SmbSessionPool(
     private val closed = AtomicBoolean(false)
     private val idleByRoute = LinkedHashMap<String, ArrayDeque<IdleEntry>>()
     private val inFlightByRoute = HashMap<String, MutableSet<Lease>>()
-    private val routeGenerations = HashMap<String, Long>()
+    // Only outstanding opens require invalidation tickets. Eviction marks active
+    // leases broken and removes idle sessions directly.
+    private val opening = HashMap<String, MutableSet<Any>>()
+
+    private fun finishOpening(key: String, ticket: Any): Boolean {
+        val tickets = opening[key] ?: return false
+        val current = tickets.remove(ticket)
+        if (tickets.isEmpty()) opening.remove(key)
+        return current
+    }
+
+    private fun retire(sessions: List<SmbReadSession>) {
+        if (sessions.isEmpty()) return
+        closeExecutor.execute { sessions.forEach { runCatching { it.close() } } }
+    }
     private var totalIdleCount: Int = 0
     @Volatile
     private var reaper: ScheduledExecutorService? = null
 
-    fun acquire(routeKey: String, config: SmbDvrConfig, relativePath: String): Lease {
+    fun acquire(routeKey: String, config: SmbDvrConfig, relativePath: String, valid: () -> Boolean = { true }): Lease {
         if (closed.get()) throw IOException("SMB session pool is closed")
         val expiredToClose = ArrayList<SmbReadSession>()
         val reaperToStop: ScheduledExecutorService?
         var reusedEntry: IdleEntry? = null
         var reusedLease: Lease? = null
-        var generationSnapshot: Long
         synchronized(lock) {
             if (closed.get()) throw IOException("SMB session pool is closed")
             val now = clockMs()
-            generationSnapshot = routeGenerations[routeKey] ?: 0L
+            if (!valid()) throw IOException("SMB route revoked")
             val deque = idleByRoute[routeKey]
             while (deque != null && deque.isNotEmpty()) {
                 val candidate = deque.removeLast()
                 totalIdleCount--
-                if (idleTtlMs == 0L || (now - candidate.returnedAtMs) >= idleTtlMs || candidate.routeGeneration != generationSnapshot) {
+                if (idleTtlMs == 0L || (now - candidate.returnedAtMs) >= idleTtlMs ||
+                    candidate.config != config || candidate.path != relativePath) {
                     expiredToClose.add(candidate.session)
                 } else {
                     reusedEntry = candidate
@@ -242,7 +259,7 @@ class SmbSessionPool(
                 idleByRoute.remove(routeKey)
             }
             reusedEntry?.let { entry ->
-                val lease = Lease(routeKey, entry.session, reused = true, routeGeneration = generationSnapshot)
+                val lease = Lease(routeKey, entry.session, reused = true, config = config, path = relativePath)
                 inFlightByRoute.getOrPut(routeKey) { HashSet() }.add(lease)
                 reusedLease = lease
             }
@@ -251,31 +268,26 @@ class SmbSessionPool(
         runCatching { reaperToStop?.shutdown() }
         expiredToClose.forEach { runCatching { it.close() } }
         reusedLease?.let { return it }
-        return openFreshAndTrack(routeKey, config, relativePath, generationSnapshot)
+        return acquireFresh(routeKey, config, relativePath, valid)
     }
 
-    fun acquireFresh(routeKey: String, config: SmbDvrConfig, relativePath: String): Lease {
-        if (closed.get()) throw IOException("SMB session pool is closed")
-        val gen = synchronized(lock) {
-            if (closed.get()) throw IOException("SMB session pool is closed")
-            routeGenerations[routeKey] ?: 0L
+    fun acquireFresh(routeKey: String, config: SmbDvrConfig, relativePath: String, valid: () -> Boolean = { true }): Lease {
+        val ticket = Any()
+        synchronized(lock) {
+            if (closed.get() || !valid()) throw IOException("SMB route closed")
+            opening.getOrPut(routeKey) { HashSet() }.add(ticket)
         }
-        return openFreshAndTrack(routeKey, config, relativePath, gen)
-    }
-
-    private fun openFreshAndTrack(
-        routeKey: String,
-        config: SmbDvrConfig,
-        relativePath: String,
-        expectedGeneration: Long,
-    ): Lease {
-        val opened = sessionOpener(config, relativePath)
+        val opened = try {
+            sessionOpener(config, relativePath)
+        } catch (failure: Throwable) {
+            synchronized(lock) { finishOpening(routeKey, ticket) }
+            throw failure
+        }
         val lease = synchronized(lock) {
-            val currentGen = routeGenerations[routeKey] ?: 0L
-            if (closed.get() || currentGen != expectedGeneration) {
+            if (!finishOpening(routeKey, ticket) || closed.get() || !valid()) {
                 null
             } else {
-                Lease(routeKey, opened, reused = false, routeGeneration = expectedGeneration).also {
+                Lease(routeKey, opened, reused = false, config = config, path = relativePath).also {
                     inFlightByRoute.getOrPut(routeKey) { HashSet() }.add(it)
                 }
             }
@@ -292,14 +304,12 @@ class SmbSessionPool(
         var shouldStartReaper = false
         synchronized(lock) {
             val activeSet = inFlightByRoute[lease.routeKey]
-            activeSet?.remove(lease)
-            if (activeSet != null && activeSet.isEmpty()) {
+            if (activeSet?.remove(lease) != true) return // Already detached by evictRoute/close.
+            if (activeSet.isEmpty()) {
                 inFlightByRoute.remove(lease.routeKey)
             }
-            val currentGen = routeGenerations[lease.routeKey] ?: 0L
             val canPool = !closed.get() &&
                 !lease.isBroken() &&
-                lease.routeGeneration == currentGen &&
                 idleTtlMs > 0L &&
                 maxIdlePerRoute > 0 &&
                 maxTotalIdle > 0
@@ -321,7 +331,8 @@ class SmbSessionPool(
                         routeKey = lease.routeKey,
                         session = lease.session,
                         returnedAtMs = clockMs(),
-                        routeGeneration = lease.routeGeneration,
+                        config = lease.config,
+                        path = lease.path,
                     ),
                 )
                 totalIdleCount++
@@ -418,21 +429,21 @@ class SmbSessionPool(
         val toClose = ArrayList<SmbReadSession>()
         val reaperToStop: ScheduledExecutorService?
         synchronized(lock) {
-            routeGenerations[routeKey] = (routeGenerations[routeKey] ?: 0L) + 1L
+            opening.remove(routeKey)
             idleByRoute.remove(routeKey)?.let { deque ->
                 while (deque.isNotEmpty()) {
                     toClose.add(deque.removeFirst().session)
                     totalIdleCount--
                 }
             }
-            inFlightByRoute[routeKey]?.forEach { lease ->
+            inFlightByRoute.remove(routeKey)?.forEach { lease ->
                 lease.markBroken()
                 toClose.add(lease.session)
             }
             reaperToStop = stopReaperIfIdleLocked()
         }
         runCatching { reaperToStop?.shutdown() }
-        toClose.forEach { runCatching { it.close() } }
+        retire(toClose)
     }
 
     fun idleSessionCount(): Int = synchronized(lock) { totalIdleCount }
@@ -462,9 +473,10 @@ class SmbSessionPool(
                 }
             }
             inFlightByRoute.clear()
+            opening.clear()
         }
         runCatching { reaperToStop?.shutdownNow() }
-        toClose.forEach { runCatching { it.close() } }
+        retire(toClose)
     }
 
     companion object {

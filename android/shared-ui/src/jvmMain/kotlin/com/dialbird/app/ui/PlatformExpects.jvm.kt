@@ -1,5 +1,7 @@
 package com.dialbird.app.ui
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -8,14 +10,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.composed
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.input.key.KeyEventType
@@ -25,10 +26,15 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import coil3.request.ImageRequest
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_open_file
 import com.dialbird.shared.ui.generated.resources.common_save
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +53,7 @@ import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.AclEntryType
 import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.atomic.AtomicBoolean
 
 val LocalDesktopPrimaryWindow = androidx.compose.runtime.staticCompositionLocalOf<java.awt.Window?> { null }
 
@@ -157,6 +164,9 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
     }
 }
 
+@Composable
+internal actual fun platformImeVisible(): Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
 internal actual fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier = composed {
     if (!enabled) {
         this
@@ -190,6 +200,9 @@ object DesktopKeepAwakeRegistry {
     }
 }
 
+internal actual fun adaptiveDialogProperties(secure: Boolean): DialogProperties =
+    DialogProperties(usePlatformDefaultWidth = false)
+
 @Composable
 actual fun PlatformDialogWindowEffect(
     secure: Boolean,
@@ -211,8 +224,13 @@ actual fun PlatformDialogWindowEffect(
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 actual fun rememberPlatformDialogBoundsPx(): Pair<Int, Int> {
-    val size = LocalWindowInfo.current.containerSize
-    return if (size.width > 0 && size.height > 0) size.width to size.height else 1280 to 720
+    return desktopDialogBoundsPx(LocalWindowInfo.current.containerSize, LocalDensity.current)
+}
+
+internal fun desktopDialogBoundsPx(size: IntSize, density: Density): Pair<Int, Int> = with(density) {
+    val width = size.width.takeIf { it > 0 } ?: 1280.dp.roundToPx()
+    val height = size.height.takeIf { it > 0 } ?: 720.dp.roundToPx()
+    width to height
 }
 
 @Composable
@@ -235,6 +253,9 @@ actual fun rememberPlatformFoldingState(): PlatformFoldingState? = null
 @Composable
 actual fun rememberAccessibilityRecommendedTimeoutMs(desiredMs: Int): Long = desiredMs.toLong()
 
+private fun java.awt.Window?.isDesktopWindowStarted(): Boolean =
+    this == null || (isVisible && (this !is java.awt.Frame || (extendedState and java.awt.Frame.ICONIFIED) == 0))
+
 @Composable
 actual fun PlatformLifecycleObserver(
     onResume: () -> Unit,
@@ -242,11 +263,19 @@ actual fun PlatformLifecycleObserver(
 ) {
     val latestOnResume by rememberUpdatedState(onResume)
     val latestOnStop by rememberUpdatedState(onStop)
-    LaunchedEffect(Unit) {
-        latestOnResume()
-    }
     val window = LocalDesktopPrimaryWindow.current
     DisposableEffect(window) {
+        var resumed = false
+        fun updateStarted(started: Boolean) {
+            if (started == resumed) return
+            resumed = started
+            if (started) {
+                latestOnResume()
+            } else {
+                resetJvmKeyRepeatState()
+                latestOnStop()
+            }
+        }
         val focusResetListener = object : java.awt.event.WindowAdapter() {
             override fun windowLostFocus(event: java.awt.event.WindowEvent) {
                 resetJvmKeyRepeatState()
@@ -257,25 +286,21 @@ actual fun PlatformLifecycleObserver(
             }
         }
         val listener = object : java.awt.event.WindowAdapter() {
-            override fun windowIconified(event: java.awt.event.WindowEvent) = latestOnStop()
-            override fun windowClosing(event: java.awt.event.WindowEvent) = latestOnStop()
-            override fun windowDeiconified(event: java.awt.event.WindowEvent) = latestOnResume()
+            override fun windowOpened(event: java.awt.event.WindowEvent) = updateStarted(window.isDesktopWindowStarted())
+            override fun windowIconified(event: java.awt.event.WindowEvent) = updateStarted(false)
+            override fun windowClosing(event: java.awt.event.WindowEvent) = updateStarted(false)
+            override fun windowClosed(event: java.awt.event.WindowEvent) = updateStarted(false)
+            override fun windowDeiconified(event: java.awt.event.WindowEvent) = updateStarted(window.isDesktopWindowStarted())
         }
         // M162: Track AWT componentShown/componentHidden so close-to-tray + restore resumes/stops cleanly.
         val componentListener = object : java.awt.event.ComponentAdapter() {
-            override fun componentShown(event: java.awt.event.ComponentEvent) {
-                if (window !is java.awt.Frame || (window.extendedState and java.awt.Frame.ICONIFIED) == 0) {
-                    latestOnResume()
-                }
-            }
-
-            override fun componentHidden(event: java.awt.event.ComponentEvent) {
-                latestOnStop()
-            }
+            override fun componentShown(event: java.awt.event.ComponentEvent) = updateStarted(window.isDesktopWindowStarted())
+            override fun componentHidden(event: java.awt.event.ComponentEvent) = updateStarted(false)
         }
         window?.addWindowFocusListener(focusResetListener)
         window?.addWindowListener(listener)
         window?.addComponentListener(componentListener)
+        updateStarted(window.isDesktopWindowStarted())
         onDispose {
             window?.removeWindowFocusListener(focusResetListener)
             window?.removeWindowListener(listener)
@@ -294,12 +319,7 @@ actual fun PlatformRepeatWhileStarted(
     val latestBlock by rememberUpdatedState(block)
     val window = LocalDesktopPrimaryWindow.current
     val startedFlow = remember(window) {
-        val initiallyActive = when (window) {
-            is java.awt.Frame -> window.isVisible && (window.extendedState and java.awt.Frame.ICONIFIED) == 0
-            is java.awt.Window -> window.isVisible
-            else -> true
-        }
-        MutableStateFlow(initiallyActive)
+        MutableStateFlow(window.isDesktopWindowStarted())
     }
     DisposableEffect(window, startedFlow) {
         if (window == null) {
@@ -308,12 +328,11 @@ actual fun PlatformRepeatWhileStarted(
         }
         val listener = object : java.awt.event.WindowAdapter() {
             override fun windowOpened(event: java.awt.event.WindowEvent) {
-                startedFlow.value = window.isVisible &&
-                    (window !is java.awt.Frame || (window.extendedState and java.awt.Frame.ICONIFIED) == 0)
+                startedFlow.value = window.isDesktopWindowStarted()
             }
 
             override fun windowDeiconified(event: java.awt.event.WindowEvent) {
-                startedFlow.value = window.isVisible
+                startedFlow.value = window.isDesktopWindowStarted()
             }
 
             override fun windowIconified(event: java.awt.event.WindowEvent) {
@@ -327,8 +346,7 @@ actual fun PlatformRepeatWhileStarted(
         // M162: Track componentShown/componentHidden so PlatformRepeatWhileStarted resumes after tray restore.
         val componentListener = object : java.awt.event.ComponentAdapter() {
             override fun componentShown(event: java.awt.event.ComponentEvent) {
-                startedFlow.value = window !is java.awt.Frame ||
-                    (window.extendedState and java.awt.Frame.ICONIFIED) == 0
+                startedFlow.value = window.isDesktopWindowStarted()
             }
 
             override fun componentHidden(event: java.awt.event.ComponentEvent) {
@@ -462,11 +480,33 @@ internal fun writeOwnerOnlyTextFile(
     }
 }
 
+// AWT file dialogs run a nested event loop. Reserve the slot before dispatch so
+// even separate launcher instances cannot open another picker from that loop.
+internal class DesktopDocumentGate {
+    private val active = AtomicBoolean(false)
+
+    fun launch(scope: CoroutineScope, block: suspend () -> Unit): Boolean {
+        if (!active.compareAndSet(false, true)) return false
+        val request = scope.launch(start = CoroutineStart.LAZY) { block() }
+        request.invokeOnCompletion { active.set(false) }
+        return request.start()
+    }
+}
+
+private val desktopDocuments = DesktopDocumentGate()
+
+private fun matchesDocumentName(name: String, extensions: Set<String>?): Boolean =
+    extensions == null || extensions.any { name.endsWith(it, ignoreCase = true) }
+
+// Windows may ignore FileDialog.filenameFilter. Check the selected file again on IO.
+internal fun File.isReadableDesktopDocument(extensions: Set<String>?): Boolean =
+    matchesDocumentName(name, extensions) && isFile && canRead()
+
 private suspend fun chooseDocument(
     window: java.awt.Window?,
     suggestedName: String?,
     title: String,
-    mimeTypes: Array<String> = emptyArray(),
+    allowedExtensions: Set<String>? = null,
 ): File? = withContext(Dispatchers.Main) {
     if (java.awt.GraphicsEnvironment.isHeadless()) return@withContext null
     val save = suggestedName != null
@@ -478,14 +518,8 @@ private suspend fun chooseDocument(
     }
     try {
         dialog.file = suggestedName
-        if (!save) {
-            val allowedExts = mimeTypesToAllowedExtensions(mimeTypes)
-            if (allowedExts != null) {
-                dialog.filenameFilter = FilenameFilter { _, name ->
-                    val lower = name.lowercase()
-                    allowedExts.any { lower.endsWith(it) }
-                }
-            }
+        if (!save && allowedExtensions != null) {
+            dialog.filenameFilter = FilenameFilter { _, name -> matchesDocumentName(name, allowedExtensions) }
         }
         dialog.isVisible = true
         dialog.file?.let { File(dialog.directory, it) }
@@ -502,29 +536,21 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_save))
-    val inFlight = remember { mutableStateOf(false) }
     return remember(window, scope) {
         { suggestedFileName: String, content: String ->
-            if (!inFlight.value) {
-                inFlight.value = true
-                scope.launch {
-                    try {
-                        val target = chooseDocument(window, suggestedFileName, latestTitle)
-                        if (target == null) {
-                            // D-39: a dismissed file dialog is a cancellation, not a write failure.
-                            latestOnResult(DocumentSaveOutcome.CANCELLED)
-                        } else {
-                            val ok = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    writeOwnerOnlyTextFile(target, content)
-                                    true
-                                }.getOrDefault(false)
-                            }
-                            latestOnResult(if (ok) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED)
-                        }
-                    } finally {
-                        inFlight.value = false
+            desktopDocuments.launch(scope) {
+                val target = chooseDocument(window, suggestedFileName, latestTitle)
+                if (target == null) {
+                    // D-39: a dismissed file dialog is a cancellation, not a write failure.
+                    latestOnResult(DocumentSaveOutcome.CANCELLED)
+                } else {
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            writeOwnerOnlyTextFile(target, content)
+                            true
+                        }.getOrDefault(false)
                     }
+                    latestOnResult(if (ok) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED)
                 }
             }
         }
@@ -542,14 +568,15 @@ actual fun rememberPlatformOpenTextDocumentResultLauncher(
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope, maxBytes) {
         { mimeTypes: Array<String> ->
-            scope.launch {
-                val target = chooseDocument(window, null, latestTitle, mimeTypes)
+            val extensions = mimeTypesToAllowedExtensions(mimeTypes)
+            desktopDocuments.launch(scope) {
+                val target = chooseDocument(window, null, latestTitle, extensions)
                 if (target == null) {
                     latestOnResult(DocumentOpenResult(DocumentOpenOutcome.CANCELLED, null))
                 } else {
                     val text = withContext(Dispatchers.IO) {
                         runCatching {
-                            if (target.isFile && target.length() <= maxBytes.toLong()) {
+                            if (target.isReadableDesktopDocument(extensions) && target.length() <= maxBytes.toLong()) {
                                 target.inputStream().use { it.readBoundedDocumentText(maxBytes) }
                             } else {
                                 null
@@ -577,13 +604,16 @@ actual fun rememberPlatformOpenDocumentUriLauncher(
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope) {
         { mimeTypes: Array<String> ->
-            scope.launch {
-                val target = chooseDocument(window, null, latestTitle, mimeTypes)
+            val extensions = mimeTypesToAllowedExtensions(mimeTypes)
+            desktopDocuments.launch(scope) {
+                val target = chooseDocument(window, null, latestTitle, extensions)
                 if (target == null) {
                     latestOnResult(null)
                 } else {
                     val uri = withContext(Dispatchers.IO) {
-                        runCatching { target.toURI().toString() }.getOrNull()
+                        runCatching {
+                            target.takeIf { it.isReadableDesktopDocument(extensions) }?.toURI()?.toString()
+                        }.getOrNull()
                     }
                     latestOnResult(uri)
                 }

@@ -14,8 +14,14 @@ import com.dialbird.app.data.config.DoviProfile7Mode
 import com.suyashbelekar.exoplayerhdrutils.video.transformers.DoviStrategy
 import com.suyashbelekar.exoplayerhdrutils.video.transformers.Hdr10PlusStrategy
 import com.suyashbelekar.exoplayerhdrutils.video.transformers.TransformStrategy
+import java.nio.ByteBuffer
 import java.util.Locale
 import kotlin.math.abs
+
+internal fun DeviceCapabilitySnapshot.canDecodeDv10BaseLayer(
+    width: Int = Format.NO_VALUE,
+    height: Int = Format.NO_VALUE,
+): Boolean = !supportsDolbyVisionDisplay && "av1" in videoCodecs && supportsVideoFormat("av1", width, height, 10)
 
 /**
  * Extracted HDR / Dolby Vision / SPS bitstream analysis, MediaTek/Amlogic codec-reuse evaluation,
@@ -130,16 +136,30 @@ object HdrBitstreamRewriters {
                 }
             }
         }
-        val hdrStatic = videoFormat.colorInfo?.hdrStaticInfo
-        if (hdrStatic != null && containsSubsequence(hdrStatic, SMPTE_2094_40_SIGNATURE)) {
-            return true
-        }
+        // hdrStaticInfo describes the display and content light levels. It cannot carry T.35 data.
         for (initBytes in videoFormat.initializationData) {
             if (containsSubsequence(initBytes, SMPTE_2094_40_SIGNATURE)) {
                 return true
             }
         }
         return false
+    }
+
+    internal fun hasHdr10PlusPayload(buffer: ByteBuffer?): Boolean {
+        if (buffer == null || buffer.remaining() < SMPTE_2094_40_SIGNATURE.size) return false
+        val start = buffer.position()
+        for (i in SMPTE_2094_40_SIGNATURE.indices) {
+            if (buffer[start + i] != SMPTE_2094_40_SIGNATURE[i]) return false
+        }
+        return true
+    }
+
+    internal fun hasFrameHdr10Plus(output: MediaFormat?): Boolean {
+        if (Build.VERSION.SDK_INT < 29 || output == null) return false
+        return runCatching {
+            output.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO) &&
+                hasHdr10PlusPayload(output.getByteBuffer(MediaFormat.KEY_HDR10_PLUS_INFO))
+        }.getOrDefault(false)
     }
 
     private fun containsSubsequence(haystack: ByteArray, needle: ByteArray): Boolean {
@@ -203,10 +223,11 @@ object HdrBitstreamRewriters {
      * HDR10+, Dolby Vision profile 7 or unknown profile (0), or Dolby Vision with HDR10+ metadata.
      * Profiles 5 and 8 without HDR10+ metadata are left untouched by the bitstream rewriter.
      */
-    fun hdr10RetryCanChange(videoFormat: Format?): Boolean = when (detectHdrFormat(videoFormat)) {
+    fun hdr10RetryCanChange(videoFormat: Format?, frameHdr10Plus: Boolean = false): Boolean = when (detectHdrFormat(videoFormat)) {
         "HDR10+" -> true
+        "HDR10" -> frameHdr10Plus
         "Dolby Vision" -> extractDolbyVisionProfile(videoFormat).let { it == 7 || it == 0 } ||
-            hasHdr10PlusMetadata(videoFormat)
+            frameHdr10Plus || hasHdr10PlusMetadata(videoFormat)
         else -> false
     }
 
@@ -222,7 +243,7 @@ object HdrBitstreamRewriters {
         val combined = "$mime $codecs $label"
 
         return when {
-            "imax" in label || "imax enhanced" in combined -> "IMAX Enhanced"
+            PremiumFormatFormatter.hasImaxToken(combined) -> "IMAX Enhanced"
             mime == MimeTypes.AUDIO_E_AC3_JOC ||
                 "ec+3" in codecs ||
                 "joc" in codecs ||
@@ -336,7 +357,9 @@ object HdrBitstreamRewriters {
             return "VVC/H.266 hardware decoder unavailable"
         }
         val dvProfile = extractDolbyVisionProfile(format)
-        if (dvProfile == 10 && capabilities?.supportsDvProfile10 == false) {
+        if (dvProfile == 10 && capabilities?.supportsDvProfile10 == false &&
+            !capabilities.canDecodeDv10BaseLayer(format.width, format.height)
+        ) {
             return "Dolby Vision Profile 10 hardware decoder unavailable"
         }
         // RFC 6381 uses comma-separated identifiers. Both avc1 and hvc1 end in "vc1".
@@ -372,6 +395,7 @@ object HdrBitstreamRewriters {
             if (numSps > 0) {
                 val spsLen = ((initBytes[6].toInt() and 0xFF) shl 8) or (initBytes[7].toInt() and 0xFF)
                 if (spsLen > 0 && 8 + spsLen <= initBytes.size) {
+                    if (initBytes[8].toInt() and 0x9F != 7) return null
                     return initBytes.copyOfRange(8, 8 + spsLen)
                 }
             }
@@ -422,18 +446,9 @@ object HdrBitstreamRewriters {
      * `frame_mbs_only_flag`) from AVCC or Annex-B initialization data (`PL-P1-00d`).
      */
     internal fun parseH264SpsParameters(initBytes: ByteArray): H264SpsParameters? {
-        val nal = extractH264SpsNal(initBytes)
-        if (nal == null) {
-            // Compact 4-byte AVCC header prefix: [version=1, profile_idc, constraint_flags, level_idc]
-            if (initBytes.size >= 4 && initBytes[0].toInt() == 1) {
-                return H264SpsParameters(
-                    profileIdc = initBytes[1].toInt() and 0xFF,
-                    levelIdc = initBytes[3].toInt() and 0xFF,
-                )
-            }
-            return null
-        }
-        if (nal.size < 4) return null
+        // A profile/level prefix is not an SPS and cannot establish reuse compatibility.
+        val nal = extractH264SpsNal(initBytes) ?: return null
+        if (nal.size !in 5..65535 || nal[0].toInt() and 0x9F != 7) return null
         val rbsp = ByteArray(nal.size)
         var rbspLen = 0
         var zeros = 0
@@ -446,12 +461,9 @@ object HdrBitstreamRewriters {
             rbsp[rbspLen++] = nal[idx]
             zeros = if (b == 0) zeros + 1 else 0
         }
-        if (rbspLen < 3) return null
+        if (rbspLen < 4) return null
         val profileIdc = rbsp[0].toInt() and 0xFF
         val levelIdc = rbsp[2].toInt() and 0xFF
-        if (rbspLen < 4) {
-            return H264SpsParameters(profileIdc = profileIdc, levelIdc = levelIdc)
-        }
         var bitOffset = 24
         val totalBits = rbspLen * 8
 
@@ -484,30 +496,31 @@ object HdrBitstreamRewriters {
             return if ((u and 1) != 0) mag else -mag
         }
 
-        readUe() ?: return H264SpsParameters(profileIdc, levelIdc) // seq_parameter_set_id
+        readUe() ?: return null // seq_parameter_set_id
         if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 || profileIdc == 244 ||
             profileIdc == 44 || profileIdc == 83 || profileIdc == 86 || profileIdc == 118 ||
             profileIdc == 128 || profileIdc == 138 || profileIdc == 139 || profileIdc == 134 || profileIdc == 135
         ) {
-            val chromaFormatIdc = readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
+            val chromaFormatIdc = readUe() ?: return null
+            if (chromaFormatIdc > 3) return null
             if (chromaFormatIdc == 3) {
-                readBit() ?: return H264SpsParameters(profileIdc, levelIdc)
+                readBit() ?: return null
             }
-            readUe() ?: return H264SpsParameters(profileIdc, levelIdc) // bit_depth_luma_minus8
-            readUe() ?: return H264SpsParameters(profileIdc, levelIdc) // bit_depth_chroma_minus8
-            readBit() ?: return H264SpsParameters(profileIdc, levelIdc) // qpprime_y_zero_transform_bypass_flag
-            val seqScalingMatrixPresent = readBit() ?: return H264SpsParameters(profileIdc, levelIdc)
+            readUe() ?: return null // bit_depth_luma_minus8
+            readUe() ?: return null // bit_depth_chroma_minus8
+            readBit() ?: return null // qpprime_y_zero_transform_bypass_flag
+            val seqScalingMatrixPresent = readBit() ?: return null
             if (seqScalingMatrixPresent == 1) {
                 val listCount = if (chromaFormatIdc != 3) 8 else 12
                 for (i in 0 until listCount) {
-                    val present = readBit() ?: return H264SpsParameters(profileIdc, levelIdc)
+                    val present = readBit() ?: return null
                     if (present == 1) {
                         val size = if (i < 6) 16 else 64
                         var lastScale = 8
                         var nextScale = 8
                         for (j in 0 until size) {
                             if (nextScale != 0) {
-                                val delta = readSe() ?: return H264SpsParameters(profileIdc, levelIdc)
+                                val delta = readSe() ?: return null
                                 nextScale = (lastScale + delta + 256) and 0xFF
                             }
                             lastScale = if (nextScale == 0) lastScale else nextScale
@@ -516,22 +529,24 @@ object HdrBitstreamRewriters {
                 }
             }
         }
-        readUe() ?: return H264SpsParameters(profileIdc, levelIdc) // log2_max_frame_num_minus4
-        val pocType = readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
+        readUe() ?: return null // log2_max_frame_num_minus4
+        val pocType = readUe() ?: return null
+        if (pocType > 2) return null
         if (pocType == 0) {
-            readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
+            readUe() ?: return null
         } else if (pocType == 1) {
-            readBit() ?: return H264SpsParameters(profileIdc, levelIdc)
-            readSe() ?: return H264SpsParameters(profileIdc, levelIdc)
-            readSe() ?: return H264SpsParameters(profileIdc, levelIdc)
-            val numRefFramesInPoc = readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
-            repeat(numRefFramesInPoc) { readSe() ?: return H264SpsParameters(profileIdc, levelIdc) }
+            readBit() ?: return null
+            readSe() ?: return null
+            readSe() ?: return null
+            val numRefFramesInPoc = readUe() ?: return null
+            if (numRefFramesInPoc > 255) return null
+            repeat(numRefFramesInPoc) { readSe() ?: return null }
         }
-        readUe() ?: return H264SpsParameters(profileIdc, levelIdc) // max_num_ref_frames
-        readBit() ?: return H264SpsParameters(profileIdc, levelIdc) // gaps_in_frame_num_value_allowed_flag
-        val picWidthInMbsMinus1 = readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
-        val picHeightInMapUnitsMinus1 = readUe() ?: return H264SpsParameters(profileIdc, levelIdc)
-        val frameMbsOnlyFlag = readBit() ?: return H264SpsParameters(profileIdc, levelIdc)
+        readUe() ?: return null // max_num_ref_frames
+        readBit() ?: return null // gaps_in_frame_num_value_allowed_flag
+        val picWidthInMbsMinus1 = readUe() ?: return null
+        val picHeightInMapUnitsMinus1 = readUe() ?: return null
+        val frameMbsOnlyFlag = readBit() ?: return null
         val codedWidth = (picWidthInMbsMinus1 + 1) * 16
         val codedHeight = (picHeightInMapUnitsMinus1 + 1) * 16 * (2 - frameMbsOnlyFlag)
         return H264SpsParameters(
@@ -544,37 +559,99 @@ object HdrBitstreamRewriters {
     }
 
     /** Parses H.264 SPS RBSP `frame_mbs_only_flag`; returns true if interlaced (flag == 0), false if progressive (flag == 1), null if invalid. */
-    internal fun parseH264SpsInterlaced(initBytes: ByteArray): Boolean? {
-        if (extractH264SpsNal(initBytes) == null) return null
-        return parseH264SpsParameters(initBytes)?.interlaced
+    internal fun parseH264SpsInterlaced(initBytes: ByteArray): Boolean? =
+        parseH264SpsParameters(initBytes)?.interlaced
+
+    private fun parseHevcSps(bytes: ByteArray, start: Int, end: Int): HevcConfigParameters? {
+        if (end - start !in 8..65535 || (bytes[start].toInt() and 0xFE) != 0x42 ||
+            (bytes[start + 1].toInt() and 7) == 0
+        ) return null
+        return try {
+            val sps = androidx.media3.container.NalUnitUtil.parseH265SpsNalUnit(bytes, start, end, null)
+            val profile = sps.profileTierLevel ?: return null
+            if (sps.decodedWidth <= 0 || sps.decodedHeight <= 0) return null
+            HevcConfigParameters(profile.generalProfileIdc, profile.generalLevelIdc, sps.decodedWidth, sps.decodedHeight)
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
     internal fun parseHevcConfigParameters(initBytes: ByteArray): HevcConfigParameters? {
-        // HVCC decoder configuration record: configurationVersion == 1, >= 13 bytes
-        if (initBytes.size >= 13 && initBytes[0].toInt() == 1) {
-            return HevcConfigParameters(
-                generalProfileIdc = initBytes[1].toInt() and 0x1F,
-                generalLevelIdc = initBytes[12].toInt() and 0xFF,
-            )
+        fun u8(index: Int) = initBytes[index].toInt() and 0xFF
+        fun u16(index: Int) = (u8(index) shl 8) or u8(index + 1)
+        if (initBytes.isEmpty()) return null
+        if (u8(0) == 1) {
+            // hvcC stores length-prefixed NAL arrays after its 23-byte header. All arrays
+            // must fit, even if the first one contains an otherwise parseable SPS.
+            if (initBytes.size < 23) return null
+            var offset = 23
+            var result: HevcConfigParameters? = null
+            repeat(u8(22)) {
+                if (initBytes.size - offset < 3) return null
+                val type = u8(offset) and 63
+                val count = u16(offset + 1)
+                offset += 3
+                repeat(count) {
+                    if (initBytes.size - offset < 2) return null
+                    val length = u16(offset)
+                    offset += 2
+                    if (length < 2 || length > initBytes.size - offset) return null
+                    if ((u8(offset) ushr 1) and 63 != type) return null
+                    if (type == 33) {
+                        val sps = parseHevcSps(initBytes, offset, offset + length) ?: return null
+                        if (result != null && result != sps) return null
+                        result = sps
+                    }
+                    offset += length
+                }
+            }
+            return result
         }
-        // Media3 concatenates Annex-B VPS/SPS/PPS records. A three-byte prefix
-        // also matches the suffix of a four-byte start code.
-        fun prefix(at: Int) = at >= 0 && at + 2 < initBytes.size &&
-            initBytes[at].toInt() == 0 && initBytes[at + 1].toInt() == 0 && initBytes[at + 2].toInt() == 1
-        for (i in 0 until initBytes.size - 5) {
-            if (!prefix(i) || ((initBytes[i + 3].toInt() ushr 1) and 0x3f) != 33) continue
-            val start = i + 3
-            var end = start + 2
-            while (end < initBytes.size && !prefix(end)) end++
-            if (end - start !in 8..65536) return null
-            return runCatching {
-                val sps = androidx.media3.container.NalUnitUtil.parseH265SpsNalUnit(initBytes, start, end, null)
-                val profile = sps.profileTierLevel ?: return null
-                if (sps.decodedWidth <= 0 || sps.decodedHeight <= 0) return null
-                HevcConfigParameters(profile.generalProfileIdc, profile.generalLevelIdc, sps.decodedWidth, sps.decodedHeight)
-            }.getOrNull()
+        // Annex B may mix three- and four-byte start codes. Exclude the entire run of
+        // trailing zero bytes, including the optional leading zero of the next prefix.
+        var start = -1
+        var zeros = 0
+        for (index in initBytes.indices) {
+            val byte = u8(index)
+            if (byte == 1 && zeros >= 2) {
+                if (start >= 0) return parseHevcSps(initBytes, start, index - zeros)
+                if (index + 1 < initBytes.size && (u8(index + 1) and 0xFE) == 0x42) start = index + 1
+            }
+            zeros = if (byte == 0) zeros + 1 else 0
         }
-        return null
+        return if (start < 0) null else parseHevcSps(initBytes, start, initBytes.size - zeros)
+    }
+
+    // Some broadcasters omit the rest of the SPS at discontinuities. If neither SPS
+    // can be parsed, permit framing and SEI changes only when every other NAL is
+    // byte-identical. Never infer matching dimensions from profile/level alone.
+    private fun annexBAvcConfig(format: Format): List<ByteBuffer>? {
+        val config = mutableListOf<ByteBuffer>()
+        var hasSps = false
+        for (bytes in format.initializationData) {
+            var start = -1
+            var zeros = 0
+            for (i in 0..bytes.size) {
+                val end = i == bytes.size
+                if (end || (bytes[i].toInt() == 1 && zeros >= 2)) {
+                    if (start < 0) {
+                        if (end || i != zeros) return null
+                    } else {
+                        val length = i - zeros - start
+                        if (length <= 0 || bytes[start].toInt() < 0) return null
+                        val type = bytes[start].toInt() and 0x1F
+                        if (type == 7) {
+                            if (length < 5) return null
+                            hasSps = true
+                        }
+                        if (type != 6) config.add(ByteBuffer.wrap(bytes, start, length))
+                    }
+                    start = i + 1
+                }
+                if (!end) zeros = if (bytes[i].toInt() == 0) zeros + 1 else 0
+            }
+        }
+        return config.takeIf { hasSps }
     }
 
     /**
@@ -597,6 +674,10 @@ object HdrBitstreamRewriters {
             val newSps = newFormat.initializationData.firstNotNullOfOrNull { parseH264SpsParameters(it) }
             if (oldSps != null && newSps != null) {
                 return oldSps == newSps
+            }
+            if (oldSps == null && newSps == null) {
+                val oldConfig = annexBAvcConfig(oldFormat) ?: return false
+                return oldConfig == annexBAvcConfig(newFormat)
             }
         } else if (oldMime.equals(MimeTypes.VIDEO_H265, ignoreCase = true)) {
             val oldHevc = oldFormat.initializationData.firstNotNullOfOrNull { parseHevcConfigParameters(it) }
@@ -685,6 +766,18 @@ object HdrBitstreamRewriters {
         deviceModel: String,
         format: Format,
     ): Boolean = isFireTvStick4kMax(deviceModel) && isHev1Codec(format)
+
+    // API 28 has no MediaFormat.removeKey. Strip only static metadata from the
+    // immutable input copy before Media3 builds the platform format.
+    internal fun formatForCodec(
+        format: Format,
+        deviceModel: String = Build.MODEL.orEmpty(),
+        sdk: Int = Build.VERSION.SDK_INT,
+    ): Format {
+        val color = format.colorInfo ?: return format
+        if (sdk >= 29 || color.hdrStaticInfo == null || !shouldStripHdrStaticInfoForQuirk(deviceModel, format)) return format
+        return format.buildUpon().setColorInfo(color.buildUpon().setHdrStaticInfo(null).build()).build()
+    }
 
     internal fun applyDeviceMediaFormatQuirks(
         mediaFormat: MediaFormat,

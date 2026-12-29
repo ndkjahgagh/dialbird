@@ -169,7 +169,9 @@ object DualEngineRoutingPolicy {
     ): Boolean {
         if (hints.isH264Hi10p && !supportsH264Hi10pHardware) return true
         if (hints.isVvc && capabilities?.supportsVvcHardware == false) return true
-        if (hints.dolbyVisionProfile == 10 && capabilities?.supportsDvProfile10 == false) return true
+        if (hints.dolbyVisionProfile == 10 && capabilities?.supportsDvProfile10 == false &&
+            !capabilities.canDecodeDv10BaseLayer()
+        ) return true
         // M124: Route DV Profile 5 to libmpv gpu-next on non-DV displays (plain HEVC produces wrong colours).
         if (hints.dolbyVisionProfile == 5 && capabilities?.supportsDolbyVisionDisplay == false) return true
         if (hints.isVc1Mkv && (hasMediaTekVc1Quirk || capabilities?.supportsVc1Hardware == false)) return true

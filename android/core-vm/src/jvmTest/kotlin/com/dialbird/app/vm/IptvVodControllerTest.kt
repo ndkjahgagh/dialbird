@@ -425,7 +425,8 @@ class IptvVodControllerTest {
                 val jsonBody = when (action) {
                     "handshake" -> """{"js":{"token":"tok-1"}}"""
                     "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
-                    "get_ordered_list" -> """{"js":{"data":[{"id":"b","name":"Movie B","cmd":"ffmpeg https://vod.example.invalid/b.mp4"},{"id":"c","name":"Movie C","cmd":"ffmpeg https://vod.example.invalid/c.mp4"}],"total_items":"3","max_page_items":"2"}}"""
+                    "get_categories" -> """{"js":[{"id":"c1","title":"News","censored":"0"}]}"""
+                    "get_ordered_list" -> """{"js":{"data":[{"id":"b","category_id":"c1","name":"Movie B","cmd":"ffmpeg https://vod.example.invalid/b.mp4"},{"id":"c","category_id":"c1","name":"Movie C","cmd":"ffmpeg https://vod.example.invalid/c.mp4"}],"total_items":"3","max_page_items":"2"}}"""
                     else -> """{"js":{}}"""
                 }
                 Response.Builder()

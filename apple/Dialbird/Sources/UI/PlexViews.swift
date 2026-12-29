@@ -256,6 +256,7 @@ enum PlexBadgeHelper {
 }
 
 struct PlexQuickSignInCard: View {
+    @Environment(\.displayScale) private var displayScale
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
@@ -294,7 +295,7 @@ struct PlexQuickSignInCard: View {
                             Image(uiImage: qrImg)
                                 .interpolation(.none)
                                 .resizable()
-                                .scaledToFit()
+                                .frame(width: qrImg.size.width / displayScale, height: qrImg.size.height / displayScale)
                                 .frame(width: 120, height: 120)
                                 .padding(6)
                                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
@@ -326,33 +327,35 @@ struct PlexQuickSignInCard: View {
                         .foregroundStyle(theme.error)
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        model.startPlexPinAuth()
-                    } label: {
-                        DialbirdPill(
-                            title: model.loc("plex_get_pin_btn"),
-                            isSelected: plex.pinCode.isEmpty,
-                            icon: "qrcode"
-                        )
-                    }
-                    .buttonStyle(.dialbirdPillFocus)
-                    .disabled(plex.isBusy)
-
-                    if plex.isSigningIn || !plex.pinCode.isEmpty {
-                        Button(model.loc("common_cancel")) {
-                            model.cancelPlexAuth()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if showManualSetupOption {
+                DialbirdShelf {
+                    HStack(spacing: 10) {
                         Button {
-                            withAnimation { showManual.toggle() }
+                            model.startPlexPinAuth()
                         } label: {
-                            DialbirdPill(title: model.loc("plex_manual_setup_toggle"), isSelected: showManual, icon: "server.rack")
+                            DialbirdPill(
+                                title: model.loc("plex_get_pin_btn"),
+                                isSelected: plex.pinCode.isEmpty,
+                                icon: "qrcode"
+                            )
                         }
                         .buttonStyle(.dialbirdPillFocus)
+                        .disabled(plex.isBusy)
+
+                        if plex.isSigningIn || !plex.pinCode.isEmpty {
+                            Button(model.loc("common_cancel")) {
+                                model.cancelPlexAuth()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        if showManualSetupOption {
+                            Button {
+                                withAnimation { showManual.toggle() }
+                            } label: {
+                                DialbirdPill(title: model.loc("plex_manual_setup_toggle"), isSelected: showManual, icon: "server.rack")
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
                     }
                 }
 
@@ -381,7 +384,7 @@ struct PlexQuickSignInCard: View {
                                 manualBusy = false
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
                         .disabled(manualBusy || manualUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -413,8 +416,9 @@ struct PlexQuickSignInCard: View {
             if cachedQrUrl == linkUrl && cachedQrImage != nil {
                 return
             }
+            let dimension = floor(120 * displayScale)
             let rendered: UIImage? = await Task.detached(priority: .utility) {
-                Self.renderQrCode(for: linkUrl, dimension: 140)
+                Self.renderQrCode(for: linkUrl, dimension: dimension)
             }.value
             guard !Task.isCancelled else { return }
             cachedQrImage = rendered
@@ -430,9 +434,9 @@ struct PlexQuickSignInCard: View {
         filter.setValue(Data(urlString.utf8), forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
-        let scaleX = max(1.0, dimension / max(1.0, output.extent.width))
-        let scaleY = max(1.0, dimension / max(1.0, output.extent.height))
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        let moduleScale = floor(dimension / max(1, output.extent.width, output.extent.height))
+        guard moduleScale >= 1 else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: moduleScale, y: moduleScale))
         guard let cgImg = DialbirdSharedCIContext.createCGImage(scaled, from: scaled.extent) else {
             return nil
         }
@@ -441,6 +445,7 @@ struct PlexQuickSignInCard: View {
 }
 
 struct PlexHomePinSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let user: PlexHomeUser
@@ -463,12 +468,12 @@ struct PlexHomePinSheet: View {
                     if !errorMessage.isEmpty {
                         Text(errorMessage)
                             .font(DialbirdTheme.font(12))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.error)
                     }
                     Button(model.loc("common_confirm")) {
                         submit()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .disabled(busy || pin.count != 4)
                 }
             }
@@ -504,6 +509,7 @@ struct PlexPosterCard: View {
     var seriesFirst: Bool = false
     var landscape: Bool = false
     var isContinueWatching: Bool = false
+    var showsCaption: Bool = true
 
     private var primaryTitle: String {
         if seriesFirst && item.type.caseInsensitiveCompare("episode") == .orderedSame {
@@ -622,22 +628,24 @@ struct PlexPosterCard: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .background(Capsule().fill(Color.black.opacity(0.78)))
-                                .foregroundStyle(.yellow)
+                                .foregroundStyle(theme.darkOverlayTheme.warning)
                                 .padding(6)
                         }
                     }
                 }
-                .frame(height: landscape ? 130 : 155)
+                .aspectRatio(landscape ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                Text(primaryTitle)
-                    .font(DialbirdTheme.font(13, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(2)
-                Text(subtitleText)
-                    .font(DialbirdTheme.font(11))
-                    .foregroundStyle(theme.textMuted)
-                    .lineLimit(1)
+                if showsCaption {
+                    Text(primaryTitle)
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(2)
+                    Text(subtitleText)
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -714,7 +722,7 @@ struct PlexLibraryContentView: View {
                         .padding(18)
                 }
             } else {
-                VStack(spacing: 10) {
+                DialbirdHeaderLayout(reserved: 160, spacing: 10) {
                     connectedHeaderBar(plex: plex, route: route)
                     homeUsersBar(st: st, plex: plex)
                     if !plex.homeSessionLocked {
@@ -731,20 +739,30 @@ struct PlexLibraryContentView: View {
                             .padding(.horizontal, 18)
                     }
 
+                } content: {
                     bodyContent(st: st, plex: plex, route: route, plexDownloads: plexDownloads)
                 }
             }
         }
+        .onChange(of: plex.searchQuery, initial: true) { _, query in
+            searchDraft = plex.homeSessionLocked || !plex.isConfigured ? "" : query
+        }
         .onChange(of: plex.sessionRevision) { _, _ in
+            searchDraft = ""
             activeCollectionRoute = nil
             activeCollectionTitle = nil
         }
+        .onChange(of: st.singlePlayer.isSinglePlayerOpen) { _, playing in
+            if playing { pendingPinUser = nil }
+        }
         .onChange(of: st.activeProfile.id) { _, _ in
+            searchDraft = ""
             activeCollectionRoute = nil
             activeCollectionTitle = nil
         }
         .onChange(of: plex.homeSessionLocked) { _, locked in
             if locked {
+                searchDraft = ""
                 activeCollectionRoute = nil
                 activeCollectionTitle = nil
             }
@@ -765,7 +783,7 @@ struct PlexLibraryContentView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { pendingPinUser != nil },
+            get: { !st.singlePlayer.isSinglePlayerOpen && pendingPinUser != nil },
             set: { if !$0 { pendingPinUser = nil } }
         )) {
             if let user = pendingPinUser {
@@ -801,7 +819,7 @@ struct PlexLibraryContentView: View {
             return plex.serverName.isEmpty ? model.loc("plex_label") : plex.serverName
         }()
 
-        ScrollView(.horizontal, showsIndicators: false) {
+        DialbirdShelf {
             HStack(spacing: 10) {
                 Text(headerTitle)
                     .font(DialbirdTheme.font(18, weight: .bold))
@@ -842,7 +860,7 @@ struct PlexLibraryContentView: View {
     private func homeUsersBar(st: MainUiState, plex: PlexUiState) -> some View {
         let allowedUsers = PlexBadgeHelper.allowedHomeUsers(state: st, plex: plex)
         if allowedUsers.count > 1 || (plex.homeSessionLocked && !allowedUsers.isEmpty) {
-            ScrollView(.horizontal, showsIndicators: false) {
+            DialbirdShelf {
                 HStack(spacing: 8) {
                     Text(model.loc("plex_home_users_label"))
                         .font(DialbirdTheme.font(12, weight: .semibold))
@@ -878,7 +896,7 @@ struct PlexLibraryContentView: View {
         inCollections: Bool,
         downloadCount: Int
     ) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        DialbirdShelf {
             HStack(spacing: 8) {
                 Button {
                     navigatePlexSection(nil)
@@ -996,7 +1014,7 @@ struct PlexLibraryContentView: View {
                     Button(model.loc("settings_plex_switch_user_btn")) {
                         model.loadPlexHomeUsers()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                 } else {
                     Button(model.loc("settings_plex_switch_user_btn")) {
@@ -1008,7 +1026,7 @@ struct PlexLibraryContentView: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
                 }
             }
@@ -1020,6 +1038,12 @@ struct PlexLibraryContentView: View {
                     Text(model.loc("vod_downloads_tvos_cache_warning"))
                         .font(DialbirdTheme.font(12))
                         .foregroundStyle(theme.warning)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                } else {
+                    Text(model.loc("apple_downloads_foreground", fallback: "Keep Dialbird open to finish downloads. Resume paused transfers here."))
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(theme.textMuted)
                         .padding(.horizontal, 18)
                         .padding(.top, 10)
                 }
@@ -1091,8 +1115,8 @@ struct PlexLibraryContentView: View {
                                 .font(DialbirdTheme.font(17, weight: .bold))
                                 .foregroundStyle(theme.textPrimary)
                                 .padding(.horizontal, 18)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
+                            DialbirdShelf {
+                                LazyHStack(spacing: 12) {
                                     ForEach(uniqueItems, id: \.ratingKey) { item in
                                         Button {
                                             openPlexItem(item, route: route, searchQuery: plex.searchQuery)
@@ -1101,6 +1125,7 @@ struct PlexLibraryContentView: View {
                                                 .frame(width: hub.hubIdentifier == cwHubId ? (st.isTvDevice ? 240 : 210) : (st.isTvDevice ? 165 : 140))
                                         }
                                         .buttonStyle(.dialbirdFocus)
+                                        .playbackLaunchFocus()
                                     }
                                 }
                                 .padding(.horizontal, 18)
@@ -1125,7 +1150,7 @@ struct PlexLibraryContentView: View {
                 ProgressView()
             } else if plex.errorMessage != nil && route != nil {
                 Button(model.loc("common_retry"), action: onLoadMore)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
             } else {
                 let emptyKey = PlexCollectionRoute.shared.isIndex(key: route) ? "plex_no_collections" : "vod_no_items_found"
@@ -1144,6 +1169,7 @@ struct PlexLibraryContentView: View {
                             PlexPosterCard(item: item, plex: plex)
                         }
                         .buttonStyle(.dialbirdFocus)
+                        .playbackLaunchFocus()
                     }
                 }
                 .padding(18)
@@ -1236,10 +1262,9 @@ struct PlexDetailSheet: View {
 
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
+                LazyVStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .top, spacing: 14) {
-                        PlexPosterCard(item: item, plex: plex)
+                        PlexPosterCard(item: item, plex: plex, showsCaption: false)
                             .frame(width: 130)
                         VStack(alignment: .leading, spacing: 8) {
                             Text(item.title)
@@ -1254,7 +1279,7 @@ struct PlexDetailSheet: View {
                                     .font(DialbirdTheme.font(13))
                                     .foregroundStyle(.secondary)
                             }
-                            ScrollView(.horizontal, showsIndicators: false) {
+                            DialbirdShelf {
                                 HStack(spacing: 6) {
                                     if let tier = plex.activeRouteTier {
                                         DialbirdPill(title: model.loc(PlexBadgeHelper.routeTierLabelKey(tier)), isSelected: tier == .lanSmb)
@@ -1329,7 +1354,9 @@ struct PlexDetailSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle(item.title)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let toast = model.toastState { DialbirdToastBanner(toast: toast).padding(8) }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { model.dismissPlexDetail() }
@@ -1400,7 +1427,7 @@ struct PlexDetailSheet: View {
 
     private func playbackControlsRow(_ target: PlexMediaItem, children: [PlexMediaItem], state st: MainUiState) -> some View {
         let hasResume = PlexBadgeHelper.hasResumePosition(target, thresholdPercent: st.watchedThresholdPercent)
-        return ScrollView(.horizontal, showsIndicators: false) {
+        return DialbirdShelf {
             HStack(spacing: 8) {
                 Button(hasResume ? model.loc("common_resume") : model.loc("common_play")) {
                     let idx = children.firstIndex(where: { $0.ratingKey == target.ratingKey })
@@ -1417,7 +1444,7 @@ struct PlexDetailSheet: View {
                         automaticSubtitles: automaticSubtitleTarget == target.ratingKey
                     )
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
                 .tint(theme.accent)
 
                 if hasResume {
@@ -1497,7 +1524,7 @@ struct PlexDetailSheet: View {
                 )
             } ?? []
             VStack(alignment: .leading, spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         if let target = canDownloadTarget {
                             ForEach(modes, id: \.self) { mode in
@@ -1617,7 +1644,7 @@ struct PlexDetailSheet: View {
                 Text(derivedSeasonTitle ?? model.loc(seasonsOnly ? "plex_seasons_heading" : "plex_episodes_heading"))
                     .font(DialbirdTheme.font(15, weight: .bold))
             }
-            ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
+            ForEach(Array(children.enumerated()), id: \.element.ratingKey) { idx, child in
                 childRow(idx: idx, child: child, children: children, playableTarget: playableTarget, state: st, plex: plex)
             }
         }
@@ -1744,8 +1771,8 @@ struct PlexDetailSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.loc("plex_audio_tracks_title"))
                     .font(DialbirdTheme.font(13, weight: .semibold))
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                DialbirdShelf {
+                    LazyHStack(spacing: 6) {
                         ForEach(audioStreams, id: \.id) { stream in
                             Button {
                                 selectedAudioId = stream.id
@@ -1775,7 +1802,7 @@ struct PlexDetailSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.loc("plex_subtitle_tracks_title"))
                     .font(DialbirdTheme.font(13, weight: .semibold))
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 6) {
                         Button {
                             selectedSubId = nil
@@ -1886,8 +1913,8 @@ struct PlexDetailSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.loc("plex_versions_title"))
                     .font(DialbirdTheme.font(13, weight: .semibold))
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                DialbirdShelf {
+                    LazyHStack(spacing: 6) {
                         ForEach(options) { option in
                             Button {
                                 if model.selectPlexVersion(item: target, partId: option.id) {
@@ -1914,7 +1941,7 @@ struct PlexDetailSheet: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         let row = OfflineDownloadPresentation.plexRow(
-            in: st.vodDownloads,
+            in: model.downloadsByItem[target.ratingKey] ?? [],
             profileId: st.activeProfile.id,
             serverMachineId: st.plex.serverMachineId,
             plexUserUuid: st.plex.activeHomeUserUuid,

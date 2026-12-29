@@ -79,8 +79,8 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("20"), texts(db, "PRAGMA user_version"))
-        assertEquals(keptIndexes, channelIndexes(db))
+        assertEquals(listOf("21"), texts(db, "PRAGMA user_version"))
+        assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId", "index_channels_sourceId"), channelIndexes(db))
 
         val channel = assertNotNull(db.channelDao().getById("ch1"))
         assertEquals("KDFW", channel.callSign)
@@ -89,6 +89,7 @@ class DialbirdDatabaseMigration16To17Test {
         val recording = assertNotNull(db.recordingDao().find("r1"))
         assertEquals("Saved show", recording.title)
         assertEquals("", recording.contentRating)
+        assertEquals(null, recording.autoRuleId)
 
         // Call sign and network stay searchable by substring and through full-text search.
         assertEquals(listOf("ch1"), db.channelDao().searchChannelsLike("dfw").map { it.channelId })
@@ -102,7 +103,7 @@ class DialbirdDatabaseMigration16To17Test {
     fun newDatabasesHaveTheSameChannelIndexesAsMigratedOnes() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
-            assertEquals(keptIndexes, channelIndexes(db))
+            assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId", "index_channels_sourceId"), channelIndexes(db))
         } finally {
             db.close()
         }

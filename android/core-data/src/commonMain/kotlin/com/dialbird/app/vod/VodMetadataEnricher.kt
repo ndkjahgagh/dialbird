@@ -413,8 +413,8 @@ class VodMetadataEnricher(
         }
 
         fun buildCacheKey(kind: VodKind, title: String, year: String = "", language: String = ""): String {
-            val normTitle = cleanSearchTitle(title).lowercase()
-            val normYear = extractFourDigitYear(year)
+            val (clean, normYear) = extractTitleAndYear(title, year)
+            val normTitle = clean.lowercase()
             val normLang = sanitizeLanguageTag(language).lowercase()
             return if (normLang.isEmpty()) {
                 "${kind.name.lowercase()}:$normTitle:$normYear"

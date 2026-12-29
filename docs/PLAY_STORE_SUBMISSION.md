@@ -1,11 +1,14 @@
-# Dialbird: Google Play Console Submission Kit (`v3.8.1`)
+# Dialbird: Google Play Console Submission Kit (`v3.9.1`)
 
-This kit covers everything needed to submit **Dialbird** (`com.dialbird.app`, `versionCode = 381`, `versionName = "3.8.1"`) to Google Play:
-- ready-to-paste store listing text;
-- Policy and Data Safety declarations;
-- IARC content rating responses;
-- Android TV / Leanback compliance checks;
-- pre-release domain swap instructions.
+Use this checklist to prepare **Dialbird 3.9.1** (`com.dialbird.app`) for Google Play. The source defaults to version code `394`. Verification uses provisional code `395`. Check every track and draft for an unused code before signing the final bundle, and confirm the version in its manifest before upload.
+
+### Materials for review
+
+- Store listing text
+- Policy and Data Safety declarations
+- IARC content rating questions
+- Android TV and Leanback checks
+- Public privacy policy and private feedback service checks
 
 ---
 
@@ -85,14 +88,14 @@ PRIVATE BY DESIGN
 
 ## 2. Google Play Data Safety Form Mapping
 
-Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDialog` (`FeedbackDialog.kt`), `CredentialStore.kt`, and `AndroidManifest.xml`.
+Review these draft answers against the release build, SDK configuration and hosted support service before submitting. See `PrivacyPolicyDialog.kt`, `FeedbackDialog.kt`, `CredentialStore.kt` and `AndroidManifest.xml`.
 
 ### High-Level Questionnaire Answers
 
 | Play Console Question | Answer | Rationale / Code Verification |
 | :--- | :--- | :--- |
 | Does your app collect or share any of the required user data types? | **Yes** | Voluntary user-initiated Feedback (`FeedbackDialog`) / privacy inquiries, plus automatic encrypted Cast discovery/session diagnostics sent to Google by the Google Cast SDK (`play-services-cast-framework`) on mobile/tablet devices with Google Play Services (never initialized on Android TV). Zero ad SDKs, zero Ad ID (`AD_ID` removed), zero developer analytics. |
-| Is all of the user data collected by your app encrypted in transit? | **Yes** | Feedback (`POST` JSON) and privacy contact pages use HTTPS/TLS only (`followRedirects = false`). |
+| Is all of the user data collected by your app encrypted in transit? | **Yes** | The app submits feedback directly over HTTPS with redirects disabled. The web privacy form also uses HTTPS. Review the data flows of bundled SDKs separately. |
 | Which of the following methods of account creation does your app support? | **My app does not allow users to create an account** | Dialbird requires no user account or login. |
 | Do you provide a way for users to request that their data is deleted? | **Yes** | Local data is cleared via Settings, Android app storage reset, or uninstall. Optional feedback/privacy inquiries return a **Case Reference ID** that users can cite on the publisher privacy form to request deletion. |
 | Does your app contain ads? | **No** | Zero ad SDKs, zero ad networks, zero sponsorships. |
@@ -101,11 +104,11 @@ Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDi
 
 | Play Data Safety Category | Data Type | Collected? | Shared? | Optional? | Purpose(s) | Exact Dialbird Implementation |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
-| **App info and performance** | Diagnostics | **Yes** | No | **Yes** *(feedback log)* / **No** *(Google Cast SDK on mobile/tablet)* | App functionality, Developer communications | (1) When the user opens **Settings → Send feedback** and explicitly checks **"Include diagnostic log"**, sends strictly `BuildConfig.VERSION_NAME`, `Build.VERSION.SDK_INT`, and up to 16 fixed enum event codes. (2) On mobile phones and tablets with Google Play Services, `play-services-cast-framework` automatically transmits encrypted Cast discovery, session, and diagnostic telemetry to Google (never initialized on Android TV). |
+| **App info and performance** | Diagnostics | **Yes** | No | **Yes** *(feedback log)* / **No** *(Google Cast SDK on mobile/tablet)* | App functionality, Developer communications | (1) When the user selects **Include diagnostic log** and sends feedback, Android includes the app version, Android API level and up to 16 timestamped event codes. An event can include a failure reason. (2) On mobile phones and tablets with Google Play Services, `play-services-cast-framework` automatically transmits encrypted Cast discovery, session, and diagnostic telemetry to Google (never initialized on Android TV). |
 | **App activity** | App interactions *(Google Cast SDK on mobile/tablet)* | **Yes** *(SDK automatic on handhelds)* | No | No | App functionality, Analytics *(Google Cast SDK)* | Automatic Cast button/session interaction metrics collected by Google Play Services Cast SDK on mobile/tablet devices per Google's Cast Android Sender Data Disclosure (not shared with third parties; never initialized on Android TV). |
-| **Messages** | Other in-app messages (support feedback) | **Yes** | No | **Yes** (user-initiated only) | Developer communications | Only when the user voluntarily submits text in **Send feedback**. Client-side regex redacts URLs (`https?://...`), `user`/`pass`/`token`/`authorization`/`mac` fields, and MAC addresses before transmission. Stored in private support inbox with a returned case reference. |
-| **Personal info** | Email address | **No** *(in-app)* / **Optional** *(web privacy form)* | No | **Yes** | Developer communications | Not requested inside the Android app. If a user submits the external web privacy inquiry form, their reply email, message, timestamp, and case reference are stored strictly to respond or process deletion requests. |
-| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & user-initiated / public API fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact & API fetches)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact & opt-in services)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). Standard transient HTTPS IP metadata applies on voluntary feedback submission, direct HTTPS GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes, and user-enabled integrations: Plex (`plex.tv` PIN sign-in and the user's own Plex Media Server), TMDB (`api.themoviedb.org` when the user supplies their own token), IntroDB (`api.introdb.app` when intro skip markers are enabled), user-configured DNS-over-HTTPS (DoH), and user-configured SMB NAS or WebDAV servers for encrypted personal sync — zero developer analytics, zero account tokens collected by Dialbird, and zero viewing history server. Direct connections to user-configured IPTV providers and self-hosted servers (Dispatcharr, Jellyfin, HDHomeRun tuners, Plex, SMB/WebDAV) go directly from the user's device to those hosts under their respective policies. |
+| **Messages** | Other in-app messages (support feedback) | **Yes** | No | **Yes** (user-initiated only) | Developer communications | Only when the user voluntarily submits text in **Send feedback**. Client-side regex redacts URLs (`https?://...`), `user`/`pass`/`token`/`authorization`/`mac` fields, and MAC addresses before transmission. The site stores the redacted message, optional diagnostic text, submission time and case reference in a private Cloudflare D1 database in the publisher account. The app displays the reference after delivery. |
+| **Personal info** | Email address | **No** *(in-app)* / **Optional** *(web privacy form)* | No | **Yes** | Developer communications | The app feedback form does not request an email address. The separate [privacy inquiry form](https://dialbird.pages.dev/privacy#contact) requires a reply email and message. The private database stores both with the submission time and case reference for responses and deletion requests. |
+| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & user-initiated / public API fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact & API fetches)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact & opt-in services)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). The support service derives an hourly rotating rate-limit key from the request IP. Neither the raw IP nor that key is stored in the support case table. HTTPS request metadata also applies to direct GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes, and user-enabled integrations: Plex (`plex.tv` PIN sign-in and the user's own Plex Media Server), TMDB (`api.themoviedb.org` when the user supplies their own token), IntroDB (`api.introdb.app` when intro skip markers are enabled), user-configured DNS-over-HTTPS (DoH), and user-configured SMB NAS or WebDAV servers for encrypted personal sync — zero developer analytics, zero account tokens collected by Dialbird, and zero viewing history server. Direct connections to user-configured IPTV providers and self-hosted servers (Dispatcharr, Jellyfin, HDHomeRun tuners, Plex, SMB/WebDAV) go directly from the user's device to those hosts under their respective policies. |
 | **Location, Contacts, Photos/Videos, Audio, Files, Financial, Health, Web Browsing** | All other Play Data Safety types | **No** | No | N/A | N/A | Not collected or shared by Dialbird. `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"` and verified by `build-local.ps1`. |
 
 ### Strictly On-Device Data (Not Collected by Developer)
@@ -119,14 +122,21 @@ Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDi
 
 ## 3. Content Rating (IARC) Guidance
 
-Complete **App Content → Content ratings (IARC)** in Play Console under **Utility, Productivity, Communication, or Other** (Media Player):
+Review **App Content → Content ratings (IARC)** against the Android build you intend to submit. Record the category and answers shown in Play Console.
 
-- **Violence / Fear / Sexual Content / Profanity / Controlled Substances / Gambling:** **No** across all categories — Dialbird ships zero media channels, video files, or third-party catalog feeds.
+- Review the included demo video, the offline Family Library and access to user-configured sources separately when answering content questions.
 - **User Interaction / Social Sharing:** **No** — no chat rooms, user-generated public feeds, or social messaging.
 - **Shares User Location:** **No**.
 - **Digital Purchases:** **No** (unless monetization is added in a future release).
 - **Parental Controls:** Supported locally via PIN (and optional biometric unlock) and Household Profiles (including Kids Mode), restricting Settings, channel groups, individual channels, associated recordings, sports replays, and On-Demand libraries.
-- **Expected Rating:** **Everyone (ESRB) / PEGI 3 / USK 0 / Generic 3+**.
+- Record the assigned regional ratings after the questionnaire is complete.
+
+### Family Library and audience review
+
+- [ ] Check the first-launch year-of-birth screen on phone and TV. The app remembers the selected experience and discards the year. Verify this behavior after a restart.
+- [ ] Verify that managing the offline library and leaving the restricted experience require the appropriate adult access. Test PIN setup, incorrect PINs and recovery.
+- [ ] Add a parent-reviewed MP4 and play it offline. Confirm that removal deletes the private copy and leaves the original file intact.
+- [ ] Review the target audience, Families, Data Safety and privacy answers against these flows, the bundled demo and the SDKs enabled in the submitted build.
 
 ---
 
@@ -145,7 +155,7 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
 - [x] **NO `SYSTEM_ALERT_WINDOW`:** Boot Auto-Launch intentionally omitted to remain 100% compliant with Android Background Activity Launch (BAL) restrictions.
 - [x] **NO `USE_EXACT_ALARM`:** Uses user-granted `SCHEDULE_EXACT_ALARM` (Android 12+ Alarms & Reminders toggle) for user-scheduled DVR recordings and broadcast reminders. Broadcast reminders notify on app open if denied, while unattended background scheduled DVR recordings require exact-alarm access.
 - [x] **NO `REQUEST_INSTALL_PACKAGES` / `RECORD_AUDIO` / Legacy Storage Permissions.**
-- [x] **Notifications (`POST_NOTIFICATIONS`):** Requested strictly for active DVR capture progress/stop notifications, interrupted-recording notices after device restart, and opt-in user-scheduled broadcast tune-in reminders. Zero promotional or marketing notifications.
+- [ ] Verify DVR progress and stop actions, interrupted-recording notices, scheduled tune-in reminders, video download progress and the optional background audio controls. Check notification behavior with `POST_NOTIFICATIONS` both granted and denied.
 - [x] **Foreground Service Declarations (Play Console → App Content → Foreground service permissions):**
   - `FOREGROUND_SERVICE_SPECIAL_USE` (`RecordingService`, `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`: `"User-initiated and user-scheduled local/LAN DVR live television stream recording to device, external USB/SAF, or private LAN SMB NAS storage."`): Long-running user-initiated or user-scheduled live TV DVR stream capture writing MPEG-TS/HLS segments to device, SAF, or private LAN SMB storage with a persistent user-visible stoppable notification. Uses `specialUse` rather than `dataSync` because API 35/36 enforces a 6-hour rolling `dataSync` timeout that would prematurely abort marathon sports/event DVR schedules, and `mediaPlayback` does not apply to headless stream capture.
   - `FOREGROUND_SERVICE_MEDIA_PLAYBACK` (`MediaPlaybackService`, `foregroundServiceType="mediaPlayback"`, not exported): Strictly opt-in, handheld-only continuation of live TV audio after the user leaves the app on a phone/tablet (Settings → background live audio; off by default). The service is a Media3 `MediaSessionService` that adopts the app's single player `MediaSession` (it never creates a second one), so the foreground notification is the standard Media3 media notification (`DefaultMediaNotificationProvider`, MediaStyle with the session token, Dialbird small icon) with Play/Pause and Stop, and Android shows the system media controls / lockscreen controls / Android 13+ media carousel entry. It starts only when the user backgrounds active, unpaused live playback; it never runs on Android TV/Google TV, while casting, or while a parental-controls session is unlocked, and only for content allowed under the locked parental rules. It stops when the user returns to the app, taps Stop, swipes the app away, closes or switches the player, starts casting, disables the setting, or when playback stays stopped/ended (no long-running idle service).
@@ -168,26 +178,17 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
 
 ---
 
-## 5. Customizing `privacy_policy_url` & `feedback_endpoint_url`
+## 5. Privacy and feedback release checks
 
-Both URLs default to `https://dialbird.app/privacy` and `https://dialbird.app/api/feedback` inside a single shared Compose Multiplatform resource file — `android/shared-ui/src/commonMain/composeResources/values/strings.xml` — marked `translatable="false"` so **zero Kotlin source files or translations need changes** if you host them on a different domain.
+| Destination | URL |
+| --- | --- |
+| Play Console privacy policy and TV QR code | [https://dialbird.pages.dev/privacy](https://dialbird.pages.dev/privacy) |
+| Privacy inquiries and deletion requests | [https://dialbird.pages.dev/privacy#contact](https://dialbird.pages.dev/privacy#contact) |
+| App feedback (JSON POST only) | `https://dialbird.pages.dev/api/feedback` |
 
-### Option A — Edit 2 lines directly in `android/shared-ui/src/commonMain/composeResources/values/strings.xml`
+Android, Android TV, Google TV, Fire TV and desktop builds share `privacy_policy_url` and `feedback_endpoint_url` in [Compose resources](../android/shared-ui/src/commonMain/composeResources/values/strings.xml). The contact action appends `#contact` to the policy URL. The [Apple string catalog](../apple/Dialbird/Resources/Localizable.xcstrings) has a separate `privacy_policy_url`. iOS and iPadOS open that link and tvOS displays it. When changing hosts, update both resource files, rebuild the clients and check the packaged URLs.
 
-Update lines 5–6 with your domain:
-
-```xml
-<string name="privacy_policy_url" translatable="false">https://dialbird.app/privacy</string>
-<string name="feedback_endpoint_url" translatable="false">https://dialbird.app/api/feedback</string>
-```
-
-### Option B — One-Line PowerShell Swap (from repository root)
-
-```powershell
-$p='android\shared-ui\src\commonMain\composeResources\values\strings.xml'; (Get-Content -Raw $p) -replace '(<string name="privacy_policy_url" translatable="false">)[^<]+(</string>)', '${1}https://dialbird.app/privacy${2}' -replace '(<string name="feedback_endpoint_url" translatable="false">)[^<]+(</string>)', '${1}https://dialbird.app/api/feedback${2}' | Set-Content -NoNewline -Encoding UTF8 $p
-```
-
-After swapping:
-1. Ensure `POST https://<your-dialbird-domain>/api/feedback` accepts JSON `{"message": "...", "diagnostics": "..."}` and responds with HTTP `201` and `{"reference": "<case-id>"}` (matching `FeedbackDialog.kt`).
-2. Update the **Privacy policy URL** in **Google Play Console → App Content → Privacy Policy** to the exact same `privacy_policy_url`.
-3. Rebuild and verify signed artifacts via `powershell -ExecutionPolicy Bypass -File .\android\build-local.ps1`.
+1. Open the policy from a signed-out browser on another network. Confirm an anonymous HTTPS GET returns HTTP 200 and readable Dialbird policy text without a login or challenge. Scan the privacy QR code on the TV and check the same page opens. Follow the contact link and confirm the form is visible.
+2. Send a synthetic test message to the feedback endpoint from an authorized test client. Use `Content-Type: application/json` and `{"message":"Dialbird release check","diagnostics":"Synthetic example"}`. The diagnostics field is optional. The app expects HTTP 201 and a JSON body such as `{"reference":"case-id"}` with a nonempty reference, at most 8 KiB and no redirect. A browser GET to the feedback endpoint should return HTTP 405.
+3. Test the web inquiry form separately with a controlled reply address. Verify both returned references against the private inbox. Keep provider URLs, credentials, real diagnostics and customer information out of test messages. A deletion request needs staff follow-up.
+4. In **Google Play Console → App content → Privacy policy**, save the policy URL above. Review the Data safety answers against the deployed service and the exact build being submitted.

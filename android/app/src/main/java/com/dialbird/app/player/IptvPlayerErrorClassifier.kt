@@ -234,11 +234,13 @@ internal object IptvPlayerErrorClassifier {
         isMultiView: Boolean,
         request: ResolvedPlaybackRequest?,
         engineConfig: PlayerEngineConfig,
+        isLive: Boolean = false,
     ): Boolean {
         if (isMultiView || slotIndex != 0) return true
-        val drm = request?.drmConfig
+        if (request == null || !DualEngineRoutingPolicy.canAutoRoute(request, isLive)) return true
+        val drm = request.drmConfig
         if (drm != null && drm.scheme != DrmScheme.NONE) return true
-        val effectivePref = if (request != null && request.preferredEngine != PlaybackEnginePreference.AUTO) {
+        val effectivePref = if (request.preferredEngine != PlaybackEnginePreference.AUTO) {
             request.preferredEngine
         } else {
             engineConfig.playbackEnginePreference

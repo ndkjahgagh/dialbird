@@ -24,7 +24,11 @@ internal class SmbDvrDelegate(
     fun cancelTest() {
         smbTestJob?.cancel()
         smbTestJob = null
-        smbTestGen.incrementAndGet()
+        val cancelled = smbTestGen.incrementAndGet()
+        ctx.ui.update { state ->
+            if (cancelled == smbTestGen.get() && state.smbDvr.testing) state.copy(smbDvr = state.smbDvr.copy(testing = false))
+            else state
+        }
     }
 
     fun smbConfigToUiState(
@@ -325,7 +329,11 @@ internal class SmbDvrDelegate(
     suspend fun configureSmbFromLan(sub: WebSmbSubmission): String {
         val cleanHost = sub.host.trim()
         val cleanShare = SmbRecordingStorage.sanitizeShareName(sub.share.trim()).orEmpty()
-        val cleanSubdir = SmbRecordingStorage.sanitizeSubdir(sub.subdir).orEmpty().ifEmpty { "Dialbird" }
+        require(!sub.enabled || cleanHost.isNotEmpty()) { ctx.str(VmStringKey.SETTINGS_DVR_SMB_ERR_NON_LAN) }
+        require(!sub.enabled || cleanShare.isNotEmpty()) { ctx.str(VmStringKey.SETTINGS_DVR_SMB_ERR_INVALID_SHARE) }
+        val cleanSubdir = requireNotNull(SmbRecordingStorage.sanitizeSubdir(sub.subdir)) {
+            ctx.str(VmStringKey.SETTINGS_DVR_SMB_ERR_INVALID_SUBDIR)
+        }.ifEmpty { "Dialbird" }
         require(cleanHost.isEmpty() || SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
             ctx.str(VmStringKey.SETTINGS_DVR_SMB_ERR_NON_LAN)
         }
@@ -348,7 +356,7 @@ internal class SmbDvrDelegate(
                 sub.password
             }
             val cfg = SmbDvrConfig(
-                enabled = sub.enabled && cleanHost.isNotEmpty() && cleanShare.isNotEmpty(),
+                enabled = sub.enabled,
                 host = cleanHost,
                 share = cleanShare,
                 subdir = cleanSubdir,

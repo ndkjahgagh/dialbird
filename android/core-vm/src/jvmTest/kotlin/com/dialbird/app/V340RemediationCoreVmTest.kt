@@ -690,7 +690,10 @@ class V340RemediationCoreVmTest {
                 mainImmediate = testDispatcher,
                 autoStartStartupLoads = false,
             )
-            val observedCached = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            // The empty database replaces the startup snapshot immediately. Subscribe
+            // before initialization and observe the emission on the writer's thread
+            // so StateFlow cannot conflate it away while the test thread is queued.
+            val observedCached = async(Dispatchers.Unconfined, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 matchStore.uiState.first { st -> st.visibleChannels.any { it.channelId == "m-1" } }
             }
             matchStore.startBackgroundInitialization()

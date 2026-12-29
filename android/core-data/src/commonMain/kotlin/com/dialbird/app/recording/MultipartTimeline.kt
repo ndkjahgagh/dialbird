@@ -15,6 +15,7 @@ import okio.use
 class MultipartTimeline(initialPartCount: Int) {
     private var durationsMs = LongArray(initialPartCount.coerceAtLeast(1)) { -1L }
     private val lock = SynchronizedObject()
+    private var starts: List<Long?>? = null
 
     constructor(initialDurationsMs: LongArray) : this(initialDurationsMs.size) {
         if (initialDurationsMs.isNotEmpty()) {
@@ -48,7 +49,8 @@ class MultipartTimeline(initialPartCount: Int) {
     fun updatePartDuration(partIndex: Int, durationMs: Long) {
         if (durationMs <= 0L) return
         synchronized(lock) {
-            if (partIndex in durationsMs.indices) {
+            if (partIndex in durationsMs.indices && durationsMs[partIndex] != durationMs) {
+                starts = null
                 durationsMs[partIndex] = durationMs
             }
         }
@@ -60,7 +62,8 @@ class MultipartTimeline(initialPartCount: Int) {
             val count = minOf(durationsMs.size, partDurationsMs.size)
             for (i in 0 until count) {
                 val dur = partDurationsMs[i]
-                if (dur > 0L) {
+                if (dur > 0L && dur != durationsMs[i]) {
+                    starts = null
                     durationsMs[i] = dur
                 }
             }
@@ -72,19 +75,26 @@ class MultipartTimeline(initialPartCount: Int) {
             if (newPartCount > durationsMs.size) {
                 val expanded = LongArray(newPartCount) { idx -> if (idx < durationsMs.size) durationsMs[idx] else -1L }
                 durationsMs = expanded
+                starts = null
             }
         }
     }
 
-    fun knownPrefixMsOrNull(partIndex: Int): Long? = synchronized(lock) {
-        var sum = 0L
-        val limit = partIndex.coerceIn(0, durationsMs.size)
-        for (i in 0 until limit) {
-            val d = durationsMs[i]
-            if (d <= 0L) return null
-            sum += d
-        }
-        sum
+    /** Includes the end sentinel. Identical instance while durations stay unchanged. */
+    fun partStartsMs(): List<Long?> = synchronized(lock) {
+        starts ?: buildList<Long?> {
+            var sum: Long? = 0L
+            add(sum)
+            for (duration in durationsMs) {
+                sum = if (duration <= 0) null else sum?.plus(duration)
+                add(sum)
+            }
+        }.also { starts = it }
+    }
+
+    fun knownPrefixMsOrNull(partIndex: Int): Long? {
+        val offsets = partStartsMs()
+        return offsets[partIndex.coerceIn(offsets.indices)]
     }
 
     fun cumulativePositionMsOrNull(partIndex: Int, partPositionMs: Long): Long? {

@@ -31,6 +31,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -62,6 +65,51 @@ internal val AutoDvrSwitchRingShape = RoundedCornerShape(20.dp)
 internal fun mapRecordingStatusAndDetail(item: Recording): Pair<String, String> =
     stringResource(DialbirdStringMappers.recordingStatusLabelRes(item)) to
         DialbirdStringMappers.localizedRecordingDetail(item)
+
+
+@Composable
+private fun RecordingResumeProgress(resumeProgress: PlaybackProgressEntity, isRtl: Boolean) {
+    val totalDurMs = resumeProgress.durationMs.coerceAtLeast(0L)
+    val progressFraction = if (totalDurMs > 0L) {
+        (resumeProgress.positionMs.toFloat() / totalDurMs).coerceIn(0f, 1f)
+    } else 0f
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (progressFraction > 0f) {
+            val barTrack = DialbirdBorderSubtle
+            val barFill = DialbirdGold
+            // UI-P1-20: Keep media progress bars consistently LTR across locales.
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progressFraction, 0f..1f) }
+                        .drawBehind {
+                            val r = size.height / 2f
+                            drawRoundRect(barTrack, cornerRadius = CornerRadius(r, r))
+                            drawRoundRect(
+                                barFill,
+                                size = Size(size.width * progressFraction, size.height),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        },
+                )
+            }
+        }
+        val posText = remember(resumeProgress.positionMs, isRtl) {
+            LocaleFormatters.formatDuration(resumeProgress.positionMs, isRtl)
+        }
+        val totalText = remember(totalDurMs, isRtl) {
+            if (totalDurMs > 0L) LocaleFormatters.formatDuration(totalDurMs, isRtl) else ""
+        }
+        val resumeText = if (totalText.isNotEmpty()) {
+            stringResource(Res.string.recordings_resume_at_of, posText, totalText)
+        } else {
+            stringResource(Res.string.recordings_resume_at, posText)
+        }
+        Text(resumeText, color = DialbirdAccentText, style = TabularTextStyle, fontSize = 12.sp)
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -105,15 +153,34 @@ internal fun DispatcharrRecordingCard(
             ""
         }
     }
+    // A capability refresh may revoke access while an older row is still on screen.
+    // Use the current source privilege for both the bookmark and its launch actions.
+    val canView = privilege == DispatcharrDvrPrivilege.VIEW || privilege == DispatcharrDvrPrivilege.MANAGE
+    val playable = canView && !replaysLocked && rec.fileUrl.isNotBlank() && when (rec.status) {
+        DispatcharrRecordingStatus.COMPLETED,
+        DispatcharrRecordingStatus.RECORDING,
+        DispatcharrRecordingStatus.STOPPED -> true
+        else -> false
+    }
+    val resume = savedProgress.takeIf { playable }
     var cardFocused by remember(rec.sourceId, rec.id) { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RecordingCardShape)
             .background(if (cardFocused) DialbirdCardSurfaceFocused else DialbirdCardSurface)
+            .drawWithCache {
+                val railW = 3.dp.toPx()
+                val x = if (isRtl) size.width - railW else 0f
+                val origin = Offset(x, 0f)
+                val railSize = Size(railW, size.height)
+                onDrawBehind {
+                    drawRect(color = statusTint, topLeft = origin, size = railSize)
+                }
+            }
             .border(1.dp, if (cardFocused) DialbirdBorderSubtle else DialbirdCardDivider, RecordingCardShape)
             .onFocusChanged { cardFocused = it.hasFocus }
-            .padding(12.dp),
+            .padding(start = 15.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
@@ -137,31 +204,18 @@ internal fun DispatcharrRecordingCard(
         if (rec.errorMessage.isNotBlank()) {
             Text(rec.errorMessage, color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (savedProgress != null) {
-            Text(
-                stringResource(Res.string.recordings_resume_at, LocaleFormatters.formatDuration(savedProgress.positionMs, isRtl)),
-                color = DialbirdAccentText,
-                style = TabularTextStyle,
-                fontSize = 12.sp,
-            )
-        }
+        resume?.let { RecordingResumeProgress(it, isRtl) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            val playable = when (rec.status) {
-                DispatcharrRecordingStatus.COMPLETED,
-                DispatcharrRecordingStatus.RECORDING,
-                DispatcharrRecordingStatus.STOPPED -> rec.fileUrl.isNotBlank()
-                else -> false
-            }
-            if (playable && !replaysLocked) {
+            if (playable) {
                 val playFocusKey = "server_play_${rec.sourceId}_${rec.id}"
                 DialbirdActionPill(
-                    label = stringResource(if (savedProgress != null) Res.string.common_resume else Res.string.common_play),
+                    label = stringResource(if (resume != null) Res.string.common_resume else Res.string.common_play),
                     selected = true,
                     focusRequester = focusRestore.rememberRequester(playFocusKey),
                 ) {
                     onPlay(playFocusKey, false)
                 }
-                if (savedProgress != null) {
+                if (resume != null) {
                     DialbirdActionPill(stringResource(Res.string.player_start_over)) {
                         // Mark the always-present playFocusKey so TV focus returns to this card even
                         // after the bookmark (and this Start Over pill) disappears.
@@ -220,14 +274,8 @@ internal fun LocalRecordingCard(
     onOpenMore: (moreFocusKey: String) -> Unit,
 ) {
     val (displayStatus, displayDetail) = mapRecordingStatusAndDetail(item)
-    val totalDurMs = progress?.durationMs?.takeIf { it > 0L } ?: 0L
-    val progressFraction = if (progress != null && totalDurMs > 0L && progress.positionMs >= 5_000L) {
-        (progress.positionMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val canResume = progress != null && progress.positionMs >= 5_000L &&
-        (progress.durationMs <= 0L || (progress.positionMs * 100L) / progress.durationMs < 95L)
+    val resumeProgress = progress.takeUnless { replaysLocked }
+    val canResume = resumeProgress != null
     var cardHasFocus by remember(item.id) { mutableStateOf(false) }
     val railColor = when {
         item.status == Recording.ACTIVE && isChasePlayReady -> DialbirdLiveGreen
@@ -291,44 +339,7 @@ internal fun LocalRecordingCard(
         val metaParts = listOf(item.channelTitle, dateLabel).filter { it.isNotBlank() }
         Text(metaParts.joinToString(" · "), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
         if (displayDetail.isNotBlank()) Text(displayDetail, color = DialbirdTextMuted, fontSize = 12.sp)
-        val resumeProgress = progress?.takeIf { canResume }
-        if (resumeProgress != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (progressFraction > 0f) {
-                    val barTrack = DialbirdBorderSubtle
-                    val barFill = DialbirdGold
-                    // UI-P1-20: Keep media progress bars consistently LTR across locales.
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .drawBehind {
-                                    val r = size.height / 2f
-                                    drawRoundRect(barTrack, cornerRadius = CornerRadius(r, r))
-                                    drawRoundRect(
-                                        barFill,
-                                        size = Size(size.width * progressFraction, size.height),
-                                        cornerRadius = CornerRadius(r, r),
-                                    )
-                                },
-                        )
-                    }
-                }
-                val posText = remember(resumeProgress.positionMs, isRtl) {
-                    LocaleFormatters.formatDuration(resumeProgress.positionMs, isRtl)
-                }
-                val totalText = remember(totalDurMs, isRtl) {
-                    if (totalDurMs > 0L) LocaleFormatters.formatDuration(totalDurMs, isRtl) else ""
-                }
-                val resumeText = if (totalText.isNotEmpty()) {
-                    stringResource(Res.string.recordings_resume_at_of, posText, totalText)
-                } else {
-                    stringResource(Res.string.recordings_resume_at, posText)
-                }
-                Text(resumeText, color = DialbirdAccentText, style = TabularTextStyle, fontSize = 12.sp)
-            }
-        }
+        resumeProgress?.let { RecordingResumeProgress(it, isRtl) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (!replaysLocked && (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL)) {
                 DialbirdActionPill(
@@ -356,7 +367,8 @@ internal fun LocalRecordingCard(
                     onPlay(false)
                 }
             }
-            val isStaleSharedNas = isStaleSharedNasRecording(item, LocalMinuteClockEpoch.current)
+            val isStaleSharedNas = item.status == Recording.ACTIVE && item.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
+                isStaleSharedNasRecording(item, LocalMinuteClockEpoch.current)
             if (item.status == Recording.ACTIVE && !isStaleSharedNas) {
                 if (!mutationRestricted && item.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
                     DialbirdActionPill(

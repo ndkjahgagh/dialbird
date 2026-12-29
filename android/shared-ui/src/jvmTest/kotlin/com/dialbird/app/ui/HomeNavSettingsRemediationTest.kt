@@ -1,26 +1,42 @@
 package com.dialbird.app.ui
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
@@ -37,20 +53,21 @@ import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_auto
 import com.dialbird.shared.ui.generated.resources.common_search
 import com.dialbird.shared.ui.generated.resources.modules_at_least_one_required
+import com.dialbird.shared.ui.generated.resources.nav_settings
 import com.dialbird.shared.ui.generated.resources.settings_schedule_equal_time_hint
 import com.dialbird.shared.ui.generated.resources.settings_theme_mode
 import com.dialbird.shared.ui.generated.resources.settings_theme_oled_dark
 import com.dialbird.shared.ui.generated.resources.settings_theme_oled_light
 import com.dialbird.shared.ui.generated.resources.theme_follow_system
 import com.dialbird.shared.ui.generated.resources.theme_scheduled
+import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.Locale
-import java.util.TimeZone
 
 /**
  * Remediation tests covering Wave 2 `home-nav-settings` fixes:
@@ -174,6 +191,25 @@ class HomeNavSettingsRemediationTest {
     }
 
     @Test
+    fun compactTvMarkKeepsThemeReachableAtDoubleTextWithoutBypassingRestrictions() {
+        fun shown(width: Float = 864f, restricted: Boolean = false, markOnly: Boolean = true) =
+            shouldShowHeaderAppearanceShortcut(
+                maxWidthDp = width,
+                fontScale = 2f,
+                compact = true,
+                visibleTabCount = 4,
+                isMutationRestricted = restricted,
+                hasCastButton = false,
+                hasProfileButton = true,
+                brandMarkOnly = markOnly,
+            )
+        assertTrue(shown())
+        assertFalse(shown(restricted = true))
+        assertFalse(shown(width = 480f))
+        assertFalse(shown(markOnly = false))
+    }
+
+    @Test
     fun scheduleMinuteSettersRejectEqualStartAndEndTimes() {
         withTestDialbirdStore(channels = emptyList()) { store, _ ->
             store.setThemeLightStartMin(7 * 60)
@@ -222,6 +258,57 @@ class HomeNavSettingsRemediationTest {
         onNodeWithText(errorText)
             .assertIsDisplayed()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Assertive))
+    }
+
+    @Test
+    fun simpleTvFavoritesSelectHomeAndRepeatedSettingsEntersContent() = runComposeUiTest {
+        withTestDialbirdStore(channels = emptyList(), isTvDevice = true, startForeground = true) { store, _ ->
+            val selected = mutableStateOf(NavSection.FAVORITES)
+            val entry = FocusRequester()
+            val tabs = NavSection.entries.associateWith { FocusRequester() }
+            val state = store.uiState.value.copy(
+                isTvDevice = true, simpleTvMode = true, activeSection = NavSection.FAVORITES,
+                pendingContentFocusRestore = false, pendingDirectoryFocusRestore = false,
+                enabledModules = EnabledAppModules(iptvLive = true),
+            )
+            val home = runBlocking {
+                getString(DialbirdNavPolicy.navLabelRes(NavSection.HOME, state.enabledModules, compact = false))
+            }
+            val settings = runBlocking { getString(Res.string.nav_settings) }
+            setContent {
+                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                    // A D-pad starts in keyboard mode. Touch-mode selectable tabs reject focus.
+                    val remote = remember {
+                        object : InputModeManager {
+                            override val inputMode = InputMode.Keyboard
+                            override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
+                        }
+                    }
+                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalInputModeManager provides remote) {
+                        Column(Modifier.size(960.dp, 540.dp)) {
+                            ReimaginedHeader(
+                                state = state, store = store, sections = listOf(NavSection.HOME, NavSection.SETTINGS),
+                                selected = selected.value, requesters = tabs, entry = entry,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                hasSyncError = false, hasSources = false, compact = false,
+                            )
+                            Box(Modifier.size(60.dp).testTag("settings-entry").focusRequester(entry).focusable())
+                        }
+                    }
+                }
+            }
+            // The entry request is deliberately deferred until after first layout.
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            onNodeWithText(home).assertIsSelected().assertIsFocused()
+            val gear = onNodeWithContentDescription(settings)
+            gear.assertIsNotSelected()
+            runOnIdle { selected.value = NavSection.SETTINGS }
+            gear.assertIsSelected().requestFocus()
+            gear.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            onNodeWithTag("settings-entry").assertIsFocused()
+        }
     }
 
     @Test

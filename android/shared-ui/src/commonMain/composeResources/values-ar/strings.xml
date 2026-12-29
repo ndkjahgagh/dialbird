@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="family_exit_library">مكتبة العائلة</string>
+    <string name="family_support_offline">تشغّل مكتبة العائلة العرض التجريبي ونسخًا خاصة من مقاطع يختارها شخص بالغ على الجهاز دون اتصال. احذف النسخ من إدارة مكتبة العائلة. تبقى الملفات الأصلية. يتحقق Dialbird من سنة الميلاد أو رمز العائلة على الجهاز، ولا يحتفظ إلا ببيانات محمية للتحقق من الرمز وحدود المحاولات. لا تُحفظ سنة الميلاد أو تُرسل أبدًا.</string>
+    <string name="family_support_parent_help">اطلب من أحد والديك أو الوصي عليك إكمال التحقق من سن الرشد وفتح الإعدادات ← المساعدة في ملف شخصي لا يستخدم وضع الأطفال.</string>
+    <string name="family_support_data">تعالج Cloudflare طلبات الدعم وتخزّنها بشكل خاص في D1. للحد من الرسائل المزعجة، نستخدم رمزًا مشتقًا من عنوان IP الخاص بك يتغير كل ساعة. لا تخزّن قاعدة بيانات الدعم عنوان IP الخاص بك. تتضمن تنبيهات FormSubmit نوع الطلب ورقمًا مرجعيًا عشوائيًا للحالة فقط.</string>
     <!-- Core Plurals -->
     <plurals name="channels">
         <item quantity="zero">%1$d قناة</item>
@@ -245,7 +249,7 @@
     <string name="common_minutes_label">%1$d دقيقة</string>
     <string name="common_minutes_plus_label">⁦+%1$d⁩ دقيقة</string>
     <string name="common_seconds_short">%1$d ث</string>
-    <string name="common_ms_short">%1$d مللي ث</string>
+    <string name="common_ms_short">⁦%1$d⁩ مللي ث</string>
     <string name="common_ms_plus_short">⁦+%1$d⁩ مللي ث</string>
     <string name="common_percent_value">%1$d%</string>
     <string name="common_every_hours">كل %1$d س</string>
@@ -304,6 +308,7 @@
     <string name="onboarding_title_favorite_teams">الفرق المفضلة</string>
     <string name="onboarding_title_connect_provider">ربط مزوّد خدمة</string>
     <string name="onboarding_skip_setup">تخطي الإعداد</string>
+    <string name="onboarding_skip_compact">تخطي</string>
     <string name="onboarding_get_started">ابدأ الآن</string>
     <string name="onboarding_finish_setup">إنهاء الإعداد</string>
     <string name="onboarding_welcome_heading">إعداد دليل التلفزيون</string>
@@ -386,7 +391,7 @@
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">تشغيل في مشغّل خارجي؟</string>
     <string name="guide_ext_warning_body">سيتلقى التطبيق الذي تختاره العنوان الكامل لهذا البث، والذي يتضمن لدى معظم مزوّدي IPTV اسم المستخدم وكلمة المرور الخاصين بك لدى المزوّد، إضافةً إلى ترويسات الطلب التي قد تحتوي على رموز وصول. لا تتابع إلا مع مشغّل تثق به. يظهر هذا التنبيه مرة واحدة فقط.</string>
-    <string name="guide_ctx_remove_favorite">★ إزالة من المفضلة</string>
+    <string name="guide_ctx_remove_favorite">★︎ إزالة من المفضلة</string>
     <string name="guide_ctx_add_favorite">☆ إضافة إلى المفضلة</string>
     <string name="guide_ctx_open_external">فتح في مشغّل خارجي</string>
     <string name="guide_ctx_unhide_channel">إظهار القناة</string>
@@ -556,8 +561,8 @@
     <string name="player_lock_controls">قفل عناصر التحكم</string>
     <string name="player_stats_header">الإحصائيات التقنية</string>
     <string name="player_stats_sampling">جارٍ فحص البث…</string>
-    <string name="player_stats_video_line">الفيديو: %1$s @ %2$s · %3$s%4$s</string>
-    <string name="player_stats_buffer_line">التخزين المؤقت: %1$s · الفاقد: %2$d%3$s%4$s</string>
+    <string name="player_stats_video_line">الفيديو: ⁦%1$s @ %2$s · %3$s%4$s⁩</string>
+    <string name="player_stats_buffer_line">التخزين المؤقت: ⁦%1$s⁩ · الفاقد: %2$d%3$s%4$s</string>
     <string name="player_stall_prompt">التخزين المؤقت للبث بطيء — اختر إجراء استرداد</string>
     <string name="player_view_recordings">عرض التسجيلات</string>
     <string name="player_retry_now">إعادة المحاولة الآن</string>
@@ -648,6 +653,11 @@
     <string name="recordings_status_partial">جزئي</string>
     <string name="recordings_status_failed">فشل</string>
     <string name="recordings_status_skipped">تم التخطي</string>
+    <string name="recordings_status_deleting">جارٍ الحذف</string>
+    <string name="sports_espn_period_fmt">الفترة %1$s</string>
+    <string name="sports_espn_half_fmt">الشوط %1$s</string>
+    <string name="sports_espn_inning_fmt">الشوط %1$s</string>
+    <string name="vod_downloads_quota_summary">%1$s: ⁦%2$s⁩ من ⁨%3$s⁩</string>
     <string name="recordings_status_waiting_resume">بانتظار الاستئناف</string>
     <string name="recordings_detail_after_boot">افتح Dialbird لاستئناف هذا التسجيل بعد إعادة تشغيل الجهاز.</string>
     <string name="recordings_detail_stopped_by_user">تم الإيقاف بواسطة المستخدم.</string>
@@ -1192,6 +1202,8 @@
     <string name="a11y_voice_search_channels">بحث صوتي في القنوات والبرامج</string>
     <string name="a11y_reorder_channels_in">إعادة ترتيب القنوات في %1$s</string>
     <string name="a11y_show_group">إظهار %1$s</string>
+    <string name="a11y_expanded">موسّع</string>
+    <string name="a11y_collapsed">مطويّ</string>
     <string name="a11y_voice_search_replays">بحث صوتي في الإعادات</string>
     <string name="a11y_multiview_tile">المربع %1$d، %2$s</string>
     <string name="a11y_open_fullscreen">فتح %1$s بملء الشاشة</string>
@@ -1377,7 +1389,7 @@
     <string name="err_sync_generic_failed">فشلت مزامنة المصدر.</string>
 
     <!-- Wave 5B: HDR HUD, Auto-Record Rules & SMB/NAS DVR -->
-    <string name="player_stats_hdr_line">النطاق الديناميكي: %1$s</string>
+    <string name="player_stats_hdr_line">النطاق الديناميكي: ⁦%1$s⁩</string>
     <string name="recordings_badge_nas_smb">NAS (SMB)</string>
     <string name="recordings_badge_internal">داخلي</string>
     <string name="recordings_storage_smb_summary">يُحفظ في NAS (SMB) (%1$s) باستخدام اتصال واحد من المزوّد.</string>
@@ -1653,7 +1665,6 @@
     <string name="sports_espn_halftime">استراحة</string>
     <string name="sports_espn_mid">منتصف</string>
     <string name="sports_espn_ot">إضافي</string>
-    <string name="sports_espn_quarter_prefix">الربع</string>
     <string name="sports_espn_top">أعلى</string>
     <string name="tv_clone_confirm_sas">تحقّق من الرمز</string>
     <string name="tv_clone_hide_manual_fp">إخفاء البصمة اليدوية</string>
@@ -1687,6 +1698,7 @@
     <string name="err_backup_invalid_smb_subdir">مجلد فرعي لـ SMB غير صالح في النسخة الاحتياطية.</string>
     <string name="err_backup_unsafe_hdhr_host">يجب أن يكون مضيف HDHomeRun في النسخة الاحتياطية عنوان شبكة محلية خاصاً أو اسم مضيف محلياً.</string>
     <string name="err_backup_id_collision">تحتوي النسخة الاحتياطية على معرفات متعارضة بين قوائم التشغيل ومصادر EPG الإضافية.</string>
+    <string name="err_backup_partial_restore">تمت استعادة جزء من النسخة الاحتياطية فقط. تعذر حفظ بعض الإعدادات. تحقق من مساحة التخزين المتاحة ثم أعد المحاولة.</string>
     <string name="err_backup_plaintext_creds_blocked">لا يُسمح بالنسخ الاحتياطية غير المشفرة التي تحتوي على بيانات اعتماد. استخدم نسخة احتياطية مشفرة بعبارة مرور.</string>
     <string name="err_backup_invalid_json">ملف النسخة الاحتياطية ليس JSON صالحاً أو يستخدم إصداراً غير مدعوم.</string>
     <string name="err_backup_restore_generic">تعذرت استعادة النسخة الاحتياطية. تحقق من الملف وحاول مرة أخرى.</string>
@@ -2038,7 +2050,7 @@
     <string name="vod_download_status_completed">تم التنزيل</string>
     <string name="vod_download_status_failed">فشل</string>
     <string name="vod_download_status_cancelled">ملغى</string>
-    <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
+    <string name="vod_tmdb_rating_badge">TMDB ★︎ %1$s</string>
     <string name="vod_cast_label">طاقم التمثيل</string>
     <string name="vod_director_label">الإخراج</string>
     <string name="vod_person_filter_active">العناوين المفهرسة التي يظهر فيها %1$s</string>
@@ -2223,7 +2235,7 @@
     <string name="multiview_layout_pip">صورة داخل صورة</string>
     <string name="multiview_pick_live_match">اختر مباراة مباشرة</string>
     <string name="multiview_zoom_tile">تكبير الإطار</string>
-    <string name="guide_now_playing_badge">▶ قيد التشغيل</string>
+    <string name="guide_now_playing_badge">▶︎ قيد التشغيل</string>
     <string name="guide_keypad_hint">أدخل 1–6 أرقام</string>
     <string name="guide_synthetic_catchup">مشاهدة الإعادة</string>
     <string name="guide_follow_programme">متابعة البرنامج</string>
@@ -2265,12 +2277,12 @@
     <string name="sports_standings_col_pct">النسبة</string>
     <string name="sports_standings_col_pts">نقاط</string>
     <string name="sports_standings_col_gb">الفارق</string>
-    <string name="player_stats_engine_line">المحرك: %1$s</string>
+    <string name="player_stats_engine_line">المحرك: ⁦%1$s⁩</string>
     <string name="player_stats_plex_route_line">Plex: %1$s · المسار: %2$s</string>
     <string name="player_stats_play_method_direct_play">تشغيل مباشر</string>
     <string name="player_stats_play_method_direct_stream">بث مباشر</string>
     <string name="player_stats_play_method_transcode">تحويل الترميز</string>
-    <string name="player_stats_subtitles_prefix">الترجمة: %1$s</string>
+    <string name="player_stats_subtitles_prefix">الترجمة: ⁦%1$s⁩</string>
     <string name="player_stats_sub_media3_text">نص Media3</string>
     <string name="player_stats_sub_pgs_merge_hdr_dim">دمج PGS + تعتيم HDR (%1$d%)</string>
     <string name="player_stats_memory_pss_heap">PSS %1$d م.ب · الكومة %2$d م.ب</string>
@@ -2410,6 +2422,9 @@
     <string name="tv_clone_err_invalid_port">يجب أن يكون المنفذ بين 1 و65535.</string>
     <string name="tv_clone_err_probe_failed">تعذّر الاتصال بالتلفاز المشارِك.</string>
     <string name="tv_clone_err_import_failed">تعذّر استيراد الإعدادات من التلفاز المشارِك.</string>
+    <string name="settings_picker_year_label">السنة</string>
+    <string name="settings_picker_month_label">الشهر</string>
+    <string name="settings_picker_day_label">اليوم</string>
     <string name="settings_picker_hour_label">الساعة</string>
     <string name="settings_picker_minute_label">الدقيقة</string>
     <string name="settings_picker_decrease_a11y">تقليل %1$s</string>
@@ -2526,4 +2541,9 @@
     <string name="guide_all_sources_disabled_body">فعّل أحد المزوّدين في الإعدادات لعرض القنوات وجدول البرامج.</string>
     <string name="settings_hidden_channels_label">القنوات المخفية</string>
     <string name="player_live_rewind_unavailable">الترجيع المباشر غير متوفر على هذه القناة.</string>
+    <string name="settings_backup_trim_legacy">يتم الاحتفاظ بالمسافات. أزلها للنسخ القديمة</string>
+    <string name="profiles_group_search">البحث في المجموعات</string>
+    <string name="settings_network_diagnostics_title">تشخيص الشبكة</string>
+    <string name="settings_network_diagnostics_subtitle">تحقق من موفر الخدمة وإعدادات DNS وسرعة الاتصال واستقرار القنوات.</string>
+    <string name="settings_title_optimizer_reset_confirm">هل تريد استبدال قائمتك المخصصة للكلمات والوسوم بالقائمة الافتراضية؟ ستفقد تغييراتك.</string>
 </resources>

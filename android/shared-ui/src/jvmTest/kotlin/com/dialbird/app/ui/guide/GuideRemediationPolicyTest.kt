@@ -47,6 +47,27 @@ class GuideRemediationPolicyTest {
     )
 
     @Test
+    fun renderedSearchOffsetsSkipHeadingsAndFailureCacheRetainsPending() {
+        assertEquals(0, guideSearchRenderedIndex(0, 0))
+        assertEquals(1, guideSearchRenderedIndex(0, 2))
+        assertEquals(4, guideSearchRenderedIndex(2, 2))
+        val cache = GuideWindowSliceCache(maxEntries = 2)
+        cache.markPending(setOf("pending"), 10L, 20L, true)
+        repeat(50) { cache.markFailed(setOf("failed-$it"), 10L, 20L, true) }
+        assertTrue(cache.statusCountForTesting() <= 4)
+        assertTrue(cache.loadStatusSlot("pending").value.isPendingFor(10L, 20L))
+        assertFalse(cache.loadStatusSlot("failed-0").value.isFailedFor(10L, 20L))
+    }
+
+    @Test
+    fun tinyProgramsAndClippedEdgesHaveListAccess() {
+        val rows = listOf(program("Before", 0, 1200), program("Brief", 1200, 1220), program("After", 1220, 2400))
+        assertEquals(rows, timelineListForSmallTargets(rows, 0, 2400, 624f))
+        assertEquals(rows.take(1), timelineListForSmallTargets(rows, 1180, 1200, 624f))
+        assertTrue(timelineListForSmallTargets(rows, 0, 1200, 624f).isEmpty())
+    }
+
+    @Test
     fun replayEligibilityHandlesDirectSyntheticExpiredAndLockedStates() {
         val ch = channel(hasCatchup = true, catchupDays = 2)
         val recentPast = program("Recent", nowSec - 3600L, nowSec - 1800L)
@@ -122,6 +143,12 @@ class GuideRemediationPolicyTest {
         assertTrue(plan.initialFocusAction?.kind == GuideProgramActionKind.VIEW_RECORDING_STATUS)
         assertTrue(plan.actions.none { it.kind == GuideProgramActionKind.SCHEDULE_RECORDING })
 
+        val preceding = scheduledRec.copy(startMs = scheduledRec.startMs - 120_000, endMs = scheduledRec.startMs)
+        val nextPadded = scheduledRec.copy(prePaddingMinutes = 2)
+        val short = future.copy(endEpochSec = future.startEpochSec + 120L)
+        assertNull(findGuideRecording(ch, future, listOf(preceding), emptyList()))
+        assertNull(findGuideRecording(ch, short, listOf(nextPadded), emptyList()))
+        assertEquals(scheduledRec, plan.recordingMatch?.local)
         val serverRec = DispatcharrServerRecording(
             id = 42L,
             channelId = 7,

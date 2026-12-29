@@ -114,19 +114,12 @@ fun plexItemArtworkUrl(
 }
 
 @Composable
-fun PlexPosterCard(
-    item: PlexMediaItem,
+internal fun rememberPlexShelfArtwork(
     plex: PlexUiState,
-    imageLoader: ImageLoader,
-    modifier: Modifier = Modifier,
-    retryGeneration: Int = 0,
-    seriesFirst: Boolean = false,
-    landscape: Boolean = false,
-    isContinueWatching: Boolean = false,
-    hideUnstartedEpisodeSpoilers: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val wide = landscape
+    item: PlexMediaItem,
+    wide: Boolean,
+    hideUnstartedEpisodeSpoilers: Boolean,
+): Pair<String, String> {
     val hideEpStill = hideUnstartedEpisodeSpoilers &&
         item.type.equals("episode", ignoreCase = true) &&
         !item.isWatched &&
@@ -147,11 +140,10 @@ fun PlexPosterCard(
         path,
         wide,
     ) {
-        PlexOwnership.artwork(plex, item, path, if (wide) "landscape:640x360:448x252" else "poster:400x600:280x420")
+        PlexOwnership.artwork(plex, item, path, if (wide) "landscape:640x360:448x252" else PLEX_POSTER_RENDITION)
     }
-    val posterUrl = remember(plex.activeBaseUrl, path, wide, hideEpStill) {
+    val posterUrl = remember(plex.activeBaseUrl, path, wide) {
         when {
-            !wide && !hideEpStill -> plexItemArtworkUrl(plex, item)
             plex.activeBaseUrl.isBlank() || path.isBlank() -> ""
             else -> PlexClient.buildImageUrl(
                 baseUrl = plex.activeBaseUrl,
@@ -162,6 +154,26 @@ fun PlexPosterCard(
             )
         }
     }
+    return remember(posterUrl, artworkKey) { posterUrl to artworkKey }
+}
+
+internal const val PLEX_POSTER_RENDITION = "poster:400x600:280x420"
+
+@Composable
+fun PlexPosterCard(
+    item: PlexMediaItem,
+    plex: PlexUiState,
+    imageLoader: ImageLoader,
+    modifier: Modifier = Modifier,
+    retryGeneration: Int = 0,
+    seriesFirst: Boolean = false,
+    landscape: Boolean = false,
+    isContinueWatching: Boolean = false,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val wide = landscape
+    val (posterUrl, artworkKey) = rememberPlexShelfArtwork(plex, item, wide, hideUnstartedEpisodeSpoilers)
     val episode = if (seriesFirst) item.episodeCaption() else null
     val subtitle = episode?.subtitle ?: remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index) {
         when {
@@ -205,7 +217,7 @@ fun PlexPosterCard(
         retryGeneration = retryGeneration,
         cacheKey = artworkKey,
         landscape = wide,
-        remainingMs = remainingPlaybackMs(item.durationMs, item.viewOffsetMs),
+        remainingMs = if (item.isWatched) null else remainingPlaybackMs(item.durationMs, item.viewOffsetMs),
         showWatchedTick = item.isWatched,
         showNextUpBadge = showNextUp,
         badgeText = unwatchedBadge,

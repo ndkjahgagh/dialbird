@@ -38,6 +38,7 @@ open class SmbLoopbackHttpProxy(
     sessionIdleTtlMs: Long = SmbSessionPool.DEFAULT_IDLE_TTL_MS,
     private val startAcceptThread: (Thread) -> Unit = Thread::start,
     private val openRetryBackoffsMs: LongArray = DEFAULT_OPEN_RETRY_BACKOFFS_MS,
+    closeExecutor: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() },
 ) : Closeable {
 
     init {
@@ -58,6 +59,7 @@ open class SmbLoopbackHttpProxy(
         val relativePath: String,
         val expectedTargetId: String? = null,
         val validateConfigured: Boolean = false,
+        val onResponseLength: ((Long) -> Unit)? = null,
     )
 
     private val lock = Any()
@@ -72,6 +74,7 @@ open class SmbLoopbackHttpProxy(
     private val sessionPool = SmbSessionPool(
         sessionOpener = sessionOpener,
         idleTtlMs = sessionIdleTtlMs,
+        closeExecutor = closeExecutor,
     )
     private val workerCounter = AtomicInteger(1)
     private val workerExecutor: ExecutorService = ThreadPoolExecutor(
@@ -136,6 +139,7 @@ open class SmbLoopbackHttpProxy(
         configProvider: () -> SmbDvrConfig?,
         fileName: String? = null,
         expectedTargetId: String? = null,
+        onResponseLength: ((Long) -> Unit)? = null,
     ): String? = registerRouteInternal(
         relativePath = relativePath,
         fileName = fileName,
@@ -144,6 +148,7 @@ open class SmbLoopbackHttpProxy(
             relativePath = "",
             expectedTargetId = expectedTargetId?.takeIf { it.isNotBlank() },
             validateConfigured = true,
+            onResponseLength = onResponseLength,
         ),
     )
 
@@ -269,13 +274,15 @@ open class SmbLoopbackHttpProxy(
         }
     }
 
+    private fun ownsRoute(key: String): Boolean = synchronized(lock) { !closed.get() && routes.containsKey(key) }
+
     private fun acquireLeaseWithRetry(
         routeKey: String,
         config: SmbDvrConfig,
         relativePath: String,
     ): SmbSessionPool.Lease? {
         for (delayMs in openRetryBackoffsMs) {
-            if (closed.get()) return null
+            if (!ownsRoute(routeKey)) return null
             if (delayMs > 0L) {
                 try {
                     Thread.sleep(delayMs)
@@ -284,7 +291,7 @@ open class SmbLoopbackHttpProxy(
                     return null
                 }
             }
-            val lease = runCatching { sessionPool.acquire(routeKey, config, relativePath) }.getOrNull()
+            val lease = runCatching { sessionPool.acquire(routeKey, config, relativePath) { ownsRoute(routeKey) } }.getOrNull()
             if (lease != null) return lease
         }
         return null
@@ -404,7 +411,7 @@ open class SmbLoopbackHttpProxy(
                             }
                             lease.close()
                             lease = try {
-                                sessionPool.acquireFresh(routeKey, resolvedConfig, entry.relativePath)
+                                sessionPool.acquireFresh(routeKey, resolvedConfig, entry.relativePath) { ownsRoute(routeKey) }
                             } catch (_: Throwable) {
                                 anyReadFailure.set(true)
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -454,7 +461,7 @@ open class SmbLoopbackHttpProxy(
                     var firstChunkLen: Int
                     try {
                         val firstToRead = minOf(chunkBuf.size.toLong(), contentLength).toInt()
-                        val firstRefill = contentLength > writeChunkBytes.toLong()
+                        val firstRefill = false
                         val firstMaxFetch = minOf(readAhead.capacityBytes.toLong(), contentLength).toInt().coerceAtLeast(1)
                         firstChunkLen = readAhead.read(
                             fileOffset = startOffset,
@@ -463,8 +470,9 @@ open class SmbLoopbackHttpProxy(
                             length = firstToRead,
                             refillToCapacity = firstRefill,
                             maxFetchBytes = firstMaxFetch,
+                            allowShortFill = true,
                         ) { smbOff, dstBuf, dstOff, maxLen ->
-                            lease.session.readAt(smbOff, dstBuf, dstOff, maxLen)
+                            lease.session.readAt(smbOff, dstBuf, dstOff, maxLen).also { if (it <= 0) throw java.io.EOFException("Premature SMB EOF") }
                         }
                     } catch (_: Throwable) {
                         lease.markBroken()
@@ -476,7 +484,7 @@ open class SmbLoopbackHttpProxy(
                         }
                         lease.close()
                         lease = try {
-                            sessionPool.acquireFresh(routeKey, resolvedConfig, entry.relativePath)
+                            sessionPool.acquireFresh(routeKey, resolvedConfig, entry.relativePath) { ownsRoute(routeKey) }
                         } catch (_: Throwable) {
                             anyReadFailure.set(true)
                             out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -512,7 +520,7 @@ open class SmbLoopbackHttpProxy(
                         chunkBuf = ByteArray(minOf(writeChunkBytes.toLong(), contentLength).toInt().coerceAtLeast(1))
                         firstChunkLen = try {
                             val firstToRead = minOf(chunkBuf.size.toLong(), contentLength).toInt()
-                            val firstRefill = contentLength > writeChunkBytes.toLong()
+                            val firstRefill = false
                             val firstMaxFetch = minOf(readAhead.capacityBytes.toLong(), contentLength).toInt().coerceAtLeast(1)
                             readAhead.read(
                                 fileOffset = startOffset,
@@ -521,8 +529,9 @@ open class SmbLoopbackHttpProxy(
                                 length = firstToRead,
                                 refillToCapacity = firstRefill,
                                 maxFetchBytes = firstMaxFetch,
+                                allowShortFill = true,
                             ) { smbOff, dstBuf, dstOff, maxLen ->
-                                lease.session.readAt(smbOff, dstBuf, dstOff, maxLen)
+                                lease.session.readAt(smbOff, dstBuf, dstOff, maxLen).also { if (it <= 0) throw java.io.EOFException("Premature SMB EOF") }
                             }
                         } catch (_: Throwable) {
                             lease.markBroken()
@@ -533,6 +542,7 @@ open class SmbLoopbackHttpProxy(
                         }
                     }
 
+                    entry.onResponseLength?.invoke(fileSize)
                     writeResponseHeaders(out, isPartial, contentType, contentLength, startOffset, endInclusive, fileSize)
                     if (firstChunkLen <= 0) {
                         if (contentLength > 0L && !closed.get()) anyReadFailure.set(true)
@@ -555,7 +565,7 @@ open class SmbLoopbackHttpProxy(
                                 refillToCapacity = refillToCapacity,
                                 maxFetchBytes = maxFetchBytes,
                             ) { smbOff, dstBuf, dstOff, maxLen ->
-                                lease.session.readAt(smbOff, dstBuf, dstOff, maxLen)
+                                lease.session.readAt(smbOff, dstBuf, dstOff, maxLen).also { if (it <= 0) throw java.io.EOFException("Premature SMB EOF") }
                             }
                         } catch (readErr: Throwable) {
                             lease.markBroken()

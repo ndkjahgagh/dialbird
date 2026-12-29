@@ -8,6 +8,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -83,6 +84,7 @@ internal fun IptvPlayerPool.ext_getOrCreateSmbMedia3SessionPool(): SmbSessionPoo
             idleTtlMs = 20_000L,
             maxIdlePerRoute = 2,
             maxTotalIdle = 4,
+            closeExecutor = com.dialbird.app.recording.smbCloseExecutor,
         ).also { smbMedia3PoolInstance = it }
     }
 }
@@ -190,7 +192,19 @@ internal fun IptvPlayerPool.ext_trackFrameRate(slot: ManagedSlot) {
     var lastPostedFps = 0f
     var lastFormatFps = Float.NaN
     var lastSnappedFormatFps = 0f
-    val listener = VideoFrameMetadataListener { presentationUs, _, format, _ ->
+    slot.hdr10PlusFrameFormat = null
+    var reportedHdr10Plus: Format? = null
+    val listener = VideoFrameMetadataListener { presentationUs, _, format, mediaFormat ->
+        // A decoder can supply dynamic HDR10+ data only with an output frame. Post once
+        // per rendition and discard stale callbacks from the previous tune.
+        if (reportedHdr10Plus !== format && HdrBitstreamRewriters.hasFrameHdr10Plus(mediaFormat)) {
+            reportedHdr10Plus = format
+            handler.post {
+                if (slots[slot.slotIndex] === slot && slot.prepGen == generation && slot.currentChannelId == channelId) {
+                    slot.hdr10PlusFrameFormat = format
+                }
+            }
+        }
         val rawFmtFps = format.frameRate
         if (rawFmtFps != lastFormatFps) {
             lastFormatFps = rawFmtFps
@@ -285,7 +299,7 @@ internal fun IptvPlayerPool.ext_playStream(
         slot.audioStallRecovery = AudioStallRecovery()
     }
     if (isNewChannel) {
-        slot.loadControl.clearMemoryPressure()
+        slot.loadControl.shedBuffersForMemoryPressure(memoryTrimLevel)
         slot.videoOutputGuard = newVideoOutputGuard(slot.isMultiViewMode)
         slot.audioStallRecovery = AudioStallRecovery()
         slot.tileLivenessTracker.reset()
@@ -740,9 +754,10 @@ internal fun IptvPlayerPool.ext_captureDiagnostics(slotIndex: Int): StreamDiagno
         activeVideoDecoderName = slot.activeVideoDecoderName,
         requestedMode = slot.requestedVideoDecoderMode,
     )
-    val hdrFmt = detectHdrFormat(vf)
+    val frameHdr10Plus = slot.hasFrameHdr10Plus(vf)
+    val hdrFmt = detectHdrFormat(vf).let { if (it == "HDR10" && frameHdr10Plus) "HDR10+" else it }
     val dvProfile = extractDolbyVisionProfile(vf)
-    val hdr10Plus = hdrFmt == "HDR10+" || hasHdr10PlusMetadata(vf)
+    val hdr10Plus = frameHdr10Plus || hdrFmt == "HDR10+" || hasHdr10PlusMetadata(vf)
     val audioObjFmt = extractAudioObjectFormat(af, slot.bitstreamPassthroughActive)
     val imaxEnhanced = PremiumFormatFormatter.detectImaxEnhanced(
         audioMime = af?.sampleMimeType.orEmpty(),

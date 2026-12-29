@@ -585,8 +585,16 @@ class CastSessionController(
         // process death and no session is actually connected, clear the stale ref so future cold
         // starts keep H09 lazy-init intact.
         castController.onInitializedWithoutConnectedSession = {
-            if (activeCastTarget == null && !castController.state.value.isConnectingOrConnected) {
-                prefs.clearLastCastRef()
+            val previousSession = prefs.lastCastSessionId()
+            val previousRef = prefs.lastCastRefJson()
+            if (previousRef != null) scope.launch {
+                // CastContext initialization can precede onSessionResuming.
+                delay(30_000L)
+                if (activeCastTarget == null && !castController.state.value.isConnectingOrConnected &&
+                    previousSession == prefs.lastCastSessionId() && previousRef == prefs.lastCastRefJson()
+                ) {
+                    prefs.clearLastCastRef()
+                }
             }
         }
         castController.onSessionConnected = { deviceName, isResume ->

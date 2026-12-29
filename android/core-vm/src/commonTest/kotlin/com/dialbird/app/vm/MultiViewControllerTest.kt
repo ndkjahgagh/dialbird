@@ -108,7 +108,8 @@ class MultiViewControllerTest {
             liveRequests += channel.channelId
             return if (channel.channelId in playable) ResolvedPlaybackRequest(channel.streamRef, "test") else null
         }
-        override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig(audioSyncOffsetMs = 42)
+        var channelOffsets = emptyMap<String, Int>()
+        override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig(audioSyncOffsetMs = channelOffsets[channelId] ?: 42)
         override fun selectSection(section: NavSection) {
             sections += section
             onSelectSection?.invoke(section)
@@ -146,6 +147,7 @@ class MultiViewControllerTest {
         val calls = mutableListOf<String>()
         val audioSlots = mutableListOf<Int>()
         val syncOffsets = mutableListOf<Int>()
+        val allocatedOffsets = mutableListOf<Int>()
         val released = mutableListOf<Int>()
         var multiViewReleases = 0
         val caps = mutableListOf<String>()
@@ -165,7 +167,7 @@ class MultiViewControllerTest {
             preferExtensionAudio: Boolean,
             config: PlayerEngineConfig,
             isLiveContent: Boolean,
-        ): TileSlot = slots.getValue(slotIndex)
+        ): TileSlot = slots.getValue(slotIndex).also { allocatedOffsets += config.audioSyncOffsetMs }
         override fun playStream(
             slot: TileSlot,
             channelId: String,
@@ -862,6 +864,35 @@ class MultiViewControllerTest {
         e.host.allows = false
         e.c.swapMultiViewTile(0, channel("c"))
         assertEquals("a", e.ui.value.multiView.tileChannels[0].channelId)
+    }
+
+    @Test
+    fun returnResolvesRotatedAddressesAndDropsRemovedTile() = runTest(dispatcher) {
+        val e = env(mvState(tiles = chans.take(3)))
+        e.c.promoteMultiViewTileToFullscreen(2)
+        val rotated = channel("a", streamRef = "https://x/rotated.ts")
+        e.ui.update { it.copy(
+            activeSection = NavSection.TV_GUIDE,
+            allEnabledChannels = listOf(rotated, channel("c")),
+            multiView = MultiViewUiState(layout = "2x2"),
+        ) }
+        e.c.returnToMultiView()
+        assertEquals(listOf(rotated, channel("c")), e.ui.value.multiView.tileChannels)
+        assertEquals(1, e.ui.value.multiView.focusedTileIndex)
+    }
+
+    @Test
+    fun staggeredTileAllocationsPreserveAudibleOffset() = runTest(dispatcher) {
+        val e = env()
+        e.host.channelOffsets = mapOf("a" to 70, "b" to 130)
+        e.host.playable = setOf("a", "b")
+        e.tiles.slots[0] = FakeSlot(0, "")
+        e.tiles.slots[1] = FakeSlot(1, "")
+        e.c.assignMultiViewChannels(chans.take(2))
+        advanceTimeBy(51)
+        assertEquals(listOf(70, 70), e.tiles.allocatedOffsets)
+        e.c.focusMultiViewTile(1)
+        assertEquals(130, e.tiles.syncOffsets.last())
     }
 
     @Test

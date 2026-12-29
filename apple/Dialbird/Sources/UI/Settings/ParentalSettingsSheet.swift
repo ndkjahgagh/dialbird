@@ -2,12 +2,15 @@ import SwiftUI
 import DialbirdCore
 
 struct ParentalSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var pin = ""
     @State private var confirmation = ""
     @State private var errorMsg = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var filterText = ""
+    @State private var channelLimit: Int32 = 60
     @State private var showDisablePinConfirm = false
     @State private var matchingChannels: [ChannelEntity] = []
 
@@ -16,7 +19,7 @@ struct ParentalSheet: View {
         let _ = model.catalogSlice.catalogRevision
         let st = model.currentState
         let p = st.parent
-        let channelSearchTaskKey = "\(st.catalogRevision)|\(st.enabledChannelCount)|\(filterText)"
+        let channelSearchTaskKey = "\(st.catalogRevision)|\(st.enabledChannelCount)|\(channelLimit)|\(filterText)"
         NavigationStack {
             Form {
                 if !p.enabled {
@@ -26,7 +29,7 @@ struct ParentalSheet: View {
                             .keyboardType(.numberPad)
                             #endif
                         if !errorMsg.isEmpty {
-                            Text(errorMsg).foregroundStyle(.red)
+                            Text(errorMsg).foregroundStyle(theme.error)
                         }
                         SecureField(model.loc("parental_confirm_pin_label"), text: $confirmation)
                             #if os(iOS)
@@ -40,7 +43,7 @@ struct ParentalSheet: View {
                             }
                             submitPin(create: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .disabled(st.isKidsModeRestricted)
                     }
                 } else if p.restricted || st.isKidsModeRestricted {
@@ -50,12 +53,12 @@ struct ParentalSheet: View {
                             .keyboardType(.numberPad)
                             #endif
                         if !errorMsg.isEmpty {
-                            Text(errorMsg).foregroundStyle(.red)
+                            Text(errorMsg).foregroundStyle(theme.error)
                         }
                         Button(model.loc("parental_unlock")) {
                             submitPin(create: false)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.dialbirdPrimary)
                         .disabled(st.isKidsModeRestricted)
                     }
                 } else {
@@ -84,22 +87,15 @@ struct ParentalSheet: View {
                         }
                         Text(model.loc("parental_max_rating_sub")).font(.caption).foregroundStyle(.secondary)
 
-                        // A-PARITY-2: Idle auto re-lock & Biometric parental unlock.
                         Picker(model.loc("settings_parental_idle_relock_title"), selection: Binding<Int>(
                             get: { Int(st.parentalIdleRelockMinutes) },
                             set: { model.store.setParentalIdleRelockMinutes(minutes: Int32($0)) }
                         )) {
                             Text(model.loc("common_off")).tag(0)
-                            ForEach([5, 15, 30, 60], id: \.self) { mins in
+                        ForEach([5, 10, 30, 60], id: \.self) { mins in
                                 Text(model.loc("common_minutes_short", Int64(mins))).tag(mins)
                             }
                         }
-                        #if !os(tvOS)
-                        Toggle(model.loc("parental_biometric_toggle_title"), isOn: Binding(
-                            get: { st.biometricParentalEnabled },
-                            set: { model.store.setBiometricParentalEnabled(enabled: $0) }
-                        ))
-                        #endif
 
                         Button(model.loc("parental_lock_now")) {
                             model.store.lockParentalControls()
@@ -124,7 +120,7 @@ struct ParentalSheet: View {
                                         Spacer()
                                         Text(locked ? model.loc("parental_locked_status") : model.loc("parental_allowed_item", group))
                                             .font(.caption)
-                                            .foregroundStyle(locked ? .red : .secondary)
+                                            .foregroundStyle(locked ? theme.error : theme.textMuted)
                                     }
                                 }
                             }
@@ -134,7 +130,7 @@ struct ParentalSheet: View {
                     if st.enabledChannelCount > 0 {
                         Section(model.loc("nav_all_channels")) {
                             TextField(model.loc("parental_filter_list"), text: $filterText)
-                            ForEach(matchingChannels, id: \.channelId) { ch in
+                            ForEach(matchingChannels.prefix(Int(channelLimit)), id: \.channelId) { ch in
                                 let locked = p.channels.contains(ch.channelId)
                                 Button {
                                     var next = p.channels
@@ -145,14 +141,21 @@ struct ParentalSheet: View {
                                         Text(ch.title)
                                         Spacer()
                                         if locked {
-                                            Image(systemName: "lock.fill").foregroundStyle(.red)
+                                            Image(systemName: "lock.fill").foregroundStyle(theme.error)
                                         }
                                     }
                                 }
                             }
+                            if matchingChannels.count > Int(channelLimit) {
+                                Button(model.loc("common_more")) { channelLimit += 60 }
+                            }
                         }
                     }
                 }
+            }
+            .onChange(of: filterText) { _, _ in channelLimit = 60 }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { pin = ""; confirmation = "" }
             }
             .navigationTitle(model.loc("parental_card_title"))
             .toolbar {
@@ -173,12 +176,13 @@ struct ParentalSheet: View {
                 // A-PERF-2: Bounded Kotlin-side search avoids bridging 40k allEnabledChannels on sheet appear.
                 let snapshot = UncheckedSendable(value: model.currentState)
                 let q = filterText
+                let limit = channelLimit + 1
                 let worker = Task.detached(priority: .userInitiated) {
                     UncheckedSendable(
                         value: AppleModelBuilders.shared.searchAllEnabledChannels(
                             state: snapshot.value,
                             query: q,
-                            limit: 60
+                            limit: limit
                         )
                     )
                 }

@@ -75,6 +75,14 @@ class VodTransferRegistry(val scope: CoroutineScope) {
     @Volatile var timeoutHandler: (() -> Unit)? = null
 }
 
+internal fun requiresWifiOnResume(row: VodDownloadEntity, rules: List<PlexDownloadRuleEntity>): Boolean {
+    // Preserve an individually paused transfer's Wi-Fi requirement independently from Smart Download rules.
+    if (row.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED) return true
+    if (row.sourceId != "plex" || row.seriesId.isNullOrBlank() || row.plexServerMachineId.isBlank()) return false
+    return rules.any { it.enabled && it.wifiOnly && it.profileId == row.profileId &&
+        it.serverMachineId == row.plexServerMachineId && it.seriesRatingKey == row.seriesId }
+}
+
 internal class OfflineMediaRemovalFailed : Exception()
 
 /**
@@ -625,7 +633,8 @@ class VodDownloadController(
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }
-        val itemKind = if (item.seriesId.isNotBlank()) "jellyfin_episode" else "jellyfin_movie"
+        val isEpisode = item.type.equals("Episode", ignoreCase = true) || item.seriesId.isNotBlank()
+        val itemKind = if (isEpisode) "jellyfin_episode" else "jellyfin_movie"
         val title = if (item.seriesName.isNotBlank() && item.seasonNumber != null && item.episodeNumber != null) {
             "${item.seriesName} · S${item.seasonNumber}E${item.episodeNumber} · ${item.name}"
         } else {
@@ -730,6 +739,7 @@ class VodDownloadController(
         val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
             markersJsonOrEmpty = markersJson,
             markers = item.markers,
+            plexVersionKey = VodDownloadManager.plexVersionKey(item.primaryMedia),
             contentRating = effectiveRating,
             ratingKnown = true,
             serverIdentity = resolvedMachineId,
@@ -1193,13 +1203,14 @@ class VodDownloadController(
                                 token = token,
                                 clientIdentifier = cfg.clientIdentifier,
                                 ratingKey = existing.itemId,
-                                forceRefresh = false,
+                                forceRefresh = true,
                             )
                         }.getOrNull()
                     }
                     // Fresh metadata marks the server's default version, not the one this download was started for.
                     val version = fetchedItem?.let { VodDownloadManager.plexTranscodeVersion(existing, it.media) }
-                    if (version == null && VodDownloadManager.isOtherPlexTranscodeVersion(existing)) {
+                    if (version == null && (VodDownloadManager.isOtherPlexTranscodeVersion(existing) ||
+                            (fetchedItem?.media?.size ?: 0) > 1)) {
                         val detail = if (fetchedItem == null || fetchedItem.media.isEmpty()) {
                             "Plex version details are unavailable"
                         } else {
@@ -1228,14 +1239,7 @@ class VodDownloadController(
                         parentIndex = existing.seasonNumber.takeIf { it > 0 },
                         index = existing.episodeNumber.takeIf { it > 0 },
                     )
-                    val matchedRuleWifiOnly = existing.sourceId == "plex" &&
-                        !existing.seriesId.isNullOrBlank() &&
-                        ui.value.plex.smartRules.any {
-                            it.profileId == profileId &&
-                                it.seriesRatingKey == existing.seriesId &&
-                                it.wifiOnly
-                        }
-                    val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
+                    val effectiveWifiOnly = requiresWifiOnResume(existing, ui.value.plex.smartRules)
                     transcoder.downloadTranscoded(
                         downloadId = cleanId,
                         item = fullItem,
@@ -1248,14 +1252,7 @@ class VodDownloadController(
                         maxStorageBytes = platform.maxOfflineStorageBytes(),
                     )
                 } else {
-                    val matchedRuleWifiOnly = existing.sourceId == "plex" &&
-                        !existing.seriesId.isNullOrBlank() &&
-                        ui.value.plex.smartRules.any {
-                            it.profileId == profileId &&
-                                it.seriesRatingKey == existing.seriesId &&
-                                it.wifiOnly
-                        }
-                    val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
+                    val effectiveWifiOnly = requiresWifiOnResume(existing, ui.value.plex.smartRules)
                     val liveMaxBytes = platform.maxOfflineStorageBytes()
                     if (existing.itemKind.startsWith("iptv_")) {
                         // M77: Rebuild full IPTV VOD request (UA, Referer, per-entry headers, Stalker portal).

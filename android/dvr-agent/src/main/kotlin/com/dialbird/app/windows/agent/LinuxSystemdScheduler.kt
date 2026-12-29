@@ -56,9 +56,13 @@ class LinuxSystemdScheduler(
                 "systemctl", "--user", "list-unit-files", "--type=timer", "--no-legend", "--no-pager",
                 *batch.toTypedArray(),
             ).getOrNull() ?: continue
+            val active = runSystemctl(
+                "systemctl", "--user", "list-units", "--type=timer", "--state=active",
+                "--no-legend", "--plain", "--no-pager", *batch.toTypedArray(),
+            ).getOrNull()?.lineSequence()?.map { it.trim().substringBefore(' ') }?.toSet() ?: continue
             for (line in listing.lineSequence()) {
                 val columns = line.trim().split(WHITESPACE_RE, limit = 3)
-                if (columns.getOrNull(1) == "enabled") timers[columns[0]]?.let(reusable::add)
+                if (columns.getOrNull(1) == "enabled" && columns[0] in active) timers[columns[0]]?.let(reusable::add)
             }
         }
         return reusable
@@ -312,7 +316,8 @@ class LinuxSystemdScheduler(
 
     override fun queryTaskExists(taskName: String): Boolean {
         val unit = completeUnit(taskName) ?: return false
-        return runSystemctl("systemctl", "--user", "is-enabled", "--quiet", unit.name).isSuccess
+        return runSystemctl("systemctl", "--user", "is-enabled", "--quiet", unit.name).isSuccess &&
+            (taskName == logonRecoveryTaskName() || runSystemctl("systemctl", "--user", "is-active", "--quiet", unit.name).isSuccess)
     }
 
     override fun deleteTask(taskName: String): Boolean {

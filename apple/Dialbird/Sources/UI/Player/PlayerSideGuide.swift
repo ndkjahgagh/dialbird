@@ -56,7 +56,7 @@ private struct PlayerSideGuideContent: View {
         // A-PERF-1: Subscribe only to catalog/EPG revisions + active channel ID, never monolithic `uiState`.
         let _ = model.catalogSlice.catalogRevision
         let _ = model.epgSlice.epgRevision
-        let activeChannelId = model.playerSlice.singlePlayer.activeChannelId
+        let activeChannelId = model.catalogSlice.activeSingleChannelId
         let st = model.currentState
         // A-PERF-2: Bounded 250-channel window around active channel instead of bridging 40k visibleChannels.
         let channels = AppleModelBuilders.shared.sideGuideChannels(
@@ -101,6 +101,7 @@ private struct PlayerSideGuideContent: View {
                 }
             }
         }
+        .scrollClipDisabled()
     }
 
     @ViewBuilder

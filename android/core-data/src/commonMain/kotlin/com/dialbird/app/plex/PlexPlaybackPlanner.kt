@@ -234,12 +234,15 @@ class PlexPlaybackPlanner(
                 if (err is CancellationException || isAuthError(err)) throw err
                 null
             }
-            if (!shouldFallbackFromDirectPlay(decision)) return directPlayPlan(ctx, decision)
+            if (!shouldFallbackFromDirectPlay(decision)) {
+                val direct = directPlayPlan(ctx, decision)
+                if (capKbps == 0 || direct.bitrateKbps in 1..capKbps) return direct
+            }
         }
 
         if (withinCap) {
             runSuspendCatching { directStreamPlan(ctx) }
-                .onSuccess { return it }
+                .onSuccess { if (capKbps == 0 || it.bitrateKbps in 1..capKbps) return it }
                 .onFailure { if (isAuthError(it)) throw it }
         }
         return controlledTranscodePlan(ctx, config)
@@ -337,7 +340,8 @@ class PlexPlaybackPlanner(
             subtitlesBurnedIn = burned,
             externalSubtitles = if (burned) emptyList() else ctx.plan.externalSubtitles,
             grantedAudioStreamId = decision.audioStreamId,
-            bitrateKbps = decision.bitrateKbps.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
+            requestedBitrateKbps = targetBitrateKbps,
+            bitrateKbps = decision.bitrateKbps.takeIf { it > 0 } ?: targetBitrateKbps,
             container = decision.container.ifBlank { "mpegts" },
             headers = headers,
         )

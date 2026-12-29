@@ -22,10 +22,13 @@ internal class FakeLibMpvApi : LibMpvApi {
 
     val loads = CopyOnWriteArrayList<Load>()
     val strings = ConcurrentHashMap<String, String>()
+    val options = ConcurrentHashMap<String, String>()
 
     /** Ends every load at once with this mpv error. */
     @Volatile
     var loadError: Int? = null
+    var commandFailure = false
+    var entryId: Long? = null
     private val flags = ConcurrentHashMap<String, Boolean>()
     private val events = LinkedBlockingQueue<QueuedEvent>()
     // JNA frees native memory once its Java owner is collected.
@@ -60,6 +63,7 @@ internal class FakeLibMpvApi : LibMpvApi {
 
     override fun mpv_create(): Pointer {
         strings.clear()
+        options.clear()
         flags.clear()
         events.clear()
         return allocate()
@@ -68,7 +72,10 @@ internal class FakeLibMpvApi : LibMpvApi {
     override fun mpv_initialize(ctx: Pointer): Int = 0
     override fun mpv_destroy(ctx: Pointer) = Unit
     override fun mpv_terminate_destroy(ctx: Pointer) = Unit
-    override fun mpv_set_option_string(ctx: Pointer, name: String, data: String): Int = 0
+    override fun mpv_set_option_string(ctx: Pointer, name: String, data: String): Int {
+        options[name] = data
+        return 0
+    }
 
     override fun mpv_set_property_string(ctx: Pointer, name: String, data: String): Int {
         strings[name] = data
@@ -81,6 +88,10 @@ internal class FakeLibMpvApi : LibMpvApi {
     }
 
     override fun mpv_get_property(ctx: Pointer, name: String, format: Int, data: Pointer): Int {
+        if (name == "playlist/0/id" && format == LibMpvNative.MPV_FORMAT_INT64) {
+            data.setLong(0, entryId ?: return -1)
+            return 0
+        }
         val flag = flags[name]
         if (format != LibMpvNative.MPV_FORMAT_FLAG || flag == null) return -1
         data.setInt(0, if (flag) 1 else 0)
@@ -98,13 +109,14 @@ internal class FakeLibMpvApi : LibMpvApi {
     override fun mpv_command(ctx: Pointer, args: StringArray): Int {
         val command = args.getStringArray(0L, "UTF-8")
         if (command.firstOrNull() == "loadfile") {
+            if (commandFailure) return -1
             loads.add(Load(url = command[1], paused = flags["pause"] == true, vid = strings["vid"]))
             loadError?.let { error ->
-                val end = allocate().apply {
+                val end = allocate(16).apply {
                     setInt(0, LibMpvNative.MPV_END_FILE_REASON_ERROR)
                     setInt(4, error)
                 }
-                events.put(QueuedEvent(LibMpvNative.MPV_EVENT_START_FILE, null, CountDownLatch(1)))
+                events.put(QueuedEvent(LibMpvNative.MPV_EVENT_START_FILE, allocate(), CountDownLatch(1)))
                 events.put(QueuedEvent(LibMpvNative.MPV_EVENT_END_FILE, end, CountDownLatch(1)))
             }
         }

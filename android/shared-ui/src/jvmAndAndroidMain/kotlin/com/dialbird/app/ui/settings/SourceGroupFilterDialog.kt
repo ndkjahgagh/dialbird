@@ -3,8 +3,9 @@ package com.dialbird.app.ui.settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
@@ -18,12 +19,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.config.runSuspendCatching
@@ -31,11 +33,13 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.rememberPlatformDialogBoundsPx
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.pluralStringResource
@@ -63,7 +67,6 @@ fun SourceGroupFilterDialog(
     var importAll by remember(source.id, saved) { mutableStateOf(false) }
     var attempt by remember(source.id) { mutableIntStateOf(0) }
     val cancelFocus = remember { FocusRequester() }
-    val listEntryFocus = remember { FocusRequester() }
 
     LaunchedEffect(source.id, attempt) {
         loading = true
@@ -108,8 +111,18 @@ fun SourceGroupFilterDialog(
         selectedKeys = keys
     }
 
+    // A pinned heading and a wrapping footer can leave less than one touch target
+    // above the keyboard. Keep Cancel and Save pinned, and scroll the heading with
+    // the existing summary so the search field retains its lazy item key and focus.
+    val title = stringResource(Res.string.source_groups_dialog_title, source.name)
+    val windowHeight = rememberPlatformDialogBoundsPx().second
+    val insets = WindowInsets.safeDrawing
+    val inlineHeading = with(LocalDensity.current) {
+        (windowHeight - insets.getTop(this) - insets.getBottom(this)).toDp() < 260.dp
+    }
+
     AdaptiveDialogScaffold(
-        title = stringResource(Res.string.source_groups_dialog_title, source.name),
+        title = title.takeUnless { inlineHeading },
         onDismissRequest = onDismiss,
         maxWidth = 600.dp,
         initialFocusRequester = cancelFocus,
@@ -133,104 +146,116 @@ fun SourceGroupFilterDialog(
             }
         },
     ) {
-        Text(
-            text = when {
-                importAll -> stringResource(Res.string.source_groups_dialog_all_subtitle)
-                selectedKeys.isEmpty() -> stringResource(Res.string.source_groups_choose_hint)
-                else -> pluralStringResource(
-                    Res.plurals.source_groups_dialog_filtered_subtitle_plural,
-                    selectedKeys.size,
-                    selectedKeys.size,
-                )
-            },
-            color = DialbirdTextMuted,
-            fontSize = 13.sp,
-        )
-        if (exceedsGroupLimit) {
-            Text(
-                text = stringResource(Res.string.source_groups_limit, SourceGroupFilter.MAX_ALLOWED_GROUPS, selectedKeys.size),
-                color = DialbirdRose,
-                fontSize = 12.sp,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            )
-        }
-        ClubhouseTextField(
-            value = search,
-            onValueChange = { search = it },
-            label = { Text(stringResource(Res.string.source_groups_search_label)) },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusProperties {
-                    if (loaded && filtered.isNotEmpty()) down = listEntryFocus
-                },
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.source_groups_import_all),
-                selected = importAll,
-                accentTint = DialbirdGold,
-                enabled = canImportAll,
-            ) {
-                selectedKeys = emptySet()
-                importAll = true
-            }
-            if (loaded && filtered.isNotEmpty()) {
-                DialbirdActionPill(stringResource(Res.string.source_groups_select_visible)) {
-                    select(selectedKeys + filtered.filter { it in available })
+        // One scrolling column keeps Search, bulk actions and results in the same
+        // focus traversal even when the IME leaves only one row of usable height.
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            item(key = "summary") {
+                if (inlineHeading) {
+                    Text(
+                        text = title,
+                        color = DialbirdWhite,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
-                DialbirdActionPill(
-                    stringResource(Res.string.source_groups_deselect_visible),
-                    enabled = importAll || filtered.any { it in selectedKeys },
-                ) {
-                    val visibleSet = filtered.toSet()
-                    select(if (importAll) available.keys - visibleSet else selectedKeys - visibleSet)
-                }
-            }
-        }
-        when {
-            loading -> {
-                Text(stringResource(Res.string.source_groups_loading), color = DialbirdTextMuted, fontSize = 13.sp)
                 Text(
-                    text = stringResource(Res.string.source_groups_true_state_hint),
+                    text = when {
+                        importAll -> stringResource(Res.string.source_groups_dialog_all_subtitle)
+                        selectedKeys.isEmpty() -> stringResource(Res.string.source_groups_choose_hint)
+                        else -> pluralStringResource(
+                            Res.plurals.source_groups_dialog_filtered_subtitle_plural,
+                            selectedKeys.size,
+                            selectedKeys.size,
+                        )
+                    },
                     color = DialbirdTextMuted,
-                    fontSize = 12.sp,
-                )
-            }
-            !loaded -> {
-                Text(
-                    loadError ?: stringResource(Res.string.source_groups_empty),
-                    color = DialbirdRose,
                     fontSize = 13.sp,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                DialbirdActionPill(stringResource(Res.string.common_retry)) {
-                    select(saved.keys.toSet())
-                    attempt++
+                if (exceedsGroupLimit) {
+                    Text(
+                        text = stringResource(Res.string.source_groups_limit, SourceGroupFilter.MAX_ALLOWED_GROUPS, selectedKeys.size),
+                        color = DialbirdRose,
+                        fontSize = 12.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                 }
-                Text(
-                    text = stringResource(Res.string.source_groups_true_state_hint),
-                    color = DialbirdTextMuted,
-                    fontSize = 12.sp,
+            }
+            item(key = "search") {
+                ClubhouseTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text(stringResource(Res.string.source_groups_search_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
-            filtered.isEmpty() -> {
-                Text(stringResource(Res.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
-                Text(
-                    text = stringResource(Res.string.source_groups_true_state_hint),
-                    color = DialbirdTextMuted,
-                    fontSize = 12.sp,
-                )
+            item(key = "actions") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.source_groups_import_all),
+                        selected = importAll,
+                        accentTint = DialbirdGold,
+                        enabled = canImportAll,
+                    ) {
+                        selectedKeys = emptySet()
+                        importAll = true
+                    }
+                    if (loaded && filtered.isNotEmpty()) {
+                        DialbirdActionPill(stringResource(Res.string.source_groups_select_visible), enabled = !importAll) {
+                            select(selectedKeys + filtered.filter { it in available })
+                        }
+                        DialbirdActionPill(
+                            stringResource(Res.string.source_groups_deselect_visible),
+                            enabled = importAll || filtered.any { it in selectedKeys },
+                        ) {
+                            val visibleSet = filtered.toSet()
+                            select(if (importAll) available.keys - visibleSet else selectedKeys - visibleSet)
+                        }
+                    }
+                }
             }
-            else -> {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 320.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(filtered, key = { it }, contentType = { "source_group" }) { key ->
+            when {
+                loading -> item(key = "loading") {
+                    Text(stringResource(Res.string.source_groups_loading), color = DialbirdTextMuted, fontSize = 13.sp)
+                    Text(
+                        text = stringResource(Res.string.source_groups_true_state_hint),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                !loaded -> item(key = "unavailable") {
+                    Text(
+                        loadError ?: stringResource(Res.string.source_groups_empty),
+                        color = DialbirdRose,
+                        fontSize = 13.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    DialbirdActionPill(stringResource(Res.string.common_retry)) {
+                        select(saved.keys.toSet())
+                        attempt++
+                    }
+                    Text(
+                        text = stringResource(Res.string.source_groups_true_state_hint),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                filtered.isEmpty() -> item(key = "empty") {
+                    Text(stringResource(Res.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
+                    Text(
+                        text = stringResource(Res.string.source_groups_true_state_hint),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                else -> {
+                    items(filtered, key = { "group:$it" }, contentType = { "source_group" }) { key ->
                         val g = rows.getValue(key)
                         val isSelected = importAll || key in selectedKeys
-                        val isFirstRow = key == filtered.firstOrNull()
                         DialbirdActionPill(
                             label = when {
                                 key !in available -> stringResource(Res.string.source_groups_unavailable, g.groupName)
@@ -241,9 +266,7 @@ fun SourceGroupFilterDialog(
                             selectable = true,
                             role = Role.Checkbox,
                             accentTint = DialbirdGold,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .let { if (isFirstRow) it.focusRequester(listEntryFocus) else it },
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
                             select(
                                 when {

@@ -92,16 +92,21 @@ struct AppleCatalogSlice: Equatable {
     let unifiedContinueWatching: [UnifiedContinueWatchingItem]
     let continueWatching: [PlaybackProgressEntity]
     let vodWatchlist: [VodWatchlistItem]
-    let liveGamesCount: Int
-    let liveGamesTopId: String
+    let liveGames: [GameEventItem]
+    let hiddenUnhealthy: Set<String>
     let scoreAlertsSpoilerSafe: Bool
     let isSyncing: Bool
-    let remindersCount: Int
+    let reminders: [ReminderEntity]
     let recordingsCount: Int
-    let sourcesCount: Int
-    let hiddenGroupsCount: Int
-    let followedProgrammesCount: Int
-    let vodDownloadsCount: Int
+    let sources: [PlaylistSourceEntity]
+    let hiddenGroups: Set<String>
+    // A sync can edit or soft-delete a rule without changing the number of rows.
+    let followedProgrammes: [FollowedProgrammeRule]
+    let pendingDirectoryFocusRestore: Bool
+    let returnToDirectoryFocusSeq: Int32
+    let lastReturnedChannelId: String?
+    let lastReturnedProgramStartSec: Int64?
+    let downloadIds: Set<String>
 
     init(state st: MainUiState) {
         self.catalogRevision = st.catalogRevision
@@ -139,22 +144,20 @@ struct AppleCatalogSlice: Equatable {
         self.unifiedContinueWatching = st.unifiedContinueWatching
         self.continueWatching = st.continueWatching
         self.vodWatchlist = st.vodWatchlist
-        var liveCount = 0
-        var firstLiveId = ""
-        for g in st.games where g.isLive {
-            if firstLiveId.isEmpty { firstLiveId = "\(g.gameId):\(g.statusDetail)" }
-            liveCount += 1
-        }
-        self.liveGamesCount = liveCount
-        self.liveGamesTopId = firstLiveId
+        self.liveGames = Array(st.games.lazy.filter { $0.isLive }.prefix(8))
+        self.hiddenUnhealthy = st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds
         self.scoreAlertsSpoilerSafe = st.scoreAlertsSpoilerSafe
         self.isSyncing = st.isSyncing
-        self.remindersCount = st.reminders.count
+        self.reminders = st.reminders
         self.recordingsCount = st.recordings.count
-        self.sourcesCount = st.sources.count
-        self.hiddenGroupsCount = st.hiddenGroups.count
-        self.followedProgrammesCount = st.followedProgrammes.count
-        self.vodDownloadsCount = st.vodDownloads.count
+        self.sources = st.sources
+        self.hiddenGroups = st.hiddenGroups
+        self.followedProgrammes = st.followedProgrammes
+        self.pendingDirectoryFocusRestore = st.pendingDirectoryFocusRestore
+        self.returnToDirectoryFocusSeq = st.returnToDirectoryFocusSeq
+        self.lastReturnedChannelId = st.lastReturnedChannelId
+        self.lastReturnedProgramStartSec = st.lastReturnedProgramStartSec?.int64Value
+        self.downloadIds = Set(st.vodDownloads.lazy.map(\.downloadId))
     }
 }
 
@@ -170,6 +173,7 @@ struct AppleEpgSlice: Equatable {
 
 struct ApplePlayerSlice: Equatable {
     let singlePlayer: ActivePlaybackState
+    let hasEpisodeChoices: Bool
     let showCornerClock: Bool
     let showStatsForNerds: Bool
     let showFormatBadges: Bool
@@ -204,6 +208,7 @@ struct ApplePlayerSlice: Equatable {
 
     init(state st: MainUiState) {
         self.singlePlayer = st.singlePlayer
+        self.hasEpisodeChoices = AppleModelBuilders.shared.hasEpisodeChoices(state: st)
         self.showCornerClock = st.showCornerClock
         self.showStatsForNerds = st.showStatsForNerds
         self.showFormatBadges = st.showFormatBadges
@@ -297,7 +302,7 @@ struct AppleJellyfinSlice: Equatable {
     let activeProfileId: String
     let personFilterQuery: String
     let tmdbConfigured: Bool
-    let tmdbMetadataCount: Int
+    let tmdbMetadata: [String: VodMetadataCacheEntity]
     let iptvVodEnabled: Bool
     let vodCapableSourceIds: [String]
 
@@ -315,7 +320,7 @@ struct AppleJellyfinSlice: Equatable {
         self.activeProfileId = st.activeProfile.id
         self.personFilterQuery = st.personFilterQuery
         self.tmdbConfigured = st.tmdbConfigured
-        self.tmdbMetadataCount = st.tmdbMetadataByKey.count
+        self.tmdbMetadata = st.tmdbMetadataByKey
         self.iptvVodEnabled = st.iptvVodEnabled
         self.vodCapableSourceIds = st.vodCapableSources.map(\.id)
     }

@@ -348,8 +348,9 @@ class ParsedHttpUrl private constructor(
             var pos = 0
             while (pos <= encodedQuery.length) {
                 val amp = encodedQuery.indexOf('&', pos).let { if (it < 0) encodedQuery.length else it }
-                val eq = encodedQuery.indexOf('=', pos)
-                if (eq < 0 || eq > amp) {
+                var eq = pos
+                while (eq < amp && encodedQuery[eq] != '=') eq++
+                if (eq == amp) {
                     val key = encodedQuery.substring(pos, amp).decodeURLQueryComponent(plusIsSpace = true)
                     out.add(key to null)
                 } else {

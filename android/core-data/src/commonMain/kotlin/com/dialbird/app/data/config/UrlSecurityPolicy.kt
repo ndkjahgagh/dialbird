@@ -249,7 +249,7 @@ object UrlSecurityPolicy {
         return true
     }
 
-    private fun parseSafeHttpUrl(url: String): ParsedHttpUrl? {
+    internal fun parseSafeHttpUrl(url: String): ParsedHttpUrl? {
         val trimmed = url.trim()
         val low = trimmed.lowercase()
         if (!low.startsWith("http://") && !low.startsWith("https://")) return null
@@ -448,11 +448,7 @@ object UrlSecurityPolicy {
 
     fun containsKnownSecret(url: ParsedHttpUrl, knownSecrets: Collection<String>): Boolean {
         if (knownSecrets.isEmpty()) return false
-        val compiled = if (knownSecrets === StreamUrlResolver.activeConfiguredSecrets()) {
-            StreamUrlResolver.activeCompiledSecrets()
-        } else {
-            compileSecrets(knownSecrets)
-        }
+        val compiled = StreamUrlResolver.matchersFor(knownSecrets)
         return containsKnownSecretCompiled(url, compiled)
     }
 

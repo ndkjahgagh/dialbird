@@ -331,10 +331,8 @@ object AutoDvrRuleEvaluator {
         ) return false
         val start = rec.startMs + rec.prePaddingMinutes * 60_000L
         val end = rec.endMs - rec.postPaddingMinutes * 60_000L
-        if (start < endMs && startMs < end) return true
-        val normalized = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(title)
-        return abs(start - startMs) <= DEDUP_START_TOLERANCE_MS && normalized.isNotBlank() &&
-            normalized == com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(rec.title)
+        // Two adjacent episodes can share a title and have starts only minutes apart.
+        return start < endMs && startMs < end
     }
 
     private fun isDuplicateWindow(
@@ -350,7 +348,8 @@ object AutoDvrRuleEvaluator {
         return occupied.any { slot ->
             slot.channelId == channelId && (
                 (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) >= 60_000L ||
-                    (abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS &&
+                    (slot.rawStartMs < candEndMs && candStartMs < slot.rawEndMs &&
+                    abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS &&
                         candNormTitle.isNotEmpty() &&
                         slot.normalizedTitle == candNormTitle)
                 )
@@ -924,6 +923,7 @@ object AutoDvrRuleEvaluator {
         scheduleWithTrimsFn: (suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit)? = null,
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
         effectiveGuideIds: Map<String, String> = emptyMap(),
+        guideDb: com.dialbird.app.data.db.DialbirdDatabase? = null,
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -1035,31 +1035,42 @@ object AutoDvrRuleEvaluator {
                 }
             }
 
-        val programsByTvg = if (candidates.isEmpty()) {
-            emptyMap()
-        } else {
-            upcomingPrograms.groupBy { it.tvgIdLower.trim().lowercase() }
-        }
-        // Games and recurring slots have no programme of their own, so the rating comes from the recorded window.
-        fun windowRating(cand: AutoDvrProgramCandidate): String {
-            val pref = channelPrefs[cand.channel.channelId]
+        // The planner only reads a bounded set of title hits. Look up the actual
+        // booked interval, including sports and later occurrences of repeating rules.
+        val programsByTvg = if (guideDb == null) upcomingPrograms.groupBy { it.tvgIdLower.trim().lowercase() } else emptyMap()
+        val sources = guideDb?.playlistSourceDao()?.getAll().orEmpty().filter { it.enabled }.associateBy { it.id }
+        val margin = sources.values.maxOfOrNull { kotlin.math.abs(it.epgOffsetMinutes.toLong()) * 60L } ?: 0L
+        suspend fun windowRating(channel: ChannelEntity, start: Long, end: Long): String {
+            val pref = channelPrefs[channel.channelId]
             val tvg = pref?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-                .ifEmpty { effectiveGuideIds[cand.channel.channelId]?.trim()?.lowercase().orEmpty() }
-                .ifEmpty { cand.channel.tvgIdLower.trim().lowercase() }
-            if (tvg.isEmpty()) return ""
-            val rows = programsByTvg[tvg].orEmpty()
-            val winner = winningSourceByChannelId[cand.channel.channelId]
-            val sourced = if (winner != null) {
-                rows.filter { it.sourceId == winner }
-            } else {
-                rows.filter { it.sourceId == cand.channel.sourceId }.ifEmpty { rows }
+                .ifEmpty { effectiveGuideIds[channel.channelId]?.trim()?.lowercase().orEmpty() }
+                .ifEmpty { channel.tvgIdLower.trim().lowercase() }
+            if (tvg.isEmpty() || start >= end) return ""
+            val offset = ((pref?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes) * 60L
+            val rows = guideDb?.epgProgramDao()?.getProgramsForTvgsInWindow(
+                listOf(tvg), start - offset - margin, end - offset + margin,
+            ) ?: programsByTvg[tvg].orEmpty()
+            val overlapping = rows.filter {
+                val shift = offset + (sources[it.sourceId]?.epgOffsetMinutes ?: 0) * 60L
+                it.startEpochSec + shift < end && it.endEpochSec + shift > start
             }
-            val offsetSec = ((pref?.epgOffsetMinutes ?: 0) + cand.channel.tvgShiftMinutes) * 60L
-            return ParentalGate.strictestRating(
-                sourced.filter {
-                    it.startEpochSec + offsetSec < cand.endEpochSec && it.endEpochSec + offsetSec > cand.startEpochSec
-                }.map { it.contentRating },
-            )
+            val winner = winningSourceByChannelId[channel.channelId] ?: channel.sourceId
+            val selected = overlapping.filter { it.sourceId == winner }.ifEmpty { overlapping }
+            return ParentalGate.strictestRating(selected.map { it.contentRating })
+        }
+        if (guideDb != null) {
+            val booked = existingRecordings.filter {
+                it.status == Recording.SCHEDULED && it.contentRating.isBlank() && it.endMs > nowSec * 1000L
+            }
+            if (booked.isNotEmpty()) {
+                val byId = channels.associateBy { it.channelId }
+                for (rec in booked) {
+                    val channel = byId[rec.channelId] ?: continue
+                    val rating = windowRating(channel, rec.startMs / 1000 + rec.prePaddingMinutes * 60L,
+                        rec.endMs / 1000 - rec.postPaddingMinutes * 60L)
+                    if (rating.isNotBlank()) guideDb.recordingDao().fillScheduledRating(rec.id, rec.startMs, rec.endMs, rating)
+                }
+            }
         }
 
         var scheduled = 0
@@ -1076,7 +1087,8 @@ object AutoDvrRuleEvaluator {
                 title = cand.title,
                 startMs = cand.startEpochSec * 1000L,
                 endMs = cand.endEpochSec * 1000L,
-                contentRating = windowRating(cand),
+                contentRating = windowRating(cand.channel, cand.startEpochSec, cand.endEpochSec),
+                autoRuleId = cand.rule.id.takeIf { it.isNotBlank() },
             )
             val effectiveTrims = revalidateTrims(cand.requiredTrims)
             try {

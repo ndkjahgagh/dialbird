@@ -52,12 +52,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 let item = TVTopShelfSectionedItem(identifier: "ch:\(ch.channelId)")
                 let cleanBadge = ch.badge.trimmingCharacters(in: .whitespacesAndNewlines)
                 item.title = cleanBadge.isEmpty ? ch.title : "\(ch.title) · \(cleanBadge)"
-                item.imageShape = .hdtv
-                if let logoStr = ch.logoUrl,
-                   let imageUrl = Self.validatedHttpImageUrl(logoStr) {
-                    item.setImageURL(imageUrl, for: .screenScale1x)
-                    item.setImageURL(imageUrl, for: .screenScale2x)
-                }
+                Self.configureArtwork(item, source: ch.logoUrl, shape: .square)
                 if let url = TopShelfDeepLink.channelDeepLinkUrl(channelId: ch.channelId) {
                     item.displayAction = TVTopShelfAction(url: url)
                     item.playAction = TVTopShelfAction(url: url)
@@ -75,13 +70,8 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 guard let url = TopShelfDeepLink.deepLinkUrl(forItemKey: entry.itemKey) else { return nil }
                 let item = TVTopShelfSectionedItem(identifier: "cw:\(entry.itemKey)")
                 item.title = entry.title
-                item.imageShape = .poster
                 item.playbackProgress = entry.progressFraction
-                if let artStr = entry.artworkUrl,
-                   let imageUrl = Self.validatedHttpImageUrl(artStr) {
-                    item.setImageURL(imageUrl, for: .screenScale1x)
-                    item.setImageURL(imageUrl, for: .screenScale2x)
-                }
+                Self.configureArtwork(item, source: entry.artworkUrl, shape: .poster)
                 item.displayAction = TVTopShelfAction(url: url)
                 item.playAction = TVTopShelfAction(url: url)
                 return item
@@ -104,12 +94,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
             let items = liveSports.map { game in
                 let item = TVTopShelfSectionedItem(identifier: "sport:\(game.gameId)")
                 item.title = game.statusDetail.isEmpty ? game.title : "\(game.title) · \(game.statusDetail)"
-                item.imageShape = .hdtv
-                if let artStr = game.artworkUrl,
-                   let imageUrl = Self.validatedHttpImageUrl(artStr) {
-                    item.setImageURL(imageUrl, for: .screenScale1x)
-                    item.setImageURL(imageUrl, for: .screenScale2x)
-                }
+                Self.configureArtwork(item, source: game.artworkUrl, shape: .hdtv)
                 if let url = TopShelfDeepLink.sportsGameDeepLinkUrl(gameId: game.gameId, channelId: game.channelId) {
                     item.displayAction = TVTopShelfAction(url: url)
                     item.playAction = TVTopShelfAction(url: url)
@@ -130,6 +115,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
     private func makeFallbackContent() -> TVTopShelfContent {
         let homeItem = TVTopShelfSectionedItem(identifier: "dialbird:home")
         homeItem.title = "Dialbird"
+        Self.configureArtwork(homeItem, source: nil, shape: .square)
         if let url = URL(string: "dialbird://home") {
             homeItem.displayAction = TVTopShelfAction(url: url)
         }
@@ -147,7 +133,21 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
         )
     }
 
-    private static func validatedHttpImageUrl(_ raw: String) -> URL? {
-        TopShelfImageUrlValidator.validatedHttpImageUrl(raw)
+    private static func configureArtwork(
+        _ item: TVTopShelfSectionedItem,
+        source: String?,
+        shape: TVTopShelfSectionedItem.ImageShape
+    ) {
+        if let source, let remote = TopShelfImageUrlValidator.validatedHttpImageUrl(source) {
+            item.imageShape = shape
+            item.setImageURL(remote, for: .screenScale1x)
+            item.setImageURL(remote, for: .screenScale2x)
+            return
+        }
+        // Use bundled artwork for missing or rejected URLs, including restricted profiles.
+        let bundle = Bundle(for: TopShelfContentProvider.self)
+        item.imageShape = .square
+        item.setImageURL(bundle.url(forResource: "ShelfMark-1x", withExtension: "png"), for: .screenScale1x)
+        item.setImageURL(bundle.url(forResource: "ShelfMark-2x", withExtension: "png"), for: .screenScale2x)
     }
 }

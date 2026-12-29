@@ -15,6 +15,7 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
+import com.dialbird.app.store.ParentalSessionCoordinator
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.VmStringKey
@@ -311,7 +312,7 @@ internal class UxPreferencesDelegate(
                 dohEnabled = ux.dohEnabled,
                 dohProvider = DohProvider.fromId(ux.dohProvider),
                 vodWatchlist = if (cur.activeProfile.id == cleanPid && cur.vodWatchlist === watchlistBeforeRead) {
-                    watchlist
+                    ParentalSessionCoordinator.visibleWatchlist(watchlist, cur)
                 } else cur.vodWatchlist,
                 followedProgrammes = if (cur.activeProfile.id == cleanPid && cur.followedProgrammes === followedBeforeRead) {
                     followed
@@ -359,9 +360,7 @@ internal class UxPreferencesDelegate(
         }
         val resolvedTmdbId = tmdbId ?: run {
             val cacheKey = VodMetadataEnricher.buildCacheKey(item.kind, item.title, item.year)
-            val fallbackKey = VodMetadataEnricher.buildCacheKey(item.kind, item.title, "")
             st.tmdbMetadataByKey[cacheKey]?.tmdbId
-                ?: st.tmdbMetadataByKey[fallbackKey]?.tmdbId
                 ?: withContext(ctx.ioDispatcher) {
                     runSuspendCatching { ctx.db.vodMetadataCacheDao().getByKey(cacheKey)?.tmdbId }.getOrNull()
                 }

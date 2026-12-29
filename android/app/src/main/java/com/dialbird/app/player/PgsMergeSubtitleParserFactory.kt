@@ -1,5 +1,6 @@
 package com.dialbird.app.player
 
+import androidx.core.graphics.scale
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -115,6 +116,16 @@ class PgsMergeSubtitleParserFactory(
             return w * h
         }
 
+        internal fun boundedBitmapSize(width: Int, height: Int, budget: Long): Pair<Int, Int>? {
+            if (width <= 0 || height <= 0 || budget <= 0L) return null
+            val pixels = width.toLong() * height
+            if (pixels <= budget) return width to height
+            val scale = kotlin.math.sqrt(budget.toDouble() / pixels)
+            val w = (width * scale).toInt().coerceAtLeast(1).toLong().coerceAtMost(budget).toInt()
+            val h = (height * scale).toInt().coerceAtLeast(1).toLong().coerceAtMost(budget / w).toInt()
+            return w to h
+        }
+
         /**
          * Enforces bounded maximum cue count ([maxCues]) and total bitmap pixel budget
          * ([maxBitmapPixels]) across [cues], dropping oldest cues / oldest bitmap cues first
@@ -130,38 +141,27 @@ class PgsMergeSubtitleParserFactory(
             val safeMaxCues = maxCues.coerceAtLeast(1)
             val safeMaxPixels = maxBitmapPixels.coerceAtLeast(0L)
 
-            val trimmed = if (cues.size > safeMaxCues) {
-                ArrayList(cues.subList(cues.size - safeMaxCues, cues.size))
-            } else {
-                null
-            }
-            val working = trimmed ?: cues
-            val pixelCounts = LongArray(working.size)
-            var totalPixels = 0L
-            for (i in working.indices) {
-                val px = pixelCounter(working[i]).coerceAtLeast(0L)
-                pixelCounts[i] = px
-                totalPixels += px
-            }
-            if (totalPixels <= safeMaxPixels) {
-                return working
-            }
-
-            val dropped = BooleanArray(working.size)
-            for (i in working.indices) {
-                if (totalPixels <= safeMaxPixels) break
-                val px = pixelCounts[i]
-                if (px > 0L) {
-                    dropped[i] = true
-                    totalPixels -= px
-                }
-            }
+            val working = cues.takeLast(safeMaxCues)
+            var remaining = safeMaxPixels
             val bounded = ArrayList<Cue>(working.size)
-            for (i in working.indices) {
-                if (!dropped[i]) {
-                    bounded.add(working[i])
+            for (i in working.indices.reversed()) {
+                val cue = working[i]
+                val pixels = pixelCounter(cue).coerceAtLeast(0L)
+                if (pixels <= remaining) {
+                    bounded.add(cue)
+                    remaining -= pixels
+                } else if (remaining == safeMaxPixels && pixels > safeMaxPixels) {
+                    // A full 4K display set can exceed the entire budget on its own. Keep its
+                    // normalized placement and alpha while reducing only the bitmap resolution.
+                    val bitmap = cue.bitmap ?: continue
+                    if (bitmap.isRecycled) continue
+                    val (width, height) = boundedBitmapSize(bitmap.width, bitmap.height, remaining) ?: continue
+                    val scaled = bitmap.scale(width, height)
+                    bounded.add(cue.buildUpon().setBitmap(scaled).build())
+                    remaining -= width.toLong() * height
                 }
             }
+            bounded.reverse()
             return bounded
         }
 

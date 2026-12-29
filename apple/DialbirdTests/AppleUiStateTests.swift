@@ -6,6 +6,124 @@ import DialbirdCore
 
 final class AppleUiStateTests: XCTestCase {
 
+    func testTimerSelectionClearsOnExpiryAndNeverInventsARestoredDuration() {
+        XCTAssertEqual(PlayerSleepTimer.selection(isRunning: true, chosen: 30), 30)
+        XCTAssertEqual(PlayerSleepTimer.selection(isRunning: false, chosen: 30), 0)
+        XCTAssertNil(PlayerSleepTimer.selection(isRunning: true, chosen: nil))
+        XCTAssertNil(PlayerSleepTimer.selection(isRunning: true, chosen: 0))
+        XCTAssertEqual(PlayerSleepTimer.selection(isRunning: false, chosen: nil), 0)
+    }
+
+    @MainActor
+    func testSelectedCardBadgesAndStatusTokensHaveReadableContrastInBothThemes() {
+        func rgb(_ color: Color) -> [Double] {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a))
+            return [Double(r), Double(g), Double(b)]
+        }
+        func luminance(_ components: [Double]) -> Double {
+            let linear = components.map { value in
+                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        }
+        func check(_ text: Color, over background: Color, tint: Color, opacity: Double) {
+            let ink = luminance(rgb(text))
+            let panel = luminance(zip(rgb(background), rgb(tint)).map { $0.0 * (1 - opacity) + $0.1 * opacity })
+            XCTAssertGreaterThanOrEqual((max(ink, panel) + 0.05) / (min(ink, panel) + 0.05), 4.5)
+        }
+        let palettes = DialbirdPaletteTokens.shared
+        for palette in [palettes.CinemaGlassLight, palettes.CinemaGlassDark] {
+            let theme = DialbirdTheme(tokens: palette, isTv: false)
+            for card in [theme.card, theme.cardFocused] {
+                check(theme.qualityBadgeText, over: card, tint: theme.accent, opacity: 0.16)
+                check(theme.playingBadgeText, over: card, tint: theme.liveGreen, opacity: 0.22)
+                for status in [theme.error, theme.liveGreen, theme.warning] {
+                    check(status, over: card, tint: card, opacity: 0)
+                }
+            }
+        }
+    }
+
+    func testTimelineUsesBoundedLeadingCoordinatesAndPhysicalRemoteDirections() {
+        XCTAssertEqual(TimelineScrubGeometry.leadingInset(trackWidth: 100, diameter: 18, fraction: 0), 0)
+        XCTAssertEqual(TimelineScrubGeometry.leadingInset(trackWidth: 100, diameter: 18, fraction: 0.5), 41)
+        XCTAssertEqual(TimelineScrubGeometry.leadingInset(trackWidth: 100, diameter: 18, fraction: 1.25), 82)
+        XCTAssertEqual(TimelineScrubGeometry.deltaMs(left: true, direction: .leftToRight), -15_000)
+        XCTAssertEqual(TimelineScrubGeometry.deltaMs(left: false, direction: .leftToRight), 15_000)
+        XCTAssertEqual(TimelineScrubGeometry.deltaMs(left: true, direction: .rightToLeft), 15_000)
+        XCTAssertEqual(TimelineScrubGeometry.deltaMs(left: false, direction: .rightToLeft), -15_000)
+    }
+
+    func testPlaybackRetainsOnlyDataBrowsersAndNeverAcrossAProfileGate() {
+        for section in [NavSection.home, .sports, .vodLibrary] {
+            XCTAssertTrue(AppleNavPolicy.keepShell(section: section, playerOpen: true, profileBlocked: false))
+            XCTAssertFalse(AppleNavPolicy.keepShell(section: section, playerOpen: true, profileBlocked: true))
+        }
+        for section in [NavSection.tvGuide, .favorites, .allChannels, .multiView, .recordings, .settings] {
+            XCTAssertFalse(AppleNavPolicy.keepShell(section: section, playerOpen: true, profileBlocked: false))
+            XCTAssertTrue(AppleNavPolicy.keepShell(section: section, playerOpen: false, profileBlocked: false))
+        }
+    }
+
+    func testDemoClockTracksSeeksStallsAndDelayedCanvasUpdates() {
+        XCTAssertEqual(DemoClipTimeline.position(.nan, previous: 4), 4)
+        XCTAssertEqual(DemoClipTimeline.position(.infinity, previous: 4), 4)
+        XCTAssertEqual(DemoClipTimeline.position(1.25, previous: 8), 1.25)
+        XCTAssertEqual(DemoClipTimeline.fallbackPosition(start: 101, now: 103.75), 2.75)
+        XCTAssertEqual(DemoClipTimeline.fallbackPosition(start: 101, now: 100), 0)
+        XCTAssertEqual(DemoClipTimeline.fallbackPosition(start: 101, now: 121), 15)
+    }
+
+    func testAvatarForegroundCoversAllShippedSwatchesAndCustomDarkColors() {
+        for color in ["#38BDF8", "#F472B6", "#34D399", "#FBBF24", "#A78BFA", "#FB7185", "#FFFFFF"] {
+            XCTAssertTrue(DialbirdTheme.usesDarkForeground(hex: color), color)
+        }
+        XCTAssertFalse(DialbirdTheme.usesDarkForeground(hex: "#000000"))
+        XCTAssertFalse(DialbirdTheme.usesDarkForeground(hex: "#303030"))
+    }
+
+    #if !os(tvOS)
+    func testBackupReaderRejectsOversizeAndInvalidUtf8AndAcceptsExactLimit() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data([0xFF, 0xFF]).write(to: file)
+        XCTAssertNil(AppleBackupInput.read(file))
+        try Data("  \r\n".utf8).write(to: file)
+        XCTAssertNil(AppleBackupInput.read(file))
+        try Data(repeating: 65, count: AppleBackupInput.maxBytes + 1).write(to: file)
+        XCTAssertNil(AppleBackupInput.read(file))
+        try Data(repeating: 65, count: AppleBackupInput.maxBytes).write(to: file)
+        XCTAssertEqual(AppleBackupInput.read(file)?.utf8.count, AppleBackupInput.maxBytes)
+    }
+    #endif
+
+    func testGuideMarkerInsetsStayInsideGridAndShareOneCenter() {
+        let geometry = GuideTimelineGeometry(channelColumnWidth: 132, slotWidth: 136)
+        let point = geometry.offsetX(for: 2700, windowStart: 0)
+        XCTAssertEqual(geometry.markerInset(at: point, width: 6) + 3, point)
+        XCTAssertEqual(geometry.markerInset(at: point, width: 2) + 1, point)
+        XCTAssertEqual(geometry.markerInset(at: 0, width: 2), 0)
+        XCTAssertEqual(geometry.markerInset(at: geometry.totalGridWidth, width: 6), geometry.totalGridWidth - 6)
+    }
+
+    func testGuideAndCatalogHeaderCapsLeaveBodySpace() {
+        XCTAssertEqual(DialbirdViewport.headerLimit(height: 300, reserved: 180), 120)
+        XCTAssertEqual(DialbirdViewport.headerLimit(height: 100, reserved: 180), 40)
+        XCTAssertEqual(DialbirdViewport.headerLimit(height: 0, reserved: 180), 0)
+        XCTAssertEqual(DialbirdViewport.headerLimit(height: 850, reserved: 180), 670)
+    }
+
+    func testWideGamutSdrAndIncidentalAudioTrackNumberAreNotHdrOrDtsx() {
+        let metrics = AppleStreamFormatClassifier.classify(
+            primaries: "bt.2020", gamma: "bt.1886", audioCodec: "dts", audioTrackTitle: "EP2"
+        )
+        XCTAssertEqual(metrics.hdrFormat, "SDR")
+        XCTAssertEqual(metrics.audioObjectFormat, "")
+        XCTAssertEqual(AppleStreamFormatClassifier.classify(gamma: "smpte2084").hdrFormat, "HDR10")
+        XCTAssertEqual(AppleStreamFormatClassifier.classify(audioCodec: "DTS:X P2").audioObjectFormat, "DTS:X P2")
+    }
+
     // MARK: - TV clone selection
 
     func testCloneCheckResultAppliesOnlyWhileItsTvIsStillSelected() {
@@ -18,6 +136,19 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertFalse(first.isStillSelected(otherHost))
         XCTAssertFalse(first.isStillSelected(otherPort))
         XCTAssertFalse(first.isStillSelected(nil))
+    }
+
+    @MainActor
+    func testPublicLogoCacheRejectsHtmlThenDecodesCorrectedImage() throws {
+        let errorPage = Data("<html>temporarily unavailable</html>".utf8)
+        XCTAssertNil(ApplePlexArtworkAuthStore.decodeArtwork(errorPage, pixelCap: 64))
+        let valid = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 200)).pngData { renderer in
+            UIColor.cyan.setFill()
+            renderer.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
+        }
+        let decoded = try XCTUnwrap(ApplePlexArtworkAuthStore.decodeArtwork(valid, pixelCap: 64)?.cgImage)
+        XCTAssertEqual(decoded.width, 64)
+        XCTAssertEqual(decoded.height, 32)
     }
 
     // MARK: - Source channel filter
@@ -34,6 +165,22 @@ final class AppleUiStateTests: XCTestCase {
     // MARK: - Background downloads
 
     #if !os(tvOS)
+    @MainActor
+    func testForegroundDownloadsPauseOnlyPendingRowsOfTheActiveProfile() {
+        let rows = [
+            makeDownload(id: "active", status: VodDownloadEntity.companion.STATUS_DOWNLOADING),
+            makeDownload(id: "queued", status: VodDownloadEntity.companion.STATUS_QUEUED),
+            makeDownload(id: "completed"),
+            makeDownload(id: "paused", status: VodDownloadEntity.companion.STATUS_PAUSED),
+            makeDownload(id: "failed", status: VodDownloadEntity.companion.STATUS_FAILED),
+            makeDownload(id: "other", profileId: "p2", status: VodDownloadEntity.companion.STATUS_DOWNLOADING)
+        ]
+        XCTAssertEqual(AppModel.foregroundDownloadsToPause(rows, profileId: "p1"), ["active", "queued"])
+        XCTAssertEqual(AppModel.foregroundDownloadsToPause(rows, profileId: "p2"), ["other"])
+        XCTAssertTrue(AppModel.foregroundDownloadsToPause(rows, profileId: "p3").isEmpty)
+    }
+
+    @MainActor
     func testReturningToTheAppRearmsAnExpiredDownloadBackgroundTask() {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("dialbird_bg_test_\(UUID().uuidString)", isDirectory: true)
@@ -242,6 +389,15 @@ final class AppleUiStateTests: XCTestCase {
 
     // MARK: - Player prompts and controls
 
+    func testRecordingFocusNeverRestoresToAnAbsentVideoSurface() {
+        typealias Focus = SavedRecordingPlayerSheet.PlayerFocusTarget
+        XCTAssertEqual(Focus.target(controls: true, tracks: false, failed: false, commercial: false), .playPause)
+        XCTAssertEqual(Focus.target(controls: false, tracks: false, failed: false, commercial: false), .videoSurface)
+        XCTAssertEqual(Focus.target(controls: true, tracks: false, failed: false, commercial: true), .skipCommercial)
+        XCTAssertEqual(Focus.target(controls: false, tracks: false, failed: true, commercial: true), .retry)
+        XCTAssertNil(Focus.target(controls: true, tracks: true, failed: false, commercial: true))
+    }
+
     func testPromptsTakeFocusOnlyWhileTheControlsAreHidden() {
         func target(
             controls: Bool = false, panel: Bool = false, recovery: Bool = false, upNext: Bool = false, skip: Bool = false
@@ -322,6 +478,28 @@ final class AppleUiStateTests: XCTestCase {
     }
 
     // MARK: - Repeating recording rules
+
+    func testProgramSearchShowsDatesInTheSelectedZoneAcrossMidnight() throws {
+        let zone = try XCTUnwrap(TimeZone(secondsFromGMT: 3_600))
+        let locale = Locale(identifier: "en_GB")
+        func window(_ start: Int64) -> String {
+            DialbirdTimeFormatter.programWindow(startSec: start, endSec: start + 3_600, use24Hour: true, timeZone: zone, locale: locale)
+        }
+        XCTAssertNotEqual(window(0), window(86_400))
+        let overnightEnd = DialbirdTimeFormatter.formatDateAndTime(epochMs: 84_600_000, use24Hour: true, timeZone: zone, locale: locale)
+        XCTAssertTrue(window(81_000).hasSuffix(overnightEnd))
+        XCTAssertEqual(DialbirdTimeFormatter.programWindow(startSec: .max, endSec: .max, use24Hour: true, timeZone: zone, locale: locale), "")
+    }
+
+    func testCustomRecurringDaysShowEveryDayInLocalWeekOrder() {
+        let gb = RecurringRuleFormat.weekdayList([1, 3, 7], locale: Locale(identifier: "en_GB"))
+        XCTAssertTrue(gb.hasPrefix("Monday"))
+        XCTAssertTrue(gb.contains("Wednesday"))
+        XCTAssertTrue(gb.hasSuffix("Sunday"))
+        let us = RecurringRuleFormat.weekdayList([1, 3, 7], locale: Locale(identifier: "en_US"))
+        XCTAssertTrue(us.hasPrefix("Sunday"))
+        XCTAssertTrue(us.hasSuffix("Wednesday"))
+    }
 
     func testRepeatingRuleSummaryNamesDaysAndMarksTheNextDay() {
         let locale = Locale(identifier: "en_GB")

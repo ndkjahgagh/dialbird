@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -27,6 +28,10 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +44,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -110,6 +116,7 @@ internal fun MyTeamsTab(
     isPhoneCompact: Boolean,
     onOpenBoxScore: (GameEventItem) -> Unit = {},
     onRecordFocusForBoxScore: (FocusRequester) -> Unit = {},
+    scheduleClock: State<Long> = rememberUpdatedState(LocalMinuteClockEpoch.current / 1_000L),
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
     val tomorrowLabel = stringResource(Res.string.common_tomorrow)
@@ -119,17 +126,21 @@ internal fun MyTeamsTab(
     val canMutateReminders = !state.isMutationRestricted
     fun GameEventItem.sanitizedForParental(): GameEventItem =
         if (replaysLocked && isCompleted) copy(matchedReplay = null, catchupChannelId = null, catchupProgram = null) else this
-    val nowSec = LocalMinuteClockEpoch.current / 1000L
+    val scheduleMinute = remember(scheduleClock) { derivedStateOf { scheduleClock.value / 60L } }
     val focusRestore = rememberTvFocusRestoreScope()
     val fallbackFocus = remember { FocusRequester() }
-    val schedule = remember(state.myTeams, nowSec / 60L, activeTimeZone, activeLocale, tomorrowLabel) {
-        MyTeamsSchedulePolicy.buildSchedule(
-            state.myTeams,
-            nowSec,
-            activeTimeZone.id,
-            localeTag = activeLocale.toLanguageTag(),
-            tomorrowLabel = tomorrowLabel,
-        )
+    // Rebuild at minute boundaries, but only invalidate the entire tab when a game
+    // enters or leaves a day group. Action deadlines are evaluated on each visible card.
+    val schedule by remember(state.myTeams, scheduleMinute, activeTimeZone, activeLocale, tomorrowLabel) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            MyTeamsSchedulePolicy.buildSchedule(
+                state.myTeams,
+                scheduleMinute.value * 60L,
+                activeTimeZone.id,
+                localeTag = activeLocale.toLanguageTag(),
+                tomorrowLabel = tomorrowLabel,
+            )
+        }
     }
     val todayGames = remember(schedule.gamesToday) { schedule.gamesToday.distinctBy { it.game.gameId } }
     val allScheduledGames = remember(schedule, todayGames) {
@@ -205,7 +216,8 @@ internal fun MyTeamsTab(
         item: ScheduledMyTeamGame,
         game: GameEventItem,
         focusKey: String,
-        onPrimaryClick: (bestFeedIndex: Int, originTeamKey: String?) -> Unit,
+        allowOfflineTune: Boolean = false,
+        onUnavailable: () -> Unit,
     ) {
         val cardFocus = remember(focusKey) { FocusRequester() }
         val matchedNames = remember(item.matchedTeams) { item.matchedTeams.map { it.shortName } }
@@ -214,11 +226,18 @@ internal fun MyTeamsTab(
             game = game,
             unhealthyIds = state.unhealthyChannelIds,
             hasReminder = reminder != null,
-            nowEpochSec = nowSec,
+            nowEpochSec = LocalMinuteClockEpoch.current / 1000L,
             replaysLocked = replaysLocked,
             canMutateReminders = canMutateReminders,
             hasTvMultiViewAction = game.hasTvMultiViewAction(state),
         )
+        val primary = when {
+            actions.primaryActionKind == PrimaryActionKind.WATCH_REPLAY -> PrimaryActionKind.WATCH_REPLAY
+            game.feeds.size > 1 -> PrimaryActionKind.VIEW_BROADCASTS
+            // Future schedules allow an explicit tune even if the last health check failed.
+            allowOfflineTune && actions.allOffline -> PrimaryActionKind.TUNE_PREGAME
+            else -> actions.primaryActionKind
+        }
         GameScorecard(
             game = game,
             unhealthyIds = state.unhealthyChannelIds,
@@ -236,6 +255,7 @@ internal fun MyTeamsTab(
                 spotlightState.focusedGameId = game.gameId
                 item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
             },
+            primaryActionKindOverride = primary,
             longClickLabel = actions.longActionKind?.label(),
             onLongClick = actions.longActionKind?.let { kind ->
                 {
@@ -254,7 +274,17 @@ internal fun MyTeamsTab(
                 focusRestore.record(cardFocus)
                 onRecordFocusForBoxScore(cardFocus)
                 lastTeamTarget = game.gameId
-                onPrimaryClick(selectHealthyFeedIndex(game.feeds, state.unhealthyChannelIds), item.matchedTeams.firstOrNull()?.key)
+                val teamKey = item.matchedTeams.firstOrNull()?.key
+                when (primary) {
+                    PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(game, teamKey)
+                    PrimaryActionKind.VIEW_BROADCASTS -> broadcastPickerGame = game
+                    PrimaryActionKind.WATCH_LIVE,
+                    PrimaryActionKind.TUNE_PREGAME -> viewModel.openGameInSinglePlayer(game, actions.bestFeedIndex, teamKey)
+                    PrimaryActionKind.SET_REMINDER,
+                    PrimaryActionKind.REMOVE_REMINDER ->
+                        toggleSportsGameReminder(viewModel, state, game, actions.topFeed?.channelId.orEmpty(), reminder, requestNotifyPermission)
+                    PrimaryActionKind.NONE -> onUnavailable()
+                }
             },
         )
     }
@@ -270,7 +300,7 @@ internal fun MyTeamsTab(
                     spotlightState = spotlightState,
                     myTeams = state.myTeams,
                     allScheduledGames = allScheduledGames,
-                    nowSec = nowSec,
+
                     unhealthyIds = state.unhealthyChannelIds,
                     reminders = state.reminders,
                     activeTimeZone = activeTimeZone,
@@ -345,17 +375,8 @@ internal fun MyTeamsTab(
                         LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(todayGames, key = { "today_${it.game.gameId}" }, contentType = { "sports_scorecard" }) { item ->
                                 val sanitizedGame = remember(item.game, replaysLocked) { item.game.sanitizedForParental() }
-                                MyTeamsGameCard(item, sanitizedGame, focusKey = sanitizedGame.gameId) { bestIdx, teamKey ->
-                                    val g = sanitizedGame
-                                    val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
-                                    val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, g.feeds.getOrNull(bestIdx), allOffline)
-                                    // Matches the Event Guide: several feeds open the broadcast picker.
-                                    when {
-                                        actionKind == PrimaryActionKind.WATCH_REPLAY && !replaysLocked -> viewModel.openGameReplayIfAvailable(g, teamKey)
-                                        g.feeds.size > 1 -> broadcastPickerGame = g
-                                        actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx, teamKey)
-                                        else -> viewModel.showToast(noMatchingBroadcastToast)
-                                    }
+                                MyTeamsGameCard(item, sanitizedGame, focusKey = sanitizedGame.gameId) {
+                                    viewModel.showToast(noMatchingBroadcastToast)
                                 }
                             }
                         }
@@ -389,13 +410,12 @@ internal fun MyTeamsTab(
                                 locale = activeLocale,
                             )
                             val scheduledToast = stringResource(Res.string.sports_scheduled_toast, topStatusLabel)
-                            MyTeamsGameCard(item, sanitizedGame, focusKey = "${dayGroup.dayKey}_${sanitizedGame.gameId}") { bestIdx, teamKey ->
-                                when {
-                                    sanitizedGame.feeds.size > 1 -> broadcastPickerGame = sanitizedGame
-                                    sanitizedGame.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(sanitizedGame, bestIdx, teamKey)
-                                    else -> viewModel.showToast(scheduledToast)
-                                }
-                            }
+                                MyTeamsGameCard(
+                                    item,
+                                    sanitizedGame,
+                                    focusKey = "${dayGroup.dayKey}_${sanitizedGame.gameId}",
+                                    allowOfflineTune = true,
+                                ) { viewModel.showToast(scheduledToast) }
                         }
                     }
                 }
@@ -416,64 +436,67 @@ internal fun MyTeamsTab(
                         val index = uniqueTeams.indexOfFirst { "team_${it.key}" == restoreTeamTarget }
                         if (index >= 0) rowState.scrollToItem(index)
                     }
-                    LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        itemsIndexed(uniqueTeams, key = { _, it -> "team_${it.key}" }, contentType = { _, _ -> "sports_team_card" }) { idx, team ->
-                            val teamFocus = remember(team.key) { FocusRequester() }
-                            val nextOrLive = team.liveGame ?: team.nextGame
-                            DialbirdDoubleRingCard(
-                                modifier = Modifier.width(210.dp)
-                                    .focusRequester(if (idx == 0) fallbackFocus else teamFocus)
-                                    .then(restoredSportsFocus(restoreTeamTarget == "team_${team.key}", viewModel)),
-                                onFocused = {
-                                    focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
-                                    onRecordFocusForBoxScore(if (idx == 0) fallbackFocus else teamFocus)
-                                    spotlightState.focusedTeamKey = team.key
-                                    spotlightState.focusedGameId = ""
-                                },
-                                onClick = {
-                                    focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
-                                    onRecordFocusForBoxScore(if (idx == 0) fallbackFocus else teamFocus)
-                                    lastTeamTarget = "team_${team.key}"
-                                    scheduleDialogTeam = team
-                                },
-                            ) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val width = (210.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.7f)).coerceAtMost(maxWidth)
+                        LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            itemsIndexed(uniqueTeams, key = { _, it -> "team_${it.key}" }, contentType = { _, _ -> "sports_team_card" }) { idx, team ->
+                                val teamFocus = remember(team.key) { FocusRequester() }
+                                val nextOrLive = team.liveGame ?: team.nextGame
+                                DialbirdDoubleRingCard(
+                                    modifier = Modifier.width(width)
+                                        .focusRequester(if (idx == 0) fallbackFocus else teamFocus)
+                                        .then(restoredSportsFocus(restoreTeamTarget == "team_${team.key}", viewModel)),
+                                    onFocused = {
+                                        focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
+                                        onRecordFocusForBoxScore(if (idx == 0) fallbackFocus else teamFocus)
+                                        spotlightState.focusedTeamKey = team.key
+                                        spotlightState.focusedGameId = ""
+                                    },
+                                    onClick = {
+                                        focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
+                                        onRecordFocusForBoxScore(if (idx == 0) fallbackFocus else teamFocus)
+                                        lastTeamTarget = "team_${team.key}"
+                                        scheduleDialogTeam = team
+                                    },
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 38.dp)
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(team.displayName, color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 38.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(team.displayName, color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    text = if (team.liveGame != null) {
+                                                        stringResource(Res.string.sports_live_now)
+                                                    } else {
+                                                        pluralStringResource(Res.plurals.sports_upcoming_count, team.upcoming14d.size, team.upcoming14d.size)
+                                                    },
+                                                    color = if (team.liveGame != null) DialbirdLiveGreen else DialbirdTextMuted,
+                                                    fontSize = 11.sp,
+                                                )
+                                            }
+                                        }
+                                        if (nextOrLive != null) {
+                                            val nextStatus = DialbirdStringMappers.localizedGameTopStatus(
+                                                nextOrLive,
+                                                includeDateForScheduled = true,
+                                                timeZone = activeTimeZone,
+                                                use24Hour = state.use24HourTime,
+                                                locale = activeLocale,
+                                            )
                                             Text(
-                                                text = if (team.liveGame != null) {
-                                                    stringResource(Res.string.sports_live_now)
-                                                } else {
-                                                    pluralStringResource(Res.plurals.sports_upcoming_count, team.upcoming14d.size, team.upcoming14d.size)
-                                                },
-                                                color = if (team.liveGame != null) DialbirdLiveGreen else DialbirdTextMuted,
+                                                text = "${nextOrLive.shortTitle} · $nextStatus",
+                                                color = DialbirdTextMuted,
                                                 fontSize = 11.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
-                                    }
-                                    if (nextOrLive != null) {
-                                        val nextStatus = DialbirdStringMappers.localizedGameTopStatus(
-                                            nextOrLive,
-                                            includeDateForScheduled = true,
-                                            timeZone = activeTimeZone,
-                                            use24Hour = state.use24HourTime,
-                                            locale = activeLocale,
-                                        )
-                                        Text(
-                                            text = "${nextOrLive.shortTitle} · $nextStatus",
-                                            color = DialbirdTextMuted,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
                                     }
                                 }
                             }
@@ -549,12 +572,13 @@ internal fun MyTeamsTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MyTeamsSpotlightBanner(
     spotlightState: MyTeamsSpotlightState,
     myTeams: List<MyTeamCard>,
     allScheduledGames: List<ScheduledMyTeamGame>,
-    nowSec: Long,
+
     unhealthyIds: Set<String>,
     reminders: List<ReminderEntity>,
     activeTimeZone: TimeZone,
@@ -570,6 +594,7 @@ private fun MyTeamsSpotlightBanner(
     onRecordFocusForBoxScore: (FocusRequester) -> Unit = {},
     onToggleReminder: (GameEventItem, String, ReminderEntity?) -> Unit,
 ) {
+    val nowSec = LocalMinuteClockEpoch.current / 1000L
     val activeLocale = rememberActiveDialbirdLocale()
     val palette = LocalDialbirdColors.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -627,9 +652,9 @@ private fun MyTeamsSpotlightBanner(
                         val awayScore = GameScorecardPolicy.formatTeamScore(focusedGame, isHome = false)
                         val homeScore = GameScorecardPolicy.formatTeamScore(focusedGame, isHome = true)
                         val showScorePill = (focusedGame.isLive || focusedGame.isCompleted) && awayScore.isNotBlank() && homeScore.isNotBlank()
-                        Row(
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             DialbirdMetadataTag(
                                 text = stat,
@@ -653,7 +678,8 @@ private fun MyTeamsSpotlightBanner(
                                     style = TabularTextStyle,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -822,7 +848,7 @@ private fun TeamScheduleDialog(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             DialbirdMetadataTag(
                                 DialbirdStringMappers.localizedGameTopStatus(g, true, activeTimeZone, use24Hour, activeLocale),
                                 when (statusCategory) {
@@ -843,7 +869,7 @@ private fun TeamScheduleDialog(
                             color = DialbirdWhite,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -276,7 +276,7 @@ class Wave7BCoreVmUxFeaturesTest {
                     "wave7b-passphrase",
                 )
                 when (spec.method) {
-                    "GET" -> HttpRawResponse(200, spec.url, encrypted.encodeToByteArray(), encrypted)
+                    "GET" -> HttpRawResponse(200, spec.url, encrypted.encodeToByteArray(), encrypted, headers = mapOf("ETag" to listOf("\"fixture-version\"")))
                     "PUT" -> HttpRawResponse(201, spec.url, ByteArray(0), "")
                     else -> HttpRawResponse(405, spec.url, ByteArray(0), "")
                 }

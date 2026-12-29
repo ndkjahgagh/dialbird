@@ -321,14 +321,14 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                 return@onPreviewKeyEvent true
             }
             ev.isMediaFastForwardKey() -> {
-                if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
+                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
                     onStepCoalescedSeek(15_000L, repeatCount > 0)
                     uiState.showOsd = true
                     return@onPreviewKeyEvent true
                 }
             }
             ev.isMediaRewindKey() -> {
-                if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
+                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
                     onStepCoalescedSeek(-15_000L, repeatCount > 0)
                 } else {
                     viewModel.showToast(liveRewindUnavailable)
@@ -400,6 +400,39 @@ internal fun Modifier.playerPreviewKeyEventHandler(
             }
         }
 
+        // Desktop shortcuts remain available over transport chrome. Dialogs have already consumed
+        // their own input, and the exclusive controls retain their directional keys.
+        if (!sessionState.showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard &&
+            !ev.isCtrlPressed && !ev.isAltPressed && !ev.isMetaPressed
+        ) {
+            when {
+                !state.isTvDevice && ev.isGKey() && repeatCount == 0 -> {
+                    if (sp.isLiveStream) {
+                        uiState.showMiniGuide = true
+                    } else {
+                        viewModel.closeSinglePlayer()
+                        viewModel.selectSection(NavSection.TV_GUIDE)
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                !state.isTvDevice && ev.isMKey() && repeatCount == 0 && desktopMuteToggle != null -> {
+                    desktopMuteToggle()
+                    uiState.showOsd = true
+                    return@onPreviewKeyEvent true
+                }
+                !state.isTvDevice && sp.isLiveStream && (ev.isPageUpKey() || ev.isPlusKey()) -> {
+                    viewModel.zapChannel(1)
+                    uiState.showOsd = true
+                    return@onPreviewKeyEvent true
+                }
+                !state.isTvDevice && sp.isLiveStream && (ev.isPageDownKey() || ev.isMinusKey()) -> {
+                    viewModel.zapChannel(-1)
+                    uiState.showOsd = true
+                    return@onPreviewKeyEvent true
+                }
+            }
+        }
+
         // P0-02 + M258: Keep D-pad Up/Down/Left/Right working while the auto-focused Skip Intro/Credits
         // pill is shown with OSD hidden; only exclude confirmKey so OK/Center reaches the skip pill.
         if (!hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && (!uiState.showOsd || uiState.osdOpenedByZap)) {
@@ -432,6 +465,10 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                         return@onPreviewKeyEvent true
                     }
                     if (!sp.isLiveStream) {
+                        if (!sp.isSeekable) {
+                            uiState.showOsd = true
+                            return@onPreviewKeyEvent true
+                        }
                         sessionState.markSubtitleSeekDiscontinuity()
                         viewModel.seekRelativeSinglePlayer(-15_000L)
                         uiState.lastTapSeekLabel = seekMinus15Label
@@ -449,6 +486,10 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                         return@onPreviewKeyEvent true
                     }
                     if (!sp.isLiveStream) {
+                        if (!sp.isSeekable) {
+                            uiState.showOsd = true
+                            return@onPreviewKeyEvent true
+                        }
                         sessionState.markSubtitleSeekDiscontinuity()
                         viewModel.seekRelativeSinglePlayer(15_000L)
                         uiState.lastTapSeekLabel = seekPlus15Label
@@ -493,30 +534,6 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                     }
                     return@onPreviewKeyEvent true
                 }
-                !state.isTvDevice && ev.isGKey() && repeatCount == 0 -> {
-                    if (sp.isLiveStream) {
-                        uiState.showMiniGuide = true
-                    } else {
-                        viewModel.closeSinglePlayer()
-                        viewModel.selectSection(NavSection.TV_GUIDE)
-                    }
-                    return@onPreviewKeyEvent true
-                }
-                !state.isTvDevice && ev.isMKey() && repeatCount == 0 && desktopMuteToggle != null -> {
-                    desktopMuteToggle()
-                    uiState.showOsd = true
-                    return@onPreviewKeyEvent true
-                }
-                !state.isTvDevice && sp.isLiveStream && (ev.isPageUpKey() || ev.isPlusKey()) -> {
-                    viewModel.zapChannel(1)
-                    uiState.showOsd = true
-                    return@onPreviewKeyEvent true
-                }
-                !state.isTvDevice && sp.isLiveStream && (ev.isPageDownKey() || ev.isMinusKey()) -> {
-                    viewModel.zapChannel(-1)
-                    uiState.showOsd = true
-                    return@onPreviewKeyEvent true
-                }
             }
         }
     } else if (isUp && confirmKey) {
@@ -539,6 +556,7 @@ internal fun Modifier.playerPreviewKeyEventHandler(
 }
 
 internal fun Modifier.playerGestureSurface(
+    blockedByAction: Boolean,
     viewModel: DialbirdStore,
     state: MainUiState,
     sp: ActivePlaybackState,
@@ -555,7 +573,7 @@ internal fun Modifier.playerGestureSurface(
     seekMinus15Label: String,
     seekPlus15Label: String,
     toggleFullscreen: (() -> Unit)?,
-): Modifier = this
+): Modifier = if (blockedByAction) this else this
     .pointerInput(state.isInPictureInPictureMode, isCasting, sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec, hasModalOpen, uiState.touchLocked, playbackSessionKey) {
         if (state.isInPictureInPictureMode || isCasting) return@pointerInput
         if (uiState.touchLocked) {
@@ -565,7 +583,16 @@ internal fun Modifier.playerGestureSurface(
             )
             return@pointerInput
         }
-        val canDoubleTapSeek = !sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)
+        val canDoubleTapSeek = canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)
+        if (hasModalOpen) {
+            // Wait for a potential second tap before dismissing. Neither tap may reach the media.
+            fun dismissStrip() {
+                if (uiState.showRecentStrip) uiState.showRecentStrip = false
+                else if (uiState.showMiniGuide) uiState.showMiniGuide = false
+            }
+            detectTapGestures(onTap = { dismissStrip() }, onDoubleTap = { dismissStrip() })
+            return@pointerInput
+        }
         if (!canDoubleTapSeek) {
             detectTapGestures(
                 onTap = {

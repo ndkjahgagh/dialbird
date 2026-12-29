@@ -29,6 +29,7 @@ internal object MacOsCglGlContext {
         fun CGLDestroyPixelFormat(pix: Pointer): Int
         fun CGLCreateContext(pix: Pointer, share: Pointer?, ctx: PointerByReference): Int
         fun CGLDestroyContext(ctx: Pointer): Int
+        fun CGLGetCurrentContext(): Pointer?
         fun CGLSetCurrentContext(ctx: Pointer?): Int
     }
 
@@ -45,6 +46,7 @@ internal object MacOsCglGlContext {
         private val glLib: NativeLibrary,
         val cglContext: Pointer,
     ) : DesktopGlContext {
+        private val ownerThread = Thread.currentThread()
         private val closed = AtomicBoolean(false)
         private val pipeline = GlFboPboPipeline(
             glLib = glLib,
@@ -56,7 +58,8 @@ internal object MacOsCglGlContext {
 
         override val sharedContextHandle: Pointer get() = cglContext
 
-        override fun makeCurrent(): Boolean = !closed.get() && cgl.CGLSetCurrentContext(cglContext) == 0
+        override fun makeCurrent(): Boolean =
+            Thread.currentThread() === ownerThread && !closed.get() && cgl.CGLSetCurrentContext(cglContext) == 0
 
         override fun getProcAddress(name: String): Pointer? =
             runCatching { glLib.getGlobalVariableAddress(name) }.getOrNull()
@@ -73,10 +76,19 @@ internal object MacOsCglGlContext {
         }
 
         override fun releaseTargets() {
-            if (closed.get()) return
-            runCatching {
-                if (makeCurrent()) {
-                    pipeline.releaseTargets()
+            if (closed.get() || Thread.currentThread() !== ownerThread) return
+            runCatching { releaseOnOwner(closing = false) }
+        }
+
+        private fun releaseOnOwner(closing: Boolean) {
+            val previous = cgl.CGLGetCurrentContext()
+            if (previous != cglContext && cgl.CGLSetCurrentContext(cglContext) != 0) return
+            try {
+                pipeline.releaseTargets()
+            } finally {
+                when {
+                    previous != cglContext -> cgl.CGLSetCurrentContext(previous)
+                    closing -> cgl.CGLSetCurrentContext(null)
                 }
             }
         }
@@ -90,11 +102,7 @@ internal object MacOsCglGlContext {
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            runCatching {
-                cgl.CGLSetCurrentContext(cglContext)
-                pipeline.releaseTargets()
-                cgl.CGLSetCurrentContext(null)
-            }
+            if (Thread.currentThread() === ownerThread) runCatching { releaseOnOwner(closing = true) }
             runCatching { cgl.CGLDestroyContext(cglContext) }
         }
     }
@@ -115,16 +123,7 @@ internal object MacOsCglGlContext {
                 KCGL_PFA_ALLOW_OFFLINE_RENDERERS,
                 0,
             )
-            var err = cgl.CGLChoosePixelFormat(accelAttribs, pixRef, nPixRef)
-            if (err != 0 || pixRef.value == null) {
-                val fallbackAttribs = intArrayOf(
-                    KCGL_PFA_OPENGL_PROFILE, KCGL_OGLP_VERSION_3_2_CORE,
-                    KCGL_PFA_COLOR_SIZE, 24,
-                    KCGL_PFA_ALPHA_SIZE, 8,
-                    0,
-                )
-                err = cgl.CGLChoosePixelFormat(fallbackAttribs, pixRef, nPixRef)
-            }
+            val err = cgl.CGLChoosePixelFormat(accelAttribs, pixRef, nPixRef)
             val pix = pixRef.value
             if (err != 0 || pix == null) return null
 
@@ -143,7 +142,7 @@ internal object MacOsCglGlContext {
             }
 
             val surface = CglOffscreenSurface(cgl, glLib, ctx)
-            if (!surface.isReady) {
+            if (!surface.isReady || isSoftwareGlRenderer(surface)) {
                 surface.close()
                 return null
             }

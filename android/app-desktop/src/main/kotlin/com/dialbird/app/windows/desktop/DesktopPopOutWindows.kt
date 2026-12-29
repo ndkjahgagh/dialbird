@@ -9,6 +9,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,7 +29,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,11 +39,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -52,8 +60,10 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.rememberWindowState
+import androidx.compose.ui.zIndex
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.MultiViewLayoutPreset
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.DialbirdLocales
@@ -61,24 +71,28 @@ import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.LocalDesktopMuteToggle
+import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isDesktopFullscreenShortcut
+import com.dialbird.app.ui.isMKey
+import com.dialbird.app.ui.isMinusKey
+import com.dialbird.app.ui.isPlusKey
+import com.dialbird.app.ui.multiview.AdaptiveTileLayout
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdPalette
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
+import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsLiveVideoSurface
 import com.sun.jna.Platform
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.awt.AWTEvent
 import java.awt.Dimension
 import java.awt.Frame
-import java.awt.GraphicsEnvironment
 import java.awt.Image
+import java.awt.Rectangle
 import java.awt.Toolkit
 import java.awt.event.AWTEventListener
 import java.awt.event.WindowStateListener
@@ -92,6 +106,10 @@ private val videoAccent: Color
         return if (palette.isDark) palette.accent else CinemaGlassDarkPalette.accent
     }
 
+// The video panel and the tile behind the ring stay dark in both application themes.
+internal val DialbirdPalette.videoOverlayFocusRing: Color
+    get() = if (isDark) focusRing else CinemaGlassDarkPalette.focusRing
+
 internal fun adjustVolumeFromWheelDelta(
     scrollDeltaY: Float,
     uiBridge: WindowsPlatformUiBridge,
@@ -102,18 +120,20 @@ internal fun adjustVolumeFromWheelDelta(
     return uiBridge.adjustMediaVolumeByStep(delta)
 }
 
+@Composable
 internal fun Modifier.desktopVolumeWheel(
     enabled: Boolean = true,
     onScrollDelta: (Float) -> Any?,
-): Modifier = pointerInput(enabled, onScrollDelta) {
-    if (!enabled) return@pointerInput
-    awaitPointerEventScope {
-        while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Final)
-            if (event.type == PointerEventType.Scroll) {
-                val unconsumed = event.changes.firstOrNull { !it.isConsumed && it.scrollDelta.y != 0f }
-                if (unconsumed != null) {
-                    if (onScrollDelta(unconsumed.scrollDelta.y) != null) {
+): Modifier {
+    val onScroll by rememberUpdatedState(onScrollDelta)
+    return pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Final)
+                if (event.type == PointerEventType.Scroll) {
+                    val unconsumed = event.changes.firstOrNull { !it.isConsumed && it.scrollDelta.y != 0f }
+                    if (unconsumed != null && onScroll(unconsumed.scrollDelta.y) != null) {
                         unconsumed.consume()
                     }
                 }
@@ -153,22 +173,52 @@ internal class DesktopFullscreenToggleState(
         if (isFullscreen) exitFullscreen() else enterFullscreen()
     }
 
+    fun cancelPendingEscape() { consumeNextEscapeKeyUp = false }
+
+    internal fun consumePendingEscape(type: KeyEventType): Boolean {
+        if (!consumeNextEscapeKeyUp) return false
+        if (type == KeyEventType.KeyUp) cancelPendingEscape()
+        return true
+    }
+
     fun handleKeyEvent(ev: KeyEvent): Boolean = when {
         ev.isDesktopFullscreenShortcut() -> {
-            toggleFullscreen()
+            if (ev.dialbirdRepeatCount == 0) toggleFullscreen()
             true
         }
-        ev.type == KeyEventType.KeyDown && ev.key == Key.Escape && isFullscreen -> {
-            consumeNextEscapeKeyUp = true
-            exitFullscreen()
-            true
-        }
-        ev.type == KeyEventType.KeyUp && ev.key == Key.Escape && consumeNextEscapeKeyUp -> {
-            consumeNextEscapeKeyUp = false
-            true
-        }
+        ev.key == Key.Escape -> consumePendingEscape(ev.type)
         else -> false
     }
+
+    // Bubble only. Inline dialogs, text editors and other focused children get first refusal.
+    fun handleUnconsumedKey(ev: KeyEvent): Boolean =
+        ev.key == Key.Escape && ev.type == KeyEventType.KeyDown && exitOnEscape()
+
+    internal fun exitOnEscape(): Boolean {
+        if (!isFullscreen) return false
+        consumeNextEscapeKeyUp = true
+        exitFullscreen()
+        return true
+    }
+}
+
+private val LocalHideTileLabels = staticCompositionLocalOf { false }
+
+internal fun initialPopOutBounds(
+    work: Rectangle,
+    requested: Rectangle,
+    minimum: Dimension,
+    tile: Int?,
+): Rectangle {
+    val maxWidth = if (tile == null) work.width else maxOf(minimum.width, work.width / 2)
+    val maxHeight = if (tile == null) work.height else maxOf(minimum.height, work.height / 2)
+    val width = requested.width.coerceIn(minimum.width.coerceAtMost(maxWidth), maxWidth).coerceAtMost(work.width)
+    val height = requested.height.coerceIn(minimum.height.coerceAtMost(maxHeight), maxHeight).coerceAtMost(work.height)
+    val right = work.x + work.width - width
+    val bottom = work.y + work.height - height
+    val x = if (tile == null) requested.x.coerceIn(work.x, right) else if (tile % 2 == 0) work.x else right
+    val y = if (tile == null) requested.y.coerceIn(work.y, bottom) else if (tile < 2) work.y else bottom
+    return Rectangle(x, y, width, height)
 }
 
 /**
@@ -178,19 +228,30 @@ internal class DesktopFullscreenToggleState(
 @Composable
 internal fun DesktopSecondaryWindowEffects(
     window: java.awt.Window,
-    isFullscreen: Boolean,
+    fullscreenState: DesktopFullscreenToggleState,
+    tile: Int? = null,
     playbackActive: Boolean,
     store: DialbirdStore,
-    appScope: CoroutineScope,
+    onMediaKey: (Int) -> Boolean,
     isSmtcHandlingActive: () -> Boolean,
     isDarkTitlebar: Boolean,
-    windowIcon: Image,
+    windowIcons: List<Image>,
     minWidth: Int,
     minHeight: Int,
-) {
+    onVisibilityChanged: (java.awt.Window, Boolean) -> Unit,
+): Boolean {
+    val isFullscreen = fullscreenState.isFullscreen
+    var idle by remember(isFullscreen) { mutableStateOf(false) }
+    val dark by rememberUpdatedState(isDarkTitlebar)
     LaunchedEffect(window) {
-        window.minimumSize = Dimension(minWidth, minHeight)
-        window.setIconImage(windowIcon)
+        val usable = DesktopMainWindowPolicies.usableBoundsForConfig(window.graphicsConfiguration)
+        window.minimumSize = Dimension(
+            minOf(minWidth, usable?.width ?: minWidth),
+            minOf(minHeight, usable?.height ?: minHeight),
+        )
+        if (usable != null && !isFullscreen) {
+            window.bounds = initialPopOutBounds(usable, window.bounds, window.minimumSize, tile)
+        }
     }
     if (Platform.isWindows()) {
         LaunchedEffect(window, isDarkTitlebar) {
@@ -199,24 +260,47 @@ internal fun DesktopSecondaryWindowEffects(
     }
     // Minimize parental relock on pop-out windows (D-20 / VP2-DSK-10).
     DisposableEffect(window) {
+        window.iconImages = windowIcons
+        fun reportVisibility() {
+            val iconified = window is Frame && window.extendedState and Frame.ICONIFIED != 0
+            onVisibilityChanged(window, window.isShowing && !iconified)
+        }
+        val visibilityListener = object : java.awt.event.ComponentAdapter() {
+            override fun componentShown(event: java.awt.event.ComponentEvent) {
+                reportVisibility()
+                Win32WindowStyle.applyTitlebarTheme(window, dark)
+            }
+            override fun componentHidden(event: java.awt.event.ComponentEvent) = reportVisibility()
+        }
         val stateListener = WindowStateListener { e ->
+            reportVisibility()
             val iconified = (e.newState and Frame.ICONIFIED) != 0 && (e.oldState and Frame.ICONIFIED) == 0
             if (iconified) {
                 store.relockOnHostDeactivated()
             }
         }
+        val focusListener = object : java.awt.event.WindowAdapter() {
+            override fun windowLostFocus(event: java.awt.event.WindowEvent) = fullscreenState.cancelPendingEscape()
+        }
+        window.addWindowFocusListener(focusListener)
         window.addWindowStateListener(stateListener)
-        onDispose { window.removeWindowStateListener(stateListener) }
+        window.addComponentListener(visibilityListener)
+        reportVisibility()
+        onDispose {
+            window.removeWindowFocusListener(focusListener)
+            window.removeWindowStateListener(stateListener)
+            window.removeComponentListener(visibilityListener)
+            onVisibilityChanged(window, false)
+        }
     }
     // Focused-window hardware media keys on pop-out windows (VP2-DSK-10).
-    DisposableEffect(window, store) {
+    DisposableEffect(window, onMediaKey) {
         val hook = if (Platform.isWindows()) {
             Win32MediaKeyHook.install(
                 window = window,
                 isSmtcHandlingActive = isSmtcHandlingActive,
-            ) { vkCode ->
-                appScope.launch { DesktopMediaKeys.dispatch(store, vkCode) }
-            }
+                onMediaKey = onMediaKey,
+            )
         } else {
             null
         }
@@ -227,7 +311,9 @@ internal fun DesktopSecondaryWindowEffects(
         window = window,
         isFullscreen = isFullscreen,
         isPlaybackActive = playbackActive,
+        onIdleChanged = { idle = it },
     )
+    return idle && isFullscreen
 }
 
 @Composable
@@ -235,24 +321,31 @@ internal fun DesktopIdleCursorEffect(
     window: java.awt.Window,
     isFullscreen: Boolean,
     isPlaybackActive: Boolean,
+    onIdleChanged: (Boolean) -> Unit = {},
 ) {
-    val idleCursorController = remember { IdleCursorController() }
-    val blankCursor = remember { IdleCursorController.createTransparentBlankCursor() }
-
-    DisposableEffect(window, blankCursor) {
-        if (GraphicsEnvironment.isHeadless()) {
+    val reportIdle by rememberUpdatedState(onIdleChanged)
+    DisposableEffect(window, isFullscreen, isPlaybackActive) {
+        val blank = if (isFullscreen && isPlaybackActive) IdleCursorController.createTransparentBlankCursor() else null
+        if (blank == null) {
             onDispose { }
         } else {
             val toolkit = Toolkit.getDefaultToolkit()
+            val cursor = DesktopCursorOverride(blank)
+            // One deadline per window. After hiding there are no wakeups until the next input.
+            val timer = javax.swing.Timer(IdleCursorController.DEFAULT_IDLE_HIDE_DELAY_MS.toInt()) {
+                if (window.isShowing) {
+                    cursor.hide(window)
+                    reportIdle(true)
+                }
+            }.apply { isRepeats = false }
             val awtListener = AWTEventListener { event ->
                 val src = event.source
-                val belongsToWindow = src === window ||
+                if (src === window ||
                     (src is java.awt.Component && SwingUtilities.getWindowAncestor(src) === window)
-                if (belongsToWindow) {
-                    val wasHidden = idleCursorController.onUserActivity()
-                    if (wasHidden) {
-                        IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
-                    }
+                ) {
+                    cursor.restore()
+                    reportIdle(false)
+                    timer.restart()
                 }
             }
             val mask = AWTEvent.MOUSE_MOTION_EVENT_MASK or
@@ -260,32 +353,12 @@ internal fun DesktopIdleCursorEffect(
                 AWTEvent.MOUSE_WHEEL_EVENT_MASK or
                 AWTEvent.KEY_EVENT_MASK
             toolkit.addAWTEventListener(awtListener, mask)
+            timer.start()
             onDispose {
+                timer.stop()
                 toolkit.removeAWTEventListener(awtListener)
-                IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
-            }
-        }
-    }
-
-    LaunchedEffect(window, isFullscreen, isPlaybackActive) {
-        val shouldHideNow = idleCursorController.updatePlaybackContext(
-            fullscreen = isFullscreen,
-            playbackActive = isPlaybackActive,
-        )
-        if (!isFullscreen || !isPlaybackActive) {
-            IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
-            return@LaunchedEffect
-        }
-        IdleCursorController.applyCursorHidden(window, blankCursor, hidden = shouldHideNow)
-        while (true) {
-            val sleepMs = if (idleCursorController.isCursorHidden) {
-                500L
-            } else {
-                idleCursorController.remainingUntilHideMs().coerceAtLeast(100L)
-            }
-            delay(sleepMs)
-            if (!idleCursorController.isCursorHidden && idleCursorController.evaluate()) {
-                IdleCursorController.applyCursorHidden(window, blankCursor, hidden = true)
+                cursor.restore()
+                reportIdle(false)
             }
         }
     }
@@ -297,22 +370,52 @@ internal fun DesktopPopOutWindows(
     playbackSlots: Map<Int, PlayerSlotState>,
     rawPlaybackEngine: LibMpvPlaybackEngine,
     store: DialbirdStore,
-    appScope: CoroutineScope,
+    onMediaKey: (Int) -> Boolean,
     uiBridge: WindowsPlatformUiBridge,
     activePalette: DialbirdPalette,
     activeLocale: Locale,
     activeDesktopStrings: DesktopUiStrings,
-    desktopWindowIcon: Image,
+    desktopWindowIcons: List<Image>,
     popOutMultiViewWorkspace: Boolean,
     poppedOutTileIndices: Set<Int>,
     volumeOsdPercent: Int?,
+    motionEnabled: Boolean,
+    toggleMute: () -> Unit,
     isSmtcHandlingActive: () -> Boolean,
+    onVisibilityChanged: (java.awt.Window, Boolean) -> Unit,
     onCloseWorkspace: () -> Unit,
     onReturnTile: (Int) -> Unit,
     onPromoteFromWorkspace: (Int) -> Unit,
     onPromoteFromTile: (Int) -> Unit,
     onShowVolumeOsd: (Float) -> Unit,
 ) {
+    fun handleKeys(fullscreen: DesktopFullscreenToggleState, event: KeyEvent, tile: Int? = null): Boolean {
+        if (fullscreen.handleKeyEvent(event)) return true
+        if (event.isShiftPressed && !event.isAltPressed && (event.isCtrlPressed || (Platform.isMac() && event.isMetaPressed))) {
+            val returnKey = if (tile == null) Key.M else listOf(Key.One, Key.Two, Key.Three, Key.Four).getOrNull(tile)
+            if (event.key == returnKey) {
+                if (event.type == KeyEventType.KeyDown && event.dialbirdRepeatCount == 0) {
+                    if (tile == null) onCloseWorkspace() else onReturnTile(tile)
+                }
+                return true
+            }
+        }
+        if (event.isCtrlPressed || event.isMetaPressed || event.isAltPressed) return false
+        return when {
+            event.isMKey() -> {
+                if (event.type == KeyEventType.KeyUp) toggleMute()
+                true
+            }
+            event.isPlusKey() || event.isMinusKey() -> {
+                if (event.type == KeyEventType.KeyDown) {
+                    adjustVolumeFromWheelDelta(if (event.isPlusKey()) -1f else 1f, uiBridge)?.also(onShowVolumeOsd)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
     if (popOutMultiViewWorkspace &&
         uiState.activeSection == NavSection.MULTI_VIEW &&
         !uiState.singlePlayer.isSinglePlayerOpen &&
@@ -325,24 +428,34 @@ internal fun DesktopPopOutWindows(
             onCloseRequest = onCloseWorkspace,
             state = workspaceWindowState,
             title = activeDesktopStrings.workspaceWindowTitle(mv.tileChannels.size),
-            onPreviewKeyEvent = fullscreenState::handleKeyEvent,
+            onPreviewKeyEvent = { handleKeys(fullscreenState, it) },
+            onKeyEvent = fullscreenState::handleUnconsumedKey,
         ) {
-            DesktopSecondaryWindowEffects(
+            val hideLabels = DesktopSecondaryWindowEffects(
                 window = window,
-                isFullscreen = fullscreenState.isFullscreen,
+                onVisibilityChanged = onVisibilityChanged,
+                fullscreenState = fullscreenState,
                 playbackActive = mv.tileChannels.isNotEmpty(),
                 store = store,
-                appScope = appScope,
+                onMediaKey = onMediaKey,
                 isSmtcHandlingActive = isSmtcHandlingActive,
                 isDarkTitlebar = activePalette.isDark,
-                windowIcon = desktopWindowIcon,
+                windowIcons = desktopWindowIcons,
                 minWidth = 640,
                 minHeight = 380,
             )
-            CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
+            CompositionLocalProvider(
+                LocalHideTileLabels provides hideLabels,
+                LocalDialbirdLocale provides activeLocale,
+                LocalMotionEnabled provides motionEnabled,
+                LocalDesktopMuteToggle provides toggleMute,
+            ) {
                 ProvideAppResourceLocale(activeLocale) {
                     DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                         PopOutMultiViewWorkspaceContent(
+                            layoutKey = mv.layout,
+                            primaryTileIndex = mv.primaryTileIndex,
+                            zoomedTileIndex = mv.zoomedTileIndex,
                             tileChannels = mv.tileChannels,
                             focusedTileIndex = mv.focusedTileIndex,
                             audioPlayingTileIndex = mv.audioPlayingTileIndex,
@@ -375,21 +488,29 @@ internal fun DesktopPopOutWindows(
                     onCloseRequest = { onReturnTile(tileIdx) },
                     state = tileWindowState,
                     title = activeDesktopStrings.tileWindowTitle(channel.title, tileIdx + 1),
-                    onPreviewKeyEvent = fullscreenState::handleKeyEvent,
+                    onPreviewKeyEvent = { handleKeys(fullscreenState, it, tileIdx) },
+                    onKeyEvent = fullscreenState::handleUnconsumedKey,
                 ) {
-                    DesktopSecondaryWindowEffects(
+                    val hideLabels = DesktopSecondaryWindowEffects(
                         window = window,
-                        isFullscreen = fullscreenState.isFullscreen,
+                        onVisibilityChanged = onVisibilityChanged,
+                        fullscreenState = fullscreenState,
+                        tile = tileIdx,
                         playbackActive = true,
                         store = store,
-                        appScope = appScope,
+                        onMediaKey = onMediaKey,
                         isSmtcHandlingActive = isSmtcHandlingActive,
                         isDarkTitlebar = activePalette.isDark,
-                        windowIcon = desktopWindowIcon,
+                        windowIcons = desktopWindowIcons,
                         minWidth = 400,
                         minHeight = 250,
                     )
-                    CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
+                    CompositionLocalProvider(
+                        LocalHideTileLabels provides hideLabels,
+                        LocalDialbirdLocale provides activeLocale,
+                        LocalMotionEnabled provides motionEnabled,
+                        LocalDesktopMuteToggle provides toggleMute,
+                    ) {
                         ProvideAppResourceLocale(activeLocale) {
                             DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                                 PopOutMultiViewTileContent(
@@ -549,14 +670,14 @@ internal fun DesktopVolumeOsdPill(
         modifier = modifier
             .width(164.dp)
             .clip(shape)
-            .background(Color(0xE00A1016))
-            .border(1.dp, Color(0x6652D1E8), shape)
+            .background(LocalDialbirdColors.current.overlayPanel)
+            .border(1.dp, LocalDialbirdColors.current.overlayBorder, shape)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
             text = if (clamped == 0) desktopStrings.mutedZero else desktopStrings.volumeFmt(clamped),
-            color = Color.White,
+            color = LocalDialbirdColors.current.overlayText,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -565,7 +686,7 @@ internal fun DesktopVolumeOsdPill(
                 .fillMaxWidth()
                 .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(Color(0x33FFFFFF)),
+                .background(LocalDialbirdColors.current.overlayDivider),
         ) {
             Box(
                 modifier = Modifier
@@ -588,14 +709,14 @@ internal fun DesktopPlayerEngineUnavailableBanner(
         modifier = modifier
             .widthIn(max = 760.dp)
             .clip(shape)
-            .background(Color(0xF0301010))
-            .border(1.dp, Color(0xAAE57373), shape)
+            .background(LocalDialbirdColors.current.overlayScrimStrong)
+            .border(1.dp, LocalDialbirdColors.current.overlayErrorText, shape)
             .semantics { liveRegion = LiveRegionMode.Polite }
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(
             text = message,
-            color = Color.White,
+            color = LocalDialbirdColors.current.overlayErrorText,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -616,8 +737,8 @@ internal fun DesktopMultiViewPopOutBar(
     Row(
         modifier = modifier
             .clip(shape)
-            .background(Color(0xDE0A1016))
-            .border(1.dp, Color(0x4D5E7790), shape)
+            .background(LocalDialbirdColors.current.overlayPanel)
+            .border(1.dp, LocalDialbirdColors.current.overlayBorder, shape)
             .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -639,25 +760,34 @@ internal fun DesktopMultiViewPopOutBar(
 internal fun DesktopPopOutButton(
     label: String,
     active: Boolean,
+    maxLines: Int = 1,
     onClick: () -> Unit,
 ) {
     val pillShape = RoundedCornerShape(7.dp)
-    val borderColor = if (active) videoAccent else Color(0x4D5E7790)
-    val fillColor = if (active) Color(0x3352D1E8) else Color(0xAA101923)
+    var focused by remember { mutableStateOf(false) }
+    val colors = LocalDialbirdColors.current
+    val borderColor = when {
+        focused -> colors.videoOverlayFocusRing
+        active -> videoAccent
+        else -> colors.overlayBorder
+    }
+    val fillColor = if (active || focused) colors.overlayCardFocused else colors.overlayPillIdle
     Box(
         modifier = Modifier
             .clip(pillShape)
             .background(fillColor)
-            .border(1.dp, borderColor, pillShape)
-            .clickable(onClick = onClick)
+            .border(if (focused) 2.dp else 1.dp, borderColor, pillShape)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(
             text = label,
-            color = if (active) videoAccent else Color.White,
+            color = if (active) videoAccent else LocalDialbirdColors.current.overlayText,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -669,34 +799,55 @@ internal fun DesktopPoppedOutSlotPlaceholder(
     onReturnToGrid: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = modifier
-            .background(Color(0xFF0A1016))
-            .border(1.dp, Color(0x5552D1E8), RoundedCornerShape(6.dp)),
+            .background(CinemaGlassDarkPalette.canvas)
+            .border(1.dp, LocalDialbirdColors.current.overlayBorder, RoundedCornerShape(6.dp)),
         contentAlignment = Alignment.Center,
     ) {
+        val caption = desktopStrings.tilePoppedOutFmt(slotId + 1)
+        val compact = useCompactReturnButton(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(12.dp),
+            modifier = if (compact) {
+                Modifier.padding(4.dp).semantics { contentDescription = caption }
+            } else Modifier.padding(12.dp),
         ) {
-            Text(
-                text = desktopStrings.tilePoppedOutFmt(slotId + 1),
+            if (!compact) Text(
+                text = caption,
                 color = videoAccent,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             DesktopPopOutButton(
                 label = desktopStrings.returnToGrid,
                 active = true,
+                maxLines = 2,
                 onClick = onReturnToGrid,
             )
         }
     }
 }
 
+internal fun useCompactReturnButton(widthDp: Float, heightDp: Float, fontScale: Float): Boolean =
+    widthDp < 152f * fontScale || heightDp < 104f * fontScale
+
+/** The inset must paint and receive pointer input above either choice of main tile. */
+internal fun detachedPipInset(layout: String, count: Int, primary: Int, zoomed: Int?): Int? {
+    if (count != 2 || (zoomed != null && zoomed in 0..1) || MultiViewLayoutPreset.fromLayoutId(layout) != MultiViewLayoutPreset.PIP) {
+        return null
+    }
+    return 1 - primary.coerceIn(0, 1)
+}
+
 @Composable
 private fun PopOutMultiViewWorkspaceContent(
+    layoutKey: String,
+    primaryTileIndex: Int,
+    zoomedTileIndex: Int?,
     tileChannels: List<ChannelEntity>,
     focusedTileIndex: Int,
     audioPlayingTileIndex: Int,
@@ -711,51 +862,45 @@ private fun PopOutMultiViewWorkspaceContent(
     onScrollVolume: (Float) -> Any?,
     volumeOsdPercent: Int?,
 ) {
-    val rows = if (tileChannels.size <= 2) {
-        listOf(tileChannels.indices.toList())
-    } else {
-        tileChannels.indices.toList().chunked(2)
-    }
+    val inset = detachedPipInset(layoutKey, tileChannels.size, primaryTileIndex, zoomedTileIndex)
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .desktopVolumeWheel(onScrollDelta = onScrollVolume),
     ) {
-        Column(
+        AdaptiveTileLayout(
+            layoutKey = layoutKey,
             modifier = Modifier.fillMaxSize().padding(4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            separating = null,
+            primaryTileIndex = primaryTileIndex.coerceIn(0, tileChannels.lastIndex.coerceAtLeast(0)),
+            zoomedTileIndex = zoomedTileIndex?.takeIf { it in tileChannels.indices },
         ) {
-            rows.forEach { rowIndices ->
-                Row(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    rowIndices.forEach { idx ->
-                        val ch = tileChannels[idx]
-                        if (idx in poppedOutTileIndices) {
-                            DesktopPoppedOutSlotPlaceholder(
-                                slotId = idx,
-                                desktopStrings = desktopStrings,
-                                onReturnToGrid = { onReturnTile(idx) },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                        } else {
-                            PopOutMultiViewTileSurface(
-                                tileIndex = idx,
-                                channel = ch,
-                                isFocused = idx == focusedTileIndex,
-                                isAudio = idx == audioPlayingTileIndex && idx !in tileErrors,
-                                errorMessage = tileErrors[idx],
-                                slotState = playbackSlots[idx],
-                                playbackEngine = playbackEngine,
-                                desktopStrings = desktopStrings,
-                                onClick = { onFocusTile(idx) },
-                                onDoubleClick = { onPromoteTile(idx) },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                        }
-                    }
+            tileChannels.forEachIndexed { idx, channel ->
+                val tileModifier = Modifier.fillMaxSize().let { if (idx == inset) it.zIndex(2f) else it }
+                when {
+                    zoomedTileIndex != null && zoomedTileIndex in tileChannels.indices && zoomedTileIndex != idx ->
+                        Box(Modifier.fillMaxSize())
+                    idx in poppedOutTileIndices -> DesktopPoppedOutSlotPlaceholder(
+                        slotId = idx,
+                        desktopStrings = desktopStrings,
+                        onReturnToGrid = { onReturnTile(idx) },
+                        modifier = tileModifier,
+                    )
+                    else -> PopOutMultiViewTileSurface(
+                        tileIndex = idx,
+                        channel = channel,
+                        isFocused = idx == focusedTileIndex,
+                        isAudio = idx == audioPlayingTileIndex && idx !in tileErrors,
+                        errorMessage = tileErrors[idx],
+                        slotState = playbackSlots[idx],
+                        playbackEngine = playbackEngine,
+                        desktopStrings = desktopStrings,
+                        onClick = { onFocusTile(idx) },
+                        onDoubleClick = { onPromoteTile(idx) },
+                        pipInset = inset,
+                        modifier = tileModifier,
+                    )
                 }
             }
         }
@@ -812,6 +957,24 @@ private fun PopOutMultiViewTileContent(
     }
 }
 
+internal enum class DetachedTilePresentation(val mountVideo: Boolean, val showPicture: Boolean) {
+    WAITING(true, false),
+    PLAYING(true, true),
+    FAILED(false, false),
+}
+
+internal fun detachedTilePresentation(
+    channelId: String,
+    slot: PlayerSlotState?,
+    error: String?,
+): DetachedTilePresentation = when {
+    error != null -> DetachedTilePresentation.FAILED
+    slot?.channelId != channelId -> DetachedTilePresentation.WAITING
+    slot.status == SlotPlaybackStatus.ERROR -> DetachedTilePresentation.FAILED
+    slot.firstFrameRendered -> DetachedTilePresentation.PLAYING
+    else -> DetachedTilePresentation.WAITING
+}
+
 @Composable
 private fun PopOutMultiViewTileSurface(
     tileIndex: Int,
@@ -825,18 +988,17 @@ private fun PopOutMultiViewTileSurface(
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
     modifier: Modifier = Modifier,
+    pipInset: Int? = null,
 ) {
     var keyboardFocus by remember(tileIndex) { mutableStateOf(false) }
     val borderColor = when {
-        keyboardFocus -> Color.White
+        keyboardFocus -> LocalDialbirdColors.current.videoOverlayFocusRing
         isAudio -> videoAccent
         isFocused -> DialbirdLiveGreen
-        else -> Color(0x335E7790)
+        else -> LocalDialbirdColors.current.overlayBorder
     }
-    val showPicture = slotState != null &&
-        slotState.firstFrameRendered &&
-        slotState.status != SlotPlaybackStatus.ERROR &&
-        slotState.channelId == channel.channelId
+    val presentation = detachedTilePresentation(channel.channelId, slotState, errorMessage)
+    val failed = presentation == DetachedTilePresentation.FAILED
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
@@ -846,12 +1008,15 @@ private fun PopOutMultiViewTileSurface(
             .semantics { contentDescription = channel.title }
             .combinedClickable(
                 role = Role.Button,
-                onClick = onClick,
+                onClickLabel = if (!failed && !isAudio) desktopStrings.clickForAudio else null,
+                onClick = { if (!failed) onClick() },
                 onDoubleClick = onDoubleClick,
                 onLongClick = onDoubleClick,
             ),
     ) {
-        if (showPicture) {
+        // Mount before the first decoded frame so viewport and focus reach the player.
+        // Keep the last channel's pixels covered during a slot handoff.
+        if (presentation.mountVideo) {
             WindowsLiveVideoSurface(
                 engine = playbackEngine,
                 slotId = tileIndex,
@@ -859,39 +1024,48 @@ private fun PopOutMultiViewTileSurface(
                 onBoundsChanged = null,
                 modifier = Modifier.fillMaxSize(),
             )
+            if (!presentation.showPicture) Box(Modifier.fillMaxSize().background(Color.Black))
         }
         if (errorMessage != null) {
             Text(
                 text = errorMessage,
-                color = Color(0xFFFCA5A5),
+                color = LocalDialbirdColors.current.overlayErrorText,
                 fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.Center).padding(16.dp),
             )
         }
-        Row(
+        if (!LocalHideTileLabels.current || failed) BoxWithConstraints(
             modifier = Modifier
-                .align(Alignment.BottomStart)
+                .align(if (pipInset != null && tileIndex != pipInset) Alignment.TopStart else Alignment.BottomStart)
                 .fillMaxWidth()
-                .background(Color(0xE60A1016))
+                .background(LocalDialbirdColors.current.overlayPanel)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "${tileIndex + 1}. ${channel.title}",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
-                color = if (isAudio) videoAccent else Color(0xFF94A8BE),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            // Keep the source name readable on a small inset. The action remains in semantics.
+            val showHint = tileIndex != pipInset || maxWidth >= 180.dp * LocalDensity.current.fontScale
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${tileIndex + 1}. ${channel.title}",
+                    color = LocalDialbirdColors.current.overlayText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!failed && (isAudio || showHint)) {
+                    Text(
+                        text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
+                        color = if (isAudio) videoAccent else LocalDialbirdColors.current.overlayTextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
         }
     }
 }

@@ -3,6 +3,7 @@ package com.dialbird.app.ui.guide
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,8 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,13 +41,20 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -93,6 +103,43 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
 @Composable
+internal fun Modifier.guideRowOverflow(state: ScrollableState, background: Color): Modifier {
+    val scope = rememberCoroutineScope()
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    return this
+        .drawWithCache {
+            val width = minOf(20.dp.toPx(), size.width / 2f)
+            val fadeSize = Size(width, size.height)
+            val left = Brush.horizontalGradient(listOf(background, Color.Transparent), endX = width)
+            val right = Brush.horizontalGradient(listOf(Color.Transparent, background), endX = width)
+            onDrawWithContent {
+                drawContent()
+                val showLeft = if (rtl) state.canScrollForward else state.canScrollBackward
+                val showRight = if (rtl) state.canScrollBackward else state.canScrollForward
+                if (showLeft) drawRect(left, size = fadeSize)
+                if (showRight) translate(left = size.width - width) { drawRect(right, size = fadeSize) }
+            }
+        }
+        .pointerInput(state) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.type != PointerEventType.Scroll || event.changes.any { it.isConsumed }) continue
+                    val delta = event.changes.firstOrNull()?.scrollDelta ?: continue
+                    // Native horizontal gestures stay with the child. A vertical wheel follows
+                    // list order in either direction, passing through at the ends.
+                    if (kotlin.math.abs(delta.x) > 0.01f || kotlin.math.abs(delta.y) <= 0.01f) continue
+                    if (if (delta.y > 0) state.canScrollForward else state.canScrollBackward) {
+                        event.changes.forEach { it.consume() }
+                        val px = delta.y * 48.dp.toPx()
+                        scope.launch { state.scrollBy(px) }
+                    }
+                }
+            }
+        }
+}
+
+@Composable
 internal fun TvGuideFilterBar(
     state: MainUiState,
     viewModel: DialbirdStore,
@@ -110,30 +157,36 @@ internal fun TvGuideFilterBar(
     dateJumpFocus: FocusRequester,
     searchBtnFocusRequester: FocusRequester,
     filterBarEntryFocusRequester: FocusRequester,
-    favFilterFocusRequester: FocusRequester,
     onFocusBelowFilterBar: () -> Boolean,
+    shortWindow: Boolean,
+    onShowHealth: () -> Unit,
     onJumpNow: () -> Unit,
-    onOpenDateJump: () -> Unit,
+    onOpenDateJump: (() -> Unit)?,
     onToggleCompactGuide: () -> Unit,
     onToggleViewMode: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenGroups: () -> Unit,
 ) {
     // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar + Desktop mouse-wheel scroll & edge fades.
-    val filterBarState = rememberLazyListState()
-    val filterScrollScope = rememberCoroutineScope()
-    val palette = LocalDialbirdColors.current
-    val filterFadeBg = palette.canvas
-    val filterIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    // LazyRow restores by key. A newly inserted health message would otherwise
+    // sit just offscreen before Now when the previous catalog was healthy.
+    val showHealthAction = shortWindow && state.guideHealth.shouldShowBanner
+    val filterBarState = androidx.compose.runtime.key(shortWindow, showHealthAction && !state.isTvDevice) {
+        rememberLazyListState()
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(GuideBarShape),
+            .clip(GuideBarShape)
+            .guideRowOverflow(filterBarState, LocalDialbirdColors.current.canvas),
     ) {
         LazyRow(
             state = filterBarState,
             modifier = Modifier
                 .fillMaxWidth()
+                // The group remains attached when All or Favorites is recycled offscreen.
+                .focusRequester(filterBarEntryFocusRequester)
+                .focusRestorer()
                 .focusGroup()
                 .selectableGroup()
                 .onPreviewKeyEvent { ev ->
@@ -141,39 +194,31 @@ internal fun TvGuideFilterBar(
                         return@onPreviewKeyEvent false
                     }
                     onFocusBelowFilterBar()
-                }
-                .pointerInput(filterIsRtl) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.type == PointerEventType.Scroll) {
-                                val delta = event.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
-                                val raw = when {
-                                    kotlin.math.abs(delta.x) > 0.01f -> delta.x
-                                    kotlin.math.abs(delta.y) > 0.01f -> delta.y
-                                    else -> 0f
-                                }
-                                if (raw != 0f) {
-                                    event.changes.forEach { it.consume() }
-                                    val px = raw * 48.dp.toPx() * (if (filterIsRtl) -1f else 1f)
-                                    filterScrollScope.launch { filterBarState.scrollBy(px) }
-                                }
-                            }
-                        }
-                    }
                 },
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(
+                horizontal = 6.dp,
+                vertical = if (shortWindow && !state.isTvDevice) 1.dp else 4.dp,
+            ),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (state.isTvDevice && state.tvGuideGridMode) {
-                item(key = "act_now") {
+            if (showHealthAction) {
+                item(key = "act_guide_health", contentType = "action") {
+                    DialbirdActionPill(
+                        label = guideHealthTitle(state.guideHealth.status),
+                        maxLines = 1,
+                        onClick = onShowHealth,
+                    )
+                }
+            }
+            if (onOpenDateJump != null) {
+                item(key = "act_now", contentType = "action") {
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_now),
                         onClick = onJumpNow,
                     )
                 }
-                item(key = "act_date_jump") {
+                item(key = "act_date_jump", contentType = "action") {
                     DialbirdActionPill(
                         label = stringResource(Res.string.guide_date_time),
                         focusRequester = dateJumpFocus,
@@ -182,7 +227,7 @@ internal fun TvGuideFilterBar(
                 }
             }
             if (canChooseDensity) {
-                item(key = "act_guide_density") {
+                item(key = "act_guide_density", contentType = "action") {
                     DialbirdActionPill(
                         label = stringResource(if (compactGuide) Res.string.guide_show_preview else Res.string.guide_hide_preview),
                         selected = !compactGuide,
@@ -193,7 +238,7 @@ internal fun TvGuideFilterBar(
                     )
                 }
             }
-            item(key = "act_view_mode") {
+            item(key = "act_view_mode", contentType = "action") {
                 DialbirdActionPill(
                     label = stringResource(if (state.tvGuideGridMode) Res.string.guide_list_view else Res.string.guide_timeline_view),
                     maxLines = 1,
@@ -205,7 +250,7 @@ internal fun TvGuideFilterBar(
                     },
                 )
             }
-            item(key = "act_search") {
+            item(key = "act_search", contentType = "action") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_search),
                     selected = showGuideSearch,
@@ -214,11 +259,11 @@ internal fun TvGuideFilterBar(
                     onClick = onOpenSearch,
                 )
             }
-            item(key = "div_guide_actions") {
+            item(key = "div_guide_actions", contentType = "divider") {
                 Spacer(Modifier.width(1.dp).height(22.dp).background(DialbirdCardDivider))
             }
             if (!state.isMutationRestricted && state.allEnabledChannels.isNotEmpty()) {
-                item(key = "act_groups") {
+                item(key = "act_groups", contentType = "action") {
                     DialbirdActionPill(
                         label = if (state.hiddenGroups.isEmpty()) {
                             stringResource(Res.string.browse_groups)
@@ -231,12 +276,11 @@ internal fun TvGuideFilterBar(
                     )
                 }
             }
-            item(key = "flt_all") {
+            item(key = "flt_all", contentType = "filter") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.guide_all_count, allChannelsCount),
                     selected = !showFavoritesOnly && !showReplaysOnly && state.selectedBucket == null,
                     selectable = true,
-                    focusRequester = filterBarEntryFocusRequester,
                     maxLines = 1,
                     onClick = {
                         viewModel.setTvGuideFavoritesOnly(false)
@@ -245,19 +289,18 @@ internal fun TvGuideFilterBar(
                     },
                 )
             }
-            item(key = "flt_fav") {
+            item(key = "flt_fav", contentType = "filter") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.guide_favorites_count, favoriteChannelsCount),
                     selected = showFavoritesOnly,
                     selectable = true,
                     role = Role.Checkbox,
-                    focusRequester = favFilterFocusRequester,
                     maxLines = 1,
                     onClick = { viewModel.setTvGuideFavoritesOnly(!showFavoritesOnly) },
                 )
             }
             if (!replaysLocked) {
-                item(key = "flt_replays") {
+                item(key = "flt_replays", contentType = "filter") {
                     DialbirdActionPill(
                         label = stringResource(Res.string.guide_replays_filter),
                         selected = showReplaysOnly,
@@ -270,7 +313,7 @@ internal fun TvGuideFilterBar(
             }
             // VP2-10: Only render the red Offline filter chip when offline channels actually exist.
             if (offlineCount > 0) {
-                item(key = "flt_offline") {
+                item(key = "flt_offline", contentType = "filter") {
                     DialbirdActionPill(
                         label = stringResource(
                             if (state.showUnhealthyFeeds) Res.string.guide_offline_shown else Res.string.guide_offline_hidden,
@@ -285,7 +328,7 @@ internal fun TvGuideFilterBar(
                     )
                 }
             }
-            items(distinctBuckets, key = { "bkt_$it" }) { bucket ->
+            items(distinctBuckets, key = { "bkt_$it" }, contentType = { "filter" }) { bucket ->
                 DialbirdActionPill(
                     label = DialbirdStringMappers.localizedBucketLabel(bucket),
                     selected = !showFavoritesOnly && !showReplaysOnly && state.selectedBucket == bucket,
@@ -298,26 +341,6 @@ internal fun TvGuideFilterBar(
                     },
                 )
             }
-        }
-        if (filterBarState.canScrollBackward) {
-            val startFadeColors = if (filterIsRtl) listOf(Color.Transparent, filterFadeBg) else listOf(filterFadeBg, Color.Transparent)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .width(20.dp)
-                    .height(48.dp)
-                    .background(Brush.horizontalGradient(startFadeColors)),
-            )
-        }
-        if (filterBarState.canScrollForward) {
-            val endFadeColors = if (filterIsRtl) listOf(filterFadeBg, Color.Transparent) else listOf(Color.Transparent, filterFadeBg)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(20.dp)
-                    .height(48.dp)
-                    .background(Brush.horizontalGradient(endFadeColors)),
-            )
         }
     }
 }
@@ -346,11 +369,21 @@ internal fun TvGuideEmptyChannelsState(
         return
     }
     val palette = LocalDialbirdColors.current
-    val hiddenCausesEmpty = CatalogSortPolicy.hiddenCausesEmpty(state.hiddenGroups, state.allEnabledChannels)
+    val hiddenCausesEmpty = CatalogSortPolicy.hiddenCausesEmpty(
+            state.hiddenGroups, state.allEnabledChannels, state.channelPrefs,
+            com.dialbird.app.data.mapping.CountryFilterConfig(state.allowedCountries, state.countryFilterIncludeUntagged, state.countryFilterMode),
+            state.effectiveParentRules, state.sources.associate { it.id to it.sourceType }, state.favoriteChannelIds,
+        )
     val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
     val hasZeroChannelErrors = !resetFilter && !state.isSyncing && !hiddenCausesEmpty && failingSources.isNotEmpty()
     if (hasZeroChannelErrors) {
         val retryZeroChannelFocus = remember { FocusRequester() }
+        LaunchedEffect(state.isTvDevice) {
+            if (state.isTvDevice) {
+                withFrameNanos { }
+                runCatching { retryZeroChannelFocus.requestFocus() }
+            }
+        }
         val primaryCause = failingSources.first().lastSyncError.lineSequence().firstOrNull()?.trim().orEmpty()
         val summaryText = if (failingSources.size > 1) {
             stringResource(Res.string.a11y_sync_status_error, "${failingSources.size} · $primaryCause")
@@ -363,6 +396,7 @@ internal fun TvGuideEmptyChannelsState(
                 .clip(DialbirdShapeCard)
                 .background(DialbirdCardSurface)
                 .border(CinemaTokens.BorderWidthHairline, DialbirdCardDivider, DialbirdShapeCard)
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -481,10 +515,12 @@ internal fun ColumnScope.TvGuideChannelListBody(
     targetFocusRequester: FocusRequester,
     favFilterFocusRequester: FocusRequester,
     onToggleFavorite: (ChannelEntity) -> Unit,
+    allowListPreview: Boolean,
+    onChooseReplay: (ChannelEntity, FocusRequester) -> Unit,
     onOpenChannelContext: (ChannelEntity) -> Unit,
 ) {
     val listPreviewController = remember { ChannelListPreviewController() }
-    val canShowListPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+    val canShowListPreview = allowListPreview && GuideAutoPreviewPolicy.canShowInlinePreview(
         previewInGuideEnabled = state.previewInGuide,
         surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
         isPhoneCompact = isPhoneCompact,
@@ -501,7 +537,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
         positions = rowIndexById,
     )
     // Until the first list is ready, a running preview would look like a channel that is not listed.
-    if (hasResolvedProjectionKey) ChannelListPreviewSection(
+    if (hasResolvedProjectionKey && allowListPreview) ChannelListPreviewSection(
         state = state,
         viewModel = viewModel,
         previewableChannels = displayedChannels,
@@ -533,6 +569,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
                 }
                 val verifiedBadge = state.verifiedStreamStats[ch.channelId]
                     ?.let(VerifiedStreamStatsFormatter::formatBadge)
+                val rowFocus = if (ch.channelId == targetChannelId) targetFocusRequester else remember { FocusRequester() }
                 ChannelGuideRow(
                     channel = ch,
                     // UI-P1-16: Consistent TV options pattern (Hold OK / MENU) across Grid and List.
@@ -548,10 +585,11 @@ internal fun ColumnScope.TvGuideChannelListBody(
                     isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                     verifiedBadge = verifiedBadge,
                     labels = rowLabels,
-                    cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
-                    onFocused = { listPreviewController.onChannelFocused(ch.channelId) },
+                    cardFocusRequester = rowFocus,
+                    replayList = showReplaysOnly,
+                    onFocused = { if (allowListPreview) listPreviewController.onChannelFocused(ch.channelId) },
                     onPointerEnter = {
-                        listPreviewController.onChannelPointerEnter(
+                        if (allowListPreview) listPreviewController.onChannelPointerEnter(
                             channelId = ch.channelId,
                             autoPreviewEnabled = state.autoPreviewInGuide,
                             isTvDevice = state.isTvDevice,
@@ -561,13 +599,17 @@ internal fun ColumnScope.TvGuideChannelListBody(
                     onToggleFavorite = { onToggleFavorite(ch) },
                     onLongClick = { onOpenChannelContext(ch) },
                     onClick = {
-                        listPreviewController.activateChannel(
-                            channel = ch,
-                            canShowPreview = canShowListPreview,
-                            autoPreviewEnabled = state.autoPreviewInGuide,
-                            currentPreviewChannelId = state.guidePreviewChannelId,
-                            viewModel = viewModel,
-                        )
+                        if (showReplaysOnly) {
+                            if (progs.isNotEmpty()) onChooseReplay(ch, rowFocus)
+                        } else {
+                            listPreviewController.activateChannel(
+                                channel = ch,
+                                canShowPreview = canShowListPreview,
+                                autoPreviewEnabled = state.autoPreviewInGuide,
+                                currentPreviewChannelId = state.guidePreviewChannelId,
+                                viewModel = viewModel,
+                            )
+                        }
                     },
                 )
             }
@@ -600,6 +642,7 @@ internal fun BoxScope.TvGuideKeypadOverlay(
     Column(
         modifier = Modifier
             .align(Alignment.TopEnd)
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
             .padding(18.dp)
             .clip(GuideBarShape)
             .background(overlayColors.overlayPanel)
@@ -622,6 +665,17 @@ internal fun BoxScope.TvGuideKeypadOverlay(
         )
     }
 }
+
+@Composable
+internal fun guideHealthTitle(status: GuideHealthStatus): String = stringResource(
+    when (status) {
+        GuideHealthStatus.IMPORTING_GUIDE -> Res.string.guide_health_importing_title
+        GuideHealthStatus.NO_GUIDE_CONFIGURED -> Res.string.guide_health_none_title
+        GuideHealthStatus.GUIDE_STALE -> Res.string.guide_health_stale_title
+        GuideHealthStatus.NO_CHANNELS_MATCHED -> Res.string.guide_health_unmatched_title
+        GuideHealthStatus.HEALTHY -> Res.string.guide_health_importing_title
+    },
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -652,15 +706,7 @@ internal fun GuideHealthBanner(
         else -> DialbirdAccentText
     }
     val sourcesText = health.affectedSourceNames.joinToString(", ").ifBlank { "-" }
-    val titleText = stringResource(
-        when (health.status) {
-            GuideHealthStatus.IMPORTING_GUIDE -> Res.string.guide_health_importing_title
-            GuideHealthStatus.NO_GUIDE_CONFIGURED -> Res.string.guide_health_none_title
-            GuideHealthStatus.GUIDE_STALE -> Res.string.guide_health_stale_title
-            GuideHealthStatus.NO_CHANNELS_MATCHED -> Res.string.guide_health_unmatched_title
-            GuideHealthStatus.HEALTHY -> Res.string.guide_health_importing_title
-        },
-    )
+    val titleText = guideHealthTitle(health.status)
     val displayErrorText = when {
         health.sourceErrorLines.isNotEmpty() -> health.sourceErrorLines.joinToString("\n")
         health.errorSummary.isNotBlank() -> health.errorSummary

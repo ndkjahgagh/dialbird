@@ -158,6 +158,7 @@ internal class JellyfinLibraryDelegate(
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    ctx.jellyfinHomeStale = true
                     ctx.ui.update { cur ->
                         cur.copy(
                             jellyfin = cur.jellyfin.copy(

@@ -76,6 +76,7 @@ import com.dialbird.app.ui.ProfilePinPromptDialog
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -195,7 +196,7 @@ fun PlexQuickSignInCard(
                         color = palette.accentText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 34.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontWeight = FontWeight.Bold,
                         letterSpacing = if (compactSpacing) 4.sp else 6.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Clip,
@@ -260,6 +261,7 @@ fun PlexQuickSignInCard(
                 selected = plex.pinCode.isBlank(),
                 accentTint = DialbirdGold,
                 enabled = !plex.isBusy,
+                modifier = Modifier.observeLibraryEntry(primaryFocusRequester, enabled = !plex.isBusy),
                 focusRequester = primaryFocusRequester,
                 onClick = onStartPinAuth,
             )
@@ -447,7 +449,9 @@ internal fun PlexLibraryProfileAction(
                         selectable = true,
                         accentTint = DialbirdLiveGreen,
                         modifier = Modifier.fillMaxWidth().then(
-                            if (profiles.requiresChoice && index == 0) modifier.focusRequester(entryFocus) else Modifier,
+                            if (profiles.requiresChoice && index == 0) {
+                                modifier.observeLibraryEntry(entryFocus).focusRequester(entryFocus)
+                            } else Modifier,
                         ),
                         focusRequester = choiceFocus.takeIf { user.uuid == focusId },
                         onClick = { choose(user) },
@@ -460,8 +464,8 @@ internal fun PlexLibraryProfileAction(
                 }
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_refresh),
-                    modifier = modifier,
-                    focusRequester = entryFocus,
+                    modifier = modifier.observeLibraryEntry(entryFocus, enabled = profiles.requiresChoice),
+                    focusRequester = entryFocus.takeIf { profiles.requiresChoice },
                     onClick = onRefresh,
                 )
             }
@@ -538,6 +542,7 @@ internal fun PlexLibraryBody(
     entryFocusRequester: FocusRequester,
     upFocusRequester: FocusRequester?,
     navigationFocusRequester: FocusRequester?,
+    upFocusResolver: (() -> FocusRequester?)? = null,
     onOpenDownloadsTab: (() -> Unit)? = null,
 ) {
     val plex = state.plex
@@ -629,6 +634,9 @@ internal fun PlexLibraryBody(
     }
     val backFocus = remember { FocusRequester() }
     val activeSectionFocus = remember { FocusRequester() }
+    val searchField = remember { FocusRequester() }
+    val downloadsTab = remember { FocusRequester() }
+    val downloadsBody = remember { FocusRequester() }
     var focusParent by remember(plex.sessionRevision, state.activeProfile.id) { mutableStateOf(false) }
     var restoreCollection by remember(plex.sessionRevision, state.activeProfile.id) { mutableStateOf<String?>(null) }
     fun openItem(item: PlexMediaItem) {
@@ -655,7 +663,11 @@ internal fun PlexLibraryBody(
             PlexCollectionRoute.isMembers(route) -> backFocus
             !focusParent -> return@LaunchedEffect
             inCollections -> backFocus
-            route != null -> activeSectionFocus
+            route != null -> {
+                val sectionIndex = uniqueSections.indexOfFirst { it.key == sectionKey }
+                if (sectionIndex >= 0) sectionRowState.scrollToItem(sectionIndex + 1)
+                activeSectionFocus
+            }
             else -> {
                 sectionRowState.scrollToItem(0)
                 entryFocusRequester
@@ -663,7 +675,7 @@ internal fun PlexLibraryBody(
         }
         focusParent = false
         withFrameNanos { }
-        runCatching { target.requestFocus() }
+        if (!target.requestFocusSafely()) entryFocusRequester.requestFocusSafely()
     }
     PlatformBackHandler(
         enabled = inCollections && !showLocalDownloads && !profiles.requiresChoice &&
@@ -688,14 +700,14 @@ internal fun PlexLibraryBody(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val row1UpModifier = if (upFocusRequester != null) {
-                Modifier.focusProperties { up = upFocusRequester }
+                Modifier.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester }
             } else {
                 Modifier
             }
-            if (!profiles.requiresChoice) {
+            val collectionTitle = collection?.takeIf { it.route == route && plex.searchQuery.isBlank() && !showLocalDownloads }?.title
+            if (!profiles.requiresChoice && !collectionTitle.isNullOrBlank()) {
                 Text(
-                    text = collection?.takeIf { it.route == route && plex.searchQuery.isBlank() && !showLocalDownloads }
-                        ?.title?.takeIf { it.isNotBlank() } ?: plex.serverName.ifBlank { stringResource(Res.string.plex_label) },
+                    text = collectionTitle,
                     color = DialbirdWhite,
                     fontSize = if (isPhoneCompact) 16.sp else 18.sp,
                     fontWeight = FontWeight.Bold,
@@ -747,11 +759,12 @@ internal fun PlexLibraryBody(
             modifier = Modifier
                 .fillMaxWidth()
                 .selectableGroup()
+                .observeLibraryEntry(entryFocusRequester)
                 .focusRequester(entryFocusRequester)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item(key = "plex_sec_home") {
+            item(key = "plex_sec_home", contentType = "home") {
                 DialbirdActionPill(
                     label = stringResource(Res.string.plex_tab_home),
                     selected = !showLocalDownloads && plex.selectedSectionKey == null && plex.searchQuery.isBlank(),
@@ -760,11 +773,14 @@ internal fun PlexLibraryBody(
                     accentTint = DialbirdGold,
                     modifier = Modifier.focusProperties {
                         start = navigationFocusRequester ?: FocusRequester.Cancel
+                        if (onOpenDownloadsTab != null && uniqueSections.isEmpty()) end = FocusRequester.Cancel
                     },
                     onClick = { navigate(null) },
                 )
             }
-            items(uniqueSections, key = { "plex_library_${it.key}" }) { sec ->
+            items(uniqueSections, key = { "plex_library_${it.key}" }, contentType = { "section" }) { sec ->
+                val showCollections = collectionIndex != null && sectionKey == sec.key && !showLocalDownloads && plex.searchQuery.isBlank()
+                val lastSection = onOpenDownloadsTab != null && uniqueSections.lastOrNull()?.key == sec.key
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DialbirdActionPill(
                         label = sec.title,
@@ -773,22 +789,24 @@ internal fun PlexLibraryBody(
                         selectable = true,
                         role = Role.Tab,
                         accentTint = DialbirdGold,
+                        modifier = Modifier.focusProperties { if (lastSection && !showCollections) end = FocusRequester.Cancel },
                         onClick = { navigate(sec.key) },
                     )
-                    if (collectionIndex != null && sectionKey == sec.key && !showLocalDownloads && plex.searchQuery.isBlank()) {
+                    if (showCollections) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.plex_collections),
                             selected = inCollections,
                             selectable = true,
                             role = Role.Tab,
                             accentTint = DialbirdGold,
+                            modifier = Modifier.focusProperties { if (lastSection) end = FocusRequester.Cancel },
                             onClick = { navigate(collectionIndex) },
                         )
                     }
                 }
             }
             if (onOpenDownloadsTab == null) {
-                item(key = "plex_sec_downloads") {
+                item(key = "plex_sec_downloads", contentType = "downloads") {
                     DialbirdActionPill(
                         label = if (plexDownloads.isNotEmpty()) {
                             stringResource(Res.string.vod_downloads_tab_count, plexDownloads.size)
@@ -799,6 +817,11 @@ internal fun PlexLibraryBody(
                         selectable = true,
                         role = Role.Tab,
                         accentTint = DialbirdGold,
+                        focusRequester = downloadsTab,
+                        modifier = Modifier.focusProperties {
+                            end = FocusRequester.Cancel
+                            if (showLocalDownloads && plexDownloads.isNotEmpty()) down = downloadsBody
+                        },
                         onClick = { showLocalDownloads = true },
                     )
                 }
@@ -810,50 +833,37 @@ internal fun PlexLibraryBody(
             if (openSearch) showLocalDownloads = false
         }
         if (!showLocalDownloads) {
-            val searchField = remember { FocusRequester() }
-            FocusLibrarySearch(searchField)
+
+            FocusLibrarySearch(searchField, entryFocusRequester)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (inCollections && plex.searchQuery.isBlank()) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.common_back),
-                        focusRequester = backFocus,
-                        onPillFocusChanged = { focused -> if (!focused) restoreCollection = null },
-                        onClick = { navigate(PlexCollectionRoute.parent(route)) },
-                    )
-                }
-                ClubhouseTextField(
-                    value = searchDraft,
-                    onValueChange = { searchDraft = it },
-                    onSearch = { viewModel.searchPlex(searchDraft) },
-                    singleLine = true,
-                    placeholder = {
-                        Text(
-                            stringResource(Res.string.plex_search_placeholder),
-                            color = DialbirdTextMuted,
-                            fontSize = 13.sp,
-                        )
-                    },
-                    modifier = Modifier.weight(1f).focusRequester(searchField),
+                val showBack = inCollections && plex.searchQuery.isBlank()
+                LibrarySearchControls(
+                    draft = searchDraft,
+                    query = plex.searchQuery,
+                    onDraft = { searchDraft = it },
+                    onSubmit = viewModel::searchPlex,
+                    fieldFocusRequester = searchField,
+                    up = { entryFocusRequester },
+                    down = { FocusRequester.Default },
+                    fieldStart = if (showBack) FocusRequester.Default else navigationFocusRequester ?: FocusRequester.Cancel,
+                    placeholder = stringResource(Res.string.plex_search_placeholder),
+                    leadingAction = if (showBack) {
+                        {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_back),
+                                focusRequester = backFocus,
+                                onPillFocusChanged = { focused ->
+                                    if (!focused && PlexCollectionRoute.isIndex(route)) restoreCollection = null
+                                },
+                                onClick = { navigate(PlexCollectionRoute.parent(route)) },
+                            )
+                        }
+                    } else null,
                 )
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_search),
-                    selected = searchDraft.isNotBlank(),
-                    accentTint = DialbirdGold,
-                    onClick = { viewModel.searchPlex(searchDraft) },
-                )
-                if (plex.searchQuery.isNotBlank() || searchDraft.isNotBlank()) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.common_clear),
-                        onClick = {
-                            searchDraft = ""
-                            viewModel.searchPlex("")
-                        },
-                    )
-                }
             }
         }
 
@@ -870,6 +880,8 @@ internal fun PlexLibraryBody(
                     imageLoader = imageLoader,
                     state = state,
                     retryGeneration = retryGeneration,
+                    entryFocusRequester = downloadsBody,
+                    upFocusRequester = downloadsTab,
                     onChoosePlexProfile = { showLocalDownloads = false },
                     onPause = viewModel::pauseVodDownload,
                     onResume = viewModel::resumeVodDownload,
@@ -928,7 +940,7 @@ internal fun PlexLibraryBody(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+                    contentPadding = PaddingValues(bottom = if (state.isTvDevice) 72.dp else 24.dp),
                 ) {
                     items(
                         nonEmptyHubs,
@@ -942,6 +954,7 @@ internal fun PlexLibraryBody(
                             retryGeneration = retryGeneration,
                             focusRestore = focusRestore,
                             hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
+                            firstShelfUp = searchField.takeIf { hub === nonEmptyHubs.firstOrNull() },
                             onItemClick = ::openItem,
                         )
                     }
@@ -959,6 +972,7 @@ private fun PlexHubRow(
     retryGeneration: Int,
     focusRestore: TvFocusRestoreScope,
     hideUnstartedEpisodeSpoilers: Boolean,
+    firstShelfUp: FocusRequester?,
     onItemClick: (PlexMediaItem) -> Unit,
 ) {
     val hubKey = hub.shelfKey()
@@ -984,7 +998,8 @@ private fun PlexHubRow(
         )
         val uniqueHubItems = remember(hub.items) { hub.items.distinctBy { it.ratingKey } }
         LazyRow(
-            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+            modifier = Modifier.focusGroup(),
+            contentPadding = PaddingValues(horizontal = if (tv) 10.dp else 4.dp, vertical = if (tv) 10.dp else 2.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(uniqueHubItems, key = { it.ratingKey }, contentType = { "plex_poster" }) { item ->
@@ -1000,7 +1015,8 @@ private fun PlexHubRow(
                     hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
                     modifier = Modifier
                         .width(cardWidth)
-                        .focusRequester(focusRestore.rememberRequester(focusKey)),
+                        .focusRequester(focusRestore.rememberRequester(focusKey))
+                        .focusProperties { if (firstShelfUp != null) up = firstShelfUp },
                     onClick = {
                         focusRestore.mark(focusKey)
                         onItemClick(item)
@@ -1012,7 +1028,7 @@ private fun PlexHubRow(
 }
 
 @Composable
-private fun PlexItemsGrid(
+internal fun PlexItemsGrid(
     items: List<PlexMediaItem>,
     plex: PlexUiState,
     imageLoader: ImageLoader,
@@ -1033,17 +1049,31 @@ private fun PlexItemsGrid(
     val failed = plex.errorMessage != null
     var autoPages by remember { mutableStateOf(0) }
     fun focusKey(item: PlexMediaItem) = "plex_grid:${route ?: "search"}:${item.ratingKey}"
-    LaunchedEffect(restoreRatingKey, loading, visible.size, failed) {
-        if (restoreRatingKey == null || loading || failed || visible.isEmpty()) return@LaunchedEffect
-        // Never chase a removed/hidden title by fetching an unbounded number of pages.
-        val position = visible.indexOfFirst { it.ratingKey == restoreRatingKey }.coerceAtLeast(0)
-        gridState.scrollToItem(position)
-        withFrameNanos { }
-        runCatching { focusRestore.rememberRequester(focusKey(visible[position])).requestFocus() }
+    var lastRequestedOffset by remember(route, restoreRatingKey) { mutableStateOf(0) }
+    LaunchedEffect(restoreRatingKey, route, loading, offset, hasMore, visible, failed) {
+        if (restoreRatingKey == null || !PlexCollectionRoute.isIndex(route) || loading || failed) return@LaunchedEffect
+        val position = plexCollectionRestorePosition(visible, restoreRatingKey, hasMore, offset, lastRequestedOffset)
+        if (position == null) {
+            lastRequestedOffset = offset
+            onLoadMore()
+            return@LaunchedEffect
+        }
+        if (position >= 0) {
+            gridState.scrollToItem(position)
+            val target = focusRestore.rememberRequester(focusKey(visible[position]))
+            repeat(3) {
+                withFrameNanos { }
+                if (target.requestFocusSafely()) {
+                    onRestored()
+                    return@LaunchedEffect
+                }
+            }
+        }
+        // The Back pill stays mounted if the index is empty or the tile vanished.
         onRestored()
     }
-    LaunchedEffect(loading, offset, hasMore, visible.size, failed) {
-        if (loading || route == null) return@LaunchedEffect
+    LaunchedEffect(loading, offset, hasMore, visible.size, failed, restoreRatingKey) {
+        if (loading || route == null || restoreRatingKey != null) return@LaunchedEffect
         if (shouldAdvancePlexGrid(visible.size, hasMore, offset, loading, failed, autoPages)) {
             autoPages++
             onLoadMore()
@@ -1084,8 +1114,8 @@ private fun PlexItemsGrid(
         loadMoreFailed = failed,
         loadMoreSelected = true,
         loadMoreContinuationEnabled = route != null,
-        constrainRowEdges = false,
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+        constrainRowEdges = isTv,
+        contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = if (isTv) 72.dp else 24.dp),
         modifier = Modifier.fillMaxSize(),
     ) { _, item, itemModifier ->
         PlexPosterCard(

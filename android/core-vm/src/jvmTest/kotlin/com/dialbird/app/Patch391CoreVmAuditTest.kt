@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.SyncRepository
@@ -17,7 +18,9 @@ import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.store.CatalogIndex
+import com.dialbird.app.store.SinglePlaybackCoordinator
 import com.dialbird.app.vm.MultiViewController
+import com.dialbird.app.vm.ReminderProgrammePolicy
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
 import kotlinx.coroutines.delay
@@ -41,6 +44,76 @@ import java.util.concurrent.CopyOnWriteArrayList
  * - `VM-9`: `reloadCatalogFromDb(force = false)` reuses `catalogIndex` when catalog revision and source keys match.
  */
 class Patch391CoreVmAuditTest {
+    @Test
+    fun playbackIndexPreparesLargeTitleGroupsAndKeepsSmallListsLazy() {
+        val channels = List(500) {
+            ChannelEntity(channelId = "c$it", sourceId = "s", streamRef = "xtream:live:$it.ts", title = "Channel $it")
+        }
+        assertFalse(CatalogIndex.forPlayback(channels.take(2)).isByNormTitleInitialized)
+        val prepared = CatalogIndex.forPlayback(channels)
+        assertTrue(prepared.isByNormTitleInitialized)
+        assertTrue(prepared.isByTvgIdLowerInitialized)
+        assertTrue(prepared.isByFeedKeyInitialized)
+    }
+
+    @Test
+    fun aFinalClearWinsOverPendingProgressUpdatesForOnlyThatTitle() =
+        runIsolatedStoreTest { store, db, _, _, _, _ ->
+            val profile = store.uiState.value.activeProfile.id
+            val key = PlaybackProgressEntity.buildKey("vod", "movie")
+            val other = PlaybackProgressEntity.buildKey("vod", "second")
+            repeat(16) { i ->
+                store.singlePlayback.saveWatchProgressInternal("vod", "movie", "First", null, 10_000L + i, 80_000L)
+                store.singlePlayback.saveWatchProgressInternal("vod", "second", "Second", null, 10_000L + i, 80_000L)
+            }
+            store.singlePlayback.clearWatchProgress(key)
+            store.singlePlayback.awaitPendingWatchProgressWrites()
+            assertEquals(null, db.playbackProgressDao().getByKey(key, profile))
+            assertEquals(10_015L, db.playbackProgressDao().getByKey(other, profile)?.positionMs)
+        }
+
+    @Test
+    fun unattendedAudioRequiresNoOngoingProgrammeRatingCheck() {
+        val locked = ParentRules(enabled = true, unlocked = false, maxRating = "PG")
+        fun allowed(rules: ParentRules) = SinglePlaybackCoordinator.permitsUnattendedAudio(MainUiState(parent = rules))
+        assertFalse(allowed(locked))
+        assertFalse(allowed(locked.copy(maxRating = null, blockAdult = true)))
+        assertTrue(allowed(locked.copy(unlocked = true)))
+        assertTrue(allowed(locked.copy(maxRating = null)))
+    }
+
+    @Test
+    fun remindersRecheckShiftedProgrammeRatingAndVisibilityAtDelivery() =
+        runIsolatedStoreTest { _, db, _, _, _, _ ->
+            val start = 1_800_000_000L
+            db.playlistSourceDao().upsert(PlaylistSourceEntity(
+                id = "s", name = "Live", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = "CURATED_PASSTHROUGH", enabled = true,
+            ))
+            val ch = ChannelEntity(
+                channelId = "live", sourceId = "s", streamRef = "xtream:live:1.ts",
+                title = "Live", tvgIdLower = "live", tvgShiftMinutes = 5,
+            )
+            val event = ReminderEntity(
+                reminderId = "epg_live", channelId = "live", title = "Film", subtitle = "",
+                gameId = "", triggerEpochSec = start + 300L, fired = false,
+            )
+            val pref = ChannelPrefEntity(channelId = "live")
+            val rules = ParentRules(enabled = true, unlocked = false, maxRating = "PG")
+            suspend fun allowed(preference: ChannelPrefEntity = pref) =
+                ReminderProgrammePolicy.allows(db, event, ch, preference, rules, ParentRules())
+            assertFalse(allowed())
+            val programme = EpgProgramEntity(
+                sourceId = "s", tvgIdLower = "live", startEpochSec = start,
+                endEpochSec = start + 3600L, title = "Film", contentRating = "G",
+            )
+            db.epgProgramDao().insertBatch(listOf(programme))
+            assertTrue(allowed())
+            assertFalse(allowed(pref.copy(hidden = true)))
+            db.epgProgramDao().insertBatch(listOf(programme.copy(contentRating = "R")))
+            assertFalse(allowed())
+        }
+
 
     @Test
     fun vm1_steadyStateEmptyEffectiveGuideIdsDoesNotRequeryOrRerunResolveAll() {

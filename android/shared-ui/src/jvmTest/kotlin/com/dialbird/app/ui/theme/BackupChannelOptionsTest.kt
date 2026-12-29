@@ -15,10 +15,19 @@ class BackupChannelOptionsTest {
     private val providers = mapOf("a" to "Antenna", "b" to "City Cable")
 
     @Test
+    fun aHighRankingTierDoesNotAttestToTheProviderFrameRate() {
+        val title = "Sunrise Documentary Channel UHD"
+        val (tier, height) = com.dialbird.app.data.mapping.SmartChannelMapper.detectQualityMetrics(title, "")
+        val feed = other.copy(title = title, heightPx = height, fpsTier = tier)
+        assertEquals("City Cable · $title · 4K", backupChannelLabel(feed, providers, false))
+        assertEquals("City Cable · News · FHD", backupChannelLabel(other, providers, false))
+    }
+
+    @Test
     fun sameTitleShowsSourceAndVariantAndCanBeFoundByMixedTerms() {
         val local = primary.copy(channelId = "three")
         val channels = listOf(primary, local, other)
-        assertEquals("City Cable · News · FHD60", backupChannelLabel(other, providers, false))
+        assertEquals("City Cable · News · FHD60", backupChannelLabel(other.copy(tvgName = "News 60fps"), providers, false))
         for (query in listOf("  city CABLE ", "City news", "wxYz cable")) {
             assertEquals(listOf(other), rankedBackupChannels(primary, channels, providers, query))
         }
@@ -36,7 +45,8 @@ class BackupChannelOptionsTest {
         )
         assertEquals(mapOf("a" to "Cable #1", "b" to "Cable #2", "private-id" to "Proveedor"), names)
         val unsafe = other.copy(sourceId = "private-id", title = "https://example.invalid/private")
-        assertEquals("Proveedor · WXYZ · FHD60", backupChannelLabel(unsafe, names, false))
+        assertEquals("Proveedor · WXYZ · FHD", backupChannelLabel(unsafe, names, false))
+        assertEquals("Proveedor · WXYZ · FHD60", backupChannelLabel(unsafe.copy(tvgName = "WXYZ 60 FPS"), names, false))
         assertFalse(backupChannelLabel(unsafe, names, true).contains("private"))
     }
 

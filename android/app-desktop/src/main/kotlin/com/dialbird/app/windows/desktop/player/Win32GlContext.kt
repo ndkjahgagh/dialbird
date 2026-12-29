@@ -123,6 +123,8 @@ internal object Win32GlContext {
         fun wglCreateContext(hdc: Pointer): Pointer?
         fun wglDeleteContext(hglrc: Pointer): Boolean
         fun wglMakeCurrent(hdc: Pointer?, hglrc: Pointer?): Boolean
+        fun wglGetCurrentContext(): Pointer?
+        fun wglGetCurrentDC(): Pointer?
         fun wglGetProcAddress(name: String): Pointer?
         fun wglShareLists(hglrc1: Pointer, hglrc2: Pointer): Boolean
 
@@ -210,14 +212,25 @@ internal object Win32GlContext {
 
         override fun releaseTargets() {
             if (closed.get() || Thread.currentThread().id != ownerThreadId) return
-            runCatching {
-                if (opengl32.wglMakeCurrent(hdc, hglrc)) {
-                    pipeline.releaseTargets()
+            runCatching { releaseOnOwner(closing = false) }
+        }
+
+        private fun releaseOnOwner(closing: Boolean) {
+            val previous = opengl32.wglGetCurrentContext()
+            val previousDc = if (previous != null && previous != hglrc) opengl32.wglGetCurrentDC() else null
+            try {
+                if (previous == hglrc || opengl32.wglMakeCurrent(hdc, hglrc)) pipeline.releaseTargets()
+            } finally {
+                // A failed wglMakeCurrent can also detach the calling thread's prior context.
+                when {
+                    previous != hglrc -> opengl32.wglMakeCurrent(previousDc, previous)
+                    closing -> opengl32.wglMakeCurrent(null, null)
                 }
             }
         }
 
-        override fun makeCurrent(): Boolean = !closed.get() && opengl32.wglMakeCurrent(hdc, hglrc)
+        override fun makeCurrent(): Boolean =
+            Thread.currentThread().id == ownerThreadId && !closed.get() && opengl32.wglMakeCurrent(hdc, hglrc)
 
         override fun getProcAddress(name: String): Pointer? {
             val wgl = opengl32.wglGetProcAddress(name)
@@ -239,16 +252,8 @@ internal object Win32GlContext {
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             val onOwnerThread = Thread.currentThread().id == ownerThreadId
-            runCatching {
-                if (onOwnerThread && opengl32.wglMakeCurrent(hdc, hglrc)) {
-                    try {
-                        pipeline.releaseTargets()
-                    } finally {
-                        runCatching { opengl32.wglMakeCurrent(null, null) }
-                    }
-                }
-                opengl32.wglDeleteContext(hglrc)
-            }
+            if (onOwnerThread) runCatching { releaseOnOwner(closing = true) }
+            runCatching { opengl32.wglDeleteContext(hglrc) }
             runCatching { User32Gl.INSTANCE.ReleaseDC(hwnd, hdc) }
             destroyHiddenWindowForThread(hwnd = hwnd, ownerThreadId = ownerThreadId)
         }
@@ -328,7 +333,7 @@ internal object Win32GlContext {
                 openGlLib = openGlLib,
                 ownerThreadId = Thread.currentThread().id,
             )
-            if (!surface.isReady) {
+            if (!surface.isReady || isSoftwareGlRenderer(surface)) {
                 surface.close()
                 return null
             }

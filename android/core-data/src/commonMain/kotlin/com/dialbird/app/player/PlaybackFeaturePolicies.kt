@@ -1,6 +1,7 @@
 ﻿package com.dialbird.app.player
 
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SourceType
@@ -62,7 +63,8 @@ object ChannelQualityPeerPolicy {
         channelHeightPx: Int = 0,
     ): Int {
         if (verifiedHeight > 0) return verifiedHeight
-        if (channelHeightPx > 0) return channelHeightPx
+        // ChannelEntity uses 720 as its default even when no height was detected.
+        if (channelHeightPx > 0 && channelHeightPx != 720) return channelHeightPx
         return when {
             UHD_RE.containsMatchIn(title) -> 2160
             FHD_RE.containsMatchIn(title) -> 1080
@@ -88,9 +90,8 @@ object ChannelQualityPeerPolicy {
         }
         val titleFpsMatch = FPS_HIGH_RE.find(title)?.groupValues?.getOrNull(1)
         val fps = when {
-            verifiedFps >= 48 -> "${verifiedFps}fps"
+            verifiedFps > 0 -> "${verifiedFps}fps"
             titleFpsMatch != null -> "${if (titleFpsMatch == "59.94") "60" else titleFpsMatch}fps"
-            channelFpsTier >= 2 -> "60fps"
             else -> ""
         }
         return if (fps.isNotEmpty()) "$resTag · $fps" else resTag
@@ -123,7 +124,7 @@ object ChannelQualityPeerPolicy {
         if (curType != SourceType.DISPATCHARR) {
             for (peer in sameKeyPeers + sameTitlePeers) {
                 if (peer.channelId == current.channelId) continue
-                if (!allowsChannel(peer)) continue
+                if (!SmartChannelMapper.networksCompatibleForSameCallSign(current, peer) || !allowsChannel(peer)) continue
                 val peerType = SourceType.fromString(sourceTypeBySourceId[peer.sourceId])
                 if (peerType == SourceType.DISPATCHARR) continue
                 if (peer.channelId !in candidates) candidates[peer.channelId] = peer
@@ -133,11 +134,12 @@ object ChannelQualityPeerPolicy {
 
         val normCurTitle = ParentalGate.normalizeTitleForMatch(current.title)
         val options = candidates.values.map { ch ->
-            val vStat = verifiedStats[ch.channelId]
+            val vStat = verifiedStats[ch.channelId]?.takeIf { it.titleHash == ch.title.hashCode() }
             val h = estimateHeightPx(ch.title, vStat?.height ?: 0, ch.heightPx)
             // Unified higher-is-better fpsTier semantics matching ChannelEntity.fpsTier & MultiViewBudgetPolicy (P3-5).
             val fps = when {
-                (vStat?.fps ?: 0) >= 48 || FPS_HIGH_RE.containsMatchIn(ch.title) -> 2
+                (vStat?.fps ?: 0) > 0 -> if (vStat!!.fps >= 48) 2 else 1
+                FPS_HIGH_RE.containsMatchIn(ch.title) -> 2
                 ch.fpsTier > 0 -> ch.fpsTier
                 else -> 1
             }

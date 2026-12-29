@@ -159,6 +159,21 @@ internal object DialbirdRenderersFactory {
         }
     }
 
+    /** A secondary tile's presented cadence can be half its actual input rate. */
+    internal fun focusedOperatingRate(original: Float, declared: Float, measured: Float): Float {
+        val requested = original.takeIf { it.isFinite() && it > 0f } ?: 0f
+        val source = declared.takeIf { it.isFinite() && it > 0f }
+            ?: maxOf(60f, measured.takeIf { it.isFinite() } ?: 0f)
+        return maxOf(source, requested)
+    }
+
+    internal inline fun requestUhdRate(
+        eligible: Boolean,
+        encrypted: Boolean,
+        alreadySet: Boolean,
+        supported: () -> Boolean,
+    ): Boolean = eligible && !encrypted && !alreadySet && runCatching(supported).getOrDefault(false)
+
     fun build(
         context: Context,
         config: PlayerEngineConfig,
@@ -217,7 +232,7 @@ internal object DialbirdRenderersFactory {
             isMultiView -> MultiViewVideoMediaCodecSelector()
             else -> MediaCodecSelector.DEFAULT
         }
-        val supportsDvDisplay = DeviceMediaCapabilities.supportsDolbyVisionDisplay(context)
+
         // M124: Do not blindly wrap the codec selector to remap all video/dolby-vision MIME
         // types to HEVC. Profile-aware fallback happens inside MediaCodecVideoRenderer.getDecoderInfos
         // so non-backward-compatible Profile 5 never decodes on a plain HEVC decoder with green/purple colors.
@@ -276,9 +291,12 @@ internal object DialbirdRenderersFactory {
                         // still choose an HD track from the same adaptive group.
                         if (isUnsafeGridFormat(isMultiView, format)) return mutableListOf()
                         var baseInfos = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+                        // Support queries must not acquire the software-decoder reservation.
+                        val initializing = state != Renderer.STATE_DISABLED
+                        val tunneling = initializing && configuration.tunneling
                         // Watchdog rebuilds also use the software-preferring selector. Only an
                         // explicit user preference may bypass the shared automatic CPU budget.
-                        if (manageDecoders && config.videoDecoderMode == VideoDecoderMode.SOFTWARE &&
+                        if (initializing && !tunneling && manageDecoders && config.videoDecoderMode == VideoDecoderMode.SOFTWARE &&
                             automaticSoftwareRetry() && !requiresSecureDecoder &&
                             baseInfos.any { IptvPlayerPool.isSoftwareCodec(it.name, it.softwareOnly) }
                         ) {
@@ -292,7 +310,7 @@ internal object DialbirdRenderersFactory {
                                     .toMutableList()
                             }
                         }
-                        if (config.videoDecoderMode != VideoDecoderMode.SOFTWARE &&
+                        if (initializing && !tunneling && config.videoDecoderMode != VideoDecoderMode.SOFTWARE &&
                             MultiViewAvcBudget.eligible(
                                 isMultiView, isConstrainedSoc, requiresSecureDecoder, format.sampleMimeType,
                                 format.width, format.height, baseInfos.firstOrNull()?.name,
@@ -311,19 +329,19 @@ internal object DialbirdRenderersFactory {
                                 }
                             }
                         }
-                        if (supportsDvDisplay || !format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+                        if (!format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true) ||
+                            DeviceMediaCapabilities.supportsDolbyVisionDisplay(context)
+                        ) {
                             return baseInfos
                         }
-                        val dvProfile = HdrBitstreamRewriters.extractDolbyVisionProfile(format)
-                        return resolveNonDvDisplayDecoderInfos(
-                            dvProfile = dvProfile,
+                        return nonDvDecoders(
+                            profile = HdrBitstreamRewriters.extractDolbyVisionProfile(format),
                             baseInfos = baseInfos,
-                            hevcInfosProvider = {
-                                mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, false)
-                            },
-                            avcInfosProvider = {
-                                mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H264, requiresSecureDecoder, false)
-                            },
+                            secure = requiresSecureDecoder,
+                            tunneling = tunneling,
+                            lookup = mediaCodecSelector::getDecoderInfos,
+                            isDolbyVision = { it.mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true) },
+                            key = { it.name },
                         ).toMutableList()
                     }
 
@@ -334,6 +352,10 @@ internal object DialbirdRenderersFactory {
                         initializationDurationMs: Long,
                     ) {
                         super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
+                        // Record only what the successfully initialized decoder actually received.
+                        val applied = configuration.mediaFormat
+                        configuredUhdRate = applied.containsKey(MediaFormat.KEY_OPERATING_RATE) &&
+                            runCatching { applied.getFloat(MediaFormat.KEY_OPERATING_RATE) >= 60f }.getOrDefault(false)
                         if (manageDecoders) {
                             val software = IptvPlayerPool.isSoftwareCodec(name, configuration.codecInfo.softwareOnly)
                             // Reconcile fallback and explicitly selected codecs, including non-AVC CPU load.
@@ -383,7 +405,7 @@ internal object DialbirdRenderersFactory {
                         tunnelingAudioSessionId: Int,
                     ): MediaFormat {
                         val mediaFormat = super.getMediaFormat(
-                            format,
+                            HdrBitstreamRewriters.formatForCodec(format),
                             codecMimeType,
                             codecMaxValues,
                             codecOperatingRate,
@@ -421,7 +443,10 @@ internal object DialbirdRenderersFactory {
                                 configuredLowLatency = configuredLowLatency,
                                 wantsLowLatency = enableLowLatencyProvider(),
                                 configuredUhdRate = configuredUhdRate,
-                                wantsUhdRate = wantsUhdRate(codecInfo, newFormat),
+                                wantsUhdRate = !configuredUhdRate && canRequestUhdRate(
+                                    codecInfo, newFormat, encrypted = codecInfo.secure || newFormat.drmInitData != null,
+                                    alreadySet = false,
+                                ),
                                 newChannel = changingChannelProvider(),
                                 sameSize = oldFormat.width == newFormat.width && oldFormat.height == newFormat.height,
                             )
@@ -442,13 +467,23 @@ internal object DialbirdRenderersFactory {
                         return super.canReuseCodec(codecInfo, oldFormat, newFormat, allowMediaFormatReplacement)
                     }
 
-                    private fun wantsUhdRate(
+                    private fun canRequestUhdRate(
                         codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
                         format: Format,
-                    ) = needsUhdOperatingRate(
-                        singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
-                        format.width, format.height, format.frameRate, hasOperatingRate = false,
-                    )
+                        encrypted: Boolean,
+                        alreadySet: Boolean,
+                    ) = requestUhdRate(
+                        eligible = needsUhdOperatingRate(
+                            singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
+                            format.width, format.height, format.frameRate, hasOperatingRate = false,
+                        ),
+                        encrypted = encrypted,
+                        alreadySet = alreadySet,
+                    ) {
+                        codecInfo.capabilities?.videoCapabilities?.areSizeAndRateSupported(
+                            format.width, format.height, 60.0,
+                        ) == true
+                    }
 
                     override fun getMediaCodecConfiguration(
                         codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
@@ -459,16 +494,11 @@ internal object DialbirdRenderersFactory {
                         val cfg = super.getMediaCodecConfiguration(codecInfo, format, crypto, codecOperatingRate)
                         val lowLatency = enableLowLatencyProvider()
                         configuredLowLatency = lowLatency
-                        configuredUhdRate = wantsUhdRate(codecInfo, format)
-                        if (!isMultiView && crypto == null && needsUhdOperatingRate(
-                                singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
-                                format.width, format.height, format.frameRate,
-                                cfg.mediaFormat.containsKey(MediaFormat.KEY_OPERATING_RATE),
-                            ) && runCatching {
-                                codecInfo.capabilities?.videoCapabilities?.areSizeAndRateSupported(
-                                    format.width, format.height, 60.0,
-                                ) == true
-                            }.getOrDefault(false)
+                        if (!isMultiView && canRequestUhdRate(
+                                codecInfo, format,
+                                encrypted = crypto != null || codecInfo.secure || format.drmInitData != null,
+                                alreadySet = cfg.mediaFormat.containsKey(MediaFormat.KEY_OPERATING_RATE),
+                            )
                         ) {
                             cfg.mediaFormat.setFloat(MediaFormat.KEY_OPERATING_RATE, 60f)
                         }
@@ -503,8 +533,9 @@ internal object DialbirdRenderersFactory {
                             if (focused != configuredFocus) {
                                 configuredFocus = focused
                                 val qos = checkNotNull(computeMultiViewMediaFormatQos(true, focused, isConstrainedSoc))
-                                val rate = qos.operatingRateFps ?: originalOperatingRate.takeIf { it > 0f }
-                                    ?: format.frameRate.takeIf { it > 0f } ?: declaredFpsProvider().coerceAtLeast(30f)
+                                val rate = qos.operatingRateFps ?: focusedOperatingRate(
+                                    originalOperatingRate, format.frameRate, declaredFpsProvider(),
+                                )
                                 runCatching {
                                     codec.setParameters(android.os.Bundle().apply {
                                         putInt(MediaFormat.KEY_PRIORITY, qos.priority)
@@ -697,6 +728,7 @@ internal object DialbirdRenderersFactory {
      * - Backward-compatible HEVC base-layer profiles (`4`, `7`, `8`): prepend HEVC decoders so
      *   HDR10/SDR base-layer fallback works cleanly.
      * - Backward-compatible AVC base-layer profile (`9`): prepend AVC decoders.
+     * - Profile 10 uses an AV1 base layer.
      * - Profile `5` (IPTPQc2, no backward-compatible base layer): NEVER map to a plain HEVC
      *   decoder; return only genuine `video/dolby-vision` decoders so devices without a DV
      *   decoder fail codec init cleanly and fall back to libmpv `gpu-next`.
@@ -708,6 +740,7 @@ internal object DialbirdRenderersFactory {
         avcInfosProvider: () -> List<T>,
         isDolbyVisionDecoder: (T) -> Boolean = { true },
         keyOf: (T) -> Any? = { it },
+        av1InfosProvider: () -> List<T> = { emptyList() },
     ): List<T> {
         fun mergeUnique(primary: List<T>, secondary: List<T>): List<T> {
             val seen = HashSet<Any?>(primary.size + secondary.size)
@@ -724,22 +757,27 @@ internal object DialbirdRenderersFactory {
             5 -> baseInfos.filter(isDolbyVisionDecoder)
             4, 7, 8 -> mergeUnique(hevcInfosProvider(), baseInfos)
             9 -> mergeUnique(avcInfosProvider(), baseInfos)
+            10 -> mergeUnique(av1InfosProvider(), baseInfos)
             else -> baseInfos
         }
     }
 
-    internal fun resolveNonDvDisplayDecoderInfos(
-        dvProfile: Int?,
-        baseInfos: List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
-        hevcInfosProvider: () -> List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
-        avcInfosProvider: () -> List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
-    ): List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> = resolveNonDvDisplayDecoderInfos(
-        dvProfile = dvProfile,
+    internal fun <T> nonDvDecoders(
+        profile: Int,
+        baseInfos: List<T>,
+        secure: Boolean,
+        tunneling: Boolean,
+        lookup: (String, Boolean, Boolean) -> List<T>,
+        isDolbyVision: (T) -> Boolean,
+        key: (T) -> Any?,
+    ): List<T> = resolveNonDvDisplayDecoderInfos(
+        dvProfile = profile,
         baseInfos = baseInfos,
-        hevcInfosProvider = hevcInfosProvider,
-        avcInfosProvider = avcInfosProvider,
-        isDolbyVisionDecoder = { it.mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true) },
-        keyOf = { it.name },
+        hevcInfosProvider = { lookup(MimeTypes.VIDEO_H265, secure, tunneling) },
+        avcInfosProvider = { lookup(MimeTypes.VIDEO_H264, secure, tunneling) },
+        av1InfosProvider = { lookup(MimeTypes.VIDEO_AV1, secure, tunneling) },
+        isDolbyVisionDecoder = isDolbyVision,
+        keyOf = key,
     )
 
     // The G17 display compositor stopped responding during simultaneous UHD HEVC

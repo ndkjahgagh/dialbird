@@ -183,6 +183,9 @@ class DispatcharrDvrClientTest {
         assertEquals(42, DispatcharrChannelMatcher.resolveServerChannelId(byUuid, serverChannels))
         assertEquals(99, DispatcharrChannelMatcher.resolveServerChannelId(byXc, serverChannels))
         assertEquals(42, DispatcharrChannelMatcher.resolveServerChannelId(byTvg, serverChannels))
+        val ambiguous = serverChannels + serverChannels.first().copy(id = 84, uuid = "different")
+        assertEquals(null, DispatcharrChannelMatcher.resolveServerChannelId(byTvg, ambiguous))
+        assertEquals(42, DispatcharrChannelMatcher.resolveServerChannelId(byUuid, ambiguous))
     }
 
     @Test

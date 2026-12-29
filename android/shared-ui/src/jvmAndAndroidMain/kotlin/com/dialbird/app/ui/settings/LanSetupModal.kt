@@ -2,6 +2,8 @@ package com.dialbird.app.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -14,11 +16,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
@@ -30,7 +42,11 @@ import com.dialbird.app.LanSetupUiState
 import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlatformDialogWindowEffect
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.app.ui.isPageDownKey
+import com.dialbird.app.ui.isPageUpKey
+import kotlinx.coroutines.launch
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.rememberViewportHeightDp
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -51,6 +67,11 @@ fun LanSetupModal(
 ) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val doneFocus = remember { FocusRequester() }
+    val bodyFocus = remember { FocusRequester() }
+    val bodyScroll = rememberScrollState()
+    val scrollable = bodyScroll.canScrollForward || bodyScroll.canScrollBackward
+    val scrollScope = rememberCoroutineScope()
+    val lineStep = with(LocalDensity.current) { 80.dp.toPx() }
     val shortViewport = rememberViewportHeightDp() < 480
     val sasCode = remember(lanSetup.certificateFingerprint) {
         LanTvCloneClient.formatVisualVerificationCode(lanSetup.certificateFingerprint)
@@ -58,6 +79,7 @@ fun LanSetupModal(
 
     // P1-19: AdaptiveDialogScaffold provides window-focus-aware frame-retry TV focus and pinned footer.
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(if (lanSetup.isCloneShareMode) Res.string.tv_clone_share_title else Res.string.source_lan_title),
         onDismissRequest = onDismiss,
         maxWidth = if (shortViewport) 720.dp else 540.dp,
@@ -71,48 +93,74 @@ fun LanSetupModal(
                     label = stringResource(Res.string.source_lan_done_stop),
                     selected = true,
                     focusRequester = doneFocus,
+                    modifier = Modifier.onPreviewKeyEvent { event ->
+                        event.type == KeyEventType.KeyDown && event.isDpadUpKey() &&
+                            scrollable && bodyFocus.requestFocus()
+                    },
                     onClick = onDismiss,
                 )
             }
         },
     ) {
-        PlatformDialogWindowEffect(secure = true)
-        // Recessed PIN + SAS verification card for instant 10-foot TV legibility
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(SourceInsetShape)
-                .background(DialbirdObsidian)
-                .border(1.dp, DialbirdAccentText.copy(alpha = 0.55f), SourceInsetShape)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                stringResource(Res.string.source_lan_pin, LocaleFormatters.bidiWrap(lanSetup.pin, isRtl)),
-                color = DialbirdAccentText,
-                style = TabularTextStyle,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            if (lanSetup.isCloneShareMode && sasCode.isNotEmpty()) {
+        // A Dialog can be shorter than the host composition. Reserve enough room to read
+        // the complete fingerprint by scrolling the PIN as well on short windows.
+        val pinScrolls = rememberViewportHeightDp() < 360 * LocalDensity.current.fontScale
+        val pinCard: @Composable () -> Unit = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SourceInsetShape)
+                    .background(DialbirdObsidian)
+                    .border(1.dp, DialbirdAccentText.copy(alpha = 0.55f), SourceInsetShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
-                    stringResource(Res.string.tv_clone_sas_code_label, LocaleFormatters.bidiWrap(sasCode, isRtl)),
-                    color = DialbirdLiveGreen,
+                    stringResource(Res.string.source_lan_pin, LocaleFormatters.bidiWrap(lanSetup.pin, isRtl)),
+                    color = DialbirdAccentText,
                     style = TabularTextStyle,
-                    fontSize = 18.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                 )
+                if (lanSetup.isCloneShareMode && sasCode.isNotEmpty()) {
+                    Text(
+                        stringResource(Res.string.tv_clone_sas_code_label, LocaleFormatters.bidiWrap(sasCode, isRtl)),
+                        color = DialbirdLiveGreen,
+                        style = TabularTextStyle,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
+        if (!pinScrolls) pinCard()
 
         val setupQrDesc = stringResource(Res.string.a11y_setup_qr)
+        var bodyFocused by remember { mutableStateOf(false) }
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f, fill = false)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .focusRequester(bodyFocus)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    val forward = event.isDpadDownKey() || event.isPageDownKey()
+                    if (!forward && !event.isDpadUpKey() && !event.isPageUpKey()) return@onPreviewKeyEvent false
+                    if (forward && !bodyScroll.canScrollForward) return@onPreviewKeyEvent doneFocus.requestFocus()
+                    if (!forward && !bodyScroll.canScrollBackward) return@onPreviewKeyEvent false
+                    val page = event.isPageDownKey() || event.isPageUpKey()
+                    val pageStep = bodyScroll.viewportSize * 0.9f
+                    val step = if (page) pageStep else minOf(lineStep, pageStep)
+                    scrollScope.launch { bodyScroll.scrollBy(if (forward) step else -step) }
+                    true
+                }
+                .onFocusChanged { bodyFocused = it.isFocused }
+                .focusable(enabled = scrollable)
+                .border(2.dp, if (bodyFocused) DialbirdAccentText else Color.Transparent, SourceInsetShape)
+                .padding(6.dp)
+                .verticalScroll(bodyScroll),
         ) {
-            val shortWide = shortViewport && maxWidth >= 460.dp
+            val shortWide = shortViewport && !pinScrolls && maxWidth >= 460.dp
             val qrImage: @Composable () -> Unit = {
                 lanSetup.qrMatrix?.let { matrix ->
                     Box(
@@ -161,6 +209,7 @@ fun LanSetupModal(
                     color = DialbirdWhite,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                 )
             }
             if (shortWide) {
@@ -175,7 +224,12 @@ fun LanSetupModal(
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    qrImage()
+                    if (pinScrolls) pinCard()
+                    if (lanSetup.qrMatrix != null) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            qrImage()
+                        }
+                    }
                     verification()
                 }
             }

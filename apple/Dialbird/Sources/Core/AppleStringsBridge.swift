@@ -312,7 +312,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         preferredLanguages: [String]? = nil
     ) -> [String] {
         guard !availableKeys.isEmpty else { return [] }
-        let availableList = Array(availableKeys)
+        // Foundation can choose the first available localization if none match.
+        // A Set's order must never decide the fallback language.
+        let availableList = availableKeys.sorted { lhs, rhs in
+            if lhs == "en" || rhs == "en" { return lhs == "en" && rhs != "en" }
+            return lhs < rhs
+        }
         var ordered: [String] = []
         func appendUnique(_ key: String) {
             if availableKeys.contains(key), !ordered.contains(key) {
@@ -331,6 +336,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         }
 
         let clean = DialbirdLocales.normalizedTag(languageTag)
+        matchCaseInsensitive(DialbirdLocales.resolvedTag(clean, preferredLanguages: preferredLanguages))
         if !clean.isEmpty {
             matchCaseInsensitive(clean)
             for pref in Bundle.preferredLocalizations(from: availableList, forPreferences: [clean, languageTag]) {
@@ -450,7 +456,8 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         if let (loctable, localeKeys) = loadLoctableSnapshot(for: languageTag) {
             for locKey in localeKeys {
                 guard let value = loctable[locKey]?[resourceKey] else { continue }
-                let effectiveTag = languageTag.isEmpty ? locKey : languageTag
+                // A key absent in the selected language follows the source table's plural rules.
+                let effectiveTag = locKey
                 if let dict = value as? [String: Any],
                    let resolved = Self.resolvePluralEntry(dict, count: count, languageTag: effectiveTag) {
                     return resolved
@@ -482,7 +489,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
     }
 
     static func cldrPluralCategory(for count: Int, languageTag: String) -> String {
-        let n = abs(count)
+        let n = count.magnitude
         let lang = (languageTag.isEmpty ? (Locale.current.language.languageCode?.identifier ?? "en") : languageTag)
             .lowercased()
         if lang.hasPrefix("zh") || lang.hasPrefix("ja") || lang.hasPrefix("ko") {

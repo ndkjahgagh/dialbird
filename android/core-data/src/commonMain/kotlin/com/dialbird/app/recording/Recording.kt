@@ -72,6 +72,8 @@ data class Recording(
     val smbTargetId: String? = null,
     /** Strictest guide rating in the recorded window when it was booked; blank when the guide had none. */
     @ColumnInfo(defaultValue = "''") val contentRating: String = "",
+    /** Null for manual, imported or legacy bookings whose owner cannot be proved. */
+    val autoRuleId: String? = null,
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"
@@ -190,6 +192,12 @@ interface RecordingDao {
 
     @Query("UPDATE recordings SET title=:title WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledTitle(id: String, title: String): Int
+
+    @Query("UPDATE recordings SET contentRating=:rating WHERE id=:id AND status='Scheduled' AND contentRating='' AND startMs=:start AND endMs=:end")
+    suspend fun fillScheduledRating(id: String, start: Long, end: Long, rating: String): Int
+
+    @Query("DELETE FROM recordings WHERE id=:id AND autoRuleId=:rule AND status='Dismissed'")
+    suspend fun deleteRuleDismissal(id: String, rule: String): Int
 
     // M51: Remap a scheduled recording's channelId by primary key (safe against chained old1->old2->new3 swaps).
     @Query("UPDATE recordings SET channelId=:newChannelId WHERE id=:id AND status='Scheduled'")

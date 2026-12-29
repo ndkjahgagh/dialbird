@@ -34,15 +34,29 @@ enum DialbirdLocales {
         [DialbirdLocaleOption(tag: "", nativeName: systemDefaultLabel)] + supported
     }
 
+    // Use the language actually served by the catalog, even when the system's
+    // first choice is unavailable or a synced preference came from a different platform.
+    static func resolvedTag(_ raw: String, preferredLanguages: [String]? = nil) -> String {
+        let clean = normalizedTag(raw)
+        let candidates = clean.isEmpty ? (preferredLanguages ?? Locale.preferredLanguages) : [clean]
+        for candidate in candidates {
+            let tag = normalizedTag(candidate)
+            if supported.contains(where: { $0.tag == tag }) { return tag }
+        }
+        return "en"
+    }
+
     static func normalizedTag(_ raw: String) -> String {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "_", with: "-")
         if clean.isEmpty { return "" }
         let lower = clean.lowercased()
-        if lower == "zh" || lower == "zh-cn" || lower == "zh-sg" || lower == "zh-hans" {
+        if lower == "zh" || ["zh-cn", "zh-sg", "zh-hans"].contains(where: {
+            lower == $0 || lower.hasPrefix($0 + "-")
+        }) {
             return "zh-Hans"
         }
-        if lower == "pt" || lower == "pt-br" {
+        if lower == "pt" || lower.hasPrefix("pt-") {
             return "pt-BR"
         }
         if let exact = supported.first(where: { $0.tag.caseInsensitiveCompare(clean) == .orderedSame }) {

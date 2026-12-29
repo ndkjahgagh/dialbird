@@ -82,8 +82,9 @@ internal class StoreBootstrapCoordinator(
         } else {
             restoredSectionRaw
         }
-        val restoredBucket = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET)
-        val restoredSearch = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH).orEmpty()
+        // Never restore private directory text or group names before the profile and grants are known.
+        storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET, null)
+        storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH, null)
         val initialUx = UxPreferencesStore.readUxSettings(prefs)
         val initialWatchlist = if (autoStartStartupLoads) emptyList() else
             UxPreferencesStore.readVodWatchlist(prefs, profileId = UserProfileEntity.DEFAULT_ID)
@@ -94,8 +95,6 @@ internal class StoreBootstrapCoordinator(
         val initialState = MainUiState(
             parent = parental.rules(),
             activeSection = restoredSection,
-            selectedBucket = restoredBucket,
-            directorySearchQuery = restoredSearch,
             tvGuideGridMode = prefs.getBoolean("tv_guide_grid_mode", true),
             isTvDevice = isTv,
             supportsHandheldPip = storePlatform.supportsHandheldPip(),
@@ -411,7 +410,7 @@ internal class StoreBootstrapCoordinator(
                 if (catalogProjection.catalogProjectionGen.get() == 0L) {
                     withContext(mainImmediate) {
                         if (catalogProjection.catalogProjectionGen.get() == 0L) {
-                            catalogProjection.enabledChannelsById = emptyMap()
+                            catalogProjection.clearProfileIndexes()
                             uiStateHolder.update { cur ->
                                 if (!cur.catalogFromDatabase && cur.hasLoadedCatalog) {
                                     cur.copy(

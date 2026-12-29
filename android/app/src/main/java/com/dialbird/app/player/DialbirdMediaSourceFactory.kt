@@ -3,6 +3,7 @@ package com.dialbird.app.player
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.ParserException
@@ -562,7 +563,7 @@ internal object DialbirdMediaSourceFactory {
     ): MediaSource {
         val isAnySmb = PlexSmbUri.isAnySmbUri(request.url)
         val isFileUri = request.url.trim().startsWith("file://", ignoreCase = true) ||
-            runCatching { Uri.parse(request.url.trim()).scheme.equals("file", ignoreCase = true) }.getOrDefault(false)
+            runCatching { request.url.trim().toUri().scheme.equals("file", ignoreCase = true) }.getOrDefault(false)
         val parsedSmbTarget = if (isAnySmb) PlexSmbUri.parseAnySmbUri(request.url) else null
         val outboundHeaders = if (IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER in request.headers) {
             request.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER

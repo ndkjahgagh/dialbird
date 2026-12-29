@@ -328,9 +328,19 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     }
 
     func unpair() throws {
+        guard let expected = currentServer else { return }
+        try forgetPairing(ifCurrent: expected)
+    }
+
+    private func forgetPairing(ifCurrent expected: CompanionServerRecord) throws {
         try ensurePairingMutationAllowed()
-        try keychain.deleteValue(forKey: Self.keychainKey)
         lock.lock()
+        guard pairedServer == expected else {
+            lock.unlock()
+            return
+        }
+        do { try keychain.deleteValue(forKey: Self.keychainKey) }
+        catch { lock.unlock(); throw error }
         pairedServer = nil
         let proxy = loopbackProxy
         loopbackProxy = nil
@@ -351,8 +361,8 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
                 method: "POST",
                 resourceTimeout: 3.0
             )
+            try forgetPairing(ifCurrent: server)
         }
-        try unpair()
     }
 
     func probe(host: String, port: Int = 44789) async throws -> String {
@@ -432,12 +442,13 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         guard let str = String(data: raw, encoding: .utf8) else {
             throw AppleKeychainError.stringEncodingFailed
         }
+        try Task.checkCancellation()
         try ensurePairingMutationAllowed()
-        try keychain.writeString(str, forKey: Self.keychainKey)
-        lock.lock()
-        pairedServer = record
-        let notify = onPairingChanged
-        lock.unlock()
+        let notify = try lock.withLock {
+            try keychain.writeString(str, forKey: Self.keychainKey)
+            pairedServer = record
+            return onPairingChanged
+        }
         invalidateApiSessions()
         notify?()
         return record
@@ -476,9 +487,10 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         item: Recording,
         applyPadding: Bool = false,
         trims: [CompanionWindowTrimPayload] = [],
-        originDevice: String
+        originDevice: String,
+        server: CompanionServerRecord
     ) async throws -> CompanionRecordingItem {
-        guard let server = currentServer else {
+        guard currentServer == server else {
             throw NSError(domain: "LanCompanion", code: -10, userInfo: [
                 NSLocalizedDescriptionKey: "DVR scheduling requires a paired LAN DVR Companion."
             ])
@@ -504,6 +516,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         return try await Self.confirmSchedule(
             payload: payload,
             submit: {
+                guard self.currentServer == server else { throw URLError(.cancelled) }
                 let (data, _) = try await self.authorizedRequest(
                     server: server, path: "/api/dvr/recordings/schedule", method: "POST", body: body,
                     resourceTimeout: Self.scheduleRequestDeadline
@@ -522,7 +535,13 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         var serverError: Error?
         do {
             let receipt = try await submit()
-            if let confirmed = confirmedSchedule(receipt, trims: payload.trims, from: receipt.appliedTrims ?? []) {
+            // A compatible pre-existing slot may return its own recording ID.
+            let matchesSlot = payload.applyPadding ||
+                (receipt.startMs == payload.startMs && receipt.endMs == payload.endMs)
+            let matchesRequest = receipt.id == payload.id ||
+                (!payload.applyPadding && receipt.title == payload.title && !receipt.title.isEmpty)
+            if matchesSlot && matchesRequest,
+               let confirmed = confirmedSchedule(receipt, trims: payload.trims, from: receipt.appliedTrims ?? []) {
                 return confirmed
             }
         } catch {
@@ -559,7 +578,9 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             Recording.Companion.shared.SCHEDULED, Recording.Companion.shared.ACTIVE,
             Recording.Companion.shared.COMPLETE, Recording.Companion.shared.PARTIAL,
         ]
-        guard acceptedStatuses.contains(main.status), main.endMs > main.startMs else { return nil }
+        guard acceptedStatuses.contains(main.status), main.endMs > main.startMs,
+              AppleDvrBridge.sanitizedRecordingId(main.id) == main.id,
+              !main.channelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var confirmed = main
         var applied: [CompanionRecordingItem] = []
@@ -650,8 +671,9 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         }
     }
 
-    func cancelRecording(id: String) async throws {
-        guard let server = currentServer, let encId = Self.encodedPathId(id) else { return }
+    func cancelRecording(id: String, expectedServer: CompanionServerRecord? = nil) async throws {
+        guard let server = currentServer, expectedServer == nil || expectedServer == server,
+              let encId = Self.encodedPathId(id) else { return }
         _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)/cancel", method: "POST")
     }
 
@@ -700,10 +722,12 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
 
     /// Starts or returns a localhost loopback proxy URL that authenticates with the Windows PC
     /// using the pinned TLS certificate + Bearer token so AVPlayer/MPVKit can stream seamlessly.
-    func playbackLoopbackUrl(recordingId: String, partIndex: Int = 0) -> String? {
+    func playbackLoopbackUrl(
+        recordingId: String, partIndex: Int = 0, expectedServer: CompanionServerRecord? = nil
+    ) -> String? {
         guard let safeId = Self.encodedPathId(recordingId) else { return nil }
         lock.lock()
-        guard let server = pairedServer else {
+        guard let server = pairedServer, expectedServer == nil || expectedServer == server else {
             lock.unlock()
             return nil
         }
@@ -722,7 +746,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             return nil
         }
         lock.lock()
-        let stillActive = (loopbackProxy === proxy && pairedServer != nil)
+        let stillActive = (loopbackProxy === proxy && pairedServer == server)
         lock.unlock()
         return stillActive ? url : nil
     }

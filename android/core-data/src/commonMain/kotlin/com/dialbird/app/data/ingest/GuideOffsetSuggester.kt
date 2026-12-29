@@ -85,7 +85,7 @@ object GuideOffsetSuggester {
                 }
             }
             for ((shiftMin, peers) in nonZeroByShift) {
-                if (peers.size < 2) continue
+                if (peers.size < 2 || peers.size * 2 <= sourceIds.size) continue
                 var agreeingPairFound = false
                 outer@ for (i in 0 until peers.size) {
                     for (j in i + 1 until peers.size) {

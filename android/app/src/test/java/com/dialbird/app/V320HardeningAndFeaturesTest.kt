@@ -390,6 +390,11 @@ class V320HardeningAndFeaturesTest {
                 )
             )
 
+            val missing = saved?.copy(subtitleMode = SavedSubtitleMode.SELECTED, subtitle = saved.audio?.copy(language = "es"))
+            assertEquals(SubtitleApplyDecision.TurnOff, VodTrackMatcher.resolveSubtitleDecision(listOf(subTrack), missing, "off"))
+            assertFalse(VodTrackMatcher.isSubtitlePreferenceSatisfied(listOf(subTrack), missing, "off"))
+            assertTrue(VodTrackMatcher.isSubtitlePreferenceSatisfied(listOf(subTrack.copy(isSelected = false)), missing, "off"))
+
             // Verify LRU eviction strictly bounds entries to MAX_ENTRIES = 500.
             for (i in 0..520) {
                 store.saveAudio("jf_item:item_$i", trackEn, nowMs = 10_000L + i)
@@ -690,7 +695,7 @@ class V320HardeningAndFeaturesTest {
             explicitBackup = null,
             sourceTypeBySourceId = sourceTypes,
             healthTiers = emptyMap(),
-            verifiedStats = mapOf("c_4k" to VerifiedStreamStats(3840, 2160, 60, "HDR10", 1, 100L)),
+            verifiedStats = mapOf("c_4k" to VerifiedStreamStats(3840, 2160, 60, "HDR10", uhd.title.hashCode(), 100L)),
             allowsChannel = { true },
         )
         assertEquals(listOf("c_4k", "c_fhd", "c_hd"), options.map { it.channelId })

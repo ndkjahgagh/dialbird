@@ -1,6 +1,5 @@
 package com.dialbird.app.reminder
 
-import com.dialbird.app.data.config.runSuspendCatching
 import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationManager
@@ -13,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
 import com.dialbird.app.data.config.EnabledAppModules
@@ -28,11 +28,7 @@ import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.vm.ProfileController
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -73,116 +69,110 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 return
             }
             ReminderScheduler.ACTION_FIRE_REMINDER -> {
-                val pending = goAsync()
-                receiverScope.launch {
-                    try {
-                        handleReminderFired(appContext, intent)
-                    } catch (e: Exception) {
-                        runCatching { android.util.Log.w("ReminderAlarmReceiver", "Reminder alarm handling failed", e) }
-                    } finally {
-                        pending.finish()
-                    }
-                }
+                val id = extractReminderIdFromIntent(intent)?.takeIf { it.isNotBlank() } ?: return
+                ReminderScheduler.enqueueDelivery(appContext, id)
             }
-        }
-    }
-
-    private suspend fun handleReminderFired(context: Context, intent: Intent) {
-        val reminderId = extractReminderIdFromIntent(intent) ?: return
-        if (reminderId.isBlank()) return
-
-        val db = DialbirdDatabase.getInstance(context)
-        // M168: Bound only the pre-delivery Room reads inside the 8s timeout; never wrap post/markFired
-        // so a slow sync write lock cannot cancel notification delivery after markFired runs.
-        val evaluated = withTimeoutOrNull(FIRE_HANDLER_TIMEOUT_MS) {
-            val reminder = db.reminderDao().getPending().firstOrNull { it.reminderId == reminderId }
-                ?: return@withTimeoutOrNull null to null
-
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: UserProfileEntity.DEFAULT_ID
-            val ownerProfileId = ReminderScheduler.readReminderOwnerProfile(context, reminderId)
-            val activeProfile = runSuspendCatching {
-                db.userProfileDao().getById(savedProfileId)
-            }.getOrNull()
-            val ownerProfile = if (ownerProfileId == savedProfileId) {
-                activeProfile
-            } else {
-                runSuspendCatching {
-                    db.userProfileDao().getById(ownerProfileId)
-                }.getOrNull() ?: runSuspendCatching {
-                    db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
-                }.getOrNull()
-            }
-            val rawRules = ParentalControls(context).rules()
-            val channel = if (reminder.channelId.isNotBlank()) {
-                runSuspendCatching { db.channelDao().getById(reminder.channelId) }.getOrNull()
-            } else null
-            val pref = if (reminder.channelId.isNotBlank()) {
-                runSuspendCatching { db.channelPrefDao().getById(reminder.channelId) }.getOrNull()
-            } else null
-            val source = channel?.let {
-                runSuspendCatching { db.playlistSourceDao().getById(it.sourceId) }.getOrNull()
-            }
-
-            val decision = evaluateReminderDelivery(
-                reminder = reminder,
-                activeProfile = activeProfile,
-                ownerProfile = ownerProfile,
-                rawRules = rawRules,
-                channel = channel,
-                pref = pref,
-                source = source,
-            )
-            reminder to decision
-        }
-
-        if (evaluated == null) {
-            // Pre-delivery reads timed out while fired is still 0; re-arm pending reminders.
-            ReminderScheduler.enqueueReschedule(context)
-            return
-        }
-        val (reminder, decision) = evaluated
-        if (reminder == null || decision == null) return
-
-        when (decision) {
-            ReminderDeliveryDecision.MARK_FIRED_SKIP -> {
-                withContext(NonCancellable) {
-                    db.reminderDao().markFired(reminderId)
-                    ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
-                }
-                return
-            }
-            ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING -> {
-                // Keep fired=0 so adult reminders firing while Kids profile is temporarily active
-                // (or during a transient Room lookup failure) are never permanently burned.
-                return
-            }
-            ReminderDeliveryDecision.DELIVER -> Unit
-        }
-
-        if (ForegroundReminderCoordinator.tryHandleInForeground(reminder)) {
-            // App is in foreground and has synchronously claimed this reminder for an in-app
-            // auto-tune banner; keep fired=0 until tuned, dismissed, or handed off on backgrounding.
-            return
-        }
-
-        // M168 & M238: Post the notification FIRST; if notifications or Android 13+ POST_NOTIFICATIONS
-        // are denied, leave fired=0 so the foreground watcher can still present the reminder later.
-        val posted = postReminderNotificationNow(context, reminder)
-        if (!posted) return
-
-        withContext(NonCancellable) {
-            db.reminderDao().markFired(reminderId)
-            ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
         }
     }
 
     companion object {
+        internal suspend fun handleReminderFired(context: Context, reminderId: String) {
+            val db = DialbirdDatabase.getInstance(context)
+            // M168: Bound only the pre-delivery Room reads inside the 8s timeout; never wrap post/markFired
+            // so a slow sync write lock cannot cancel notification delivery after markFired runs.
+            val evaluated = withTimeoutOrNull(FIRE_HANDLER_TIMEOUT_MS) {
+                val reminder = db.reminderDao().getPending().firstOrNull { it.reminderId == reminderId }
+                    ?: return@withTimeoutOrNull null to null
+
+                if (!isDue(reminder.triggerEpochSec, System.currentTimeMillis() / 1000L)) {
+                    return@withTimeoutOrNull null to null
+                }
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: UserProfileEntity.DEFAULT_ID
+                val ownerProfileId = ReminderScheduler.readReminderOwnerProfile(context, reminderId)
+                // Exceptions must reach the worker retry path. Only a successful empty
+                // lookup is evidence that a source, preference or profile disappeared.
+                val activeProfile = db.userProfileDao().getById(savedProfileId)
+                val ownerProfile = if (ownerProfileId == savedProfileId) activeProfile else {
+                    db.userProfileDao().getById(ownerProfileId)
+                        ?: db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+                }
+                val rawRules = ParentalControls(context).rules()
+                val channel = if (reminder.channelId.isNotBlank()) {
+                    db.channelDao().getById(reminder.channelId)
+                } else null
+                val pref = if (reminder.channelId.isNotBlank()) {
+                    db.channelPrefDao().getById(reminder.channelId)
+                } else null
+                val source = channel?.let {
+                    db.playlistSourceDao().getById(it.sourceId)
+                }
+
+                val decision = evaluateReminderDelivery(
+                    reminder = reminder,
+                    activeProfile = activeProfile,
+                    ownerProfile = ownerProfile,
+                    rawRules = rawRules,
+                    channel = channel,
+                    pref = pref,
+                    source = source,
+                )
+                val show = decision != ReminderDeliveryDecision.DELIVER ||
+                    com.dialbird.app.vm.ReminderProgrammePolicy.allows(
+                        db, reminder, channel, pref,
+                        ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, checkNotNull(ownerProfile))),
+                        ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, checkNotNull(activeProfile))),
+                    )
+                reminder to if (show) decision else ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING
+            }
+
+            checkNotNull(evaluated) { "Reminder lookup timed out" }
+            val (reminder, decision) = evaluated
+            if (reminder == null || decision == null) return
+
+            when (decision) {
+                ReminderDeliveryDecision.MARK_FIRED_SKIP -> {
+                    withContext(NonCancellable) {
+                        db.reminderDao().markFired(reminderId)
+                        ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+                    }
+                    return
+                }
+                ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING -> {
+                    // Keep fired=0 so adult reminders firing while Kids profile is temporarily active
+                    // (or during a transient Room lookup failure) are never permanently burned.
+                    return
+                }
+                ReminderDeliveryDecision.DELIVER -> Unit
+            }
+
+            if (ForegroundReminderCoordinator.tryHandleInForeground(reminder)) {
+                // App is in foreground and has synchronously claimed this reminder for an in-app
+                // auto-tune banner; keep fired=0 until tuned, dismissed, or handed off on backgrounding.
+                return
+            }
+
+            // M168 & M238: Post the notification FIRST; if notifications or Android 13+ POST_NOTIFICATIONS
+            // are denied, leave fired=0 so the foreground watcher can still present the reminder later.
+            val posted = postReminderNotificationNow(context, reminder)
+            if (!posted) return
+
+            withContext(NonCancellable) {
+                db.reminderDao().markFired(reminderId)
+                ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+            }
+        }
+
+        internal fun isDue(trigger: Long, now: Long): Boolean =
+            trigger in (now - ReminderScheduler.MAX_LATE_WINDOW_SEC)..now
+
+        internal fun channelAllowsPosting(importance: Int?): Boolean =
+            importance != null && importance != NotificationManager.IMPORTANCE_NONE
+
         private const val FIRE_HANDLER_TIMEOUT_MS = 8_000L
-        private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val moduleJson = Json { ignoreUnknownKeys = true }
 
         /**
@@ -299,6 +289,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
 
             val localized = AppLocaleContext.wrap(context)
             ReminderScheduler.ensureNotificationChannel(localized)
+            if (!channelAllowsPosting(manager.getNotificationChannel(ReminderScheduler.NOTIFICATION_CHANNEL_ID)?.importance)) return false
 
             val watchIntent = buildWatchReminderIntent(context, reminder)
 
@@ -318,6 +309,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 .setContentTitle(title)
                 .setContentText(body)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(watchPendingIntent)
@@ -364,7 +356,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(fresh)
                 // Synchronous commit prevents an immediate process kill from losing the freshly
                 // generated secret after posting a PendingIntent notification carrying it.
-                prefs.edit().putString(PREF_INTENT_SECRET, encoded).commit()
+                prefs.edit(commit = true) { putString(PREF_INTENT_SECRET, encoded) }
                 cachedToken = encoded
                 encoded
             }

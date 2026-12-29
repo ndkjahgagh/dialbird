@@ -20,6 +20,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.collapse
+import androidx.compose.ui.semantics.expand
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
@@ -44,6 +48,7 @@ import com.dialbird.app.vm.ProviderHealth
 import com.dialbird.app.vm.StreamOutcome
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+import org.jetbrains.compose.resources.StringResource
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -53,10 +58,25 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
     val names = remember(state.sources, fallback) { backupProviderNames(state.sources, fallback) }
     if (names.isEmpty()) return
     var expanded by remember(state.activeProfile.id) { mutableStateOf(false) }
+    val disclosureState = stringResource(if (expanded) Res.string.a11y_expanded else Res.string.a11y_collapsed)
     DialbirdActionPill(
         label = stringResource(Res.string.provider_health_title),
         selected = expanded,
         accentTint = DialbirdGold,
+        modifier = Modifier.semantics {
+            stateDescription = disclosureState
+            if (expanded) {
+                collapse {
+                    expanded = false
+                    true
+                }
+            } else {
+                expand {
+                    expanded = true
+                    true
+                }
+            }
+        },
         onClick = { expanded = !expanded },
     )
     if (!expanded) return
@@ -127,8 +147,8 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
         val isHorizonFrozen = GuideHealthPolicy.isHorizonFrozen(guide)
         Detail(
             text = listOfNotNull(
-                stringResource(Res.string.provider_health_channels) + " " + source.lastSyncChannelCount,
-                guide?.takeIf { it.epgConfigured }?.let { stringResource(Res.string.provider_health_programs) + " " + it.programsKept },
+                metric(Res.string.provider_health_channels, source.lastSyncChannelCount),
+                guide?.takeIf { it.epgConfigured }?.let { metric(Res.string.provider_health_programs, it.programsKept) },
                 if (hasSyncErr) stringResource(Res.string.provider_health_sync_error) else null,
                 if (isHorizonFrozen) stringResource(Res.string.provider_health_epg_frozen) else null,
             ).joinToString("  ·  "),
@@ -148,8 +168,8 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
         Detail(
             listOf(
                 stringResource(capacity),
-                stringResource(Res.string.provider_health_recording) + " " + recordings.count { it.status == Recording.ACTIVE },
-                stringResource(Res.string.provider_health_scheduled) + " " + recordings.count { it.status == Recording.SCHEDULED },
+                metric(Res.string.provider_health_recording, recordings.count { it.status == Recording.ACTIVE }),
+                metric(Res.string.provider_health_scheduled, recordings.count { it.status == Recording.SCHEDULED }),
             ).joinToString("  ·  "),
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -171,6 +191,10 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
 }
 
 @Composable
+private fun metric(label: StringResource, value: Any): String =
+    stringResource(Res.string.provider_health_metric, stringResource(label), value.toString())
+
+@Composable
 private fun PlaybackStatistics(health: ProviderHealth) {
     if (health.samples.isEmpty()) {
         Detail(stringResource(Res.string.provider_health_none))
@@ -186,18 +210,23 @@ private fun PlaybackStatistics(health: ProviderHealth) {
     val scorePct = stringResource(Res.string.settings_unit_percent_fmt, score.toString())
     Detail(
         listOfNotNull(
-            stringResource(Res.string.provider_health_reliability) + " $scorePct ($pictures/$total)",
-            if (median == null) null else stringResource(Res.string.provider_health_picture) + " " + stringResource(Res.string.settings_unit_ms_fmt, median.toString()),
+            metric(Res.string.provider_health_reliability, "$scorePct ($pictures/$total)"),
+            if (median == null) null else metric(Res.string.provider_health_picture, stringResource(Res.string.settings_unit_ms_fmt, median.toString())),
         ).joinToString("  ·  "),
     )
     Detail(
         listOf(
-            stringResource(Res.string.provider_health_stalls) + " $stalls",
-            stringResource(Res.string.provider_health_refusals) + " $denied",
-            stringResource(Res.string.provider_health_other) + " $other",
+            metric(Res.string.provider_health_stalls, stalls),
+            metric(Res.string.provider_health_refusals, denied),
+            metric(Res.string.provider_health_other, other),
         ).joinToString("  ·  "),
     )
-    Text(stringResource(Res.string.provider_health_latest), color = DialbirdAccentText, fontSize = 14.sp)
+    Text(
+        stringResource(Res.string.provider_health_latest),
+        color = DialbirdAccentText,
+        fontSize = 14.sp,
+        modifier = Modifier.semantics { heading() },
+    )
     health.samples.takeLast(5).asReversed().forEach { sample ->
         val outcome = when (sample.outcome) {
             StreamOutcome.PICTURE -> Res.string.provider_health_rendered

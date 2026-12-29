@@ -1,6 +1,8 @@
 package com.dialbird.app.ui.player
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,7 +23,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
+import com.dialbird.app.ui.captionForegroundForOutput
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,7 +60,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 private const val MAX_DELAYED_CUE_QUEUE_SIZE = 2048
 private const val SUBTITLE_SEEK_DISCONTINUITY_THRESHOLD_MS = 2_500L
@@ -236,20 +242,9 @@ internal fun LiveSubtitleOverlayContent(
     val normalizedStyle = remember(captionStyle) { captionStyle.normalized() }
     val followSystem = remember(normalizedStyle) { PlayQualityPolicies.shouldFollowSystemCaptions(normalizedStyle) }
     val effectiveStyle = remember(normalizedStyle, isHdr) {
-        if (!isHdr) {
-            normalizedStyle
-        } else {
-            val rawColor = normalizedStyle.textColorArgb
-            val a = (rawColor ushr 24) and 0xFF
-            val r = (rawColor ushr 16) and 0xFF
-            val g = (rawColor ushr 8) and 0xFF
-            val b = rawColor and 0xFF
-            val hdrArgb = (((a * 0.88f).roundToInt().coerceIn(0, 255)) shl 24) or
-                (((r * 0.78f).roundToInt().coerceIn(0, 255)) shl 16) or
-                (((g * 0.78f).roundToInt().coerceIn(0, 255)) shl 8) or
-                ((b * 0.78f).roundToInt().coerceIn(0, 255))
-            normalizedStyle.copy(textColorArgb = hdrArgb)
-        }
+        if (!isHdr) normalizedStyle else normalizedStyle.copy(
+            textColorArgb = captionForegroundForOutput(normalizedStyle.textColorArgb, isHdr),
+        )
     }
     // UI-P1-11 + UI-PB-P1-8: Positive offsets delay cue presentation here with pause suspension
     // and seek discontinuity flushing; negative offsets are applied early inside IptvPlayerPool.
@@ -326,6 +321,7 @@ internal fun LiveSubtitleOverlayContent(
         cues = delayState.displayedCues,
         captionStyle = effectiveStyle,
         systemCaptionStyleEnabled = followSystem,
+        isHdr = isHdr,
         modifier = modifier,
     )
 }
@@ -403,8 +399,11 @@ internal fun EdgeSubtitleSyncBar(
     Column(
         modifier = Modifier
             .clip(PlayerHudCardShape)
-            .background(Color(0xE8080D0B))
+            .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.94f))
+            .focusGroup()
+            .pointerInput(Unit) { detectTapGestures(onTap = { }) }
             .border(1.dp, PlayerAccent, PlayerHudCardShape)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),

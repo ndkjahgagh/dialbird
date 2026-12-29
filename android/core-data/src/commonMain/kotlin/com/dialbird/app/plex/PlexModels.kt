@@ -371,6 +371,7 @@ data class PlexPlaybackPlan(
     val trackScope: String? = null,
     val automaticSubtitles: Boolean = false,
     val owner: PlexSessionOwner? = null,
+    val requestedBitrateKbps: Int = 0,
 ) {
     /** Plex uses 0 for explicit Off. null keeps automatic track selection. */
     val clientSubtitlesDisabled: Boolean get() = selectedSubtitleStreamId == 0L || subtitlesBurnedIn

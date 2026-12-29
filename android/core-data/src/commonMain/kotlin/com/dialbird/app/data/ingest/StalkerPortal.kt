@@ -46,7 +46,7 @@ class StalkerPortal(
     private val endpointRef = atomic<ParsedHttpUrl?>(null)
     private val resolvedEndpointRef = atomic<ParsedHttpUrl?>(null)
     private val tokenRef = atomic("")
-    private val censoredVodCategoriesRef = atomic<Set<String>>(emptySet())
+    private val vodCategoriesRef = atomic<Map<String, VodCategory>?>(null)
     private val connectedRef = atomic(false)
     private val connectingRef = atomic(false)
 
@@ -428,17 +428,15 @@ class StalkerPortal(
     suspend fun vodCategoriesAsync(): List<VodCategory> {
         val out = ArrayList<VodCategory>()
         val seenIds = HashSet<String>()
-        val censoredIds = HashSet<String>()
         for (group in callAsync("vod", "get_categories").rows()) {
             val id = group.string("id").trim()
             val title = SmartChannelMapper.sanitizeMetadataField(group.string("title")).trim()
             val adult = isCensored(group.string("censored"))
             if (id.isNotEmpty() && id != "*" && title.isNotEmpty() && seenIds.add(id)) {
-                if (adult) censoredIds.add(id)
                 out.add(VodCategory(id = id, name = title, kind = VodKind.MOVIE, isAdult = adult))
             }
         }
-        censoredVodCategoriesRef.value = censoredIds
+        vodCategoriesRef.value = out.associateBy { it.id }
         return out
     }
 
@@ -459,6 +457,8 @@ class StalkerPortal(
             put("p", page.coerceAtLeast(1).toString())
             if (searchQuery.isNotBlank()) put("search", searchQuery.trim())
         }
+        val wildcard = categoryId.isBlank() || categoryId == "*"
+        val categories = vodCategoriesRef.value ?: vodCategoriesAsync().associateBy { it.id }
         val reply = callAsync("vod", "get_ordered_list", params)
         val rows = reply.rows()
         val pageInfo = reply as? JsonObject
@@ -478,21 +478,25 @@ class StalkerPortal(
                 ?.toString()?.let { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, effectiveLanPin) }.orEmpty()
             val year = row.string("year").trim().take(4)
             val rating = row.string("rating_imdb").trim().takeIf { it.isNotEmpty() && it != "0" && it != "N/A" }.orEmpty()
+            val rowCategory = row.string("category_id").ifBlank { row.string("category") }.trim()
+            if (!wildcard && rowCategory.isNotBlank() && rowCategory != categoryId) continue
+            val resolvedId = rowCategory.ifBlank { categoryId }
+            val category = categories[resolvedId]
             items.add(
                 VodCatalogItem(
                     id = fullId,
                     sourceId = sourceId,
                     kind = if (isSeries) VodKind.SERIES else VodKind.MOVIE,
                     title = title,
-                    categoryId = categoryId,
-                    categoryName = categoryName,
+                    categoryId = resolvedId,
+                    categoryName = category?.name ?: categoryName,
                     posterUrl = poster,
                     rating = rating,
                     year = year,
                     streamRef = "",
                     stalkerCmd = cmd,
                     providerItemId = id,
-                    isAdult = isCensored(row.string("censored")) || categoryId in censoredVodCategoriesRef.value,
+                    isAdult = isCensored(row.string("censored")) || category?.isAdult != false,
                 ),
             )
         }
@@ -539,6 +543,7 @@ class StalkerPortal(
                 if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
                 val epId = row.string("id").ifBlank { "${item.providerItemId}_${page}_${seenEpisodeIds.size}" }
                 val epCmd = row.string("cmd").ifBlank { item.stalkerCmd }
+                val seriesKey = SmartChannelMapper.sha256Hex16("stalker-series", item.providerItemId.ifBlank { item.id.substringAfterLast(':') })
                 val seriesNums = (row["series"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
                     .orEmpty()
@@ -548,7 +553,7 @@ class StalkerPortal(
                         ?: 1
                     for (numStr in seriesNums) {
                         if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
-                        val fullId = "st_ep:${item.sourceId}:${epId}_$numStr"
+                        val fullId = "st_ep:${item.sourceId}:v2:$seriesKey:$seasonNum:${epId}_$numStr"
                         if (!seenEpisodeIds.add(fullId)) continue
                         val epNum = episodeNumber(seasonNum, numStr)
                         seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
@@ -565,7 +570,7 @@ class StalkerPortal(
                 } else {
                     val declared = row.string("series_number").trim().takeIf { (it.toIntOrNull() ?: -1) >= 0 }
                     val seasonNum = row.string("season_number").trim().toIntOrNull()?.coerceAtLeast(0) ?: 1
-                    val fullId = "st_ep:${item.sourceId}:$epId"
+                    val fullId = "st_ep:${item.sourceId}:v2:$seriesKey:$seasonNum:$epId"
                     if (!seenEpisodeIds.add(fullId)) continue
                     val epNum = episodeNumber(seasonNum, declared)
                     val epTitle = SmartChannelMapper.sanitizeMetadataField(row.string("name")).ifBlank { "Episode $epNum" }

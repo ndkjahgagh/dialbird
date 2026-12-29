@@ -63,7 +63,6 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.rememberPlatformOpenDocumentUriLauncher
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -167,7 +166,9 @@ fun SourceEditorDialog(
         initialFilterExpression = initialFilterExpression,
         initialCatchupOffsetMinutes = initialCatchupOffsetMinutes,
         initialManualExpiryDate = initialManualExpiryDate,
-    )
+    ) || (form.sourceType == SourceType.M3U_PLAYLIST &&
+        LocalPlaylistReference.isLocal(form.playlistUrl.trim()) &&
+        allowPlaylistLan != existingSecrets.allowPrivateLanForLocalPlaylist)
 
     fun submit(source: PlaylistSourceEntity, secrets: SourceSecrets, catchupOffsetMinutes: Int, filter: String) {
         form.saving = true
@@ -196,8 +197,7 @@ fun SourceEditorDialog(
         }
     }
 
-    AdaptiveDialog(onDismissRequest = requestClose, maxWidth = 680.dp) {
-        PlatformDialogWindowEffect(secure = true)
+    AdaptiveDialog(onDismissRequest = requestClose, maxWidth = 680.dp, secure = true) {
         val isTvEditor = LocalIsTvDevice.current
         val windowInfo = LocalWindowInfo.current
         val fieldsEnabled = !form.saving && !form.preparing && form.pendingImport == null
@@ -231,6 +231,168 @@ fun SourceEditorDialog(
                 .border(1.dp, DialbirdBorderSubtle, SourceDialogShape)
                 .padding(horizontal = if (compactHeight) 12.dp else 18.dp, vertical = if (compactHeight) 4.dp else 12.dp),
         ) {
+            /** Submits the source or opens its group picker. Returns the message to show if a field is refused. */
+            suspend fun prepareSource(chooseGroups: Boolean): StringResource? {
+                val trimmedName = form.name.trim()
+                if (trimmedName.isEmpty()) {
+                    return Res.string.source_err_enter_name
+                }
+                when (form.sourceType) {
+                    SourceType.XTREAM -> validateXtreamSourceInputs(form)?.let { return it }
+                    SourceType.STALKER -> validateStalkerSourceInputs(form)?.let { return it }
+                    SourceType.HDHOMERUN -> when (val outcome = validateHdHomeRunSourceInputs(form, onProbeHdHomeRun)) {
+                        SourceValidationOutcome.Proceed -> Unit
+                        SourceValidationOutcome.Abort -> return null
+                        is SourceValidationOutcome.Error -> return outcome.messageRes
+                    }
+                    SourceType.DISPATCHARR -> DispatcharrEditorValidation.validate(
+                        form.dispatcharrUrl,
+                        form.dispatcharrUser,
+                        form.dispatcharrPass,
+                        strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                        apiUser = form.dispatcharrApiUser,
+                        apiPass = form.dispatcharrApiPass,
+                        apiToken = form.effectiveDispatcharrToken,
+                    )?.let { return it }
+                    SourceType.M3U_PLAYLIST -> validateM3uSourceInputs(form, platformUi)?.let { return it }
+                    SourceType.JELLYFIN_LIVE -> Unit
+                }
+                val cleanFilter = if (form.sourceType == SourceType.DISPATCHARR) "" else form.filterExpression.trim()
+                if (!SourceFilterDsl.isValid(cleanFilter)) {
+                    form.showAdvanced = true
+                    return Res.string.source_err_filter
+                }
+                val trimmedOffset = form.epgOffset.trim()
+                val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
+                if (parsedOffset == null || parsedOffset !in -720..720) {
+                    return Res.string.source_err_epg_offset
+                }
+                val trimmedCatchupOffset = form.catchupOffset.trim()
+                val parsedCatchupOffset = if (!sourceHasCatchupOffset(form.sourceType) || trimmedCatchupOffset.isEmpty()) {
+                    0
+                } else {
+                    trimmedCatchupOffset.toIntOrNull()
+                }
+                if (parsedCatchupOffset == null || parsedCatchupOffset !in -720..720) {
+                    return Res.string.source_err_catchup_offset
+                }
+                val trimmedExpiry = form.manualExpiryDate.trim()
+                val parsedManualExpiry: Long? = if (trimmedExpiry.isEmpty()) {
+                    null
+                } else {
+                    SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeKotlinZone)
+                        ?: return Res.string.source_err_expiry_date
+                }
+                takeM3uDocumentPermissionIfNeeded(form, platformUi)?.let { return it }
+
+                val id = existing?.id ?: "src_${UUID.randomUUID().toString().take(8)}"
+                val isDispatcharr = form.sourceType == SourceType.DISPATCHARR
+                val dispatcharrOverride = DispatcharrEditorValidation.connectionsOverride(
+                    form.dispatcharrAutoConnections,
+                    form.maxConnections,
+                )
+                val entity = PlaylistSourceEntity(
+                    id = id,
+                    name = trimmedName,
+                    sourceType = form.sourceType.name,
+                    classificationMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH.name else form.classificationMode.name,
+                    priority = if (isDispatcharr) 0 else form.priority,
+                    maxConnections = if (isDispatcharr) {
+                        DispatcharrConnectionBudget.effective(dispatcharrOverride)
+                    } else {
+                        form.maxConnections
+                    },
+                    includeUnmatchedGroups = if (isDispatcharr) true else form.includeUnmatched,
+                    includeSportsReplayVod = if (isDispatcharr) false else form.includeSportsVod,
+                    userAgent = form.userAgent.trim(),
+                    epgOffsetMinutes = parsedOffset,
+                    enabled = existing?.enabled ?: true,
+                    includedGroupsJson = if (isDispatcharr) null else existing?.includedGroupsJson,
+                    manualExpiryEpochSec = parsedManualExpiry,
+                )
+                val cleanHdhrSave = HdHomeRunClient.normalizeBase(form.hdhomerunHost)
+                val dispatcharrSecrets = if (isDispatcharr) {
+                    DispatcharrEditorValidation.buildSecrets(
+                        strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                        url = form.dispatcharrUrl,
+                        profile = form.dispatcharrProfile,
+                        user = form.dispatcharrUser,
+                        pass = form.dispatcharrPass,
+                        autoConnections = form.dispatcharrAutoConnections,
+                        selectedConnections = form.maxConnections,
+                        sharedConnectionAccount = form.sharedConnectionAccount,
+                        apiUser = form.dispatcharrApiUser,
+                        apiPass = form.dispatcharrApiPass,
+                        apiToken = form.effectiveDispatcharrToken,
+                    ) ?: return Res.string.source_dispatcharr_err_url
+                } else {
+                    null
+                }
+                val cleanMirrors = resolveXtreamMirrorsForSave(form, hasExistingSource = existing != null)
+                val secrets = dispatcharrSecrets ?: SourceSecrets(
+                    portalUrl = form.portalUrl.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalMac = form.portalMac.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalUser = form.portalUser.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalPassword = form.portalPassword.takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalSerial = form.portalSerial.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalDeviceId = form.portalDeviceId.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalDeviceId2 = form.portalDeviceId2.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    portalSignature = form.portalSignature.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
+                    sharedConnectionAccount = form.sharedConnectionAccount.trim(),
+                    configuredMaxConnections = form.maxConnections,
+                    playlistUrl = form.playlistUrl.trim().takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                    allowPrivateLanForLocalPlaylist = form.sourceType == SourceType.M3U_PLAYLIST &&
+                        LocalPlaylistReference.isLocal(form.playlistUrl.trim()) && allowPlaylistLan,
+                    epgUrl = form.xmltvUrl.trim(),
+                    xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(form.xtreamBase).takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
+                    xtreamBackupBaseUrl = cleanMirrors.firstOrNull().orEmpty(),
+                    xtreamFallbackBaseUrls = cleanMirrors.drop(1),
+                    xtreamUsername = form.xtreamUser.trim().takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
+                    xtreamPassword = form.xtreamPass.takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
+                    exportHeaderName = form.authHeaderName.trim().takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                    exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(form.authHeaderValue).takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                    hdhomerunHost = cleanHdhrSave.takeIf { form.sourceType == SourceType.HDHOMERUN }.orEmpty(),
+                )
+                form.validationError = null
+                if (chooseGroups) {
+                    form.pendingImport = SourceImportDraft(entity, secrets, parsedCatchupOffset, cleanFilter)
+                } else {
+                    submit(entity, secrets, parsedCatchupOffset, cleanFilter)
+                }
+                return null
+            }
+
+            fun attemptSave(chooseGroups: Boolean) {
+                if (form.saving || form.preparing || form.pendingImport != null) return
+                if (finishTyping) {
+                    keyboard?.hide()
+                    return
+                }
+                // Lock both actions before validation can suspend for document access or tuner discovery.
+                if (isTvEditor) pendingFocus = if (chooseGroups) focus.chooseGroupsFocus else focus.saveActionFocus
+                form.preparing = true
+                editorScope.launch {
+                    try {
+                        prepareSource(chooseGroups)?.let { form.reject(it, getString(it)) }
+                    } finally {
+                        form.preparing = false
+                    }
+                }
+            }
+
+            // The footer has a hard height cap so fields keep a viewport. Move the optional
+            // action into the scrollable form before a second row would clip Save.
+            val groupsInBody = !isTvEditor && (compactHeight || LocalDensity.current.fontScale > 1.3f)
+            val groupAction: @Composable () -> Unit = {
+                if (existing == null && form.sourceType != SourceType.DISPATCHARR && !finishTyping) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.browse_choose_groups),
+                        enabled = fieldsEnabled,
+                        focusRequester = focus.chooseGroupsFocus,
+                    ) { attemptSave(chooseGroups = true) }
+                }
+            }
+
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -242,6 +404,10 @@ fun SourceEditorDialog(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
                 )
+
+                // A wrapped action bar can consume its entire height. General failures
+                // belong to the scrolling form, independently of the HTTP warning.
+                form.validationError?.let { SourceEditorError(it, form.errorSequence) }
 
                 FlowRow(
                     modifier = Modifier.selectableGroup(),
@@ -274,6 +440,7 @@ fun SourceEditorDialog(
                 val canPasteXtream = form.canPasteXtream(existing = existing, fieldsEnabled = fieldsEnabled)
                 SourceTextField(
                     value = form.name,
+                    rejection = form.errorFor(Res.string.source_err_enter_name),
                     onValueChange = {
                         form.name = it
                         form.nameEditedByUser = true
@@ -382,6 +549,7 @@ fun SourceEditorDialog(
                     viewportHeight = viewportHeight,
                 )
 
+                if (groupsInBody) groupAction()
                 DialbirdActionPill(
                     label = stringResource(if (form.showAdvanced) Res.string.source_hide_advanced else Res.string.source_show_advanced),
                     enabled = fieldsEnabled,
@@ -405,174 +573,21 @@ fun SourceEditorDialog(
                 if (!sideActions) {
                     Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 }
-                SourceEditorWarningsBlock(
-                    hasCleartextHttp = form.hasCleartextHttp(),
-                    validationError = form.validationError,
-                    sideActions = sideActions,
-                )
-
-                /** Submits the source or opens its group picker. Returns the message to show if a field is refused. */
-                suspend fun prepareSource(chooseGroups: Boolean): StringResource? {
-                    val trimmedName = form.name.trim()
-                    if (trimmedName.isEmpty()) {
-                        return Res.string.source_err_enter_name
-                    }
-                    when (form.sourceType) {
-                        SourceType.XTREAM -> validateXtreamSourceInputs(form)?.let { return it }
-                        SourceType.STALKER -> validateStalkerSourceInputs(form)?.let { return it }
-                        SourceType.HDHOMERUN -> when (val outcome = validateHdHomeRunSourceInputs(form, onProbeHdHomeRun)) {
-                            SourceValidationOutcome.Proceed -> Unit
-                            SourceValidationOutcome.Abort -> return null
-                            is SourceValidationOutcome.Error -> return outcome.messageRes
-                        }
-                        SourceType.DISPATCHARR -> DispatcharrEditorValidation.validate(
-                            form.dispatcharrUrl,
-                            form.dispatcharrUser,
-                            form.dispatcharrPass,
-                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
-                            apiUser = form.dispatcharrApiUser,
-                            apiPass = form.dispatcharrApiPass,
-                            apiToken = form.effectiveDispatcharrToken,
-                        )?.let { return it }
-                        SourceType.M3U_PLAYLIST -> validateM3uSourceInputs(form, platformUi)?.let { return it }
-                        SourceType.JELLYFIN_LIVE -> Unit
-                    }
-                    val cleanFilter = if (form.sourceType == SourceType.DISPATCHARR) "" else form.filterExpression.trim()
-                    if (!SourceFilterDsl.isValid(cleanFilter)) {
-                        form.showAdvanced = true
-                        return Res.string.source_err_filter
-                    }
-                    val trimmedOffset = form.epgOffset.trim()
-                    val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
-                    if (parsedOffset == null || parsedOffset !in -720..720) {
-                        return Res.string.source_err_epg_offset
-                    }
-                    val trimmedCatchupOffset = form.catchupOffset.trim()
-                    val parsedCatchupOffset = if (!sourceHasCatchupOffset(form.sourceType) || trimmedCatchupOffset.isEmpty()) {
-                        0
-                    } else {
-                        trimmedCatchupOffset.toIntOrNull()
-                    }
-                    if (parsedCatchupOffset == null || parsedCatchupOffset !in -720..720) {
-                        return Res.string.source_err_catchup_offset
-                    }
-                    val trimmedExpiry = form.manualExpiryDate.trim()
-                    val parsedManualExpiry: Long? = if (trimmedExpiry.isEmpty()) {
-                        null
-                    } else {
-                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeKotlinZone)
-                            ?: return Res.string.source_err_expiry_date
-                    }
-                    takeM3uDocumentPermissionIfNeeded(form, platformUi)?.let { return it }
-
-                    val id = existing?.id ?: "src_${UUID.randomUUID().toString().take(8)}"
-                    val isDispatcharr = form.sourceType == SourceType.DISPATCHARR
-                    val dispatcharrOverride = DispatcharrEditorValidation.connectionsOverride(
-                        form.dispatcharrAutoConnections,
-                        form.maxConnections,
-                    )
-                    val entity = PlaylistSourceEntity(
-                        id = id,
-                        name = trimmedName,
-                        sourceType = form.sourceType.name,
-                        classificationMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH.name else form.classificationMode.name,
-                        priority = if (isDispatcharr) 0 else form.priority,
-                        maxConnections = if (isDispatcharr) {
-                            DispatcharrConnectionBudget.effective(dispatcharrOverride)
-                        } else {
-                            form.maxConnections
-                        },
-                        includeUnmatchedGroups = if (isDispatcharr) true else form.includeUnmatched,
-                        includeSportsReplayVod = if (isDispatcharr) false else form.includeSportsVod,
-                        userAgent = form.userAgent.trim(),
-                        epgOffsetMinutes = parsedOffset,
-                        enabled = existing?.enabled ?: true,
-                        includedGroupsJson = if (isDispatcharr) null else existing?.includedGroupsJson,
-                        manualExpiryEpochSec = parsedManualExpiry,
-                    )
-                    val cleanHdhrSave = HdHomeRunClient.normalizeBase(form.hdhomerunHost)
-                    val dispatcharrSecrets = if (isDispatcharr) {
-                        DispatcharrEditorValidation.buildSecrets(
-                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
-                            url = form.dispatcharrUrl,
-                            profile = form.dispatcharrProfile,
-                            user = form.dispatcharrUser,
-                            pass = form.dispatcharrPass,
-                            autoConnections = form.dispatcharrAutoConnections,
-                            selectedConnections = form.maxConnections,
-                            sharedConnectionAccount = form.sharedConnectionAccount,
-                            apiUser = form.dispatcharrApiUser,
-                            apiPass = form.dispatcharrApiPass,
-                            apiToken = form.effectiveDispatcharrToken,
-                        ) ?: return Res.string.source_dispatcharr_err_url
-                    } else {
-                        null
-                    }
-                    val cleanMirrors = resolveXtreamMirrorsForSave(form, hasExistingSource = existing != null)
-                    val secrets = dispatcharrSecrets ?: SourceSecrets(
-                        portalUrl = form.portalUrl.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalMac = form.portalMac.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalUser = form.portalUser.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalPassword = form.portalPassword.takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalSerial = form.portalSerial.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalDeviceId = form.portalDeviceId.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalDeviceId2 = form.portalDeviceId2.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        portalSignature = form.portalSignature.trim().takeIf { form.sourceType == SourceType.STALKER }.orEmpty(),
-                        sharedConnectionAccount = form.sharedConnectionAccount.trim(),
-                        configuredMaxConnections = form.maxConnections,
-                        playlistUrl = form.playlistUrl.trim().takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        allowPrivateLanForLocalPlaylist = form.sourceType == SourceType.M3U_PLAYLIST &&
-                            LocalPlaylistReference.isLocal(form.playlistUrl.trim()) && allowPlaylistLan,
-                        epgUrl = form.xmltvUrl.trim(),
-                        xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(form.xtreamBase).takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
-                        xtreamBackupBaseUrl = cleanMirrors.firstOrNull().orEmpty(),
-                        xtreamFallbackBaseUrls = cleanMirrors.drop(1),
-                        xtreamUsername = form.xtreamUser.trim().takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
-                        xtreamPassword = form.xtreamPass.takeIf { form.sourceType == SourceType.XTREAM }.orEmpty(),
-                        exportHeaderName = form.authHeaderName.trim().takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(form.authHeaderValue).takeIf { form.sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        hdhomerunHost = cleanHdhrSave.takeIf { form.sourceType == SourceType.HDHOMERUN }.orEmpty(),
-                    )
-                    form.validationError = null
-                    if (chooseGroups) {
-                        form.pendingImport = SourceImportDraft(entity, secrets, parsedCatchupOffset, cleanFilter)
-                    } else {
-                        submit(entity, secrets, parsedCatchupOffset, cleanFilter)
-                    }
-                    return null
-                }
-
-                fun attemptSave(chooseGroups: Boolean) {
-                    if (form.saving || form.preparing || form.pendingImport != null) return
-                    if (finishTyping) {
-                        keyboard?.hide()
-                        return
-                    }
-                    // Lock both actions before validation can suspend for document access or tuner discovery.
-                    if (isTvEditor) pendingFocus = if (chooseGroups) focus.chooseGroupsFocus else focus.saveActionFocus
-                    form.preparing = true
-                    editorScope.launch {
-                        try {
-                            prepareSource(chooseGroups)?.let { form.validationError = getString(it) }
-                        } finally {
-                            form.preparing = false
-                        }
-                    }
-                }
+                if (form.hasCleartextHttp()) SourceHttpWarning(sideActions)
 
                 FlowRow(
                     modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = fieldsEnabled, onClick = requestClose)
-                    if (existing == null && form.sourceType != SourceType.DISPATCHARR && !finishTyping) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.browse_choose_groups),
-                            enabled = fieldsEnabled,
-                            focusRequester = focus.chooseGroupsFocus,
-                        ) { attemptSave(chooseGroups = true) }
-                    }
+                    val compactRow = groupsInBody && !sideActions
+                    DialbirdActionPill(
+                        stringResource(Res.string.common_cancel),
+                        modifier = if (compactRow) Modifier.weight(1f, fill = false) else Modifier,
+                        enabled = fieldsEnabled,
+                        onClick = requestClose,
+                    )
+                    if (!groupsInBody) groupAction()
                     DialbirdActionPill(
                         label = stringResource(
                             when {
@@ -585,6 +600,7 @@ fun SourceEditorDialog(
                         selected = true,
                         accentTint = DialbirdGold,
                         enabled = fieldsEnabled,
+                        modifier = if (compactRow) Modifier.weight(1.5f, fill = false) else Modifier,
                         focusRequester = focus.saveActionFocus,
                     ) { attemptSave(chooseGroups = false) }
                 }

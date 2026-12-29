@@ -77,8 +77,8 @@ internal fun NetworkDiagnosticsSettingsCard(
     }
 
     SettingsCard(
-        title = stringResource(Res.string.settings_speed_test_title),
-        subtitle = stringResource(Res.string.settings_doh_subtitle),
+        title = stringResource(Res.string.settings_network_diagnostics_title),
+        subtitle = stringResource(Res.string.settings_network_diagnostics_subtitle),
         modifier = cardModifier,
     ) {
         ProviderDiagnosticsPanel(state, viewModel)
@@ -190,7 +190,7 @@ internal fun NetworkDiagnosticsSettingsCard(
                             text = "$whenLabel · $mbpsText · $latencyText",
                             color = DialbirdTextMuted,
                             style = TabularTextStyle,
-                            fontSize = 11.sp,
+                            fontSize = if (isTv) 13.sp else 11.sp,
                         )
                     }
                 }
@@ -206,7 +206,7 @@ internal fun NetworkDiagnosticsSettingsCard(
             activeLocale = activeLocale,
             onRunDiagnostics = viewModel::runChannelDiagnostics30s,
             onCancelDiagnostics = viewModel::cancelChannelDiagnostics30s,
-            onClearError = viewModel::dismissChannelDiagnostics30s,
+
         )
     }
 }
@@ -222,18 +222,10 @@ private fun ChannelDiagnostics30sCard(
     activeLocale: Locale,
     onRunDiagnostics: (String) -> Unit,
     onCancelDiagnostics: () -> Unit,
-    onClearError: () -> Unit = {},
+
 ) {
     val diag by diagnosticsFlow.collectAsStateMultiplatform()
-    // M240: Clear stale non-running diagnostics error when leaving Settings so it never pops over the next video.
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose {
-            val cur = diagnosticsFlow.value
-            if (!cur.isRunning && cur.error != null) {
-                onClearError()
-            }
-        }
-    }
+
     val isTv = LocalIsTvDevice.current
     val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
     val diagActionFocus = remember { FocusRequester() }
@@ -355,7 +347,7 @@ private fun ChannelDiagnostics30sCard(
                 text = stringResource(Res.string.player_stats_rebuffers_line, report.totalRebuffers, report.totalAudioUnderruns),
                 color = DialbirdTextMuted,
                 style = TabularTextStyle,
-                fontSize = 11.sp,
+                fontSize = if (isTv) 13.sp else 11.sp,
             )
         }
     }

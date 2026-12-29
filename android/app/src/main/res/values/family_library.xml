@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">Family videos</string>
+    <string name="family_lib_intro">Choose a video to watch offline.</string>
+    <string name="family_lib_empty">A grown-up can add more videos from this device.</string>
+    <string name="family_lib_privacy">Privacy</string>
+    <string name="family_lib_parent">For parents</string>
+    <string name="family_lib_manage">Choose family videos</string>
+    <string name="family_lib_instructions">Choose MP4 videos you have reviewed for children. Dialbird saves a private copy on this device. Removing a copy leaves the original untouched. Up to 12 videos, 512 MB each and 2 GB in total.</string>
+    <string name="family_lib_add">Add video</string>
+    <string name="family_lib_done">Done</string>
+    <string name="family_lib_busy">Updating videos…</string>
+    <string name="family_lib_added">Video added.</string>
+    <string name="family_lib_removed">Copy removed.</string>
+    <string name="family_lib_failed">Could not update the library. Check free space and choose a local MP4 from device storage.</string>
+    <string name="family_lib_no_picker">This device has no compatible file picker.</string>
+    <string name="family_lib_number">Video %1$d</string>
+    <string name="family_lib_remove">Remove</string>
+    <string name="family_lib_remove_number">Remove video %1$d</string>
+    <string name="family_lib_sample">Sunset Lake</string>
+    <string name="family_lib_error">This video cannot play on this device.</string>
+    <string name="family_lib_back">Back</string>
+    <string name="family_lib_rewind">Back 10 seconds</string>
+    <string name="family_lib_forward">Forward 10 seconds</string>
+    <string name="family_lib_play">Play</string>
+    <string name="family_lib_pause">Pause</string>
+    <string name="family_lib_replay">Replay</string>
+</resources>

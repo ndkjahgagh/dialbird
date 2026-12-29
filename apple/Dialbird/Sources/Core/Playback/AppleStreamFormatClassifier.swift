@@ -14,6 +14,7 @@ struct AppleFormatBadgeTelemetry: Equatable, Sendable {
     var hdrFormat: String = "SDR"
     var dolbyVisionProfile: Int32 = 0
     var hdr10PlusPresent: Bool = false
+    var videoCodec: String = ""
     var audioMime: String = ""
     var audioCodec: String = ""
     var audioChannels: Int32 = 0
@@ -77,7 +78,6 @@ enum AppleStreamFormatClassifier {
         revision: UInt64 = 0
     ) -> AppleFormatBadgeTelemetry {
         let cm = colormatrix.lowercased()
-        let pr = primaries.lowercased()
         let gm = gamma.lowercased()
         let vc = videoCodec.lowercased()
         let vf = videoFormat.lowercased()
@@ -104,8 +104,7 @@ enum AppleStreamFormatClassifier {
             hdrFormat = "HDR10"
         } else if gm.contains("hlg") || gm.contains("arib") {
             hdrFormat = "HLG"
-        } else if pr.contains("bt.2020") || pr.contains("bt2020") {
-            hdrFormat = "HDR"
+        // Wide-gamut primaries alone do not establish an HDR transfer function.
         } else {
             hdrFormat = "SDR"
         }
@@ -121,7 +120,8 @@ enum AppleStreamFormatClassifier {
         } else if audioCombined.contains("atmos") {
             audioObjectFormat = "Dolby Atmos"
         } else if audioCombined.contains("dtsx-p2") || audioCombined.contains("dtsx_p2") ||
-            audioCombined.contains("dts-uhd") || (audioCombined.contains("dts") && audioCombined.contains("p2")) {
+            audioCombined.contains("dts-uhd") ||
+            audioCombined.range(of: #"\bdts[\s:._-]*x[\s:._-]+p2\b"#, options: .regularExpression) != nil {
             audioObjectFormat = "DTS:X P2"
         } else if audioCombined.contains("dtsx") || audioCombined.contains("dts-x") || audioCombined.contains("dts:x") {
             audioObjectFormat = "DTS:X"
@@ -140,7 +140,7 @@ enum AppleStreamFormatClassifier {
             title: mediaTitle,
             editionTitle: audioTrackTitle,
             aspectRatio: aspectRatio,
-            hasImaxMetadataFlag: mediaTitle.lowercased().contains("imax") || audioTrackTitle.lowercased().contains("imax")
+            hasImaxMetadataFlag: false // The shared formatter performs token-aware title matching.
         )
 
         let videoFriendly = PremiumFormatFormatter.shared.formatVideoHdrLabel(
@@ -175,6 +175,7 @@ enum AppleStreamFormatClassifier {
             hdrFormat: hdrFormat,
             dolbyVisionProfile: dvProfile,
             hdr10PlusPresent: hdr10Plus,
+            videoCodec: videoCodec,
             audioMime: audioCodecDesc,
             audioCodec: audioCodec,
             audioChannels: audioChannels,

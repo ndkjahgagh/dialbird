@@ -10,6 +10,10 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -426,11 +430,16 @@ internal fun BackgroundSyncSettingsCard(
             defaultUserAgent = state.defaultUserAgent,
             onSaveUserAgent = viewModel.settings::setDefaultUserAgent,
         )
-        UdpxyRelaySection(
-            loadAddress = viewModel.settings::getUdpxyBaseUrl,
-            onSaveAddress = viewModel.settings::setUdpxyBaseUrl,
-            enabled = !state.isMutationRestricted && !state.isProfileSelectionRequired,
-        )
+        val storedRelay = remember(viewModel, state.activeProfile.id, state.catalogRevision, state.userSyncStatus, state.isHostForeground) {
+            viewModel.settings.getUdpxyBaseUrl()
+        }
+        key(state.activeProfile.id, storedRelay) {
+            UdpxyRelaySection(
+                loadAddress = viewModel.settings::getUdpxyBaseUrl,
+                onSaveAddress = viewModel.settings::setUdpxyBaseUrl,
+                enabled = !state.isMutationRestricted && !state.isProfileSelectionRequired,
+            )
+        }
     }
 }
 
@@ -458,6 +467,7 @@ internal fun UdpxyRelaySection(
             label = { Text(stringResource(Res.string.settings_udpxy_label)) },
             placeholder = { Text("http://192.168.1.2:4022", color = DialbirdTextSubtle, fontSize = 12.sp) },
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+            onDone = { if (enabled) save(draft) },
             isError = rejected,
             singleLine = true,
             forceLtr = true,
@@ -517,6 +527,7 @@ private fun DefaultUserAgentSection(
             label = { Text(stringResource(Res.string.settings_default_ua_label)) },
             singleLine = true,
             forceLtr = true,
+            onDone = { onSaveUserAgent(userAgentDraft) },
             modifier = Modifier.fillMaxWidth().focusProperties { down = saveUaFocus },
         )
         FlowRow(
@@ -536,6 +547,28 @@ private fun DefaultUserAgentSection(
                 onSaveUserAgent(StreamUrlResolver.DEFAULT_USER_AGENT)
             }
         }
+    }
+}
+
+@Composable
+private fun SourceEnabledSwitch(checked: Boolean, description: String, onChange: (Boolean) -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = description }
+            .toggleable(
+                value = checked, role = Role.Switch,
+                interactionSource = remember { MutableInteractionSource() }, indication = null,
+                onValueChange = onChange,
+            )
+            .padding(vertical = 4.dp)
+            .border(2.dp, if (focused) ClubhouseFocus else Color.Transparent, SettingsSwitchRingShape)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Switch(checked = checked, onCheckedChange = null, colors = dialbirdSwitchColors())
     }
 }
 
@@ -776,21 +809,7 @@ private fun SourceEntryCard(
                     )
                 }
             }
-            var switchFocused by remember { mutableStateOf(false) }
-            Box(
-                modifier = Modifier
-                    .border(2.dp, if (switchFocused) ClubhouseFocus else Color.Transparent, SettingsSwitchRingShape)
-                    .padding(2.dp),
-            ) {
-                Switch(
-                    checked = source.enabled,
-                    onCheckedChange = onToggleEnabled,
-                    modifier = Modifier
-                        .onFocusChanged { switchFocused = it.isFocused }
-                        .semantics { contentDescription = enableSourceDesc },
-                    colors = dialbirdSwitchColors(),
-                )
-            }
+            SourceEnabledSwitch(source.enabled, enableSourceDesc, onToggleEnabled)
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -863,21 +882,7 @@ private fun ExtraEpgSourceCard(
                     )
                 }
             }
-            var switchFocused by remember { mutableStateOf(false) }
-            Box(
-                modifier = Modifier
-                    .border(2.dp, if (switchFocused) ClubhouseFocus else Color.Transparent, SettingsSwitchRingShape)
-                    .padding(2.dp),
-            ) {
-                Switch(
-                    checked = source.enabled,
-                    onCheckedChange = { onToggleEnabled() },
-                    modifier = Modifier
-                        .onFocusChanged { switchFocused = it.isFocused }
-                        .semantics { contentDescription = enableEpgDesc },
-                    colors = dialbirdSwitchColors(),
-                )
-            }
+            SourceEnabledSwitch(source.enabled, enableEpgDesc) { onToggleEnabled() }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DialbirdActionPill(stringResource(Res.string.common_delete), accentTint = DialbirdRose, focusRequester = deleteFocusRequester, onClick = onDelete)

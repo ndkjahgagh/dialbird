@@ -71,13 +71,14 @@ internal fun PlatformFoldingState.relativeHingeRect(origin: IntOffset): IntRect 
 )
 
 @Composable
-internal fun AdaptiveTileLayout(
+fun AdaptiveTileLayout(
     layoutKey: String,
     modifier: Modifier,
     separating: PlatformFoldingState?,
     containerOrigin: IntOffset? = null,
     primaryTileIndex: Int = 0,
     zoomedTileIndex: Int? = null,
+    tvSafeArea: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     var measuredOrigin by remember { mutableStateOf(IntOffset.Zero) }
@@ -108,6 +109,7 @@ internal fun AdaptiveTileLayout(
             verticalHinge = separating?.isVerticalOrientation == true,
             primaryTileIndex = primaryTileIndex,
             zoomedTileIndex = zoomedTileIndex,
+            tvSafeArea = tvSafeArea,
         )
         val placeables = children.mapIndexed { idx, child ->
             val rect = regions.getOrElse(idx) { IntRect(0, 0, 0, 0) }
@@ -133,34 +135,44 @@ internal fun computeMultiViewTileRegions(
     verticalHinge: Boolean = false,
     primaryTileIndex: Int = 0,
     zoomedTileIndex: Int? = null,
+    tvSafeArea: Boolean = false,
 ): List<IntRect> {
     if (count <= 0) return emptyList()
     val full = IntRect(0, 0, width, height)
     val preset = MultiViewLayoutPreset.fromLayoutId(layout)
+    val pane = if (hinge != null && hinge.left < width && hinge.right > 0 && hinge.top < height && hinge.bottom > 0) {
+        if (verticalHinge) {
+            val left = hinge.left.coerceIn(0, width)
+            val right = hinge.right.coerceIn(left, width)
+            if (left >= width - right) IntRect(0, 0, left, height) else IntRect(right, 0, width, height)
+        } else {
+            val top = hinge.top.coerceIn(0, height)
+            val bottom = hinge.bottom.coerceIn(top, height)
+            if (top >= height - bottom) IntRect(0, 0, width, top) else IntRect(0, bottom, width, height)
+        }
+    } else full
     // Keep the hidden PiP inset rect computed consistently for callers/tests while MultiViewTile
     // unmounts its hidden surface during zoom to avoid GPU upload / media-overlay punch-through.
     if (preset != MultiViewLayoutPreset.PIP && zoomedTileIndex != null && zoomedTileIndex in 0 until count) {
-        return List(count) { idx -> if (idx == zoomedTileIndex) full else IntRect(0, 0, 0, 0) }
+        return List(count) { idx -> if (idx == zoomedTileIndex) pane else IntRect(0, 0, 0, 0) }
     }
     if (preset == MultiViewLayoutPreset.PIP) {
-        if (count == 1) return listOf(full)
+        if (count == 1) return listOf(pane)
+        if (count > 2) return tileRegions("2x2", width, height, count, gap, hinge, verticalHinge)
         val primary = (zoomedTileIndex ?: primaryTileIndex).coerceIn(0, count - 1)
-        if (width <= 0 || height <= 0) {
-            return List(count) { idx -> if (idx == primary) full else IntRect(0, 0, 0, 0) }
-        }
-        val maxPipW = (width * 0.45f).roundToInt().coerceAtLeast(1)
-        val minPipW = minOf(120, maxPipW)
-        val pipW = (width * 0.30f).roundToInt().coerceIn(minPipW, maxPipW)
-        val maxPipH = (height * 0.40f).roundToInt().coerceAtLeast(1)
-        val minPipH = minOf(72, maxPipH)
-        val pipH = ((pipW * 9f) / 16f).roundToInt().coerceIn(minPipH, maxPipH)
-        val margin = (gap * 4).coerceAtLeast(16)
-        val pipLeft = (width - pipW - margin).coerceAtLeast(0)
-        val pipTop = (height - pipH - margin).coerceAtLeast(0)
-        val pipRect = IntRect(pipLeft, pipTop, (pipLeft + pipW).coerceAtMost(width), (pipTop + pipH).coerceAtMost(height))
-        return List(count) { idx ->
-            if (idx == primary) full else pipRect
-        }
+        if (pane.width <= 0 || pane.height <= 0) return List(count) { pane }
+        // Gap represents 4 dp. Derive the minimum from density, then constrain both
+        // dimensions by the same scale even on a short tabletop pane.
+        val desired = maxOf(pane.width * 0.30f, gap * 30f)
+        val fitted = minOf(desired, pane.width * 0.45f, pane.height * 0.40f * 16f / 9f)
+        val pipW = fitted.roundToInt().coerceIn(1, pane.width)
+        val pipH = (fitted * 9f / 16f).roundToInt().coerceIn(1, pane.height)
+        val marginX = maxOf(gap * 4, if (tvSafeArea) (width + 19) / 20 else 0)
+        val marginY = maxOf(gap * 4, if (tvSafeArea) (height + 19) / 20 else 0)
+        val pipLeft = (pane.right - marginX - pipW).coerceAtLeast(pane.left)
+        val pipTop = (pane.bottom - marginY - pipH).coerceAtLeast(pane.top)
+        val pipRect = IntRect(pipLeft, pipTop, pipLeft + pipW, pipTop + pipH)
+        return List(count) { idx -> if (idx == primary) pane else pipRect }
     }
     val mappedLayout = when (preset) {
         MultiViewLayoutPreset.TWO_SIDE_BY_SIDE -> "2-split"

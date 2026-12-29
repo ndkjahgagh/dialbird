@@ -41,17 +41,12 @@ internal object TvHomeDismissalStore {
      */
     internal fun shouldAcceptBrowsableDisabled(rowInfo: QueriedProgramRow?, expectedPackageName: String? = null): Boolean {
         if (rowInfo == null || rowInfo.browsable != 0) return false
-        if (!expectedPackageName.isNullOrBlank() && !rowInfo.packageName.isNullOrBlank() &&
-            rowInfo.packageName != expectedPackageName
-        ) {
-            return false
-        }
-        return true
+        return expectedPackageName.isNullOrBlank() || rowInfo.packageName == expectedPackageName
     }
 
     /**
      * Fail closed (`P0-12`): `PREVIEW_PROGRAM_ADDED_TO_WATCH_NEXT` must verify an actual owned
-     * TvProvider row (matching Dialbird's package when reported and carrying a Dialbird provider ID)
+     * TvProvider row (matching Dialbird's package and carrying a Dialbird provider ID)
      * before clearing user dismissals or invalidating sync caches.
      */
     internal fun resolveVerifiedAddedToWatchNextProviderId(
@@ -62,13 +57,8 @@ internal object TvHomeDismissalStore {
         expectedPackageName: String? = null,
     ): String? {
         fun isOwnedRow(row: QueriedProgramRow?): Boolean {
-            if (row == null) return false
-            if (!expectedPackageName.isNullOrBlank() && !row.packageName.isNullOrBlank() &&
-                row.packageName != expectedPackageName
-            ) {
-                return false
-            }
-            return !row.providerId.isNullOrBlank()
+            if (row == null || row.providerId.isNullOrBlank()) return false
+            return expectedPackageName.isNullOrBlank() || row.packageName == expectedPackageName
         }
 
         val wnOwned = watchNextProgramId > 0L && isOwnedRow(watchNextRow)
@@ -77,14 +67,25 @@ internal object TvHomeDismissalStore {
         if (previewProgramId > 0L && !pvOwned) return null
         if (!wnOwned && !pvOwned) return null
 
-        val wnId = watchNextRow?.providerId?.trim()?.takeIf { it.isNotEmpty() }
-        val pvId = previewRow?.providerId?.trim()?.takeIf { it.isNotEmpty() }
-        if (wnId != null && pvId != null) {
-            val wnNorm = normalizeDismissalKey(wnId).removePrefix("ch:").removePrefix("channel:")
-            val pvNorm = normalizeDismissalKey(pvId).removePrefix("ch:").removePrefix("channel:")
-            if (wnNorm != pvNorm) return null
-        }
+        val wnId = if (wnOwned) watchNextRow?.providerId?.trim() else null
+        val pvId = if (pvOwned) previewRow?.providerId?.trim() else null
+        if (wnId != null && pvId != null && normalizeDismissalKey(pvId) !in addedProgramKeys(wnId)) return null
         return wnId ?: pvId
+    }
+
+    /**
+     * A launcher copy can use either the preview channel key or its deep-link equivalent.
+     * Only clear aliases for that target. Other media may share the same provider-local ID.
+     */
+    internal fun addedProgramKeys(providerId: String): Set<String> {
+        val key = normalizeDismissalKey(providerId)
+        return when (key.substringBefore(':')) {
+            "ch", "channel" -> {
+                val id = key.substringAfter(':', "")
+                if (id.isBlank()) emptySet() else setOf("ch:$id", "channel:$id")
+            }
+            else -> setOf(key)
+        }
     }
 
     fun normalizeDismissalKey(key: String?): String =
@@ -430,25 +431,22 @@ internal object TvHomeDismissalStore {
                         mapOf(watchNextProgramId.toString() to resolvedId),
                     )
                 }
-                val normId = normalizeDismissalKey(resolvedId)
-                val channelId = if (normId.startsWith("ch:")) normId.removePrefix("ch:") else normId
+                val aliases = addedProgramKeys(resolvedId)
                 val wnDismissed = readDismissedMap(appContext, PREF_WATCH_NEXT_DISMISSED_MAP)
-                val wnMatches = matchingDismissalKeysForPlaybackId(channelId, wnDismissed.keys) + normId
-                if (wnMatches.any { it in wnDismissed }) {
+                if (aliases.any { it in wnDismissed }) {
                     writeDismissedMap(
                         appContext,
                         PREF_WATCH_NEXT_DISMISSED_MAP,
-                        pruneAndMergeDismissedMap(wnDismissed, keysToRemove = wnMatches, nowMs = nowMs),
+                        pruneAndMergeDismissedMap(wnDismissed, keysToRemove = aliases, nowMs = nowMs),
                     )
                     TvWatchNextPublisher.invalidateWatchNextHashes()
                 }
                 val pvDismissed = readDismissedMap(appContext, PREF_PREVIEW_DISMISSED_MAP)
-                val pvMatches = matchingDismissalKeysForPlaybackId(channelId, pvDismissed.keys) + normId
-                if (pvMatches.any { it in pvDismissed }) {
+                if (aliases.any { it in pvDismissed }) {
                     writeDismissedMap(
                         appContext,
                         PREF_PREVIEW_DISMISSED_MAP,
-                        pruneAndMergeDismissedMap(pvDismissed, keysToRemove = pvMatches, nowMs = nowMs),
+                        pruneAndMergeDismissedMap(pvDismissed, keysToRemove = aliases, nowMs = nowMs),
                     )
                     TvPreviewChannelPublisher.invalidateHomeHash()
                 }

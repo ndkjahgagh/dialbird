@@ -10,6 +10,13 @@ internal class Media3TileOutput {
         return previouslyRendered && width > 0 && height > 0
     }
 
+    // A new tune or decoder cannot inherit a missing frame from the old surface.
+    // Preserve any restart already spent by this stream while restarting its observation window.
+    fun reset(guard: VideoOutputGuard) {
+        awaitingFrame = false
+        guard.suspendObservation()
+    }
+
     fun onFrame() {
         awaitingFrame = false
     }

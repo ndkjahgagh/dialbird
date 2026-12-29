@@ -4,6 +4,12 @@ import DialbirdCore
 @testable import Dialbird
 
 final class AppleSmbAndDvrTests: XCTestCase {
+    func testNasAccessRequiresKnownMatchingTarget() {
+        XCTAssertFalse(AppleDvrBridge.ownsNasFile(savedTarget: nil, currentTarget: "new"))
+        XCTAssertFalse(AppleDvrBridge.ownsNasFile(savedTarget: "old", currentTarget: "new"))
+        XCTAssertFalse(AppleDvrBridge.ownsNasFile(savedTarget: "", currentTarget: ""))
+        XCTAssertTrue(AppleDvrBridge.ownsNasFile(savedTarget: "old", currentTarget: "old"))
+    }
 
     override func setUp() {
         super.setUp()
@@ -427,6 +433,63 @@ final class AppleSmbAndDvrTests: XCTestCase {
         }
     }
 
+    func testConfirmedCompanionRemapKeepsServerChannelAndPathChecks() async throws {
+        let server = CompanionServerRecord(
+            host: "192.168.1.50", port: 44789, friendlyName: "Companion",
+            serverFingerprint: String(repeating: "a", count: 64), bearerToken: "test", clientId: "client"
+        )
+        let payload = CompanionSchedulePayload(
+            id: "recording", channelId: "apple", sourceId: "local", channelTitle: "Channel", groupKey: "",
+            feedKey: "stable", title: "Game", startMs: 200, endMs: 300, prePaddingMinutes: 0,
+            postPaddingMinutes: 0, originDevice: "phone"
+        )
+        var row = CompanionRecordingItem(
+            id: "recording", channelId: "remote", sourceId: "server", channelTitle: "Channel", feedKey: "stable",
+            title: "Game", startMs: 200, endMs: 300, status: Recording.Companion.shared.SCHEDULED, detail: ""
+        )
+        let confirmed = try await LanDvrCompanionClient.confirmSchedule(
+            payload: payload, submit: { row }, readBack: { [] }
+        )
+        let stored = try JSONEncoder().encode(AppleDvrBridge.Receipt(confirmed, server: server))
+        let receipt = try JSONDecoder().decode(AppleDvrBridge.Receipt.self, from: stored)
+        row.smbRelativePath = "recordings/game.ts"
+        func allowed(_ owner: CompanionRecordingItem, paired: CompanionServerRecord) -> Bool {
+            AppleDvrBridge.authorizedOwner(
+                owner, server: paired, receipt: receipt, recordingId: "recording",
+                localChannel: "apple", localPath: "recordings/game.ts"
+            )
+        }
+        XCTAssertTrue(allowed(row, paired: server))
+        XCTAssertFalse(AppleDvrBridge.authorizedOwner(
+            row, server: server, receipt: nil, recordingId: "recording", localChannel: "apple", localPath: nil
+        ))
+        var other = server
+        other.serverFingerprint = String(repeating: "b", count: 64)
+        XCTAssertFalse(allowed(row, paired: other))
+        var changed = row
+        changed.channelId = "apple"
+        XCTAssertFalse(allowed(changed, paired: server))
+        changed = row
+        changed.sourceId = "another"
+        XCTAssertFalse(allowed(changed, paired: server))
+        changed = row
+        changed.smbRelativePath = "recordings/other.ts"
+        XCTAssertFalse(allowed(changed, paired: server))
+        changed = row
+        changed.id = "other"
+        XCTAssertFalse(allowed(changed, paired: server))
+        changed = row
+        changed.endMs += 1
+        do {
+            _ = try await LanDvrCompanionClient.confirmSchedule(
+                payload: payload, submit: { changed }, readBack: { [] }
+            )
+            XCTFail("An unrelated schedule must not produce a receipt")
+        } catch {
+            XCTAssertEqual((error as NSError).code, -12)
+        }
+    }
+
     func testScheduledCompanionRemovalRequiresVisibleKnownStatus() {
         var row = CompanionRecordingItem(
             id: "visible", channelId: "ch", sourceId: "source", channelTitle: "Channel",
@@ -805,7 +868,8 @@ final class AppleSmbAndDvrTests: XCTestCase {
             failoverCount: 0,
             originDevice: "Windows Companion",
             smbTargetId: nil,
-            contentRating: ""
+            contentRating: "",
+            autoRuleId: nil
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
         // Use explicit part metadata so this test never probes the dummy LAN server.
@@ -868,7 +932,8 @@ final class AppleSmbAndDvrTests: XCTestCase {
                 failoverCount: 0,
                 originDevice: originDevice,
                 smbTargetId: nil,
-                contentRating: ""
+                contentRating: "",
+                autoRuleId: nil
             )
         }
 

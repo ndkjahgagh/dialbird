@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Observation
 import CoreImage
 import CryptoKit
 import ImageIO
@@ -17,7 +18,48 @@ final class DialbirdSharedCIContext: @unchecked Sendable {
     }
 }
 
+enum DialbirdViewport {
+    /// Keep short windows usable even with a keyboard or a large Dynamic Type setting.
+    static func headerLimit(height: CGFloat, reserved: CGFloat) -> CGFloat {
+        max(0, max(height - reserved, height * 0.4))
+    }
+}
+
+/// Scroll only the controls and shelves that cannot fit alongside the results.
+/// The body retains its own lazy scrolling, focus and pagination.
+struct DialbirdHeaderLayout<Header: View, Content: View>: View {
+    let reserved: CGFloat
+    var spacing: CGFloat = 0
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let content: () -> Content
+    @State private var measuredHeight: CGFloat?
+
+    var body: some View {
+        GeometryReader { bounds in
+            let limit = DialbirdViewport.headerLimit(height: bounds.size.height, reserved: reserved)
+            VStack(spacing: spacing) {
+                ScrollView(.vertical) {
+                    VStack(spacing: spacing, content: header)
+                        .frame(maxWidth: .infinity)
+                        .background {
+                            GeometryReader { size in
+                                Color.clear.onChange(of: size.size.height, initial: true) { _, h in
+                                    measuredHeight = h.rounded(.up)
+                                }
+                            }
+                        }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(measuredHeight ?? limit, limit))
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}
+
 struct DialbirdTheme: Equatable {
+    static let pgsBrightnessPresets = [30, 50, 70, 85, 100]
     let tokens: DialbirdPaletteTokenSet
     let isTv: Bool
 
@@ -39,6 +81,8 @@ struct DialbirdTheme: Equatable {
     var accent: Color { Self.color(tokens.accent) }
     var accentText: Color { Self.color(tokens.accentText) }
     var liveGreen: Color { Self.color(tokens.liveGreen) }
+    var qualityBadgeText: Color { isDark ? accentText : textPrimary }
+    var playingBadgeText: Color { isDark ? liveGreen : textPrimary }
     var error: Color { Self.color(tokens.error) }
     var warning: Color { Self.color(tokens.warning) }
     var borderSubtle: Color { Self.color(tokens.borderSubtle) }
@@ -51,6 +95,13 @@ struct DialbirdTheme: Equatable {
     var overlayText: Color { Self.color(tokens.overlayText) }
     var overlayTextMuted: Color { Self.color(tokens.overlayTextMuted) }
     var overlayBorder: Color { Self.color(tokens.overlayBorder) }
+    var overlayPanel: Color { Self.color(tokens.overlayPanel) }
+    var overlayScrim: Color { Self.color(tokens.overlayScrim) }
+    var overlayScrimStrong: Color { Self.color(tokens.overlayScrimStrong) }
+    var overlayErrorText: Color { Self.color(tokens.overlayErrorText) }
+    var overlayWarningText: Color { Self.color(tokens.overlayWarningText) }
+    var overlayDivider: Color { Self.color(tokens.overlayDivider) }
+    var overlayLogoPlate: Color { Self.color(tokens.overlayLogoPlate) }
 
     private final class FontCacheStore: @unchecked Sendable {
         private let lock = NSLock()
@@ -71,9 +122,23 @@ struct DialbirdTheme: Equatable {
                 available = (UIFont(name: familyName, size: 14) != nil)
                 availabilityCache[familyName] = available
             }
+            let style: Font.TextStyle
+            switch size {
+            case ..<11: style = .caption2
+            case ..<13: style = .caption
+            case ..<15: style = .subheadline
+            case ..<19: style = .body
+            case ..<24: style = .title3
+            default: style = .title
+            }
+            #if os(tvOS)
+            let baseSize = max(17, (size * 1.6).rounded())
+            #else
+            let baseSize = size
+            #endif
             let resolved = available
-                ? Font.custom(familyName, size: size)
-                : Font.system(size: size, weight: weight, design: .default)
+                ? Font.custom(familyName, size: baseSize, relativeTo: style)
+                : Font.system(style, design: .default).weight(weight)
             fontCache[cacheKey] = resolved
             return resolved
         }
@@ -185,6 +250,18 @@ struct DialbirdTheme: Equatable {
         return Color(.sRGB, red: r, green: g, blue: b, opacity: a)
     }
 
+    // For opaque swatches, select whichever of black or white has higher contrast.
+    static func usesDarkForeground(hex: String) -> Bool {
+        let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# \t\n\r"))
+        guard clean.count == 6, let rgb = UInt64(clean, radix: 16) else { return true }
+        func linear(_ channel: UInt64) -> Double {
+            let x = Double(channel & 255) / 255
+            return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear(rgb >> 16) + 0.7152 * linear(rgb >> 8) + 0.0722 * linear(rgb)
+        return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05)
+    }
+
     static func color(hex: String, fallback: Color = Color(red: 0.22, green: 0.74, blue: 0.97)) -> Color {
         let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# \t\n\r"))
         guard clean.count == 6, let rgb = UInt64(clean, radix: 16) else {
@@ -259,13 +336,15 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 14
     var focusedScale: CGFloat = 1.04
     var showFocusRing: Bool = true
+    var actionSelected: Bool? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         FocusButtonBody(
             configuration: configuration,
             cornerRadius: cornerRadius,
             focusedScale: focusedScale,
-            showFocusRing: showFocusRing
+            showFocusRing: showFocusRing,
+            actionSelected: actionSelected
         )
     }
 
@@ -277,10 +356,28 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
         let cornerRadius: CGFloat
         let focusedScale: CGFloat
         let showFocusRing: Bool
+        let actionSelected: Bool?
+        @Environment(\.isEnabled) private var enabled
+
+        @ViewBuilder private var styledLabel: some View {
+            if let selected = actionSelected {
+                configuration.label
+                    .fontWeight(.semibold)
+                    .multilineTextAlignment(.leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .foregroundStyle(selected ? theme.onAccent : theme.pillTextIdle)
+                    .background(RoundedRectangle(cornerRadius: cornerRadius).fill(selected ? theme.accent : theme.pillIdle))
+                    .opacity(enabled ? 1 : 0.55)
+            } else {
+                configuration.label
+            }
+        }
 
         var body: some View {
             #if os(tvOS)
-            configuration.label
+            styledLabel
                 .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay {
                     if showFocusRing && isFocused {
@@ -305,7 +402,7 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
             #else
-            configuration.label
+            styledLabel
                 .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay {
                     if showFocusRing && isFocused {
@@ -329,6 +426,14 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == DialbirdFocusButtonStyle {
+    static var dialbirdPrimary: DialbirdFocusButtonStyle {
+        DialbirdFocusButtonStyle(cornerRadius: 12, actionSelected: true)
+    }
+
+    static func dialbirdChoice(_ selected: Bool) -> DialbirdFocusButtonStyle {
+        DialbirdFocusButtonStyle(cornerRadius: 12, actionSelected: selected)
+    }
+
     static var dialbirdFocus: DialbirdFocusButtonStyle {
         DialbirdFocusButtonStyle()
     }
@@ -347,6 +452,24 @@ extension ButtonStyle where Self == DialbirdFocusButtonStyle {
             focusedScale: focusedScale,
             showFocusRing: showFocusRing
         )
+    }
+}
+
+/// TV focus grows beyond the measured card. Keep room above and below each shelf.
+struct DialbirdShelf<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            content()
+                #if os(tvOS)
+                .padding(.vertical, 10)
+                #endif
+        }
+        #if os(tvOS)
+        .scrollClipDisabled()
+        .focusSection()
+        #endif
     }
 }
 
@@ -437,6 +560,24 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
 
     private init() {}
 
+    // Auth is also changed by background callbacks from the store. Invalidate views even when
+    // the new account uses the same image URL and the card itself has not otherwise changed.
+    @MainActor @Observable
+    private final class ImageRevision {
+        static let shared = ImageRevision()
+        var value: UInt64 = 0
+    }
+
+    @MainActor var observedEpoch: UInt64 {
+        _ = ImageRevision.shared.value
+        return currentEpoch
+    }
+
+    private func notifyPrivateImagesChanged() {
+        TrickplaySpriteCache.shared.clear()
+        Task { @MainActor in ImageRevision.shared.value &+= 1 }
+    }
+
     var currentEpoch: UInt64 {
         lock.lock()
         defer { lock.unlock() }
@@ -458,19 +599,31 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             purged = origin.isEmpty || cleanToken.isEmpty
         }
         lock.unlock()
+        if changed { notifyPrivateImagesChanged() }
         if changed && purged {
             URLCache.shared.removeAllCachedResponses()
         }
+    }
+
+    func invalidatePrivateImages() {
+        lock.lock()
+        authEpoch &+= 1
+        imageCache.removeAllObjects()
+        lock.unlock()
+        notifyPrivateImagesChanged()
     }
 
     func clearAndPurgeCache() {
         lock.lock()
         allowedOrigin = ""
         token = ""
-        authEpoch &+= 1
-        imageCache.removeAllObjects()
-        publicImageCache.removeAllObjects()
         lock.unlock()
+        invalidatePrivateImages()
+    }
+
+    func cleanArtworkCaches() {
+        invalidatePrivateImages()
+        publicImageCache.removeAllObjects()
         URLCache.shared.removeAllCachedResponses()
         let dir = diskLogoCacheDir
         diskQueue.async {
@@ -487,10 +640,38 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
     /// Reads cached public (unauthenticated) logo bytes from disk (`A-PERF-4`).
     func readDiskCachedPublicLogoData(forUrl urlString: String) -> Data? {
         let fileURL = diskCacheFileURL(forUrl: urlString)
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty, data.count <= Self.maxSingleLogoDiskBytes else {
+        guard let attrs = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let updated = attrs.contentModificationDate,
+              (0.0...2_592_000.0).contains(-updated.timeIntervalSinceNow),
+              let size = attrs.fileSize, size > 0, size <= Self.maxSingleLogoDiskBytes,
+              let data = try? Data(contentsOf: fileURL), !data.isEmpty, data.count <= Self.maxSingleLogoDiskBytes else {
             return nil
         }
         return data
+    }
+
+    /// Evict only the failed bytes. Another concurrent request may already have repaired the cache.
+    func discardInvalidLogoData(_ invalid: Data, forUrl urlString: String) {
+        let fileURL = diskCacheFileURL(forUrl: urlString)
+        diskQueue.async { [weak self] in
+            guard self?.readDiskCachedPublicLogoData(forUrl: urlString) == invalid else { return }
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    static func decodeArtwork(_ data: Data, pixelCap: Int) -> UIImage? {
+        guard pixelCap > 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelCap
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: thumbnail)
     }
 
     /// Persists public (unauthenticated) channel logo bytes atomically into bounded `.cachesDirectory/Dialbird/LogoCache`.
@@ -556,11 +737,10 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
     }
 
     func storeCachedImage(_ image: UIImage, forUrl urlString: String, epoch: UInt64) {
-        lock.lock()
-        let activeEpoch = authEpoch
-        lock.unlock()
-        guard epoch == activeEpoch else { return }
         let cost = Self.decodedPixelByteCost(for: image)
+        lock.lock()
+        defer { lock.unlock() }
+        guard epoch == authEpoch else { return }
         imageCache.setObject(image, forKey: "\(epoch)|\(urlString)" as NSString, cost: cost)
     }
 
@@ -667,15 +847,16 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
     @State private var attemptedKey: String = ""
 
     var body: some View {
-        let epochSnapshot = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.currentEpoch : 0
+        let epochSnapshot = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.observedEpoch : 0
         let taskKey = "\(attachMediaServerAuth)-\(epochSnapshot)-\(maxPixelSize)-\(urlString)"
         Group {
-            if let loadedImage {
-                let img = Image(uiImage: loadedImage).resizable()
+            if let image = attemptedKey == taskKey ? loadedImage : warmImage(epoch: epochSnapshot) {
+                let img = Image(uiImage: image).resizable()
                 if contentMode == .fit {
                     img.scaledToFit()
                 } else {
-                    img.scaledToFill()
+                    // The proposed card frame, not the decoded image aspect, drives layout.
+                    Color.clear.overlay { img.scaledToFill() }.clipped()
                 }
             } else {
                 placeholder()
@@ -683,7 +864,20 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         }
         .task(id: taskKey) {
             await loadImageIfNeeded(taskKey: taskKey, expectedEpoch: epochSnapshot)
+            // A visible public logo can recover after a transient outage without recycling the row.
+            guard !attachMediaServerAuth, !Task.isCancelled, loadedImage == nil, attemptedKey == taskKey else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard !Task.isCancelled, loadedImage == nil, attemptedKey == taskKey else { return }
+            await loadImageIfNeeded(taskKey: taskKey, expectedEpoch: epochSnapshot)
         }
+    }
+
+    private func warmImage(epoch: UInt64) -> UIImage? {
+        let key = "\(urlString.trimmingCharacters(in: .whitespacesAndNewlines))#\(max(64, maxPixelSize))"
+        let store = ApplePlexArtworkAuthStore.shared
+        if !attachMediaServerAuth { return store.cachedPublicImage(forUrl: key) }
+        guard epoch == store.currentEpoch else { return nil }
+        return store.cachedImage(forUrl: key, epoch: epoch)
     }
 
     private static var maxArtworkBytes: Int { 16 * 1024 * 1024 }
@@ -701,7 +895,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             return
         }
 
-        let pixelCap = max(320, maxPixelSize)
+        let pixelCap = max(64, maxPixelSize)
         let cacheKey = "\(trimmed)#\(pixelCap)"
         if attachMediaServerAuth {
             if expectedEpoch != ApplePlexArtworkAuthStore.shared.currentEpoch {
@@ -725,18 +919,21 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         }
         attemptedKey = taskKey
 
-        var data: Data? = nil
+        var decoded: UIImage?
         if !attachMediaServerAuth {
-            let trimmedKey = trimmed
-            data = await Task.detached(priority: .utility) {
-                ApplePlexArtworkAuthStore.shared.readDiskCachedPublicLogoData(forUrl: trimmedKey)
+            decoded = await Task.detached(priority: .utility) {
+                let store = ApplePlexArtworkAuthStore.shared
+                guard let bytes = store.readDiskCachedPublicLogoData(forUrl: trimmed) else { return nil as UIImage? }
+                let image = ApplePlexArtworkAuthStore.decodeArtwork(bytes, pixelCap: pixelCap)
+                if image == nil { store.discardInvalidLogoData(bytes, forUrl: trimmed) }
+                return image
             }.value
         }
-        var fetchedFromNetwork = false
-        if data == nil {
+        guard !Task.isCancelled else { return }
+        if decoded == nil {
             var req = URLRequest(
                 url: url,
-                cachePolicy: attachMediaServerAuth ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
+                cachePolicy: .reloadIgnoringLocalCacheData,
                 timeoutInterval: 12
             )
             if attachMediaServerAuth {
@@ -749,35 +946,18 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                     req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
                 }
             }
-            data = await ApplePlexArtworkAuthStore.fetchArtworkData(
+            guard let imageData = await ApplePlexArtworkAuthStore.fetchArtworkData(
                 for: req,
                 attachMediaServerAuth: attachMediaServerAuth,
                 maxBytes: Self.maxArtworkBytes
-            )
-            fetchedFromNetwork = (data != nil)
-        }
-        guard let imageData = data, !Task.isCancelled else {
-            return
-        }
-        if fetchedFromNetwork && !attachMediaServerAuth {
-            ApplePlexArtworkAuthStore.shared.storeDiskCachedPublicLogoData(imageData, forUrl: trimmed)
-        }
-        // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.
-        let decoded: UIImage? = await Task.detached(priority: .utility) {
-            if let src = CGImageSourceCreateWithData(imageData as CFData, nil) {
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: pixelCap
-                ]
-                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                    return UIImage(cgImage: cg)
-                }
+            ), !Task.isCancelled else { return }
+            decoded = await Task.detached(priority: .utility) {
+                ApplePlexArtworkAuthStore.decodeArtwork(imageData, pixelCap: pixelCap)
+            }.value
+            if decoded != nil && !attachMediaServerAuth && !Task.isCancelled {
+                ApplePlexArtworkAuthStore.shared.storeDiskCachedPublicLogoData(imageData, forUrl: trimmed)
             }
-            guard let raw = UIImage(data: imageData) else { return nil }
-            return raw.preparingForDisplay() ?? raw
-        }.value
+        }
         guard !Task.isCancelled, let uiImg = decoded else {
             return
         }
@@ -795,6 +975,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
 }
 
 struct ChannelLogoBadge: View {
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dialbirdTheme) private var theme
     let logoUrl: String
     let title: String
@@ -813,7 +994,8 @@ struct ChannelLogoBadge: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(theme.pillIdle)
             if !logoUrl.isEmpty, URL(string: logoUrl) != nil {
-                DialbirdAsyncImage(urlString: logoUrl, contentMode: .fit, attachMediaServerAuth: false) {
+                DialbirdAsyncImage(urlString: logoUrl, contentMode: .fit, attachMediaServerAuth: false,
+                                   maxPixelSize: Int((size * displayScale).rounded(.up))) {
                     Text(monogram)
                         .font(DialbirdTheme.font(size * 0.34, weight: .bold))
                         .foregroundStyle(theme.accentText)
@@ -835,16 +1017,17 @@ struct ChannelLogoBadge: View {
 
 struct QualityTagBadge: View {
     @Environment(\.dialbirdTheme) private var theme
-    let heightPx: Int32
-    let fpsTier: Int32
+    let channel: ChannelEntity
 
     var body: some View {
-        let label = ChannelDirectoryPolicy.shared.formatQualityBadge(heightPx: heightPx, fpsTier: fpsTier)
+        let label = ChannelDirectoryPolicy.shared.formatChannelHint(
+            heightPx: channel.heightPx, title: channel.title, tvgName: channel.tvgName
+        )
         Text(label)
             .font(DialbirdTheme.font(10, weight: .bold))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .foregroundStyle(theme.accentText)
+            .foregroundStyle(theme.qualityBadgeText)
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(theme.accent.opacity(0.16))

@@ -43,6 +43,8 @@ internal fun IptvPlayerPool.ext_stopStream(slot: ManagedSlot, clearItems: Boolea
     cancelBlackScreenWatchdog(slot)
     cancelFrameWatchdog(slot)
     cancelTileNoFirstFrameWatchdog(slot)
+    // Both fresh tunes and same-channel retries enter through ext_stopStream.
+    slot.tileOutput.reset(slot.videoOutputGuard)
     slot.renderedSurface = null
     slot.pendingSeekRunnable?.let { mainHandler.removeCallbacks(it) }
     slot.pendingSeekRunnable = null
@@ -282,6 +284,7 @@ internal fun IptvPlayerPool.ext_releaseAllOnMain() {
         }
     }
     mainHandler.removeCallbacks(clearTrimMemoryRunnable)
+    memoryTrimLevel = 0
     IptvPlayerPoolRuntimeState.unregisterActivePool(this)
 }
 
@@ -290,6 +293,7 @@ internal fun IptvPlayerPool.ext_registerExternalLoadControl(loadControl: Dynamic
     synchronized(externalLoadControlRefs) {
         externalLoadControlRefs.removeAll { it.get() == null || it.get() === loadControl }
         externalLoadControlRefs.add(WeakReference(loadControl))
+        loadControl.shedBuffersForMemoryPressure(memoryTrimLevel)
     }
 }
 
@@ -303,7 +307,7 @@ internal fun IptvPlayerPool.ext_snapshotExternalLoadControls(): List<DynamicAdap
 @OptIn(UnstableApi::class)
 internal fun IptvPlayerPool.ext_clearMemoryPressureInternal() {
     if (poolReleased) return
-    underMemoryPressure = false
+    memoryTrimLevel = 0
     mainHandler.removeCallbacks(clearTrimMemoryRunnable)
     for (slot in slots.values) {
         if (!slot.released) {
@@ -327,7 +331,7 @@ internal fun IptvPlayerPool.ext_handleTrimMemory(level: Int) {
     if (poolReleased) return
     val dispatch = Runnable {
         if (poolReleased) return@Runnable
-        underMemoryPressure = level > 0
+        memoryTrimLevel = level.coerceAtLeast(0)
         for (slot in slots.values) {
             if (!slot.released) {
                 if (underMemoryPressure) slot.zapDecoders.end()

@@ -52,6 +52,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_ASPECT_RATIO_SET -> Res.string.err_aspect_ratio_set
     VmStringKey.ERR_AUDIO_TRACK_SET -> Res.string.err_audio_track_set
     VmStringKey.ERR_BACKUP_ID_COLLISION -> Res.string.err_backup_id_collision
+    VmStringKey.ERR_BACKUP_PARTIAL_RESTORE -> Res.string.err_backup_partial_restore
     VmStringKey.ERR_BACKUP_INVALID_AUTODVR -> Res.string.err_backup_invalid_autodvr
     VmStringKey.ERR_BACKUP_INVALID_EXTRA_EPG_ID -> Res.string.err_backup_invalid_extra_epg_id
     VmStringKey.ERR_BACKUP_INVALID_HEADER_NAME -> Res.string.err_backup_invalid_header_name
@@ -365,13 +366,20 @@ class ComposeResourceStrings(
     private val languageTagProvider: () -> String = { "" },
 ) : Strings, com.dialbird.app.data.config.ParentalControlsMessageResolver {
 
-    override fun alreadyEnabled(): String = runBlocking {
-        fetchStringTemplate(environmentOrNullForTag(currentNormalizedTag()), Res.string.parental_already_enabled)
+    val syncMessages = ComposeSyncMessageResolver(languageTagProvider)
+
+    override fun alreadyEnabled(): String = template(Res.string.parental_already_enabled)
+
+    override fun pinDigitRequirement(): String = template(Res.string.parental_pin_digit_requirement)
+
+    private fun template(res: StringResource): String {
+        val tag = currentNormalizedTag()
+        val key = tag to res
+        templateCache[key]?.let { return it }
+        val loaded = runBlocking { fetchStringTemplate(environmentOrNullForTag(tag), res) }
+        return templateCache.putIfAbsent(key, loaded) ?: loaded
     }
 
-    override fun pinDigitRequirement(): String = runBlocking {
-        fetchStringTemplate(environmentOrNullForTag(currentNormalizedTag()), Res.string.parental_pin_digit_requirement)
-    }
 
     override fun tryAgainSeconds(seconds: Int): String {
         val tag = currentNormalizedTag()
@@ -381,34 +389,44 @@ class ComposeResourceStrings(
     private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
     private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()
 
-    internal fun currentNormalizedTag(): String {
-        val rawTag = languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() }
-        return DialbirdLocales.resolveSupportedLocale(rawTag).tag
+    internal fun currentNormalizedTag(): String = DialbirdLocales.resolveSupportedLocale(languageTagProvider()).tag
+
+    /** Idle sync and PIN validation can run in the same event as the locale switch. */
+    suspend fun prewarmLanguageSwitches() {
+        for (locale in DialbirdLocales.SUPPORTED) {
+            warm(
+                locale.tag,
+                listOf(Res.string.parental_already_enabled, Res.string.parental_pin_digit_requirement,
+                    VmStringKey.COMMON_NO_IPTV_SOURCES_CONFIGURED.toComposeResource(),
+                    VmStringKey.COMMON_SOURCE_STATUS_PAIR.toComposeResource()),
+                listOf(Res.plurals.parental_try_again_seconds, VmPluralKey.CHANNELS.toComposeResource(),
+                    VmPluralKey.SOURCES.toComposeResource()),
+            )
+        }
     }
 
-    /** Pre-warms raw string and plural templates off-lock for [languageTag]. */
-    suspend fun prewarm(languageTag: String = "") {
-        val normalized = DialbirdLocales.resolveSupportedLocale(languageTag).tag
-        val env = environmentOrNullForTag(normalized)
-        for (key in VmStringKey.entries) {
-            val res = key.toComposeResource()
-            val cacheKey = normalized to res
-            if (templateCache.containsKey(cacheKey)) continue
-            val resolved = fetchStringTemplate(env, res)
-            templateCache.putIfAbsent(cacheKey, resolved)
+    suspend fun prewarm(languageTag: String = currentNormalizedTag()) {
+        val tag = DialbirdLocales.resolveSupportedLocale(languageTag).tag
+        warm(
+            tag,
+            VmStringKey.entries.map { it.toComposeResource() } +
+                listOf(Res.string.parental_already_enabled, Res.string.parental_pin_digit_requirement),
+            VmPluralKey.entries.map { it.toComposeResource() } +
+                listOf(Res.plurals.recordings_err_device_limit_plural, Res.plurals.parental_try_again_seconds),
+        )
+        syncMessages.prewarm(tag)
+    }
+
+    private suspend fun warm(tag: String, strings: List<StringResource>, plurals: List<PluralStringResource>) {
+        val env = environmentOrNullForTag(tag)
+        for (resource in strings) {
+            val key = tag to resource
+            if (key !in templateCache.keys) templateCache.putIfAbsent(key, fetchStringTemplate(env, resource))
         }
-        val sampleCounts = if (normalized == "ar") intArrayOf(0, 1, 2, 3, 11, 100) else intArrayOf(0, 1, 5)
-        val pluralResources = buildList {
-            for (key in VmPluralKey.entries) add(key.toComposeResource())
-            add(Res.plurals.recordings_err_device_limit_plural)
-        }
-        for (res in pluralResources) {
-            for (count in sampleCounts) {
-                val bucket = ComposeTemplateFormatter.pluralBucketFor(normalized, count)
-                val cacheKey = Triple(normalized, res, bucket)
-                if (pluralTemplateCache.containsKey(cacheKey)) continue
-                val resolved = fetchPluralTemplate(env, res, count)
-                pluralTemplateCache.putIfAbsent(cacheKey, resolved)
+        for (resource in plurals) {
+            for (count in ComposeTemplateFormatter.sampleCounts(tag)) {
+                val key = Triple(tag, resource, ComposeTemplateFormatter.pluralBucketFor(tag, count))
+                if (key !in pluralTemplateCache.keys) pluralTemplateCache.putIfAbsent(key, fetchPluralTemplate(env, resource, count))
             }
         }
     }
@@ -538,6 +556,11 @@ internal object ComposeTemplateFormatter {
             val idx = match.groupValues[1].toIntOrNull()?.minus(1) ?: return@replace match.value
             if (idx in args.indices) args[idx].toString() else match.value
         }
+    }
+
+    fun sampleCounts(tag: String): IntArray = when (tag) {
+        "ar" -> intArrayOf(0, 1, 2, 3, 11, 100)
+        else -> intArrayOf(0, 1, 2, 5, 1_000_000)
     }
 
     fun pluralBucketFor(normalizedTag: String, count: Int): Int {

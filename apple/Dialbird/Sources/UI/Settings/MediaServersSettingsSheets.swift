@@ -34,7 +34,7 @@ struct JellyfinServerFinder: View {
 
     var body: some View {
         // A code on screen belongs to the address it was requested from, so no new address is offered then.
-        if JellyfinLanDiscovery.isAvailable, model.uiState.jellyfin.quickConnectCode.isEmpty {
+        if JellyfinLanDiscovery.isAvailable, model.jellyfinSlice.jellyfin.quickConnectCode.isEmpty {
             // Stays enabled while scanning so the tvOS focus does not jump away.
             Button(model.loc(isScanning ? "source_hdhr_scanning" : "settings_jellyfin_find_servers")) {
                 scan()
@@ -65,7 +65,7 @@ struct JellyfinServerFinder: View {
     }
 
     private var isBlocked: Bool {
-        model.uiState.isMutationRestricted || model.uiState.jellyfin.authBusy
+        model.shellSlice.isMutationRestricted || model.jellyfinSlice.jellyfin.authBusy
     }
 
     private func scan() {
@@ -84,6 +84,7 @@ struct JellyfinServerFinder: View {
 }
 
 struct JellyfinAuthSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @State private var confirmDisconnect = false
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -92,7 +93,8 @@ struct JellyfinAuthSheet: View {
     @State private var password = ""
 
     var body: some View {
-        let jf = model.uiState.jellyfin
+        let jf = model.jellyfinSlice.jellyfin
+        let restricted = model.shellSlice.isMutationRestricted
         NavigationStack {
             Form {
                 if jf.isConfigured {
@@ -123,24 +125,32 @@ struct JellyfinAuthSheet: View {
                     TextField(model.loc("source_field_username"), text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField(model.loc("source_field_password"), text: $password)
                     Button(model.loc("settings_jellyfin_get_code_btn")) {
+                        guard !model.currentState.isMutationRestricted, !model.currentState.jellyfin.authBusy else { return }
                         model.store.startJellyfinQuickConnect(rawServerUrl: serverUrl)
                     }
-                    if !jf.quickConnectCode.isEmpty {
+                    if !restricted && !jf.quickConnectCode.isEmpty {
                         Text("\(model.loc("settings_jellyfin_quick_connect_tab")): \(jf.quickConnectCode)").font(.headline)
                     }
                     Button(model.loc("settings_jellyfin_sign_in_btn")) {
+                        guard !model.currentState.isMutationRestricted, !model.currentState.jellyfin.authBusy else { return }
                         model.store.signInJellyfinWithPassword(rawServerUrl: serverUrl, username: username, password: password)
+                        password = ""
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
+                    if jf.authBusy { ProgressView() }
                     if let err = jf.authError {
-                        Text(err).foregroundStyle(.red)
+                        Text(err).foregroundStyle(theme.error)
                     }
                 }
+            }
+            .disabled(restricted || jf.authBusy)
+            .onChange(of: restricted) { _, locked in
+                if locked { password = "" }
             }
             .navigationTitle(model.loc("jellyfin_label"))
             .alert(model.loc("settings_jellyfin_disconnect_title"), isPresented: $confirmDisconnect) {
                 Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
-                    guard !model.uiState.isMutationRestricted else { return }
+                    guard !model.shellSlice.isMutationRestricted else { return }
                     model.store.disconnectJellyfin()
                     dismiss()
                 }
@@ -163,7 +173,7 @@ struct TmdbSettingsSheet: View {
     @State private var tokenInput = ""
 
     var body: some View {
-        let st = model.uiState
+        let st = model.settingsSlice
         NavigationStack {
             Form {
                 Section(model.loc("settings_tmdb_title")) {
@@ -178,7 +188,7 @@ struct TmdbSettingsSheet: View {
                         model.setTmdbReadToken(tokenInput)
                         dismiss()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if st.tmdbConfigured {
@@ -211,12 +221,12 @@ struct PlexAuthSettingsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     PlexQuickSignInCard(showManualSetupOption: true)
-                    if model.uiState.plex.isConfigured {
+                    if model.plexSlice.plex.isConfigured {
                         HStack(spacing: 12) {
                             Button(model.loc("plex_race_route_btn")) {
                                 model.racePlexEndpoints(forceRefresh: true)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.dialbirdPrimary)
                             Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
                                 confirmDisconnect = true
                             }
@@ -226,10 +236,11 @@ struct PlexAuthSettingsSheet: View {
                 }
                 .padding(20)
             }
+            .disabled(model.shellSlice.isMutationRestricted)
             .navigationTitle(model.loc("settings_plex_sign_in_btn"))
             .alert(model.loc("settings_plex_disconnect_title"), isPresented: $confirmDisconnect) {
                 Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
-                    guard !model.uiState.isMutationRestricted else { return }
+                    guard !model.shellSlice.isMutationRestricted else { return }
                     model.disconnectPlex()
                 }
                 Button(model.loc("common_cancel"), role: .cancel) {}
@@ -245,6 +256,7 @@ struct PlexAuthSettingsSheet: View {
 
 
 struct PlexSmbSettingsSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
@@ -263,14 +275,14 @@ struct PlexSmbSettingsSheet: View {
     @State private var isTesting = false
 
     var body: some View {
-        let plex = model.uiState.plex
+        let plex = model.plexSlice.plex
         NavigationStack {
             Form {
                 Section(model.loc("settings_plex_smb_title")) {
                     Toggle(model.loc("settings_plex_smb_allow_direct_title"), isOn: $allowDirect)
                     TextField(model.loc("settings_plex_smb_host_label"), text: $hostOverride).textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField(model.loc("settings_plex_smb_username_label"), text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField(model.loc("settings_plex_smb_password_label"), text: $password)
+                    SecureField(plex.hasSmbPassword ? model.loc("settings_dvr_smb_password_saved_hint") : model.loc("settings_plex_smb_password_label"), text: $password)
                     TextField(model.loc("settings_plex_smb_domain_label"), text: $domain).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Toggle(model.loc("settings_plex_smb_fallback_title"), isOn: $allowUnencrypted)
                 }
@@ -305,7 +317,7 @@ struct PlexSmbSettingsSheet: View {
                         let cleanPrefix = newPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cleanShare = newShare.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cleanSubdir = newSubdir.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanPrefix.isEmpty, !cleanShare.isEmpty else { return }
+                        guard !model.currentState.isMutationRestricted, !cleanPrefix.isEmpty, !cleanShare.isEmpty else { return }
                         model.upsertPlexSmbMapping(
                             PlexSmbPathMapping(
                                 serverPathPrefix: cleanPrefix,
@@ -336,22 +348,23 @@ struct PlexSmbSettingsSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .disabled(isTesting)
 
                     if !testResultMessage.isEmpty {
                         Text(testResultMessage)
                             .font(DialbirdTheme.font(12, weight: .medium))
-                            .foregroundStyle(testSucceeded ? .green : .red)
+                            .foregroundStyle(testSucceeded ? theme.liveGreen : theme.error)
                     }
                 }
             }
+            .disabled(model.shellSlice.isMutationRestricted)
             .navigationTitle(model.loc("settings_plex_smb_title"))
             .alert(model.loc("common_delete"), isPresented: Binding(
                 get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
             ), presenting: pendingRemoval) { pending in
                 Button(model.loc("common_delete"), role: .destructive) {
-                    guard !model.uiState.isMutationRestricted else { return }
+                    guard !model.shellSlice.isMutationRestricted else { return }
                     model.removePlexSmbMapping(pending.key)
                 }
                 Button(model.loc("common_cancel"), role: .cancel) {}
@@ -372,6 +385,8 @@ struct PlexSmbSettingsSheet: View {
     }
 
     private func saveAndTestRoute(plex: PlexUiState) {
+        guard !model.currentState.isMutationRestricted, !isTesting else { return }
+        let profile = model.catalogSlice.activeProfileId
         let shareToTest = newShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (plex.smbMappings.first?.smbShare ?? "")
             : newShare.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -384,7 +399,7 @@ struct PlexSmbSettingsSheet: View {
         let domainSnap = domain
         let allowUnencryptedSnap = allowUnencrypted
         password = ""
-        isTesting = !shareToTest.isEmpty
+        isTesting = true
 
         // M140: Await credential persistence before testing so the test never runs against stale keychain data.
         Task { @MainActor in
@@ -400,6 +415,10 @@ struct PlexSmbSettingsSheet: View {
                 isTesting = false
                 testSucceeded = false
                 testResultMessage = model.loc("err_source_change_failed")
+                return
+            }
+            guard !model.currentState.isMutationRestricted, profile == model.catalogSlice.activeProfileId else {
+                isTesting = false
                 return
             }
             guard !shareToTest.isEmpty else {
@@ -431,13 +450,16 @@ struct PlexSmbSettingsSheet: View {
 
 
 struct PlexHomeSwitchSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     @State private var pinChallengeUser: PlexHomeUser?
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.profilePickerRevision
+        let _ = model.plexSlice
+        let st = model.currentState
         let plex = st.plex
         let allowedUsers = PlexBadgeHelper.allowedHomeUsers(state: st, plex: plex)
         NavigationStack {
@@ -445,7 +467,7 @@ struct PlexHomeSwitchSheet: View {
                 Section(model.loc("plex_home_users_label")) {
                     ForEach(allowedUsers, id: \.uuid) { user in
                         Button {
-                            guard model.uiState.allowsPlexHomeSwitchTo(targetUuid: user.uuid) else { return }
+                            guard model.currentState.allowsPlexHomeSwitchTo(targetUuid: user.uuid) else { return }
                             if user.protected {
                                 pinChallengeUser = user
                             } else {
@@ -465,7 +487,7 @@ struct PlexHomeSwitchSheet: View {
                                 Spacer()
                                 if PlexBadgeHelper.isActiveHomeUser(user, plex: plex) {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(theme.accentText)
                                 }
                             }
                         }

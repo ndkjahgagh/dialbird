@@ -9,6 +9,52 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HlsManifestParserTest {
+    @Test
+    fun mediaImportsOnlyDeclaredMasterVariablesAndBoundsExpansion() {
+        val base = "https://example.invalid/master.m3u8"
+        val master = HlsManifestParser.parse(base,
+            "#EXTM3U\n#EXT-X-DEFINE:NAME=\"sig\",VALUE=\"abc\"\n#EXT-X-STREAM-INF:BANDWIDTH=800\nvideo.m3u8"
+        ) as HlsMultivariantPlaylist
+        val media = "#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"sig\"\n#EXTINF:3,\ns.ts?token={\$sig}\n#EXT-X-ENDLIST"
+        val child = HlsManifestParser.parse(master.variants.single().url, media, master.definitions) as HlsMediaPlaylist
+        assertEquals("https://example.invalid/s.ts?token=abc", child.segments.single().url)
+        assertFailsWith<HlsManifestParseException> { HlsManifestParser.parse(base, media) }
+        val repeat = "{\$sig}".repeat(200)
+        assertFailsWith<HlsManifestParseException> {
+            HlsManifestParser.parse(base, "#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"sig\"\n#EXTINF:3,\n$repeat",
+                mapOf("sig" to "z".repeat(2048)))
+        }
+    }
+
+    @Test
+    fun offsetsRemainUnknownAcrossGapsAndAreReusedUntilDurationsChange() {
+        val parts = MultipartTimeline(longArrayOf(100, -1, 80))
+        val offsets = parts.partStartsMs()
+        assertEquals(listOf(0L, 100L, null, null), offsets)
+        parts.syncFromPartDurations(listOf(100L, -1L, 80L))
+        assertTrue(offsets === parts.partStartsMs())
+        parts.updatePartDuration(1, 40L)
+        assertEquals(listOf(0L, 100L, 140L, 220L), parts.partStartsMs())
+    }
+
+    @Test
+    fun sharedIndexPreservesAllRowsWhenSkipMarkersExceedBudget() {
+        val marker = "x".repeat(6_000)
+        val entries = (1..500).map {
+            SharedNasRecordingEntry(
+                id = it.toString(), title = "Episode", channelTitle = "TV", startMs = 1L, endMs = 2L,
+                status = "Complete", fileName = "$it.ts", updatedAtMs = it.toLong(), adMarkersJson = marker,
+                contentRating = "TV-MA",
+            )
+        }
+        val encoded = SmbSharedDvrIndex.encodeIndex(SharedNasDvrIndex(entries = entries))
+        assertTrue(encoded.encodeToByteArray().size <= 2 * 1024 * 1024)
+        val saved = assertNotNull(SmbSharedDvrIndex.decodeIndex(encoded)).entries
+        assertEquals(entries.map { it.id }, saved.map { it.id })
+        assertTrue(saved.all { it.contentRating == "TV-MA" })
+        assertEquals(marker, saved.last().adMarkersJson)
+    }
+
 
     @Test
     fun masterPlaylistSelectsHighestNonTrickPlayVariantAndAudioGroup() {

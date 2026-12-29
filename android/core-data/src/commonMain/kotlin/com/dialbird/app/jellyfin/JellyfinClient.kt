@@ -194,6 +194,7 @@ class JellyfinClient(
     ): JellyfinHomeFeed {
         val base = normalizeServerUrl(config.serverUrl)
         val uid = urlEncodeFormUtf8(config.userId)
+        val permits = Semaphore(MAX_CONCURRENT_VIEW_QUERIES)
         val viewsRaw = executeJsonAsync("GET", "$base/Users/$uid/Views", base, config.accessToken, config.deviceId, deviceName)
         val allViews = parseLibraryViews(viewsRaw)
         val views = allViews.filter(allowedViewPredicate)
@@ -202,15 +203,14 @@ class JellyfinClient(
         }
         val usePerViewScopedQueries = views.size < allViews.size || (tagMultiViewHomeItems && views.size > 1)
         val (resume, nextUp, latest) = if (usePerViewScopedQueries) {
-            val permits = Semaphore(MAX_CONCURRENT_VIEW_QUERIES)
             val scopedViews = views.take(MAX_SCOPED_HOME_VIEWS)
             coroutineScope {
                 val perView = scopedViews.map { view ->
                     async {
-                        permits.withPermit {
+                        run {
                             val encParent = urlEncodeFormUtf8(view.id)
                             val viewResume = async {
-                                runSuspendCatching {
+                                permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
                                         "$base/Users/$uid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -219,12 +219,12 @@ class JellyfinClient(
                                         config.deviceId,
                                         deviceName,
                                     )
-                                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                                    parseItemsEnvelopePage(page).items.map { it.copy(libraryViewName = view.name) }
-                                }.orEmpty()
+                                }.let { page ->
+                                    parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
+                                }
                             }
                             val viewNextUp = async {
-                                runSuspendCatching {
+                                permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
                                         "$base/Shows/NextUp?UserId=$uid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -233,12 +233,12 @@ class JellyfinClient(
                                         config.deviceId,
                                         deviceName,
                                     )
-                                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                                    parseItemsEnvelopePage(page).items.map { it.copy(libraryViewName = view.name) }
-                                }.orEmpty()
+                                }.let { page ->
+                                    parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
+                                }
                             }
                             val viewLatest = async {
-                                runSuspendCatching {
+                                permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
                                         "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -247,9 +247,9 @@ class JellyfinClient(
                                         config.deviceId,
                                         deviceName,
                                     )
-                                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                                    parseItemsArrayOrEnvelope(page).map { it.copy(libraryViewName = view.name) }
-                                }.orEmpty()
+                                }.let { page ->
+                                    parseHomeRows(page, allowArray = true).map { it.copy(libraryViewName = view.name) }
+                                }
                             }
                             Triple(viewResume.await(), viewNextUp.await(), viewLatest.await())
                         }
@@ -276,7 +276,7 @@ class JellyfinClient(
             val homeScopeTag = if (views.size == 1 && allViews.size == 1) views[0].name else ""
             coroutineScope {
                 val resumeDeferred = async {
-                    runSuspendCatching {
+                    permits.withPermit {
                         executeJsonAsync(
                             "GET",
                             "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -285,12 +285,12 @@ class JellyfinClient(
                             config.deviceId,
                             deviceName,
                         )
-                    }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                        parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                    }.orEmpty()
+                    }.let { page ->
+                        parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    }
                 }
                 val nextUpDeferred = async {
-                    runSuspendCatching {
+                    permits.withPermit {
                         executeJsonAsync(
                             "GET",
                             "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -299,12 +299,12 @@ class JellyfinClient(
                             config.deviceId,
                             deviceName,
                         )
-                    }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                        parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                    }.orEmpty()
+                    }.let { page ->
+                        parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    }
                 }
                 val latestDeferred = async {
-                    runSuspendCatching {
+                    permits.withPermit {
                         executeJsonAsync(
                             "GET",
                             "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
@@ -313,9 +313,9 @@ class JellyfinClient(
                             config.deviceId,
                             deviceName,
                         )
-                    }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-                        parseItemsArrayOrEnvelope(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                    }.orEmpty()
+                    }.let { page ->
+                        parseHomeRows(page, allowArray = true).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    }
                 }
                 Triple(resumeDeferred.await(), nextUpDeferred.await(), latestDeferred.await())
             }
@@ -549,8 +549,8 @@ class JellyfinClient(
                 deviceName = deviceName,
                 bodyJson = payload,
             )
-            if (onLiveStreamOpened != null) openedLiveStreamId(raw)?.let(onLiveStreamOpened)
             return parsePlaybackInfoResponse(
+                onLiveStreamOpened = onLiveStreamOpened,
                 serverUrl = base,
                 itemId = itemId,
                 rawJson = raw,
@@ -560,12 +560,13 @@ class JellyfinClient(
                 forceTranscode = forceTx,
                 requestedAudioStreamIndex = audioStreamIndex,
                 requestedSubtitleStreamIndex = subtitleStreamIndex,
+                deviceCapabilities = deviceCapabilities,
             )
         }
         return try {
             requestPlan(effectiveCapBps, transcodeOnly)
         } catch (err: MissingTranscodeUrlForCapException) {
-            if (transcodeOnly || effectiveBitrate <= 0) throw err
+            if (transcodeOnly || onLiveStreamOpened != null) throw err
             if (err.playSessionId.isNotBlank()) {
                 stopActiveTranscodeAsync(config, err.playSessionId, deviceName)
             }
@@ -736,7 +737,7 @@ class JellyfinClient(
         val base = normalizeServerUrl(config.serverUrl)
         val url = "$base/LiveStreams/Close?liveStreamId=${urlEncodeFormUtf8(liveStreamId)}"
         executeJsonAsync("POST", url, base, config.accessToken, config.deviceId, deviceName)
-    }.fold(onSuccess = { true }, onFailure = { it is JellyfinHttpException && it.statusCode < 500 })
+    }.fold(onSuccess = { true }, onFailure = { it is JellyfinHttpException && it.statusCode in setOf(404, 410) })
 
     suspend fun fetchLiveChannelsAsync(
         config: JellyfinConfig,
@@ -883,6 +884,7 @@ class JellyfinClient(
                         connectTimeoutMs = 10_000L,
                         readTimeoutMs = 25_000L,
                         callTimeoutMs = 35_000L,
+                        successTextOnly = true,
                         maxResponseBytes = MAX_JSON_BYTES,
                         forceCloseConnection = attempt > 0,
                     ),
@@ -1448,12 +1450,6 @@ class JellyfinClient(
             return root.toString()
         }
 
-        private fun openedLiveStreamId(rawJson: String): String? {
-            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
-            return (root?.get("MediaSources") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-                .firstNotNullOfOrNull { source -> source.str("LiveStreamId").takeIf { it.isNotEmpty() } }
-        }
-
         fun parsePlaybackInfoResponse(
             serverUrl: String,
             itemId: String,
@@ -1464,12 +1460,31 @@ class JellyfinClient(
             forceTranscode: Boolean = false,
             requestedAudioStreamIndex: Int? = null,
             requestedSubtitleStreamIndex: Int? = null,
+            deviceCapabilities: DeviceCapabilitySnapshot? = null,
+            onLiveStreamOpened: ((String) -> Unit)? = null,
         ): JellyfinPlaybackPlan {
             val cleanBase = serverUrl.trim().trimEnd('/')
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
                 ?: throw IOException("Invalid Jellyfin PlaybackInfo JSON")
             val playSessionId = root.str("PlaySessionId")
             val sources = (root["MediaSources"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            // Record every issued lease before any capability/URL check can
+            // throw. The selected source below comes from this same decoded list.
+            if (onLiveStreamOpened != null) {
+                sources.mapNotNullTo(linkedSetOf()) { it.str("LiveStreamId").takeIf(String::isNotBlank) }
+                    .forEach(onLiveStreamOpened)
+            }
+            fun decodable(candidate: JsonObject): Boolean {
+                val caps = deviceCapabilities ?: return true
+                val video = (candidate["MediaStreams"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+                    .firstOrNull { it.str("Type").equals("Video", ignoreCase = true) } ?: return true
+                val codec = when (val name = video.str("Codec").lowercase()) {
+                    "h265" -> "hevc"
+                    "avc" -> "h264"
+                    else -> name
+                }
+                return caps.supportsVideoFormat(codec, video.int("Width"), video.int("Height"), video.int("BitDepth"))
+            }
             // Respect the server order, but do not reject the entire title when
             // only its first version is incompatible with this device or cap.
             val source = sources.firstOrNull { candidate ->
@@ -1478,14 +1493,15 @@ class JellyfinClient(
                 val direct = candidate.bool("SupportsDirectPlay") != false ||
                     (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
                         resolveSafeSameOriginPath(cleanBase, directStream) != null))
-                (!forceTranscode && withinCap && direct) ||
+                (!forceTranscode && withinCap && direct && decodable(candidate)) ||
                     resolveSafeSameOriginPath(cleanBase, candidate.str("TranscodingUrl")) != null
             } ?: sources.firstOrNull() ?: throw IOException("Jellyfin returned no playable media sources")
             val mediaSourceId = source.str("Id").ifBlank { itemId }
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
-            val supportsDirectPlayFlag = source.bool("SupportsDirectPlay") != false
-            val supportsDirectStreamFlag = source.bool("SupportsDirectStream") == true
+            val playableVideo = decodable(source)
+            val supportsDirectPlayFlag = playableVideo && source.bool("SupportsDirectPlay") != false
+            val supportsDirectStreamFlag = playableVideo && source.bool("SupportsDirectStream") == true
             val bitrateCapActive = maxBitrateBps > 0
             val withinBitrateCap = !bitrateCapActive || (bitrate in 1..maxBitrateBps)
             val bitrateCapExceeded = bitrateCapActive && !withinBitrateCap
@@ -1512,7 +1528,7 @@ class JellyfinClient(
                 null
             }
             val playMethod = when {
-                forceTranscode || bitrateCapExceeded -> when {
+                forceTranscode || bitrateCapExceeded || !playableVideo -> when {
                     safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
                     else -> throw MissingTranscodeUrlForCapException(
                         playSessionId = playSessionId,
@@ -1597,10 +1613,23 @@ class JellyfinClient(
             )
         }
 
+        private fun homeArray(raw: String, allowArray: Boolean): JsonArray {
+            val root = json.parseToJsonElement(raw)
+            return (if (allowArray && root is JsonArray) root else (root as? JsonObject)?.get("Items") as? JsonArray)
+                ?: throw IOException("Jellyfin returned an incomplete library")
+        }
+
+        private fun parseHomeRows(raw: String, allowArray: Boolean = false): List<JellyfinItem> =
+            homeArray(raw, allowArray).map { row ->
+                (row as? JsonObject)?.let(::parseItemObject) ?: throw IOException("Invalid Jellyfin item")
+            }
+
         fun parseLibraryViews(rawJson: String): List<JellyfinLibraryView> {
-            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return emptyList()
-            val arr = (root["Items"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-            return arr.mapNotNull { obj ->
+            val rows = homeArray(rawJson, false)
+            if (rows.any { it !is JsonObject || it.str("Id").isBlank() || it.str("Name").isBlank() }) {
+                throw IOException("Invalid Jellyfin library view")
+            }
+            return rows.filterIsInstance<JsonObject>().mapNotNull { obj ->
                 val id = obj.str("Id")
                 val name = obj.str("Name")
                 val ctype = obj.str("CollectionType").lowercase()

@@ -1,8 +1,11 @@
 package com.dialbird.app.ui.multiview
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.isDpadUpKey
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,7 +44,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -82,7 +82,6 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
@@ -204,7 +203,10 @@ private fun MultiViewTileVideoSurface(
     if (!surfaceConfig.mountSurface) return
 
     val safeDar = visualState.displayAspectRatio
-    BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
+    // The fitted inset may be narrower or shorter than the tile. Keep the
+    // primary video out of its bars even after the first-frame veil is lifted.
+    val backing = if (surfaceConfig.isOverlaySurface) modifier.background(Color.Black) else modifier
+    BoxWithConstraints(modifier = backing, contentAlignment = Alignment.Center) {
         val videoMod = if (isZoomedOutHidden) {
             Modifier.fillMaxSize()
         } else {
@@ -239,6 +241,7 @@ internal fun MultiViewGridTile(
     overlayEndInset: Dp = 0.dp,
     overlayBottomInset: Dp = 0.dp,
     showHudInlineFullscreen: Boolean = true,
+    compactBadge: Boolean = false,
     tileFocusRequester: FocusRequester,
     onFocusTile: () -> Unit,
     onPromoteFullscreen: () -> Unit,
@@ -250,9 +253,7 @@ internal fun MultiViewGridTile(
     val palette = LocalDialbirdColors.current
     val speakerFill = palette.accent
     val speakerInk = palette.onAccent
-    val motionEnabled = LocalMotionEnabled.current
     var dpadFocused by remember { mutableStateOf(false) }
-    var hasEverFocused by remember { mutableStateOf(false) }
     val shape = if (isTv) MvTileShapeTv else MvTileShapeHandheld
     val cornerDp = if (isTv) 0.dp else 6.dp
     // Keep the outer keyboard focus stroke independent of the selected audio source.
@@ -264,24 +265,7 @@ internal fun MultiViewGridTile(
         isPipSecondary = isPipSecondary,
         isZoomedOutHidden = isZoomedOutHidden,
     )
-    // Never scale SurfaceView containers on TV via graphicsLayer: SurfaceFlinger hole-punch layers
-    // do not inherit Compose canvas scale transforms, causing border/video edge misalignment.
-    // On handhelds with motion enabled, keep the graphicsLayer modifier structurally stable and only
-    // lazily instantiate Animatable on first focus so keyboard/D-pad focus is never detached.
-    val tileScaleAnim = remember(isTv, motionEnabled, hasEverFocused) {
-        if (!isTv && motionEnabled && hasEverFocused) Animatable(1f) else null
-    }
-    if (tileScaleAnim != null) {
-        LaunchedEffect(dpadFocused, tileScaleAnim) {
-            val target = if (dpadFocused) 1.012f else 1f
-            if (tileScaleAnim.value != target) {
-                tileScaleAnim.animateTo(
-                    targetValue = target,
-                    animationSpec = tween(120, easing = FastOutSlowInEasing),
-                )
-            }
-        }
-    }
+    // Draw the focus ring inside the measured tile, including at screen and hinge edges.
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
     val desktop = PlatformSystemInfo.sdkInt == 0 && !isTv
@@ -326,17 +310,6 @@ internal fun MultiViewGridTile(
         modifier = modifier
             .zIndex(if (dpadFocused) 1f else 0f)
             .then(if (isZoomedOutHidden) Modifier.clearAndSetSemantics { } else Modifier)
-            .then(
-                if (!isTv && motionEnabled && !isZoomedOutHidden) {
-                    Modifier.graphicsLayer {
-                        val s = tileScaleAnim?.value ?: 1f
-                        scaleX = s
-                        scaleY = s
-                    }
-                } else {
-                    Modifier
-                },
-            )
             .clip(shape)
             .drawWithCache {
                 val sw = borderWidthDp.toPx()
@@ -390,7 +363,6 @@ internal fun MultiViewGridTile(
                 val inlineButtonFocused = desktop && errorMessage == null && it.hasFocus && !it.isFocused
                 dpadFocused = it.hasFocus
                 if (it.hasFocus && !inlineButtonFocused) {
-                    if (!hasEverFocused) hasEverFocused = true
                     onFocusTile()
                 }
             }
@@ -407,33 +379,91 @@ internal fun MultiViewGridTile(
         )
 
         if (errorMessage != null && !isZoomedOutHidden) {
-            val compactInsetError = isPipSecondary
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(if (compactInsetError) 4.dp else 8.dp)
-                    .clip(MvErrorCardShape)
-                    .background(CinemaGlassDarkPalette.overlayPanel)
-                    .border(1.dp, DialbirdRose, MvErrorCardShape)
-                    .padding(if (compactInsetError) 6.dp else 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (compactInsetError) 4.dp else 8.dp),
-            ) {
-                Text(
-                    text = stringResource(Res.string.multiview_tile_error, tileIndex + 1, errorMessage),
-                    color = CinemaGlassDarkPalette.overlayErrorText,
-                    fontSize = if (isTv) 12.sp else 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = if (compactInsetError) 2 else 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                // UI-P1-18: Wrap Retry & Swap in FlowRow so verbose locales (e.g. Portuguese) never clip on 2x2 phones.
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    DialbirdActionPill(stringResource(Res.string.common_retry), selected = true, accentTint = DialbirdGold, focusRequester = tileFocusRequester, onClick = onRetry)
-                    DialbirdActionPill(stringResource(Res.string.multiview_swap), onClick = onSwap)
+            val errorLabel = stringResource(Res.string.multiview_tile_error, tileIndex + 1, errorMessage)
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val scale = LocalDensity.current.fontScale
+                if (isPipSecondary || maxWidth < 300.dp * scale || maxHeight < 240.dp * scale) {
+                    // Keep a single entry point inside a small tile. Neither action is constrained
+                    // by a 108 x 61 dp inset or the narrow rail of a portrait 1+3 layout.
+                    var expanded by remember(channel.channelId, errorMessage) { mutableStateOf(false) }
+                    Box(
+                        Modifier.fillMaxSize()
+                            .background(CinemaGlassDarkPalette.overlayPanel)
+                            .border(1.dp, DialbirdRose, MvErrorCardShape)
+                            .focusRequester(tileFocusRequester)
+                            .semantics { contentDescription = errorLabel }
+                            .clickable(role = Role.Button) { expanded = true }
+                            .padding(4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            errorLabel, color = CinemaGlassDarkPalette.overlayErrorText,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (expanded) {
+                        val retryFocus = remember { FocusRequester() }
+                        AdaptiveDialogScaffold(
+                            title = displayTitle,
+                            onDismissRequest = { expanded = false },
+                            maxWidth = 420.dp,
+                            initialFocusRequester = retryFocus,
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(errorLabel, color = CinemaGlassDarkPalette.overlayErrorText, fontSize = 14.sp)
+                                DialbirdActionPill(
+                                    stringResource(Res.string.common_retry), selected = true,
+                                    accentTint = DialbirdGold, focusRequester = retryFocus,
+                                    onClick = { expanded = false; onRetry() },
+                                )
+                                DialbirdActionPill(stringResource(Res.string.multiview_swap), onClick = {
+                                    expanded = false
+                                    onSwap()
+                                })
+                                DialbirdActionPill(stringResource(Res.string.common_close), onClick = { expanded = false })
+                            }
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.padding(8.dp).clip(MvErrorCardShape)
+                            .background(CinemaGlassDarkPalette.overlayPanel)
+                            .border(1.dp, DialbirdRose, MvErrorCardShape)
+                            .padding(10.dp).verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            errorLabel, color = CinemaGlassDarkPalette.overlayErrorText,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 3, overflow = TextOverflow.Ellipsis,
+                        )
+                        val swapFocus = remember { FocusRequester() }
+                        DialbirdActionPill(
+                            stringResource(Res.string.common_retry), selected = true,
+                            modifier = Modifier.onPreviewKeyEvent { event ->
+                                event.type == KeyEventType.KeyDown && event.isDpadDownKey() &&
+                                    swapFocus.requestFocusSafely()
+                            },
+                            accentTint = DialbirdGold, focusRequester = tileFocusRequester, onClick = onRetry,
+                        )
+                        // Up from Swap reaches Retry before the tile's parent can open the HUD.
+                        Box(Modifier.onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.isDpadUpKey()) {
+                                tileFocusRequester.requestFocusSafely()
+                                true
+                            } else false
+                        }) {
+                            DialbirdActionPill(
+                                stringResource(Res.string.multiview_swap), focusRequester = swapFocus, onClick = onSwap,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -455,7 +485,7 @@ internal fun MultiViewGridTile(
             }
         }
 
-        if (!isZoomedOutHidden && !(isPipSecondary && errorMessage != null)) {
+        if (!isZoomedOutHidden && errorMessage == null) {
             Row(
                 modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
                     .background(ModernTileScrim)
@@ -468,9 +498,9 @@ internal fun MultiViewGridTile(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Compact tabular tile index pip so viewers know tile 1..4 at a glance
+                // Keep the title and speaker glyph in narrow tiles. The tile index is also announced.
                 val pipActive = isAudioPlaying || isFocusedTile
-                Box(
+                if (!compactBadge) Box(
                     modifier = Modifier
                         .clip(MvIndexBadgeShape)
                         .background(if (pipActive) palette.overlayCard else palette.overlayScrim.copy(alpha = 0.67f))
@@ -514,7 +544,7 @@ internal fun MultiViewGridTile(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         DialbirdSpeakerGlyph(tint = speakerInk, size = if (isTv) 14.dp else 12.dp)
-                        Text(
+                        if (!compactBadge) Text(
                             text = stringResource(Res.string.multiview_audio_on),
                             color = speakerInk,
                             fontSize = if (isTv) 12.sp else 11.sp,

@@ -217,6 +217,9 @@ class WaveP34BDesktopTest {
         val state = MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true))
         assertTrue(DesktopMainWindowPolicies.isAfrVideoActive(true, false, state, isFullscreen = true))
         assertFalse(DesktopMainWindowPolicies.isAfrVideoActive(true, false, state, isFullscreen = false))
+        assertFalse(DesktopMainWindowPolicies.isAfrVideoActive(true, false, state, windowFocused = false))
+        val paused = state.copy(singlePlayer = state.singlePlayer.copy(isPaused = true))
+        assertFalse(DesktopMainWindowPolicies.isAfrVideoActive(true, false, paused))
     }
 
     @Test

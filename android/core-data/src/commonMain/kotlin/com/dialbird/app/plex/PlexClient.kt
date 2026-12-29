@@ -311,7 +311,21 @@ class PlexClient(
         size: Int = 60,
         sort: String = "titleSort:asc",
         typeFilter: Int? = null,
-    ): List<PlexMediaItem> {
+    ): List<PlexMediaItem> =
+        fetchSectionListing(baseUrl, token, clientIdentifier, sectionKey, start, size, sort, typeFilter).items
+
+    data class SectionListing(val items: List<PlexMediaItem>, val nextOffset: Int, val hasMore: Boolean)
+
+    suspend fun fetchSectionListing(
+        baseUrl: String,
+        token: String,
+        clientIdentifier: String,
+        sectionKey: String,
+        start: Int = 0,
+        size: Int = 60,
+        sort: String = "titleSort:asc",
+        typeFilter: Int? = null,
+    ): SectionListing {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val path = PlexCollectionRoute.libraryPath(sectionKey)
         if (path != null) {
@@ -325,11 +339,11 @@ class PlexClient(
                 clientIdentifier = clientIdentifier,
             )
             // Collection summaries are too sparse for the detail / playback cache.
-            return parseMetadataListResponse(raw)
+            return parseSectionListing(raw, start, size)
         }
         require(!sectionKey.startsWith("@")) { "Invalid library section" }
-        val items = fetchSectionPage(cleanBase, token, clientIdentifier, sectionKey, start, size, sort, typeFilter)
-        return items
+        val raw = requestSectionPage(cleanBase, token, clientIdentifier, sectionKey, start, size, sort, typeFilter)
+        return parseSectionListing(raw, start, size)
     }
 
     // History uses a lightweight library listing. It must not replace full detail
@@ -343,7 +357,20 @@ class PlexClient(
         size: Int,
         sort: String,
         typeFilter: Int?,
-    ): List<PlexMediaItem> {
+    ): List<PlexMediaItem> = parseMetadataListResponse(
+        requestSectionPage(cleanBase, token, clientIdentifier, sectionKey, start, size, sort, typeFilter),
+    )
+
+    private suspend fun requestSectionPage(
+        cleanBase: String,
+        token: String,
+        clientIdentifier: String,
+        sectionKey: String,
+        start: Int,
+        size: Int,
+        sort: String,
+        typeFilter: Int?,
+    ): String {
         val encSection = urlEncodeFormUtf8(sectionKey.trim())
         val qs = buildString {
             append("X-Plex-Container-Start=").append(start.coerceAtLeast(0))
@@ -355,14 +382,13 @@ class PlexClient(
                 append("&type=").append(typeFilter)
             }
         }
-        val raw = executeServerJson(
+        return executeServerJson(
             method = "GET",
             url = "$cleanBase/library/sections/$encSection/all?$qs",
             serverBase = cleanBase,
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        return parseMetadataListResponse(raw)
     }
 
     suspend fun fetchChildren(
@@ -435,8 +461,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        requireMetadataContainer(raw)
-        val item = parseMetadataListResponse(raw).firstOrNull()
+        val item = parseMetadataDetail(raw, cleanKey)
         if (item != null) {
             val cachedNow = monotonicNowMs()
             synchronized(cacheLock) {
@@ -728,6 +753,7 @@ class PlexClient(
                 connectTimeoutMs = 10_000L,
                 readTimeoutMs = 20_000L,
                 callTimeoutMs = if (xml) 8_000L else 30_000L,
+                successTextOnly = true,
                 maxResponseBytes = if (xml) 1024L * 1024L else MAX_JSON_BYTES,
                 registerWithSyncRequests = false,
             ),
@@ -789,6 +815,7 @@ class PlexClient(
                         connectTimeoutMs = timeoutMs ?: 10_000L,
                         readTimeoutMs = timeoutMs ?: 25_000L,
                         callTimeoutMs = timeoutMs ?: 35_000L,
+                        successTextOnly = true,
                         maxResponseBytes = MAX_JSON_BYTES,
                         forceCloseConnection = attempt > 0,
                         registerWithSyncRequests = false,
@@ -1489,9 +1516,40 @@ class PlexClient(
          * A proxy or captive portal can answer 200 with its own page. Callers treat an empty
          * container as "deleted on the server", so any other body must fail instead.
          */
-        private fun requireMetadataContainer(rawJson: String) {
+        internal fun parseMetadataDetail(rawJson: String, ratingKey: String): PlexMediaItem? {
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
-            if (root?.get("MediaContainer") !is JsonObject) throw IOException("Unexpected Plex metadata response")
+            val container = root?.get("MediaContainer") as? JsonObject
+                ?: throw IOException("Unexpected Plex metadata response")
+            val entries = container["Metadata"] as? JsonArray
+            val size = container.str("size").toIntOrNull()
+            if (entries == null && !container.containsKey("Metadata") && size == 0) return null
+            if (entries == null) throw IOException("Missing Plex metadata")
+            if (entries.isEmpty() && (size == null || size == 0)) return null
+            val entry = entries.singleOrNull() as? JsonObject ?: throw IOException("Invalid Plex metadata")
+            return parseMediaItemObject(entry)?.takeIf { it.ratingKey == ratingKey }
+                ?: throw IOException("Incomplete or mismatched Plex metadata")
+        }
+
+        /**
+         * Plex offsets count wire rows before deserialization and parental filtering. A server can
+         * cap a 60-item request to fewer rows while advertising additional rows in totalSize.
+         */
+        internal fun parseSectionListing(rawJson: String, start: Int, size: Int): SectionListing {
+            val offset = start.coerceAtLeast(0)
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+                ?: throw IOException("Invalid Plex library listing")
+            val container = (root["MediaContainer"] as? JsonObject) ?: root
+            val rows = (container["Metadata"] as? JsonArray).orEmpty()
+            val reported = container.intOrNull("offset")
+            if (rows.isNotEmpty() && reported != null && reported != offset) {
+                throw IOException("Unexpected Plex library offset")
+            }
+            val total = container.intOrNull("totalSize")?.takeIf { it >= 0 }
+            val next = (offset.toLong() + rows.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val more = rows.isNotEmpty() && next < Int.MAX_VALUE &&
+                (total?.let { next < it } ?: (rows.size >= size.coerceIn(1, 200)))
+            val items = rows.mapNotNull { (it as? JsonObject)?.let(::parseMediaItemObject) }
+            return SectionListing(items, next, more)
         }
 
         fun parseMetadataListResponse(rawJson: String): List<PlexMediaItem> {

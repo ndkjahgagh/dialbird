@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
@@ -24,6 +25,11 @@ import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ChannelContextMenuDialog
 
+// 90 dp for a preview, 86 dp for one channel, and two 10 dp section gaps.
+// Only text grows with the font, not the video thumbnail.
+internal fun browsePreviewBudget(fontScale: Float): Dp =
+    196.dp + 80.dp * (fontScale - 1f).coerceAtLeast(0f)
+
 internal val BrowseDialogRowShape = RoundedCornerShape(8.dp)
 internal val BrowseSwitchRingShape = RoundedCornerShape(18.dp)
 private val DIRECTORY_TOKEN_SPLIT_RE = Regex("[\\s_./:-]+")
@@ -36,6 +42,8 @@ internal data class ReorderFocusTarget(
     val itemKey: String,
     val direction: Int,
     val previousIndex: Int,
+    // Multiple remote clicks can precede the first Room emission.
+    val requestedIndex: Int? = null,
 )
 
 @Composable
@@ -44,19 +52,30 @@ internal fun BindReorderFocusEffect(
     target: ReorderFocusTarget?,
     focusRequester: FocusRequester,
     enabled: Boolean = true,
+    fallback: FocusRequester? = null,
+    reveal: (suspend (Int) -> Unit)? = null,
     onConsumed: () -> Unit,
 ) {
     LaunchedEffect(orderedKeys, target, enabled) {
         if (!enabled || target == null) return@LaunchedEffect
         val currentIndex = orderedKeys.indexOf(target.itemKey)
         if (currentIndex < 0) {
+            withFrameNanos { }
+            fallback?.requestFocusSafely()
             onConsumed()
             return@LaunchedEffect
         }
         if (currentIndex != target.previousIndex) {
             withFrameNanos { }
-            focusRequester.requestFocusSafely()
-            onConsumed()
+            // A pinned lazy row may still own focus while completely outside
+            // the viewport. A successful request alone cannot prove visibility.
+            reveal?.invoke(currentIndex)
+            if (!focusRequester.requestFocusSafely()) {
+                withFrameNanos { }
+                if (!focusRequester.requestFocusSafely()) fallback?.requestFocusSafely()
+            }
+            val destination = target.requestedIndex?.coerceAtMost(orderedKeys.lastIndex)
+            if (destination == null || currentIndex == destination) onConsumed()
         }
     }
 }

@@ -29,9 +29,10 @@ internal class LanCloneDiscoveryResponder {
     fun runLoop(
         expectedGeneration: Long,
         boundPort: Int,
+        listenerAddress: java.net.InetAddress,
         isSessionActive: (Long) -> Boolean,
     ) {
-        if (!isSessionActive(expectedGeneration)) return
+        if (listenerAddress !is java.net.Inet4Address || !isSessionActive(expectedGeneration)) return
         val rawSock = runCatching { DatagramSocket(null) }.getOrNull() ?: return
         val sock = try {
             rawSock.apply {
@@ -81,7 +82,14 @@ internal class LanCloneDiscoveryResponder {
                     val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII).trim()
                     if (msg == LanTvCloneClient.DISCOVERY_QUERY) {
                         runCatching {
-                            s.send(DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+                            // Broadcast reception needs the wildcard socket. Reply only if
+                        // the OS would route this peer over the actual HTTPS address.
+                        DatagramSocket().use { reply ->
+                            reply.connect(pkt.address, pkt.port)
+                            if (reply.localAddress == listenerAddress && isSessionActive(expectedGeneration)) {
+                                reply.send(DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+                            }
+                        }
                         }
                     }
                 }

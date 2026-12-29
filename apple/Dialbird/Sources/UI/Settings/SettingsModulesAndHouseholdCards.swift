@@ -28,7 +28,7 @@ extension SettingsView {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
 
                     Button(model.loc("profile_switch_btn")) {

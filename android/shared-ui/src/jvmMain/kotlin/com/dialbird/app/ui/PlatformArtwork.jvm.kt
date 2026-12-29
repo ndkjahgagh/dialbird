@@ -1,6 +1,6 @@
 package com.dialbird.app.ui
 
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import coil3.ImageLoader
@@ -9,6 +9,9 @@ import coil3.annotation.ExperimentalCoilApi
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.request.crossfade
+import coil3.request.maxBitmapSize
+import coil3.size.Precision
+import coil3.size.Size
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -100,7 +103,7 @@ open class JvmPlatformArtworkHost(
         cleanupScope.launch {
             runCatching {
                 base.listFiles()?.forEach { child ->
-                    if (child.name == keepDirName) return@forEach
+                    if (child.name == keepDirName || child == jellyfinCacheDirRef) return@forEach
                     if (child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_purge_") ||
                         child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_g")
                     ) {
@@ -135,6 +138,8 @@ open class JvmPlatformArtworkHost(
                         .maxSizeBytes(64L * 1024L * 1024L)
                         .build()
                 }
+                .maxBitmapSize(Size(1920, 1080))
+                .precision(Precision.INEXACT)
                 .crossfade(false)
                 .build()
             defaultLoaderRef = loader
@@ -198,6 +203,8 @@ open class JvmPlatformArtworkHost(
                         .maxSizeBytes(32L * 1024L * 1024L)
                         .build()
                 }
+                .maxBitmapSize(Size(1920, 1080))
+                .precision(Precision.INEXACT)
                 .crossfade(false)
                 .build()
             jellyfinLoaderRef = created
@@ -213,16 +220,15 @@ open class JvmPlatformArtworkHost(
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .toList()
+            .toSet()
         if (cleanKeys.isEmpty()) return
         val loader = jellyfinLoaderRef ?: return
-        for (key in cleanKeys) {
-            runCatching { loader.memoryCache?.remove(MemoryCache.Key(key)) }
-        }
+        loader.memoryCache?.removeArtworkKeys(cleanKeys)
         cleanupScope.launch {
-            val disk = loader.diskCache ?: return@launch
-            for (key in cleanKeys) {
-                runCatching { disk.remove(key) }
+            synchronized(cacheLock) {
+                if (loader !== jellyfinLoaderRef) return@launch
+                val disk = loader.diskCache ?: return@launch
+                for (key in cleanKeys) runCatching { disk.remove(key) }
             }
         }
     }
@@ -290,8 +296,11 @@ open class JvmPlatformArtworkHost(
     }
 
     fun shutdown() {
-        shutdownJellyfinImageLoader(syncCleanup = true)
         synchronized(cacheLock) {
+            // JvmArtworkLoaders is also reused across root recreation. Cancel the work
+            // from this session without permanently disabling the next loader's eviction.
+            cleanupScope.coroutineContext.cancelChildren()
+            shutdownJellyfinImageLoader(syncCleanup = true)
             val cur = defaultLoaderRef
             defaultLoaderRef = null
             if (cur != null) {
@@ -299,7 +308,6 @@ open class JvmPlatformArtworkHost(
                 runCatching { cur.shutdown() }
             }
         }
-        cleanupScope.cancel()
     }
 }
 

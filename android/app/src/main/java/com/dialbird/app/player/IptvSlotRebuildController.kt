@@ -58,6 +58,9 @@ import com.dialbird.app.player.IptvPlayerPool.MultiViewLayoutSnapshot
  * video-cap escalation, and player listener attachment extracted from [IptvPlayerPool].
  */
 
+internal fun estimatesVideoBitrate(trackType: Int): Boolean =
+    trackType == C.TRACK_TYPE_VIDEO || trackType == C.TRACK_TYPE_DEFAULT || trackType == C.TRACK_TYPE_UNKNOWN
+
 internal fun IptvPlayerPool.ext_renegotiateSlotInPlaceForAudioChange(
     slotIndex: Int,
     updatedConfig: PlayerEngineConfig,
@@ -121,7 +124,8 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             isMultiView = isMultiView,
             preferExtensionAudio = preferExtensionAudio,
             enableMediaSession = enableSession,
-            config = updatedConfig,
+            // A gain slider may have crossed back before this posted rebuild ran.
+            config = updatedConfig.copy(audioGainPercent = currentSlot.audioGainPercent),
             isLiveContent = isLive,
             aspectMode = savedAspect,
         )
@@ -351,7 +355,9 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             mediaLoadData: MediaLoadData,
         ) {
             if (!matchesGeneration(eventTime)) return
-            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
+            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L &&
+                estimatesVideoBitrate(mediaLoadData.trackType)
+            ) {
                 val durMs = mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs
                 if (durMs in 100L..120_000L) {
                     managed.bitrateEstimator.onMediaSegmentLoaded(loadEventInfo.bytesLoaded, durMs)
@@ -656,9 +662,8 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (slots[slotIndex] !== managed) return
             val nativeCues = cueGroup.cues
             if (slotIndex == 0) {
-                NativeSubtitleCueBridge.updateSlot0Cues(
+                NativeSubtitleCueBridge.updateSlot0HdrState(
                     pool = this@ext_attachSlotListeners,
-                    cues = nativeCues,
                     hdrFormat = detectHdrFormat(player.videoFormat),
                     brightnessPercent = managed.pgsHdrBrightnessPercent,
                 )
@@ -771,6 +776,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                     isMultiView = managed.isMultiViewMode,
                     request = managed.lastPlaybackRequest,
                     engineConfig = managed.lastEngineConfig,
+                    isLive = managed.isLiveStream,
                 )
             ) {
                 val observedHeight = maxOf(managed.videoHeight, player.videoFormat?.height ?: 0, exoVideoRendererFormat?.height ?: 0)
@@ -787,6 +793,8 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 )
                 if (nextTier != null) {
                     managed.currentResolutionTier = nextTier
+                    managed.tileOutput.reset(managed.videoOutputGuard)
+                    managed.renderedSurface = null
                     managed.firstFrameRendered = false
                     managed.hasReachedReady = false
                     val resumePosMs = resolveCodecStepDownResumePositionMs(
@@ -829,7 +837,9 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 !isAudioDecoderError(error) &&
                 !managed.isMultiViewMode &&
                 slotHdrFallbackAttempted[slotIndex] != true &&
-                HdrBitstreamRewriters.hdr10RetryCanChange(player.videoFormat ?: exoVideoRendererFormat)
+                (player.videoFormat ?: exoVideoRendererFormat).let { format ->
+                    HdrBitstreamRewriters.hdr10RetryCanChange(format, managed.hasFrameHdr10Plus(format))
+                }
             ) {
                 if (managed.lastPlaybackRequest != null) {
                     slotHdrFallbackAttempted[slotIndex] = true

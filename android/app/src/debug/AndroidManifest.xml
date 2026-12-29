@@ -5,5 +5,10 @@
     <application
         android:gwpAsanMode="always"
         tools:ignore="UnusedAttribute"
-        tools:node="merge" />
+        tools:node="merge">
+        <activity
+            android:name=".ui.PlaylistPickerTestActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|colorMode|density|fontScale|mcc|mnc|touchscreen"
+            android:exported="false" />
+    </application>
 </manifest>

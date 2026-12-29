@@ -130,6 +130,11 @@ object TvHomeChannelPublisher {
         return ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(raw, safeProfile))
     }
 
+    /** Without a resolvable target we cannot prove the card passes a profile's channel filters. */
+    internal fun mayKeepUnresolvedCard(profile: UserProfileEntity?, rules: ParentRules): Boolean =
+        profile != null && !rules.restricted && !profile.isKidsProfile &&
+            profile.allowedGroupsJson.isNullOrBlank() && profile.countryFilterJson.isNullOrBlank()
+
     // ==================== PREVIEW CHANNEL ====================
 
     suspend fun syncHomeChannel(
@@ -348,10 +353,12 @@ object TvHomeChannelPublisher {
         return md.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
     }
 
+    internal fun validProviderId(id: Long): Long? = id.takeIf { it > 0L }
+
     internal fun safeProviderInsertAndParseId(resolver: ContentResolver, uri: Uri, values: ContentValues): Long? =
         runCatching {
             val inserted = resolver.insert(uri, values) ?: return@runCatching null
-            ContentUris.parseId(inserted)
+            validProviderId(ContentUris.parseId(inserted))
         }.getOrNull()
 
     internal fun safeProviderUpdate(resolver: ContentResolver, uri: Uri, values: ContentValues): Boolean =

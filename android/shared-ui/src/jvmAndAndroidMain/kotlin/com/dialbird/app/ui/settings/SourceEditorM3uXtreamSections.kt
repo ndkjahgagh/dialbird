@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -152,6 +153,7 @@ internal fun SourceEditorXtreamSection(
     )
     SourceTextField(
         value = form.xmltvUrl,
+        rejection = form.errorFor(Res.string.source_err_xmltv_http),
         onValueChange = { form.xmltvUrl = it },
         enabled = fieldsEnabled,
         label = { Text(stringResource(Res.string.source_field_custom_xmltv)) },
@@ -200,10 +202,26 @@ internal fun SourceEditorM3uSection(
                 .onFailure { form.validationError = openDocErr }
         }
     }
-    if (LocalPlaylistReference.isLocal(form.playlistUrl.trim())) {
+    val reference = form.playlistUrl.trim()
+    if (LocalPlaylistReference.isLocal(reference)) {
+        val picked = form.selectedDocument == reference
+        var documentName by remember(reference, picked) { mutableStateOf<String?>(null) }
+        LaunchedEffect(reference, picked, platformUi) {
+            if (!LocalPlaylistReference.isContentUri(reference)) return@LaunchedEffect
+            // Do not query arbitrary providers as the user types an address.
+            documentName = withContext(Dispatchers.IO) {
+                if (picked || platformUi.hasPersistedReadPermission(reference)) {
+                    platformUi.playlistDocumentName(reference)?.trim()?.takeIf { it.isNotEmpty() }
+                } else null
+            }
+        }
         SettingToggleRow(
             title = stringResource(Res.string.source_allow_private_lan_playlist),
-            subtitle = form.playlistUrl.trim().substringAfterLast('/'),
+            subtitle = documentName ?: if (LocalPlaylistReference.isFileReference(reference)) {
+                reference.substringAfterLast('/').substringAfterLast('\\')
+            } else {
+                stringResource(Res.string.source_default_name_m3u)
+            },
             checked = allowPlaylistLan,
             enabled = fieldsEnabled,
             handleTvConfirmKey = true,
@@ -212,6 +230,7 @@ internal fun SourceEditorM3uSection(
     }
     SourceTextField(
         value = form.playlistUrl,
+        rejection = form.errorFor(Res.string.source_err_m3u_url) ?: form.errorFor(Res.string.source_err_doc_permission),
         onValueChange = { form.playlistUrl = it },
         enabled = fieldsEnabled,
         label = { Text(stringResource(Res.string.source_field_playlist_url)) },
@@ -223,6 +242,7 @@ internal fun SourceEditorM3uSection(
     )
     SourceTextField(
         value = form.xmltvUrl,
+        rejection = form.errorFor(Res.string.source_err_xmltv_http),
         onValueChange = { form.xmltvUrl = it },
         enabled = fieldsEnabled,
         label = { Text(stringResource(Res.string.source_field_guide_url)) },

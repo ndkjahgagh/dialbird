@@ -62,6 +62,7 @@ class UserSyncControllerTest {
 
     private class ThreadRecordingUserSyncStore(
         private val delegate: InMemorySecretStore = InMemorySecretStore(),
+        private val failTimestamp: Boolean = false,
     ) : UserSyncSecretStore {
         val callThreads = CopyOnWriteArrayList<Pair<String, String>>()
 
@@ -72,6 +73,7 @@ class UserSyncControllerTest {
 
         override fun setUserSyncConfig(config: UserSyncConfig) {
             callThreads += "set" to Thread.currentThread().name
+            if (failTimestamp && config.lastSyncEpochMs > 0L) error("storage offline")
             delegate.setUserSyncConfig(config)
         }
 
@@ -259,7 +261,10 @@ class UserSyncControllerTest {
     @Test
     fun blockedClearDoesNotCancelAnInFlightSynchronization() = runClearRace(blocked = true)
 
-    private fun runClearRace(blocked: Boolean): Unit = runBlocking {
+    @Test
+    fun timestampStorageFailureStillAppliesCommittedChanges() = runClearRace(blocked = false, failTimestamp = true)
+
+    private fun runClearRace(blocked: Boolean, failTimestamp: Boolean = false): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-usersync-clear-race-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
         val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-race-main") }
@@ -295,13 +300,15 @@ class UserSyncControllerTest {
             val secrets = InMemorySecretStore()
             val ui = FakeUi()
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)
+            val applications = AtomicInteger()
             val controller = UserSyncController(
                 parent = parent,
                 ui = ui,
                 dbProvider = { db },
                 prefs = InMemoryPreferencesStore(),
                 secretProvider = secrets,
-                userSyncSecretStore = secrets,
+                userSyncSecretStore = ThreadRecordingUserSyncStore(secrets, failTimestamp),
+                onSyncApplied = { applications.incrementAndGet() },
                 smbSecretStore = secrets,
                 toasts = toasts,
                 httpClient = httpClient,
@@ -344,6 +351,17 @@ class UserSyncControllerTest {
             }
             val syncDeferred = async(ioDispatcher) { controller.syncNowWithUserRemoteAsync() }
             assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
+
+            if (failTimestamp) {
+                putRelease.countDown()
+                assertTrue(syncDeferred.await() is UserSyncResult.Success)
+                assertEquals(1, applications.get())
+                assertEquals(0L, secrets.getUserSyncConfig().lastSyncEpochMs)
+                assertTrue(ui.value.userSyncStatus.lastSyncSummary.isNotEmpty())
+                assertFalse(ui.value.userSyncStatus.lastSyncError.isNullOrBlank())
+                assertFalse(ui.value.userSyncStatus.isSyncing)
+                return@runBlocking
+            }
 
             // User clears sync config while the upload is mid-flight.
             withContext(mainDispatcher) { controller.clearUserSyncConfig() }
@@ -408,6 +426,14 @@ class UserSyncControllerTest {
                 )
             }
             assertTrue(saved)
+            val alice = controller.userSyncConfig.copy(lastSyncEpochMs = 101L)
+            assertTrue(controller.saveUserSyncConfig(alice))
+            assertEquals(101L, controller.userSyncStatus.lastSyncEpochMs)
+            ui.update { it.copy(userSyncStatus = it.userSyncStatus.copy(lastSyncSummary = "alice")) }
+            assertTrue(controller.saveUserSyncConfig(alice.copy(webDavUsername = "bob"), passwordOrToken = "new-password"))
+            assertEquals(0L, controller.userSyncStatus.lastSyncEpochMs)
+            assertEquals("", controller.userSyncStatus.lastSyncSummary)
+            assertEquals(0L, baseSecrets.getUserSyncConfig().lastSyncEpochMs)
 
             withContext(mainDispatcher) {
                 controller.clearUserSyncConfig()

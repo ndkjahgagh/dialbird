@@ -660,7 +660,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(20, dbVersion) // Room v20 adds EPG covering indexes and rawLineupDigest; v19 drops unused guide and channel indexes; v18 adds the progress rating; v17 adds the recording guide rating; v16 adds XMLTV rating/rerun/premiere/date, multi-slot backups, artwork paths, auto-DVR fields, drops redundant sourceId index.
+            assertEquals(21, dbVersion)
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->
@@ -668,7 +668,7 @@ class Wave7ACoreDataUxAndPvrTest {
                         "GET" -> {
                             val txt = storage[spec.url]
                             if (txt == null) HttpRawResponse(404, spec.url, ByteArray(0), "")
-                            else HttpRawResponse(200, spec.url, txt.encodeToByteArray(), txt)
+                            else HttpRawResponse(200, spec.url, txt.encodeToByteArray(), txt, headers = mapOf("ETag" to listOf("\"fixture-version\"")))
                         }
                         "PUT" -> {
                             storage[spec.url] = spec.rawBody!!.decodeToString()

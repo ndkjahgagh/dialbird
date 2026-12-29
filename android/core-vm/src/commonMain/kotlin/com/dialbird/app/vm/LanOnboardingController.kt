@@ -110,14 +110,9 @@ class LanOnboardingController(
                     },
                     defaultLangTag = initialLang,
                     onExportBackupJson = { includeCreds ->
-                        val gen = serverInstance?.currentGeneration ?: 0L
-                        val exported = host.exportQuickClonePayload(includeCredentials = includeCreds)
-                        scope.launch {
-                            delay(600L)
-                            stopLanOnboardingIfGeneration(gen)
-                        }
-                        exported
+                        host.exportQuickClonePayload(includeCredentials = includeCreds)
                     },
+                    onCloneTransferComplete = ::stopLanOnboardingIfGeneration,
                     onLockoutStop = {
                         scope.launch(mainImmediate) {
                             if (serverInstance?.isRunning != true) {

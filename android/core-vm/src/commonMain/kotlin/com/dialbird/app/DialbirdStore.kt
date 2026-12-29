@@ -623,6 +623,9 @@ class DialbirdStore(
     fun acceptSuggestedEpgOffset(sourceId: String, offsetMinutes: Int) = sync.acceptSuggestedEpgOffset(sourceId, offsetMinutes)
     fun dismissSuggestedEpgOffset(sourceId: String) = sync.dismissSuggestedEpgOffset(sourceId)
     fun moveGroupOrder(groupKey: String, delta: Int) = catalogProjection.moveGroupOrder(groupKey, delta)
+    suspend fun showHiddenChannels(profileId: String, channelIds: List<String>): List<String> =
+        catalogProjection.showHiddenChannels(profileId, channelIds)
+
     fun setChannelHidden(channelId: String, hidden: Boolean, title: String = "") =
         catalogProjection.setChannelHidden(channelId, hidden, title)
     fun setChannelDecoderOverride(channelId: String, mode: VideoDecoderMode?) =
@@ -1213,7 +1216,10 @@ class DialbirdStore(
     fun setTitleOptimizerWords(words: List<String>) = settings.setTitleOptimizerWords(words)
     fun resetTitleOptimizerWords() = settings.resetTitleOptimizerWords()
     fun setAudioGainPercent(percent: Int, channelId: String? = null) = settings.setAudioGainPercent(percent, channelId)
-    fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null) =
+    fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null) {
+        settings.setPlaybackEnginePreference(pref, channelId)
+    }
+    fun changePlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String?): Boolean =
         settings.setPlaybackEnginePreference(pref, channelId)
 
     fun startLanOnboarding(

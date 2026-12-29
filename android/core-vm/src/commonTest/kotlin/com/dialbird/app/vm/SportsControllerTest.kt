@@ -361,10 +361,11 @@ class SportsControllerTest {
         e.store.enabledTeams = listOf(team("t1"))
         val live = game("g1", "nfl", live = true, myTeams = listOf("t1"))
         val upcoming = game("g2", "nfl", startTs = 1_700_100_000L, myTeams = listOf("t1"))
+        val recent = game("recent", "nfl", completed = true, startTs = 1_700_000_000L - 86_400L)
         val oldDone = game("g3", "nfl", completed = true, startTs = 1_700_000_000L - 8L * 86_400L)
         e.espn.snapshot = snap(
             allEvents = listOf(live, game("x", "nba")),
-            teamSchedules = mapOf("t1" to listOf(oldDone, live, upcoming)),
+            teamSchedules = mapOf("t1" to listOf(oldDone, recent, live, upcoming)),
             lastSuccessEpochSec = 42.0,
         )
         e.controller.refreshSportsData(force = true)
@@ -382,6 +383,7 @@ class SportsControllerTest {
         assertEquals("g1", card.liveGame?.gameId)
         assertEquals("g2", card.nextGame?.gameId)
         assertEquals(listOf("g2"), card.upcoming14d.map { it.gameId })
+        assertEquals(listOf("recent"), card.recentResults.map { it.gameId })
         assertTrue(st.hasLoadedScoresOnce)
         assertEquals(42.0, st.lastScoresRefreshEpochSec, 0.0)
         assertEquals(1, e.host.tvHomeSyncs)
@@ -499,6 +501,21 @@ class SportsControllerTest {
         e.controller.updateScoreAlertPolling()
         assertNull(e.ui.value.activeScoreAlert)
         advanceTimeBy(100_000L)
+        runCurrent()
+        assertEquals(2, e.espn.calls.size)
+        e.close()
+    }
+
+    @Test
+    fun pollingSuspendsWhenOnlyThePlayerWindowIsHidden() = runTest(dispatcher) {
+        val e = env(initial = alertState())
+        e.controller.updateScoreAlertPolling()
+        runCurrent()
+        assertEquals(1, e.espn.calls.size)
+        e.controller.setSportsForeground(false)
+        advanceTimeBy(90_001L)
+        assertEquals(1, e.espn.calls.size)
+        e.controller.setSportsForeground(true)
         runCurrent()
         assertEquals(2, e.espn.calls.size)
         e.close()

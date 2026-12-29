@@ -136,6 +136,14 @@ class SettingsSearchDialogTest {
         assertFalse(SettingTarget.SmbDvr.available(plexOnly))
         assertFalse(SettingTarget.JellyfinConnect.available(plexOnly))
 
+        // The same toggle is present on phones/tablets and desktop, but absent on TV.
+        val background = SettingTarget.BackgroundAudio
+        assertTrue(background.available(plexOnly, isAndroidPlatform = true, isTvDevice = false))
+        assertTrue(background.available(plexOnly, isAndroidPlatform = false, isTvDevice = false))
+        assertFalse(background.available(plexOnly, isTvDevice = true))
+        assertTrue(background.matches("Translated label", "background"))
+        assertTrue(background.matches("Translated label", "audio"))
+
         // Plex targets remain available when Plex is enabled and hide when Plex is disabled.
         assertTrue(SettingTarget.PlexSignIn.available(plexOnly))
         assertTrue(SettingTarget.PlexSmb.available(plexOnly))
@@ -240,6 +248,7 @@ class SettingsSearchDialogTest {
             val searchPillLabel = runBlocking { getString(Res.string.settings_search_controls) }
             val use24hLabel = runBlocking { getString(Res.string.settings_use_24h_title) }
             val startupCacheLabel = runBlocking { getString(Res.string.settings_startup_cache_title) }
+            val backgroundLabel = runBlocking { getString(SettingTarget.BackgroundAudio.label) }
             val unavailableLabel = runBlocking { getString(Res.string.settings_target_unavailable) }
             var tvMode by mutableStateOf(false)
             val touchModeManager = object : InputModeManager {
@@ -288,6 +297,18 @@ class SettingsSearchDialogTest {
             }
             onNodeWithText(unavailableLabel).assertDoesNotExist()
             onNodeWithText(use24hLabel).assertIsDisplayed()
+
+            onNodeWithText(searchPillLabel).performClick()
+            waitForIdle()
+            onNode(dialogSearchField).performTextInput("background audio")
+            waitForIdle()
+            onNode(hasText(backgroundLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    onAllNodesWithText(backgroundLabel).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithText(unavailableLabel).assertDoesNotExist()
+            onNodeWithText(backgroundLabel).assertIsDisplayed()
 
             // 2. TV mode: jump back up to StartupCache (card 3) and assert focus lands on the target row.
             // On TV, ClubhouseTextField starts in Browse Mode (readOnly = true, no SetText) until activated via Enter.

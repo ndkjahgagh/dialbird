@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="provider_health_metric">%1$s: %2$s</string>
     <string name="provider_health_title">Provider health</string>
     <string name="provider_health_fallback">Provider</string>
     <string name="provider_health_hint">This session only. Checks do not play a stream. DVR capacity is local to this device.</string>

@@ -16,6 +16,20 @@ data class DesktopAudioMatrixConfig(
     val channelStepDownOrder: List<String> = MpvAudioMatrix.DEFAULT_CHANNEL_STEP_DOWN,
 )
 
+/** Endpoint polling and mpv's audio-device-list may report the same route change. */
+internal class AudioDeviceReloadGate {
+    private var lastGeneration = Long.MIN_VALUE
+    private var lastReloadMs = 0L
+
+    @Synchronized
+    fun claim(generation: Long, nowMs: Long): Boolean {
+        if (lastGeneration == generation && nowMs - lastReloadMs < 500L) return false
+        lastGeneration = generation
+        lastReloadMs = nowMs
+        return true
+    }
+}
+
 /**
  * Pure audio routing, WASAPI Exclusive fallback step-down, S/PDIF codec ordering, loudness filter
  * chain, and Multi-View effective audibility rules for [LibMpvPlaybackEngine].
@@ -89,7 +103,9 @@ internal object MpvAudioMatrix {
     fun effectiveAudioMatrixConfig(
         config: PlayerEngineConfig,
         activeStep: Int,
+        isMultiView: Boolean = false,
     ): DesktopAudioMatrixConfig {
+        if (isMultiView) return DesktopAudioMatrixConfig(engineConfig = config, sharedPcm = true)
         if (activeStep <= 0) return DesktopAudioMatrixConfig(engineConfig = config)
         val (channels, exclusive) = nextWasapiExclusiveFallbackStep(activeStep)
             ?: nextWasapiExclusiveFallbackStep(SHARED_PCM_STEP)

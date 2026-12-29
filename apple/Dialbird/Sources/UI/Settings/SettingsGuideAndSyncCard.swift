@@ -185,7 +185,7 @@ extension SettingsView {
                             storageActionMessage = ""
                             Task { @MainActor in
                                 defer { storageMaintenanceBusy = false }
-                                ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
+                                ApplePlexArtworkAuthStore.shared.cleanArtworkCaches()
                                 let res = try? await model.store.quickCleanCaches()
                                 if let b = try? await model.store.measureStorageBreakdown() {
                                     storageSummary = AppleStorageSummary(

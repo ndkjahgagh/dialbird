@@ -148,6 +148,9 @@ class Wave3BDesktopSecurityAndEglTest {
                 configSize: Int,
                 numConfig: IntByReference,
             ): Boolean {
+                // Pure surfaceless configs may support no EGL window or pbuffer surface.
+                val surfaceType = attribList.indexOf(0x3033) // EGL_SURFACE_TYPE
+                if (surfaceType < 0 || attribList[surfaceType + 1] != 0) return false
                 configs.value = Pointer.createConstant(0x4100L)
                 numConfig.value = 1
                 return true
@@ -202,6 +205,13 @@ class Wave3BDesktopSecurityAndEglTest {
         assertEquals(2, slMakeCurrentNullSurfaceCalls.get())
         assertTrue(slInitCount.get() > 0)
 
+        val crossedThread = java.util.concurrent.atomic.AtomicBoolean()
+        Thread { crossedThread.set(slTiles.first().makeCurrent()) }.apply {
+            start()
+            join()
+        }
+        assertFalse("A caller must not steal the render thread's EGL binding", crossedThread.get())
+        assertEquals(2, slMakeCurrentNullSurfaceCalls.get())
         slTiles[0].close()
         assertEquals(1, slDestroyCtxCalls.get())
         slTiles[1].close()

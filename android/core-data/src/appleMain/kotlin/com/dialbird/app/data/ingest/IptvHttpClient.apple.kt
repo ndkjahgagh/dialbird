@@ -395,7 +395,7 @@ interface ApplePinnedHttpRoute {
 }
 
 interface ApplePinnedHttpRouteProvider {
-    fun createRoute(host: String, port: Int, approvedAddressLiterals: List<String>): ApplePinnedHttpRoute?
+    fun createRoute(host: String, port: Int, approvedAddressLiterals: List<String>, connectTimeoutMs: Long): ApplePinnedHttpRoute?
 }
 
 object ApplePinnedHttpBridge {
@@ -405,8 +405,8 @@ object ApplePinnedHttpBridge {
         this.provider.value = provider
     }
 
-    internal fun createRoute(host: String, port: Int, addresses: List<String>): ApplePinnedHttpRoute? =
-        provider.value?.createRoute(host, port, addresses)
+    internal fun createRoute(host: String, port: Int, addresses: List<String>, budgetMs: Long): ApplePinnedHttpRoute? =
+        provider.value?.createRoute(host, port, addresses, budgetMs)
 }
 
 internal class GuardedTaskContext(
@@ -548,6 +548,7 @@ private data class SessionPoolKey(
     val hostLower: String,
     val port: Int,
     val approvedAddressKey: String,
+    val connectTimeoutMs: Long,
     val readTimeoutMs: Long,
     val callTimeoutMs: Long,
 )
@@ -846,6 +847,19 @@ private object ApplePinnedSessionPool {
     }
 }
 
+// POSIX resolution is synchronous. Keep outstanding workers bounded and stop waiting on cancellation.
+private val guardedDnsWorkers = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO.limitedParallelism(8),
+)
+
+internal class AppleConnectionBudget(connectMs: Long, callMs: Long, private val started: Long = platformElapsedRealtimeMs()) {
+    private val limit = minOf(connectMs.takeIf { it > 0 } ?: 240_000L, callMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
+    fun remaining(now: Long = platformElapsedRealtimeMs()): Long {
+        val remaining = limit - (now - started).coerceAtLeast(0L)
+        if (remaining <= 0L) throw IOException("Guarded HTTP connection timed out")
+        return remaining
+    }
+}
 private object GuardedAppleHttpTransport {
     private fun buildResponseMeta(httpResp: NSHTTPURLResponse): GuardedResponseMeta {
         val headerMap = LinkedHashMap<String, MutableList<String>>()
@@ -1019,6 +1033,7 @@ private object GuardedAppleHttpTransport {
         headers: Map<String, String>,
         bodyBytes: ByteArray?,
         contentType: String?,
+        connectionBudget: AppleConnectionBudget,
         readTimeoutMs: Long,
         callTimeoutMs: Long,
         syncReqs: SyncRequests?,
@@ -1058,6 +1073,9 @@ private object GuardedAppleHttpTransport {
         }
 
         val addressLiterals = approvedAddresses.take(3).map(::formatIpLiteralForConnectUrl)
+        val remainingMs = connectionBudget.remaining()
+        // Bound pool key cardinality without extending a caller's deadline.
+        val routeMs = if (remainingMs >= 1000L) (remainingMs / 100L) * 100L else remainingMs
         val canPool = syncReqs != null &&
             !forceClose &&
             readTimeoutMs > 0L &&
@@ -1071,6 +1089,7 @@ private object GuardedAppleHttpTransport {
                 hostLower = originUrl.host.lowercase(),
                 port = originUrl.port,
                 approvedAddressKey = addressLiterals.joinToString(","),
+                connectTimeoutMs = routeMs,
                 readTimeoutMs = readTimeoutMs,
                 callTimeoutMs = callTimeoutMs,
             )
@@ -1079,6 +1098,7 @@ private object GuardedAppleHttpTransport {
                     originUrl.host,
                     originUrl.port,
                     addressLiterals,
+                    routeMs,
                 ) ?: throw IOException("Unable to establish guarded HTTP route")
                 val cfg = buildSessionConfiguration(readTimeoutMs, callTimeoutMs)
                 if (!route.configure(cfg)) {
@@ -1115,6 +1135,7 @@ private object GuardedAppleHttpTransport {
                 originUrl.host,
                 originUrl.port,
                 addressLiterals,
+                routeMs,
             ) ?: throw IOException("Unable to establish guarded HTTP route")
             val cfg = buildSessionConfiguration(readTimeoutMs, callTimeoutMs)
             if (!route.configure(cfg)) {
@@ -1134,6 +1155,7 @@ private object GuardedAppleHttpTransport {
 
         val cancelHook = SyncCancelHandle { ctx.cancelFromCaller() }
         try {
+            connectionBudget.remaining()
             syncReqs?.registerCancel(cancelHook)
         } catch (t: Throwable) {
             ctx.cancelFromCaller()
@@ -1662,7 +1684,17 @@ actual class IptvHttpClient actual constructor() {
         val httpsOrigins = ArrayList<ParsedHttpUrl>(2)
         if (currentUrl.isHttps) httpsOrigins.add(currentUrl)
 
-        val initialResolved = sharedDns.lookup(currentUrl.host)
+        val connectionBudget = AppleConnectionBudget(connectTimeoutMs, callTimeoutMs)
+        suspend fun resolveInBudget(host: String): List<ByteArray> {
+            val waitMs = connectionBudget.remaining()
+            val worker = guardedDnsWorkers.async { sharedDns.lookup(host) }
+            return try {
+                withTimeoutOrNull(waitMs) { worker.await() } ?: throw IOException("Guarded DNS resolution timed out")
+            } finally {
+                worker.cancel()
+            }
+        }
+        val initialResolved = resolveInBudget(currentUrl.host)
         if (initialResolved.isEmpty()) {
             throw IOException("Blocked request to unresolved/unsafe host: ${currentUrl.host}")
         }
@@ -1724,6 +1756,7 @@ actual class IptvHttpClient actual constructor() {
                 headers = currentHeaders,
                 bodyBytes = bodyBytes,
                 contentType = resolvedBodyCt,
+                connectionBudget = connectionBudget,
                 readTimeoutMs = readTimeoutMs,
                 callTimeoutMs = callTimeoutMs,
                 syncReqs = syncReqs,
@@ -1756,7 +1789,7 @@ actual class IptvHttpClient actual constructor() {
                     throw IOException("Blocked unsafe HTTP redirect target")
                 }
 
-                val targetResolved = runCatching { sharedDns.lookup(nextUrl.host) }.getOrNull()
+                val targetResolved = resolveInBudget(nextUrl.host)
                 if (targetResolved.isNullOrEmpty()) {
                     throw IOException("Blocked HTTP redirect to unresolved/unsafe host")
                 }

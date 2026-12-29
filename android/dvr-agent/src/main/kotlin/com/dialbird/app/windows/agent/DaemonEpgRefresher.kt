@@ -70,13 +70,23 @@ class DaemonEpgRefresher(
 
     /** What a due refresh covers: the playlist sources' guides and/or these stale extra XMLTV feeds. */
     data class RefreshPlan(
-        val playlistGuides: Boolean,
+        val playlistIds: Set<String>,
         val extraSources: List<ExtraEpgSourceEntity>,
         val userAgent: String,
         val nowSec: Long,
-    )
+    ) {
+        val playlistGuides get() = playlistIds.isNotEmpty()
+    }
+
+    private var nextDueSec: Long? = null
+
+    internal fun nextDelayMs(): Long {
+        val due = nextDueSec ?: return DaemonAutoDvrEvaluator.INTERVAL_MS
+        return (due * 1000L - nowMs()).coerceIn(1_000L, DaemonAutoDvrEvaluator.INTERVAL_MS)
+    }
 
     suspend fun refreshIfDue(): Outcome {
+        nextDueSec = null
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return Outcome.DISABLED
         if (!prefs.getBoolean(PREF_BG_SYNC_ENABLED, true)) return Outcome.DISABLED
         if (loadDaemonRecordingRules(prefs, db).rules.isEmpty()) return Outcome.DISABLED
@@ -97,14 +107,20 @@ class DaemonEpgRefresher(
         ) * 3600L
         fun stale(lastSyncSec: Long) = nowSec < lastSyncSec || nowSec - lastSyncSec >= staleAgeSec
         // Never-synced playlists need the GUI's full catalog sync first; an EPG-only pass cannot populate them.
-        val playlistsDue = db.playlistSourceDao().getEnabled().any { it.lastSyncEpochSec > 0L && stale(it.lastSyncEpochSec) }
-        val extraDue = db.extraEpgSourceDao().getEnabled().filter { it.lastSyncEpochSec == 0L || stale(it.lastSyncEpochSec) }
-        if (!playlistsDue && extraDue.isEmpty()) return Outcome.NOT_DUE
+        val playlists = db.playlistSourceDao().getEnabled().filter { it.lastSyncEpochSec > 0L }
+        val extras = db.extraEpgSourceDao().getEnabled()
+        val playlistsDue = playlists.filter { stale(it.lastSyncEpochSec) }.mapTo(mutableSetOf()) { it.id }
+        val extraDue = extras.filter { it.lastSyncEpochSec == 0L || stale(it.lastSyncEpochSec) }
+        val stamps = playlists.map { it.lastSyncEpochSec } + extras.map { it.lastSyncEpochSec }
+        nextDueSec = stamps.minOfOrNull { stamp ->
+            (if (stamp == 0L || stale(stamp)) nowSec else stamp) + staleAgeSec
+        }
+        if (playlistsDue.isEmpty() && extraDue.isEmpty()) return Outcome.NOT_DUE
 
         val userAgent = UserAgentPresets.normalizeUpgradedUserAgent(
             prefs.getString(PREF_DEFAULT_USER_AGENT, StreamUrlResolver.DEFAULT_USER_AGENT) ?: StreamUrlResolver.DEFAULT_USER_AGENT,
         ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-        val plan = RefreshPlan(playlistGuides = playlistsDue, extraSources = extraDue, userAgent = userAgent, nowSec = nowSec)
+        val plan = RefreshPlan(playlistIds = playlistsDue, extraSources = extraDue, userAgent = userAgent, nowSec = nowSec)
         return try {
             val ok = if (refreshAction != null) {
                 refreshAction.invoke(plan)
@@ -127,7 +143,7 @@ class DaemonEpgRefresher(
         var playlistFailedAll = false
         var extraFailedAll = false
         if (plan.playlistGuides) {
-            val summary = repo.syncEpgOnlyEnabledSources(plan.userAgent)
+            val summary = repo.syncEpgOnlyEnabledSources(plan.userAgent, onlySourceIds = plan.playlistIds)
             if (summary.syncedSources == 0 && summary.failedSources > 0) {
                 playlistFailedAll = true
                 System.err.println("DVR daemon guide refresh: 0 synced, ${summary.failedSources} playlist source(s) failed.")

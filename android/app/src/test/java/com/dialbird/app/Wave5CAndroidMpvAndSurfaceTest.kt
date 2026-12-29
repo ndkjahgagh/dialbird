@@ -22,6 +22,30 @@ import org.junit.Test
 
 class Wave5CAndroidMpvAndSurfaceTest {
 
+    @Test fun invalidEstimatedFpsAllowsContainerFallback() {
+        for (estimate in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.MAX_VALUE, null)) {
+            val actual = com.dialbird.app.player.validMpvFps(estimate) ?: com.dialbird.app.player.validMpvFps(23.976)
+            assertEquals(23.976f, actual)
+        }
+    }
+
+    @Test fun pcmRenegotiationWorksInBothDirectionsOnlyWhereDspRequiresIt() {
+        fun changes(a: Int, b: Int, mode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF, multi: Boolean = false) =
+            com.dialbird.app.player.gainCrossesPcmBoundary(a, b, mode, multi)
+        assertTrue(changes(100, 125))
+        assertTrue(changes(125, 100))
+        assertFalse(changes(125, 150))
+        assertFalse(changes(125, 100, BroadcastLoudnessMode.NIGHT))
+        assertFalse(changes(125, 100, multi = true))
+    }
+
+    @Test fun segmentBitrateIncludesVideoAndMuxedMediaOnly() {
+        for (type in listOf(androidx.media3.common.C.TRACK_TYPE_AUDIO, androidx.media3.common.C.TRACK_TYPE_TEXT,
+            androidx.media3.common.C.TRACK_TYPE_METADATA)) assertFalse(com.dialbird.app.player.estimatesVideoBitrate(type))
+        assertTrue(com.dialbird.app.player.estimatesVideoBitrate(androidx.media3.common.C.TRACK_TYPE_VIDEO))
+        assertTrue(com.dialbird.app.player.estimatesVideoBitrate(androidx.media3.common.C.TRACK_TYPE_DEFAULT))
+    }
+
     private val baseRequest = ResolvedPlaybackRequest(
         url = "https://stream.example.com/movie.mkv",
         userAgent = "Dialbird/3.4.0",
@@ -121,13 +145,13 @@ class Wave5CAndroidMpvAndSurfaceTest {
     fun lavfiLoudnessAndGainFilterChainBuildsCleanlyAcrossModes() {
         assertEquals("", AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 100))
         assertEquals(
-            "lavfi=[volume=1.50,alimiter=limit=0.95]",
+            "lavfi=[volume=1.7783,alimiter=limit=0.95]",
             AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 150),
         )
         val std = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.STANDARD, 100)
         assertTrue(std.startsWith("lavfi=[acompressor=") && std.contains("alimiter="))
         val speechBoosted = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.SPEECH, 180)
-        assertTrue(speechBoosted.contains("volume=1.80"))
+        assertTrue(speechBoosted.contains("volume=2.5119"))
         assertTrue(speechBoosted.contains("highpass=f=220"))
         assertTrue(speechBoosted.contains("acompressor="))
         val night = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.NIGHT, 100)
@@ -144,7 +168,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
                 ),
             ),
         )
-        assertTrue(opts["af"].orEmpty().contains("volume=1.40"))
+        assertTrue(opts["af"].orEmpty().contains("volume=1.5849"))
         assertTrue(opts["af"].orEmpty().contains("acompressor="))
     }
 

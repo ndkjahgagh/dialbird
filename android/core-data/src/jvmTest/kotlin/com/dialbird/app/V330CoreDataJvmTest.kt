@@ -324,7 +324,7 @@ class V330CoreDataJvmTest {
                         "GET" -> {
                             val body = webDavStore[spec.url]
                             if (body == null) HttpRawResponse(404, spec.url, ByteArray(0), "")
-                            else HttpRawResponse(200, spec.url, body.encodeToByteArray(), body)
+                            else HttpRawResponse(200, spec.url, body.encodeToByteArray(), body, headers = mapOf("ETag" to listOf("\"fixture-version\"")))
                         }
                         "PUT" -> {
                             webDavStore[spec.url] = spec.rawBody?.decodeToString().orEmpty()
@@ -458,7 +458,7 @@ class V330CoreDataJvmTest {
                             }
                             val body = webDavStore[spec.url]
                             if (body == null) HttpRawResponse(404, spec.url, ByteArray(0), "")
-                            else HttpRawResponse(200, spec.url, body.encodeToByteArray(), body)
+                            else HttpRawResponse(200, spec.url, body.encodeToByteArray(), body, headers = mapOf("ETag" to listOf("\"fixture-version\"")))
                         }
                         "PUT" -> {
                             webDavStore[spec.url] = spec.rawBody?.decodeToString().orEmpty()

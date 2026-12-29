@@ -49,6 +49,7 @@ internal class StoreNavigationCoordinator(
     }
 
     fun selectSection(section: NavSection, multiViewChannels: List<ChannelEntity>? = null) {
+        store.deepLinks.cancelCatchupLookup()
         if (section != NavSection.RECORDINGS) store.jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_RECORDING)
         val snap = store.uiStateHolder.value
         val effectiveSection = if (snap.modulesConfigured) {
@@ -109,7 +110,6 @@ internal class StoreNavigationCoordinator(
     }
 
     fun selectBucket(bucket: String?) {
-        store.storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_SELECTED_BUCKET, bucket)
         store.uiStateHolder.update { it.copy(selectedBucket = bucket) }
     }
 
@@ -381,6 +381,7 @@ internal class StoreWatchlistCoordinator(
                                 (item.sourceId.isBlank() || it.sourceId == item.sourceId)
                         }
                 item.copy(
+                    isAdult = vodMatch?.isAdult ?: item.isAdult,
                     contentRating = item.contentRating.ifBlank {
                         vodMatch?.let { store.singlePlayback.iptvVodParentalRating(it, st) }.orEmpty()
                     },

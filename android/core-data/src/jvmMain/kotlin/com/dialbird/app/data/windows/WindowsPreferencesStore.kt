@@ -121,6 +121,7 @@ class WindowsPreferencesStore internal constructor(
         /** [rewrite]: re-write the store (migrate plaintext to DPAPI) and/or restore the sealed marker. */
         class Loaded(val entries: Map<String, StoredEntry>, val rewrite: Boolean) : SealedRead()
         object Tampered : SealedRead()
+        object Unavailable : SealedRead()
     }
 
     /** M39: Three-state read result so transient I/O errors are never mistaken for a missing file. */
@@ -143,6 +144,8 @@ class WindowsPreferencesStore internal constructor(
     private var lastLoadedStamp: Pair<Long, Long> = -1L to -1L
     private var lastStatMonoNs: Long = 0L
     private var lastSeenInProcessGen: Long = -1L
+    internal var retryClockNs: () -> Long = System::nanoTime
+    private var lastUnprotectFailureNs: Long? = null
 
     init {
         synchronized(inProcessLock) { loadCurrentEntriesLocked() }
@@ -273,6 +276,7 @@ class WindowsPreferencesStore internal constructor(
             DiskPrefsRead.Missing -> HashMap()
             DiskPrefsRead.Unreadable -> null
         }
+        lastUnprotectFailureNs = null
         return when (val read = readSealedLocked(sealing)) {
             is SealedRead.Loaded -> {
                 if (read.rewrite) {
@@ -286,6 +290,10 @@ class WindowsPreferencesStore internal constructor(
                     }
                 }
                 HashMap(read.entries)
+            }
+            SealedRead.Unavailable -> {
+                lastUnprotectFailureNs = retryClockNs()
+                HashMap(failClosedEntries)
             }
             SealedRead.Tampered -> {
                 System.err.println(
@@ -311,8 +319,12 @@ class WindowsPreferencesStore internal constructor(
             val protector = sealing.protector ?: return SealedRead.Tampered
             val acceptedTag = outer.protection == protector.protectionTag
             if (!acceptedTag) return SealedRead.Tampered
+            val bytes = runCatching { Base64.Default.decode(outer.payload.orEmpty()) }.getOrNull()
+                ?: return SealedRead.Tampered
+            // A locked OS keyring and an authentication error can both fail here. Keep access
+            // closed and retry the complete authenticated read, never the plaintext fallback.
+            val clear = runCatching { protector.unprotect(bytes) }.getOrNull() ?: return SealedRead.Unavailable
             val inner = runCatching {
-                val clear = protector.unprotect(Base64.Default.decode(outer.payload.orEmpty()))
                 json.decodeFromString(StoredPrefsFile.serializer(), clear.decodeToString())
             }.getOrNull() ?: return SealedRead.Tampered
             if (inner.protection != null) return SealedRead.Tampered
@@ -396,6 +408,10 @@ class WindowsPreferencesStore internal constructor(
     private fun refreshBeforeReadLocked() {
         val gen = inProcessGenerationFor(prefsPath).get()
         val nowMono = System.nanoTime()
+        if (lastUnprotectFailureNs?.let { retryClockNs() - it >= 5_000_000_000L } == true) {
+            loadCurrentEntriesLocked()
+            return
+        }
         if (gen == lastSeenInProcessGen && (nowMono - lastStatMonoNs) < STAT_COALESCE_NS) {
             return
         }
@@ -450,7 +466,8 @@ class WindowsPreferencesStore internal constructor(
                 val diskEntries: HashMap<String, StoredEntry> = if (sealing != null) {
                     when (val read = readSealedLocked(sealing)) {
                         is SealedRead.Loaded -> HashMap(read.entries)
-                        SealedRead.Tampered -> {
+                        SealedRead.Unavailable, SealedRead.Tampered -> {
+                            if (read == SealedRead.Unavailable) lastUnprotectFailureNs = retryClockNs()
                             // Never overwrite a tampered parental store on disk or allow remove("verifier") to unseal it.
                             entries = HashMap(failClosedEntries)
                             lastLoadedStamp = currentFileStamp()

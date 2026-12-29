@@ -3,8 +3,13 @@ package com.dialbird.app.ui.vod
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import com.dialbird.app.ui.requestFocusSafely
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -91,45 +96,72 @@ internal fun RowScope.LibrarySearchControls(
     up: () -> FocusRequester,
     down: () -> FocusRequester,
     fieldStart: FocusRequester = FocusRequester.Cancel,
+    placeholder: String = stringResource(Res.string.vod_search_placeholder),
+    leadingAction: (@Composable () -> Unit)? = null,
 ) {
     val showClear = draft.isNotBlank() || query.isNotBlank()
-    ClubhouseTextField(
-        value = draft,
-        onValueChange = onDraft,
-        onSearch = { onSubmit(draft) },
-        singleLine = true,
-        placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
-        modifier = Modifier
-            .weight(1f)
-            .focusRequester(fieldFocusRequester)
-            .focusProperties {
-                start = fieldStart
-                this.up = up()
-                this.down = down()
-            },
-    )
-    DialbirdActionPill(
-        label = stringResource(Res.string.common_search),
-        accentTint = DialbirdGold,
-        selected = draft.isNotBlank(),
-        modifier = Modifier.focusProperties {
-            this.up = up()
-            end = if (showClear) FocusRequester.Default else FocusRequester.Cancel
-        },
-        onClick = { onSubmit(draft) },
-    )
-    if (showClear) {
-        DialbirdActionPill(
-            label = stringResource(Res.string.common_clear),
-            modifier = Modifier.focusProperties {
-                this.up = up()
-                end = FocusRequester.Cancel
-            },
-            onClick = {
-                onDraft("")
-                onSubmit("")
-            },
-        )
+    val searchFocus = remember { FocusRequester() }
+    BoxWithConstraints(Modifier.weight(1f)) {
+        // Reserve Clear before typing so entering the first character never moves the field.
+        val actionWidth = (200 + if (leadingAction != null) 96 else 0).dp
+        val stacked = maxWidth < 180.dp + actionWidth * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val field: @Composable (Modifier) -> Unit = { modifier ->
+            ClubhouseTextField(
+                value = draft,
+                onValueChange = onDraft,
+                onSearch = { onSubmit(draft) },
+                singleLine = true,
+                placeholder = { Text(placeholder, color = DialbirdTextMuted, fontSize = 13.sp) },
+                modifier = modifier.focusRequester(fieldFocusRequester).focusProperties {
+                    start = fieldStart
+                    this.up = up()
+                    this.down = if (stacked) searchFocus else down()
+                },
+            )
+        }
+        val actions: @Composable () -> Unit = {
+            leadingAction?.invoke()
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_search),
+                accentTint = DialbirdGold,
+                selected = draft.isNotBlank(),
+                focusRequester = searchFocus,
+                modifier = Modifier.focusProperties {
+                    this.up = if (stacked) fieldFocusRequester else up()
+                    this.down = down()
+                    end = if (showClear) FocusRequester.Default else FocusRequester.Cancel
+                },
+                onClick = { onSubmit(draft) },
+            )
+            if (showClear) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_clear),
+                    modifier = Modifier.focusProperties {
+                        this.up = if (stacked) fieldFocusRequester else up()
+                        this.down = down()
+                        end = FocusRequester.Cancel
+                    },
+                    onClick = {
+                        onDraft("")
+                        onSubmit("")
+                        fieldFocusRequester.requestFocusSafely()
+                    },
+                )
+            }
+        }
+        if (stacked) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                field(Modifier.fillMaxWidth())
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    actions()
+                }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                field(Modifier.weight(1f))
+                actions()
+            }
+        }
     }
 }
 
@@ -190,7 +222,7 @@ internal fun IptvVodLibraryBody(
     val fallbackKindRequester = remember { FocusRequester() }
     val resolvedKindRequester = entryFocusRequester ?: fallbackKindRequester
     val searchFieldFocusRequester = remember { FocusRequester() }
-    FocusLibrarySearch(searchFieldFocusRequester)
+    FocusLibrarySearch(searchFieldFocusRequester, resolvedKindRequester)
     val categoryRowFocusRequester = remember { FocusRequester() }
     val gridEntryFocusRequester = remember { FocusRequester() }
     val uniqueCategories = remember(vod.categories) {
@@ -213,7 +245,7 @@ internal fun IptvVodLibraryBody(
         }
         // On TV and wide screens the tabs and search share one row, so the poster grid and its 2-line titles
         // stay unclipped at 1080p 320 dpi. Compact phones at 200% font scale need a search row of their own.
-        if (!isPhoneCompact) {
+        if (!isPhoneCompact && (state.isTvDevice || LocalDensity.current.fontScale < 1.4f)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -346,7 +378,7 @@ internal fun IptvVodLibraryBody(
                 }
             }
         } else {
-            val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
+            val minCell = if (state.isTvDevice) 144.dp else if (isPhoneCompact) 104.dp else 132.dp
             val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
             val watchlistIndex = rememberVodWatchlistIndex(state.vodWatchlist)
             val showContinueShelf = vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()
@@ -374,7 +406,9 @@ internal fun IptvVodLibraryBody(
                                 items = state.unifiedContinueWatching,
                                 imageLoader = defaultImageLoader,
                                 jfImageLoader = jfImageLoader,
-                                plex = state.plex,
+                                state = state,
+                                focusRestore = focusRestore,
+                                upFocus = if (hasCategories) categoryRowFocusRequester else searchFieldFocusRequester,
                                 retryGeneration = retryGeneration,
                                 isTvDevice = state.isTvDevice,
                                 isPhoneCompact = isPhoneCompact,
@@ -386,6 +420,9 @@ internal fun IptvVodLibraryBody(
                         item(span = { GridItemSpan(maxLineSpan) }, key = "vod_watchlist_shelf", contentType = "vod_shelf") {
                             VodWatchlistShelf(
                                 items = activeWatchlist,
+                                state = state,
+                                focusRestore = focusRestore,
+                                upFocus = if (showContinueShelf) null else if (hasCategories) categoryRowFocusRequester else searchFieldFocusRequester,
                                 imageLoader = defaultImageLoader,
                                 jfImageLoader = jfImageLoader,
                                 retryGeneration = retryGeneration,

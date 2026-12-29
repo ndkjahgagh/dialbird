@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.multiview
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -11,16 +12,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
@@ -58,6 +67,11 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.multiview_swap
+import com.dialbird.shared.ui.generated.resources.multiview_tile_error
+import com.dialbird.shared.ui.generated.resources.common_retry
+import org.jetbrains.compose.resources.stringResource
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -66,6 +80,108 @@ import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class MultiViewScreenRemediationTest {
+    @Test
+    fun failedPhoneInsetOpensFullSizeRetryAndSwapOutsideTile() = runComposeUiTest {
+        val channel = testChannel("inset", "Inset")
+        val engine = TestPlaybackEngine()
+        val focus = FocusRequester()
+        var error = ""
+        var retry = ""
+        var swap = ""
+        var retryCount = 0
+        var swapCount = 0
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
+                error = stringResource(Res.string.multiview_tile_error, 2, "offline")
+                retry = stringResource(Res.string.common_retry)
+                swap = stringResource(Res.string.multiview_swap)
+                MultiViewGridTile(
+                    playbackEngine = engine, tileIndex = 1, channel = channel,
+                    isFocusedTile = false, isAudioPlaying = false,
+                    pipPair = true, isPipSecondary = true, errorMessage = "offline",
+                    tileFocusRequester = focus, onFocusTile = {}, onPromoteFullscreen = {},
+                    onRetry = { retryCount++ }, onSwap = { swapCount++ },
+                    modifier = Modifier.size(108.dp, 61.dp),
+                )
+            }
+        }
+        waitForIdle()
+        onNodeWithContentDescription(error).assertIsDisplayed().performClick()
+        onNodeWithText(swap).assertIsDisplayed()
+        onNodeWithText(retry).assertIsDisplayed().performClick()
+        waitForIdle()
+        assertEquals(1, retryCount)
+        onNodeWithContentDescription(error).performClick()
+        onNodeWithText(swap).assertIsDisplayed().performClick()
+        waitForIdle()
+        assertEquals(1, swapCount)
+    }
+
+
+    @Test
+    fun failedInsetActionsDispatchOnceAcrossCompactWidthsAndRemoteModes() = runComposeUiTest {
+        val channel = testChannel("failed-2", "Failed secondary")
+        val engine = TestPlaybackEngine()
+        val tileFocus = FocusRequester()
+        val width = mutableStateOf(320)
+        val font = mutableStateOf(1f)
+        val tv = mutableStateOf(false)
+        val events = mutableListOf<String>()
+        val expected = mutableListOf<String>()
+        var label = ""
+        var retry = ""
+        var swap = ""
+        setContent {
+            CompositionLocalProvider(
+                LocalIsTvDevice provides tv.value,
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, font.value),
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
+                    label = stringResource(Res.string.multiview_tile_error, 2, "offline")
+                    retry = stringResource(Res.string.common_retry)
+                    swap = stringResource(Res.string.multiview_swap)
+                    val inset = computeMultiViewTileRegions("PIP", width.value, 680, 2, 4).last()
+                    MultiViewGridTile(
+                        playbackEngine = engine, tileIndex = 1, channel = channel,
+                        isFocusedTile = true, isAudioPlaying = false,
+                        pipPair = true, isPipSecondary = true, errorMessage = "offline",
+                        tileFocusRequester = tileFocus, onFocusTile = {}, onPromoteFullscreen = { error("promoted") },
+                        onRetry = { events += "retry" }, onSwap = { events += "swap" },
+                        modifier = Modifier.size(inset.width.dp, inset.height.dp),
+                    )
+                }
+            }
+        }
+        for (w in listOf(320, 360, 412)) {
+            for (scale in listOf(1f, 2f)) {
+                for (remote in listOf(false, true)) {
+                    runOnIdle {
+                        width.value = w
+                        font.value = scale
+                        tv.value = remote
+                    }
+                    waitForIdle()
+                    for (chooseSwap in listOf(false, true)) {
+                        val failed = onNodeWithContentDescription(label).assertIsDisplayed()
+                        if (remote) {
+                            failed.requestFocus()
+                            failed.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+                        } else failed.performTouchInput { click() }
+                        waitForIdle()
+                        val action = onNodeWithText(if (chooseSwap) swap else retry)
+                        if (remote) {
+                            val first = onNodeWithText(retry).assertIsFocused()
+                            if (chooseSwap) first.performKeyInput { pressKey(Key.DirectionDown) }
+                            action.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Enter) }
+                        } else action.assertIsDisplayed().performTouchInput { click() }
+                        waitForIdle()
+                        expected += if (chooseSwap) "swap" else "retry"
+                        assertEquals(expected, events)
+                    }
+                }
+            }
+        }
+    }
 
     @After
     fun clearKeys() {
@@ -109,6 +225,52 @@ class MultiViewScreenRemediationTest {
         rawGroup = "Sports",
         bucket = "Sports",
     )
+
+    @Test
+    fun tvLiveMatchPickerReturnsFocusToCloseWhenTheFinalGameDisappears() = runComposeUiTest {
+        var games by mutableStateOf(listOf(com.dialbird.app.sports.GameEventItem(gameId = "one", title = "Final game")))
+        var closed = false
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                CompositionLocalProvider(LocalIsTvDevice provides true) {
+                    LiveMatchPickerDialog(0, games, onSelectGame = { error("Unexpected game selection") }, onDismiss = { closed = true })
+                }
+            }
+        }
+        onNodeWithText("Final game").assertIsFocused()
+        runOnIdle { games = emptyList() }
+        onNodeWithText("No events available").assertIsDisplayed()
+        onNodeWithText("Close").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        runOnIdle { assertTrue(closed) }
+    }
+
+    @Test
+    fun fullPickerAndOccupiedSwapSlotsAreUnavailableOnTv() = runComposeUiTest {
+        val channels = (1..3).map { testChannel("channel-$it", "Channel $it") }
+        var swapping by mutableStateOf(false)
+        var launched: List<ChannelEntity>? = null
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
+                CompositionLocalProvider(LocalIsTvDevice provides true) {
+                    MultiViewPickerOverlay(
+                        channels = channels,
+                        initialChannels = channels.take(2),
+                        maxSelectable = 2,
+                        swapTileIndex = if (swapping) 0 else null,
+                        onLaunch = { launched = it },
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        onNodeWithText("Channel 3").assertIsNotEnabled().assertHasNoClickAction()
+        onNodeWithText("Channel 1").performClick()
+        onNodeWithText("Channel 3").assertIsEnabled().performClick()
+        runOnIdle { swapping = true }
+        onNodeWithText("Channel 2").assertIsNotEnabled().assertHasNoClickAction()
+        onNodeWithText("Channel 3").assertIsEnabled().performClick()
+        runOnIdle { assertEquals(listOf(channels.last()), launched) }
+    }
 
     @Test
     fun desktopEscapeReturnsFocusFromZoomToolbarThenRestoresFourTileRail() = runComposeUiTest {
@@ -156,6 +318,63 @@ class MultiViewScreenRemediationTest {
             assertEquals(2, store.uiState.value.multiView.audioPlayingTileIndex)
             onNodeWithContentDescription("Tile 4, Station 4").assertIsDisplayed()
         }
+    }
+
+    @Test
+    fun pipInsetKeepsOpaqueBarsOverBrightPrimaryThroughFirstFrameAndFailure() = runComposeUiTest {
+        val channel = testChannel("inset", "Inset")
+        val playing = PlayerSlotState(
+            slotId = 1,
+            channelId = channel.channelId,
+            status = SlotPlaybackStatus.READY,
+            firstFrameRendered = true,
+            displayAspectRatio = 4f / 3f,
+        )
+        val engine = TestPlaybackEngine()
+        val focus = FocusRequester()
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalPlatformVideoSurface provides { _, _, _, _, _, modifier ->
+                        Box(modifier.background(Color.Green))
+                    },
+                ) {
+                    Box(Modifier.size(320.dp, 180.dp).background(Color.Magenta).testTag("primary")) {
+                        MultiViewGridTile(
+                            playbackEngine = engine,
+                            tileIndex = 1,
+                            channel = channel,
+                            isFocusedTile = false,
+                            isAudioPlaying = false,
+                            pipPair = true,
+                            isPipSecondary = true,
+                            errorMessage = null,
+                            tileFocusRequester = focus,
+                            onFocusTile = {},
+                            onPromoteFullscreen = {},
+                            onRetry = {},
+                            onSwap = {},
+                            modifier = Modifier.size(320.dp, 180.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        fun assertPixels(center: Color) {
+            waitForIdle()
+            val pixels = onNodeWithTag("primary").captureToImage().toPixelMap()
+            val y = pixels.height / 4
+            assertEquals(Color.Black, pixels[pixels.width / 16, y])
+            assertEquals(center, pixels[pixels.width / 2, y])
+            assertEquals(Color.Black, pixels[pixels.width * 15 / 16, y])
+        }
+        assertPixels(Color.Black)
+        runOnIdle { engine.mutableSlots.value = mapOf(1 to playing) }
+        assertPixels(Color.Green)
+        runOnIdle { engine.mutableSlots.value = mapOf(1 to playing.copy(status = SlotPlaybackStatus.ERROR)) }
+        assertPixels(Color.Black)
     }
 
     @Test

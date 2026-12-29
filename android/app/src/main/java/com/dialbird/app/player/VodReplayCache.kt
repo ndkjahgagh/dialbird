@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 
 /**
@@ -48,9 +49,11 @@ object VodReplayCache {
 
     @Volatile
     private var cache: SimpleCache? = null
+    private var cacheBudget = 0L
     private var dbProvider: StandaloneDatabaseProvider? = null
     private val lifecycle = ActiveCacheLifecycleCoordinator()
-    private var deferredClearContext: Context? = null
+    private var deferredClearContextRef: WeakReference<Context>? = null
+    private var deferredClearDir: File? = null
 
     /**
      * Reader count and pending-teardown state for the live cache, testable on JVM without
@@ -225,31 +228,41 @@ object VodReplayCache {
     private fun onCacheReaderReleased() {
         val teardown: ActiveCacheLifecycleCoordinator.DeferredTeardown
         val deferredCtx: Context?
+        val deferredDir: File?
         synchronized(lock) {
             teardown = lifecycle.onReaderClosed()
-            deferredCtx = deferredClearContext
+            deferredCtx = deferredClearContextRef?.get()
+            deferredDir = deferredClearDir
         }
         when (teardown) {
             ActiveCacheLifecycleCoordinator.DeferredTeardown.NONE -> Unit
             ActiveCacheLifecycleCoordinator.DeferredTeardown.RELEASE -> cleanupScope.launch { releaseIfIdle() }
             ActiveCacheLifecycleCoordinator.DeferredTeardown.WIPE ->
-                deferredCtx?.let { ctx -> cleanupScope.launch { clearOffMain(ctx) } }
+                when {
+                    deferredCtx != null -> cleanupScope.launch { clearOffMain(deferredCtx) }
+                    deferredDir != null -> cleanupScope.launch { runCatching { deferredDir.deleteRecursively() } }
+                }
         }
     }
 
     /** Call ONLY on a background/IO thread (performs `/proc/self/fd`, `usableSpace`, and SQLite init). */
     fun acquireCacheOffMain(context: Context): SimpleCache? {
         if (DeviceProfile.isFdPressureHigh()) return null
-        cache?.let { return it }
         val appCtx = context.applicationContext
         val maxBytes = DeviceProfile.budgetedDiskCacheBytes(
             cacheDir = appCtx.cacheDir,
             maxCapBytes = MAX_CACHE_BYTES,
             minFreeBytes = 200L * 1024L * 1024L,
         )
-        if (maxBytes <= 0L) return null
         return synchronized(lock) {
-            cache?.let { return@synchronized it }
+            cache?.let {
+                if (cacheBudget <= maxBytes) return@synchronized it
+                // Never resize while pinned. Block further opens until the old
+                // reader drains, then rebuild lazily under the smaller budget.
+                releaseIfIdle()
+                if (cache != null) return@synchronized null
+            }
+            if (maxBytes <= 0L) return@synchronized null
             val provider = StandaloneDatabaseProvider(appCtx)
             runCatching {
                 val dir = File(appCtx.cacheDir, DIR_NAME)
@@ -264,8 +277,10 @@ object VodReplayCache {
                     provider,
                 ).also {
                     cache = it
+                    cacheBudget = maxBytes
                     dbProvider = provider
-                    deferredClearContext = null
+                    deferredClearContextRef = null
+                    deferredClearDir = null
                     lifecycle.onTeardownComplete()
                 }
             }.onFailure {
@@ -323,10 +338,12 @@ object VodReplayCache {
             val liveCache = cache
             val action = lifecycle.requestClear(hasLiveCache = liveCache != null)
             if (action == ActiveCacheLifecycleCoordinator.ClearAction.EVICT_KEYS_AND_DEFER_WIPE) {
-                deferredClearContext = appCtx
+                deferredClearContextRef = WeakReference(appCtx)
+                deferredClearDir = File(appCtx.cacheDir, DIR_NAME)
                 liveCache
             } else {
-                deferredClearContext = null
+                deferredClearContextRef = null
+                deferredClearDir = null
                 runCatching { liveCache?.release() }
                 cache = null
                 lifecycle.onTeardownComplete()

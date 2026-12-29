@@ -239,13 +239,21 @@ class WindowsPlatformBridgeAndHostsTest {
 
             // Scroll down to 0% -> mutes all slots.
             bridge.setMediaVolumeFraction(0f)
-            assertTrue(engine.getSlotMute(0))
-            assertTrue(engine.getSlotMute(1))
+            assertFalse(engine.isSlotEffectivelyAudible(0))
+            assertFalse(engine.isSlotEffectivelyAudible(1))
 
             // VP1-DSK-06: scrolling back above 0% must unmute the focused audio tile (1) while keeping tile 0 muted.
             bridge.setMediaVolumeFraction(0.5f)
-            assertTrue("unfocused Multi-View tile stays muted", engine.getSlotMute(0))
-            assertFalse("focused Multi-View audio tile must unmute when volume scrolls above 0%", engine.getSlotMute(1))
+            assertFalse("unfocused Multi-View tile stays silent", engine.isSlotEffectivelyAudible(0))
+            assertTrue("focused Multi-View audio tile must unmute when volume scrolls above 0%", engine.isSlotEffectivelyAudible(1))
+            engine.setFocusedAudioSlot(0)
+            bridge.syncSlotVolume(0)
+            assertTrue(engine.isSlotEffectivelyAudible(0))
+            assertFalse(engine.isSlotEffectivelyAudible(1))
+            bridge.setMediaVolumeFraction(0f)
+            assertFalse(bridge.toggleMuteSlot(0))
+            assertEquals(0.5f, bridge.getMediaVolumeFraction())
+            assertTrue(engine.isSlotEffectivelyAudible(0))
         } finally {
             bridge.close()
             engine.releaseAll()

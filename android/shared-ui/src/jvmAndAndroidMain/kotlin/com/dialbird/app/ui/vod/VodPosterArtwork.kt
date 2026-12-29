@@ -42,6 +42,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -52,8 +57,10 @@ import androidx.compose.ui.unit.sp
 import coil3.Extras
 import coil3.ImageLoader
 import coil3.compose.AsyncImagePainter
+import androidx.compose.ui.platform.LocalDensity
 import coil3.compose.LocalPlatformContext
 import coil3.compose.rememberAsyncImagePainter
+import coil3.memory.MemoryCache
 import coil3.network.HttpException
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -72,6 +79,8 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.TALL_SCRIPT_LANGS
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.pluralStringResource
@@ -270,6 +279,7 @@ internal fun JellyfinArtworkBannerSlot(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite }
             .clip(VodBannerShape)
             .background(DialbirdRose.copy(alpha = 0.14f))
             .border(1.dp, DialbirdRose.copy(alpha = 0.5f), VodBannerShape)
@@ -305,8 +315,8 @@ internal fun JellyfinArtworkBannerSlot(
 private fun PosterMonogramPlaceholder(title: String) {
     val palette = LocalDialbirdColors.current
     val monogram = remember(title) { extractBadgeCode(title, maxGraphemes = 2, fallback = "TV") }
-    val topColor = if (palette.isDark) Color(0xFF172420) else palette.pillIdle
-    val botColor = if (palette.isDark) Color(0xFF0C1411) else palette.card
+    val topColor = palette.pillIdle
+    val botColor = palette.card
     val rimColor = palette.cardDivider
     Box(
         modifier = Modifier
@@ -333,8 +343,12 @@ private fun PosterMonogramPlaceholder(title: String) {
     ) {
         Text(
             text = monogram,
+            modifier = Modifier.clearAndSetSemantics { },
             color = DialbirdTextMuted,
-            fontSize = 22.sp,
+            // Decorative initials stay inside a 52 dp download thumbnail, even at 200% text.
+            fontSize = (22f / LocalDensity.current.fontScale.coerceAtLeast(1f)).sp,
+            maxLines = 1,
+            softWrap = false,
             fontWeight = FontWeight.Bold,
         )
     }
@@ -361,8 +375,8 @@ internal fun VodPosterArtwork(
     val platformCtx = LocalPlatformContext.current
     val artworkHost = rememberPlatformArtworkHost()
     // 0 = primary, 1 = rawOriginal (on HTTP 500), 2 = forceJpg (on decode failure); max 1 automatic fallback step per card.
-    var fallbackMode by remember(posterUrl, retryGeneration) { mutableIntStateOf(0) }
-    var resolvedFallbackUrl by remember(posterUrl, retryGeneration) { mutableStateOf("") }
+    var fallbackMode by remember(posterUrl, cacheKey, imageLoader, retryGeneration) { mutableIntStateOf(0) }
+    var resolvedFallbackUrl by remember(posterUrl, cacheKey, imageLoader, retryGeneration) { mutableStateOf("") }
     val latestItemKey by rememberUpdatedState(itemKey)
     val latestOnTerminalResult by rememberUpdatedState(onTerminalLoadResult)
     val latestIsJellyfin by rememberUpdatedState(isJellyfinArtwork)
@@ -384,12 +398,13 @@ internal fun VodPosterArtwork(
     }
     val latestActiveCacheKey by rememberUpdatedState(activeCacheKey)
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        if (activeUrl.isNotBlank()) {
+        if (activeUrl.isNotBlank() && (!isJellyfinArtwork || imageLoader != null)) {
             val effectiveLoader = imageLoader ?: artworkHost.defaultImageLoader()
             val req = remember(platformCtx, activeUrl, decodeWidthPx, decodeHeightPx, activeCacheKey, retryGeneration) {
                 ImageRequest.Builder(platformCtx)
                     .data(activeUrl)
                     .size(decodeWidthPx, decodeHeightPx)
+                    .placeholderMemoryCacheKey(activeCacheKey?.takeIf { it.isNotBlank() } ?: activeUrl)
                     .precision(Precision.INEXACT)
                     .configureVodPosterBitmapPolicy()
                     .apply {
@@ -402,8 +417,11 @@ internal fun VodPosterArtwork(
                     .crossfade(false)
                     .build()
             }
-            key(effectiveLoader, activeUrl, retryGeneration) {
-                var loaded by remember(effectiveLoader, activeUrl, retryGeneration) { mutableStateOf(false) }
+            key(effectiveLoader, activeUrl, activeCacheKey, retryGeneration) {
+                var loaded by remember(req) {
+                    val memoryKey = activeCacheKey?.takeIf { it.isNotBlank() } ?: activeUrl
+                    mutableStateOf(effectiveLoader.memoryCache?.get(MemoryCache.Key(memoryKey)) != null)
+                }
                 val painter = rememberAsyncImagePainter(
                     model = req,
                     imageLoader = effectiveLoader,
@@ -448,16 +466,15 @@ internal fun VodPosterArtwork(
                                     }
                                 }
                             }
-                            else -> {
-                                loaded = false
-                            }
+                            is AsyncImagePainter.State.Loading -> loaded = painterState.painter != null
+                            AsyncImagePainter.State.Empty -> Unit
                         }
                     },
                 )
                 if (loaded) {
                     Image(
                         painter = painter,
-                        contentDescription = title,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -524,11 +541,13 @@ internal fun VodPosterCardBase(
     onClick: () -> Unit,
 ) {
     val isTv = LocalIsTvDevice.current
+    val tallScript = rememberActiveDialbirdLocale().language in TALL_SCRIPT_LANGS
     val palette = LocalDialbirdColors.current
     val wide = landscape
-    val showProgressBar = progressFraction > 0.01f || (wide && progressFraction > 0f)
-    val remainingMinutesText = if (remainingMs != null && remainingMs > 0L) {
-        stringResource(Res.string.library_minutes_left, ((remainingMs - 1L) / 60_000L + 1L).toInt())
+    val showProgressBar = !showWatchedTick && (progressFraction > 0.01f || (wide && progressFraction > 0f))
+    val remainingMinutesText = if (!showWatchedTick && remainingMs != null && remainingMs > 0L) {
+        val minutes = ((remainingMs - 1L) / 60_000L + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        pluralStringResource(Res.plurals.library_minutes_left, minutes, minutes)
     } else {
         null
     }
@@ -544,6 +563,7 @@ internal fun VodPosterCardBase(
         null
     }
     val cardStateDescription = listOfNotNull(
+        if (showWatchedTick) stringResource(Res.string.vod_watched) else null,
         watchlistStateLabel,
         remainingMinutesText ?: progressPercentLabel,
     ).joinToString(", ")
@@ -582,85 +602,70 @@ internal fun VodPosterCardBase(
                     isJellyfinArtwork = isJellyfinArtwork,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (isInWatchlist || showNextUpBadge || !badgeText.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                // The ribbon and rating share one measured row. A translated
+                // count occupies its own line instead of competing for a corner.
+                if (isInWatchlist || showNextUpBadge || !badgeText.isNullOrBlank() || showWatchedTick || (!isTv && rating.isNotBlank())) {
+                    Column(
+                        modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (isInWatchlist) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(VodRatingBadgeShape)
-                                    .background(VodScrimBadgeFill)
-                                    .padding(horizontal = 5.dp, vertical = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                BookmarkRibbonGlyph(
-                                    tint = CinemaGlassDarkPalette.accent,
-                                    size = 12.dp,
-                                )
+                        if (isInWatchlist || showWatchedTick || (!isTv && rating.isNotBlank())) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                if (isInWatchlist) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(VodRatingBadgeShape)
+                                            .background(VodScrimBadgeFill)
+                                            .padding(horizontal = 5.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        BookmarkRibbonGlyph(
+                                            tint = CinemaGlassDarkPalette.accent,
+                                            size = 12.dp,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.weight(1f))
+                                if (showWatchedTick) {
+                                    Text(
+                                        text = "✓",
+                                        color = CinemaGlassDarkPalette.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        modifier = Modifier.clearAndSetSemantics { }
+                                            .clip(VodRatingBadgeShape).background(VodScrimBadgeFill)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                } else if (!isTv && rating.isNotBlank()) {
+                                    Text(
+                                        text = "★ $rating",
+                                        color = VodScrimRatingGold,
+                                        style = TabularTextStyle,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.clip(VodRatingBadgeShape).background(VodScrimBadgeFill)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
-                        if (showNextUpBadge) {
+                        val label = if (showNextUpBadge) stringResource(Res.string.vod_next_up_badge) else badgeText
+                        if (!label.isNullOrBlank()) {
                             Text(
-                                text = stringResource(Res.string.vod_next_up_badge),
-                                color = CinemaGlassDarkPalette.overlayText,
-                                fontSize = if (isTv) 12.sp else 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clip(VodRatingBadgeShape)
-                                    .background(VodScrimBadgeFill)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        } else if (!badgeText.isNullOrBlank()) {
-                            Text(
-                                text = badgeText,
+                                text = label,
                                 color = CinemaGlassDarkPalette.overlayText,
                                 style = TabularTextStyle,
                                 fontSize = if (isTv) 12.sp else 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                modifier = Modifier
-                                    .clip(VodRatingBadgeShape)
-                                    .background(VodScrimBadgeFill)
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clip(VodRatingBadgeShape).background(VodScrimBadgeFill)
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
-                    }
-                }
-                if (showWatchedTick) {
-                    Text(
-                        text = "✓",
-                        color = CinemaGlassDarkPalette.accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .clip(VodRatingBadgeShape)
-                            .background(VodScrimBadgeFill)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                } else if (!isTv && rating.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .clip(VodRatingBadgeShape)
-                            .background(VodScrimBadgeFill)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = "★ $rating",
-                            color = VodScrimRatingGold,
-                            style = TabularTextStyle,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
                     }
                 }
                 if (wide && remainingMinutesText != null) {
@@ -670,6 +675,7 @@ internal fun VodPosterCardBase(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
                             .clip(VodRatingBadgeShape).background(VodScrimBadgeFill)
                             .padding(horizontal = 6.dp, vertical = 3.dp),
@@ -681,6 +687,7 @@ internal fun VodPosterCardBase(
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
                             .height(4.dp)
+                            .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progressFraction.coerceIn(0f, 1f), 0f..1f) }
                             .drawBehind {
                                 drawRect(VodScrimTrack)
                                 val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
@@ -707,7 +714,7 @@ internal fun VodPosterCardBase(
                     text = title,
                     color = palette.textPrimary,
                     fontSize = 14.sp,
-                    lineHeight = 18.sp,
+                    lineHeight = if (tallScript) 21.sp else 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     minLines = if (isTv && !wide) 2 else 1,
                     maxLines = if (isTv && !wide) 2 else 1,
@@ -719,7 +726,7 @@ internal fun VodPosterCardBase(
                     } else subtitle.ifBlank { " " },
                     color = palette.textMuted,
                     fontSize = 12.sp,
-                    lineHeight = 15.sp,
+                    lineHeight = if (tallScript) 18.sp else 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

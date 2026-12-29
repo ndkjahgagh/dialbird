@@ -13,6 +13,10 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -50,7 +54,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -87,7 +91,7 @@ import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.dialbirdSecondaryClick
 import com.dialbird.app.ui.isConfirmKeyPress
 import com.dialbird.app.ui.isInfoKey
-import com.dialbird.app.ui.isMenuKey
+import com.dialbird.app.ui.isMenuOrButtonY
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -108,8 +112,8 @@ private fun SyncStatusSubtitle(
     hasEnabledSources: Boolean,
     hasLoadedCatalog: Boolean,
     compactLandscape: Boolean,
-    onOpenSources: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onOpenSources: (() -> Unit)? = null,
 ) {
     val statusColor = when {
         isSyncing -> DialbirdAccentText
@@ -120,21 +124,31 @@ private fun SyncStatusSubtitle(
     val syncStatusText by syncStatusTextFlow.collectAsStateMultiplatform()
     val statusLabel = syncStatusText.ifBlank {
         stringResource(
-            if (hasLoadedCatalog) Res.string.common_no_sources_configured
-            else Res.string.guide_loading_channels_title,
+            when {
+                isSyncing -> Res.string.common_syncing
+                hasError -> Res.string.err_sync_generic_failed
+                !hasLoadedCatalog -> Res.string.guide_loading_channels_title
+                hasEnabledSources -> Res.string.common_active_title
+                else -> Res.string.common_no_sources_configured
+            },
         )
     }
     val statusStateDesc = when {
+        syncStatusText.isBlank() -> statusLabel
         isSyncing -> stringResource(Res.string.a11y_sync_status_syncing, statusLabel)
         hasError -> stringResource(Res.string.a11y_sync_status_error, statusLabel)
         hasEnabledSources -> stringResource(Res.string.a11y_sync_status_ready, statusLabel)
         else -> statusLabel
     }
     val canTapError = hasError && !isSyncing && onOpenSources != null
+    var errorFocused by remember(canTapError) { mutableStateOf(false) }
     val clickModifier = if (canTapError) {
         modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(DialbirdShapeBadge)
-            .clickable(onClick = onOpenSources!!)
+            .then(if (errorFocused) Modifier.border(2.dp, LocalDialbirdColors.current.focusRing, DialbirdShapeBadge) else Modifier)
+            .onFocusChanged { errorFocused = it.isFocused }
+            .clickable(role = Role.Button, onClick = onOpenSources!!)
             .padding(horizontal = 4.dp, vertical = 2.dp)
     } else {
         modifier
@@ -188,101 +202,111 @@ fun DialbirdTopUtilityRow(
         LocalDialbirdSansFontFamily.current
     }
     val sectionTitleRes = DialbirdNavPolicy.navLabelRes(effectiveSection, state.enabledModules)
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 40.dp else 48.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (!compactLandscape && isPhoneCompact) PlayBird(Modifier.size(29.dp))
-        if (showMenuButton) DialbirdActionPill(stringResource(Res.string.common_menu), maxLines = 1, onClick = onToggleMenu)
-        if (compactLandscape) {
-            // UI-P1-02: Slim single-line utility bar in short landscape windows keeping title, status, Sync, and Cast.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val actionWidth = maxWidth * if (isPhoneCompact) .52f else .60f
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 40.dp else 48.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!compactLandscape && isPhoneCompact) PlayBird(Modifier.size(29.dp))
+            if (showMenuButton) DialbirdActionPill(stringResource(Res.string.common_menu), maxLines = 1, onClick = onToggleMenu)
+            if (compactLandscape) {
+                // UI-P1-02: Slim single-line utility bar in short landscape windows keeping title, status, Sync, and Cast.
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(sectionTitleRes),
+                        fontFamily = sectionTitleFont,
+                        color = DialbirdWhite,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SyncStatusSubtitle(
+                        syncStatusTextFlow = syncStatusTextFlow,
+                        isSyncing = state.isSyncing,
+                        hasError = error,
+                        hasEnabledSources = enabledSources > 0,
+                        hasLoadedCatalog = state.hasLoadedCatalog,
+                        compactLandscape = true,
+                        onOpenSources = onOpenSources,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            } else {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        stringResource(sectionTitleRes),
+                        fontFamily = sectionTitleFont,
+                        color = DialbirdWhite,
+                        fontSize = if (isPhoneCompact) 21.sp else 23.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SyncStatusSubtitle(
+                        syncStatusTextFlow = syncStatusTextFlow,
+                        isSyncing = state.isSyncing,
+                        hasError = error,
+                        hasEnabledSources = enabledSources > 0,
+                        hasLoadedCatalog = state.hasLoadedCatalog,
+                        compactLandscape = false,
+                        onOpenSources = onOpenSources,
+                    )
+                }
+            }
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.widthIn(max = actionWidth).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = stringResource(sectionTitleRes),
-                    fontFamily = sectionTitleFont,
-                    color = DialbirdWhite,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.semantics { heading() },
-                )
-                SyncStatusSubtitle(
-                    syncStatusTextFlow = syncStatusTextFlow,
-                    isSyncing = state.isSyncing,
-                    hasError = error,
-                    hasEnabledSources = enabledSources > 0,
-                    hasLoadedCatalog = state.hasLoadedCatalog,
-                    compactLandscape = true,
-                    onOpenSources = onOpenSources,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+                if (enabledSources > 0 && effectiveSection != NavSection.SETTINGS && effectiveSection != NavSection.SPORTS) {
+                    DialbirdActionPill(
+                        label = when {
+                            state.isSyncing -> stringResource(Res.string.common_syncing)
+                            isPhoneCompact || compactLandscape -> stringResource(Res.string.common_sync)
+                            else -> stringResource(Res.string.settings_user_sync_now_btn)
+                        },
+                        maxLines = 1,
+                        enabled = !state.isSyncing,
+                        focusRequester = refreshFocusRequester,
+                        onClick = onRefresh,
+                    )
+                }
+                val showCastPicker = LocalShowCastPicker.current
+                val castUiSlot = LocalCastUiSlot.current
+                if (!state.isTvDevice && state.cast.isSupported && showCastPicker != null && castUiSlot != null) {
+                    castUiSlot.ToolbarBadge(
+                        castState = state.cast,
+                        onClick = showCastPicker,
+                        modifier = Modifier,
+                    )
+                }
+                if (onOpenProfilePicker != null && state.profiles.size > 1) {
+                    DialbirdActionPill(
+                        label = if (state.activeProfile.isKidsProfile) {
+                            "${state.activeProfile.name} · ${stringResource(Res.string.profiles_kids_badge)}"
+                        } else {
+                            state.activeProfile.name
+                        },
+                        selected = state.activeProfile.isKidsProfile,
+                        accentTint = if (state.activeProfile.isKidsProfile) DialbirdLiveGreen else DialbirdGold,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(max = if (isPhoneCompact) 124.dp else 196.dp),
+                    onClick = onOpenProfilePicker,
+                    )
+                }
+                if (!compactLandscape && (!isPhoneCompact || !state.useDeviceLocalTimezone)) {
+                    HeaderClock(activeTimeZone, state.use24HourTime)
+                }
             }
-        } else {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    stringResource(sectionTitleRes),
-                    fontFamily = sectionTitleFont,
-                    color = DialbirdWhite,
-                    fontSize = if (isPhoneCompact) 21.sp else 23.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.semantics { heading() },
-                )
-                SyncStatusSubtitle(
-                    syncStatusTextFlow = syncStatusTextFlow,
-                    isSyncing = state.isSyncing,
-                    hasError = error,
-                    hasEnabledSources = enabledSources > 0,
-                    hasLoadedCatalog = state.hasLoadedCatalog,
-                    compactLandscape = false,
-                    onOpenSources = onOpenSources,
-                )
-            }
-        }
-        if (enabledSources > 0 && effectiveSection != NavSection.SETTINGS && effectiveSection != NavSection.SPORTS) {
-            DialbirdActionPill(
-                label = when {
-                    state.isSyncing -> stringResource(Res.string.common_syncing)
-                    isPhoneCompact || compactLandscape -> stringResource(Res.string.common_sync)
-                    else -> stringResource(Res.string.settings_user_sync_now_btn)
-                },
-                maxLines = 1,
-                enabled = !state.isSyncing,
-                focusRequester = refreshFocusRequester,
-                onClick = onRefresh,
-            )
-        }
-        val showCastPicker = LocalShowCastPicker.current
-        val castUiSlot = LocalCastUiSlot.current
-        if (!state.isTvDevice && state.cast.isSupported && showCastPicker != null && castUiSlot != null) {
-            castUiSlot.ToolbarBadge(
-                castState = state.cast,
-                onClick = showCastPicker,
-                modifier = Modifier,
-            )
-        }
-        if (onOpenProfilePicker != null && state.profiles.size > 1) {
-            DialbirdActionPill(
-                label = if (state.activeProfile.isKidsProfile) {
-                    "${state.activeProfile.name} · ${stringResource(Res.string.profiles_kids_badge)}"
-                } else {
-                    state.activeProfile.name
-                },
-                selected = state.activeProfile.isKidsProfile,
-                accentTint = if (state.activeProfile.isKidsProfile) DialbirdLiveGreen else DialbirdGold,
-                maxLines = 1,
-                onClick = onOpenProfilePicker,
-            )
-        }
-        if (!compactLandscape && (!isPhoneCompact || !state.useDeviceLocalTimezone)) {
-            HeaderClock(activeTimeZone, state.use24HourTime)
         }
     }
 }
@@ -356,11 +380,8 @@ private fun Modifier.controlSurface(
     }
 }
 
-internal fun selectedPillInk(accent: Color, effectivePalette: DialbirdPalette): Color = if (accent.luminance() > 0.177f) {
-        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else CinemaGlassDarkPalette.onAccent
-    } else {
-        Color.White
-    }
+internal fun selectedPillInk(accent: Color, effectivePalette: DialbirdPalette): Color =
+    readableInk(accent, effectivePalette.onAccent)
 
 @Composable
 fun DialbirdActionPill(
@@ -382,25 +403,16 @@ fun DialbirdActionPill(
     val palette = LocalDialbirdColors.current
     val onDarkVideo = LocalVideoOverlaySurface.current
     val effectivePalette = if (onDarkVideo && !palette.isDark) CinemaGlassDarkPalette else palette
-    val resolvedAccentTint = if (onDarkVideo && !palette.isDark && accentTint != null) {
-        when (accentTint) {
-            palette.accent -> effectivePalette.accent
-            palette.accentText -> effectivePalette.accentText
-            palette.liveGreen -> effectivePalette.liveGreen
-            palette.error -> effectivePalette.error
-            palette.warning -> effectivePalette.warning
-            else -> accentTint
-        }
-    } else {
-        accentTint
-    }
-    val accent = resolvedAccentTint ?: effectivePalette.accent
+    val resolvedAccentTint = if (onDarkVideo && accentTint != null) palette.videoTint(accentTint) else accentTint
+    val accent = (resolvedAccentTint ?: effectivePalette.accent).copy(alpha = 1f)
     val hasSemanticTint = resolvedAccentTint != null && resolvedAccentTint != effectivePalette.accent
     val bg = when {
-        !enabled -> if (onDarkVideo) effectivePalette.overlayPillIdle.copy(alpha = 0.55f) else palette.pillIdle.copy(alpha = 0.72f)
+        !enabled -> if (onDarkVideo) effectivePalette.overlayPillIdle else palette.pillIdle
         selected -> accent
-        hasSemanticTint -> accent.copy(
-            alpha = when {
+        hasSemanticTint -> tintedPlate(
+            base = if (onDarkVideo) effectivePalette.overlayPillIdle else palette.pillIdle,
+            tint = accent,
+            amount = when {
                 isFocused && onDarkVideo -> 0.26f
                 isFocused -> 0.22f
                 onDarkVideo -> 0.18f
@@ -426,7 +438,7 @@ fun DialbirdActionPill(
     // C01: Non-selected semantic pills (e.g. Delete/error, warning, liveGreen) always use high-contrast
     // primary ink over subtle tints with a strong semantic border so focused/pressed states stay well above 4.5:1.
     val textColor = when {
-        !enabled -> if (onDarkVideo) effectivePalette.overlayTextMuted.copy(alpha = 0.72f) else palette.textSubtle
+        !enabled -> if (onDarkVideo) effectivePalette.overlayTextMuted else palette.textSubtle
         selected -> selectedFg
         hasSemanticTint -> if (onDarkVideo) effectivePalette.overlayText else palette.textPrimary
         isFocused -> if (onDarkVideo) effectivePalette.overlayText else palette.textPrimary
@@ -469,8 +481,8 @@ fun DialbirdActionPill(
         modifier = baseMod
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .onFocusChanged {
-                isFocused = it.hasFocus
-                onPillFocusChanged?.invoke(it.hasFocus)
+                isFocused = it.isFocused
+                onPillFocusChanged?.invoke(it.isFocused)
             }
             .then(interactionMod)
             .padding(vertical = 3.dp)
@@ -485,8 +497,12 @@ fun DialbirdActionPill(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isSelectable && selected) {
-                DialbirdCheckGlyph(tint = textColor, size = 12.dp)
+            if (isSelectable) {
+                if (selected) {
+                    DialbirdCheckGlyph(tint = textColor, size = 12.dp)
+                } else {
+                    Spacer(Modifier.size(12.dp))
+                }
             }
             if (leadingIcon != null) {
                 leadingIcon(textColor)
@@ -496,7 +512,7 @@ fun DialbirdActionPill(
                     text = label,
                     color = textColor,
                     fontSize = 13.sp,
-                    fontWeight = if (isFocused || selected) FontWeight.Bold else FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                     maxLines = maxLines,
                     overflow = TextOverflow.Ellipsis,
@@ -509,8 +525,9 @@ fun DialbirdActionPill(
 @Composable
 fun DialbirdMetadataTag(text: String, tint: Color = DialbirdTextMuted) {
     val isTv = LocalIsTvDevice.current
-    val isDark = LocalDialbirdColors.current.isDark || LocalVideoOverlaySurface.current
-    val fillAlpha = if (isDark) 0.13f else 0.09f
+    val palette = LocalDialbirdColors.current
+    val onVideo = LocalVideoOverlaySurface.current
+    val colors = remember(palette, tint, onVideo) { metadataColors(palette, tint, onVideo) }
     Box(
         modifier = Modifier
             .drawWithCache {
@@ -521,8 +538,8 @@ fun DialbirdMetadataTag(text: String, tint: Color = DialbirdTextMuted) {
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                 val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
                 val stroke = Stroke(width = sw)
-                val fill = tint.copy(alpha = fillAlpha)
-                val outline = tint.copy(alpha = 0.45f)
+                val fill = colors.fill
+                val outline = colors.ink.copy(alpha = 0.45f)
                 onDrawBehind {
                     drawRoundRect(fill, cornerRadius = cr)
                     drawRoundRect(outline, Offset(half, half), insetSize, insetCr, style = stroke)
@@ -532,7 +549,7 @@ fun DialbirdMetadataTag(text: String, tint: Color = DialbirdTextMuted) {
     ) {
         Text(
             text = text,
-            color = tint,
+            color = colors.ink,
             fontSize = if (isTv) 12.sp else 11.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.25.sp,
@@ -624,6 +641,7 @@ fun DialbirdDoubleRingCard(
     // detaches the active FocusTargetNode (which would drop TV D-pad focus back to the top tab bar).
     Box(
         modifier = modifier
+            .zIndex(if (focused && allowFocusScale) 1f else 0f)
             .then(
                 if (allowFocusScale) {
                     Modifier.graphicsLayer {
@@ -674,7 +692,9 @@ fun DialbirdDoubleRingCard(
                 val stroke = Stroke(width = sw)
                 onDrawBehind {
                     drawRoundRect(cardBg, cornerRadius = cr)
-                    drawRoundRect(innerBorder, Offset(half, half), insetSize, insetCr, style = stroke)
+                    if (innerBorder.alpha > 0f) {
+                        drawRoundRect(innerBorder, Offset(half, half), insetSize, insetCr, style = stroke)
+                    }
                 }
             }
             .clip(DialbirdShapeGuideCell)
@@ -691,7 +711,7 @@ fun DialbirdDoubleRingCard(
             }
             .onPreviewKeyEvent { ev ->
                 if (!selfFocused) return@onPreviewKeyEvent false
-                if (currentOnLongClick != null && (ev.isMenuKey() || ev.isInfoKey())) {
+                if (currentOnLongClick != null && (ev.isMenuOrButtonY() || ev.isInfoKey())) {
                     val repeatCount = ev.dialbirdRepeatCount
                     return@onPreviewKeyEvent when (ev.type) {
                         KeyEventType.KeyDown -> {
@@ -795,7 +815,13 @@ fun DialbirdInfoCard(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(text = title, color = DialbirdWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = title,
+            color = DialbirdWhite,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
         Text(text = body, color = DialbirdTextMuted, fontSize = 13.sp, lineHeight = bodyLineHeight)
         if ((actionLabel != null && onAction != null) || (secondaryActionLabel != null && onSecondaryAction != null)) {
             Spacer(modifier = Modifier.height(2.dp))
@@ -834,7 +860,11 @@ fun DialbirdFavoritePill(
     val starAccent = if (onDarkVideo) OverlayFavoriteStar else palette.accentText
     val fill = when {
         focused -> if (onDarkVideo) effectivePalette.overlayCardFocused else palette.cardFocused
-        isFavorite -> starAccent.copy(alpha = if (onDarkVideo) 0.22f else 0.17f)
+        isFavorite -> tintedPlate(
+            if (onDarkVideo) effectivePalette.overlayPillIdle else palette.pillIdle,
+            starAccent,
+            if (onDarkVideo) 0.22f else 0.17f,
+        )
         else -> if (onDarkVideo) effectivePalette.overlayPillIdle else palette.pillIdle
     }
     val outline = when {
@@ -863,7 +893,7 @@ fun DialbirdFavoritePill(
             )
             .padding(3.dp)
             .clip(DialbirdShapeControl)
-            .controlSurface(fill, outline, focused)
+            .controlSurface(fill, outline, focused, innerGapColor = effectivePalette.canvas)
             .indication(interactionSource, LocalIndication.current),
         contentAlignment = Alignment.Center,
     ) {

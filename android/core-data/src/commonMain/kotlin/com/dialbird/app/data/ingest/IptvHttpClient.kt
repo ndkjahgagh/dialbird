@@ -112,6 +112,8 @@ data class HttpRequestSpec(
     val cookieHeader: String? = null,
     /** Fail with [HttpMethodRewriteException] instead of following a redirect that turns this request into a GET. */
     val rejectMethodRewrite: Boolean = false,
+    /** Text-only callers need no retained raw payload or error page. */
+    val successTextOnly: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -134,7 +136,8 @@ data class HttpRequestSpec(
             registerWithSyncRequests == other.registerWithSyncRequests &&
             forceCloseConnection == other.forceCloseConnection &&
             cookieHeader == other.cookieHeader &&
-            rejectMethodRewrite == other.rejectMethodRewrite
+            rejectMethodRewrite == other.rejectMethodRewrite &&
+            successTextOnly == other.successTextOnly
     }
 
     override fun hashCode(): Int {
@@ -157,6 +160,7 @@ data class HttpRequestSpec(
         result = 31 * result + forceCloseConnection.hashCode()
         result = 31 * result + (cookieHeader?.hashCode() ?: 0)
         result = 31 * result + rejectMethodRewrite.hashCode()
+        result = 31 * result + successTextOnly.hashCode()
         return result
     }
 }

@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import Combine
 import DialbirdCore
 
 extension DiscoveredCloneTv {
@@ -51,6 +52,9 @@ struct OnboardingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    private var panelPadding: CGFloat { horizontalSizeClass == .compact ? 12 : 24 }
+
     @State private var stepIndex = 0
     @State private var showPrivacySheet = false
     @State private var draftModules = EnabledAppModules(
@@ -93,7 +97,8 @@ struct OnboardingView: View {
     }
 
     var body: some View {
-        let st = model.uiState
+        let _ = model.onboardingRevision
+        let st = model.currentState
         let steps = AppleOnboardingPlanner.resolveSteps(modules: draftModules)
         let clampedIdx = min(max(0, stepIndex), max(0, steps.count - 1))
         let currentStep = steps[clampedIdx]
@@ -113,7 +118,7 @@ struct OnboardingView: View {
                 ZStack {
                     theme.canvas.opacity(0.96).ignoresSafeArea()
                     ScrollView {
-                        DialbirdSurfaceCard(padding: 24) {
+                        DialbirdSurfaceCard(padding: panelPadding) {
                             VStack(alignment: .leading, spacing: 18) {
                                 HStack {
                                     Image("DialbirdMark")
@@ -173,21 +178,21 @@ struct OnboardingView: View {
                                         Button(model.loc("common_continue")) {
                                             advance(from: currentStep, currentIndex: clampedIdx, totalSteps: steps.count)
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(.dialbirdPrimary)
                                         .tint(theme.accent)
                                     } else {
                                         Button(model.loc("onboarding_finish_setup")) {
                                             model.setEnabledAppModules(draftModules)
                                             model.store.finishOnboarding()
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(.dialbirdPrimary)
                                         .tint(theme.accent)
                                     }
                                 }
                             }
                         }
                         .frame(maxWidth: 740)
-                        .padding(24)
+                        .padding(panelPadding)
                     }
                 }
             }
@@ -416,18 +421,16 @@ struct OnboardingView: View {
             } else {
                 TextField("http://jellyfin.local:8096", text: $jfUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
-                    .autocorrectionDisabled()
                 JellyfinServerFinder(serverUrl: $jfUrl)
                 TextField(model.loc("source_field_username"), text: $jfUser).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
-                    .autocorrectionDisabled()
                 SecureField(model.loc("source_field_password"), text: $jfPass)
                     .dialbirdTextFieldStyle()
                 HStack(spacing: 10) {
                     Button(model.loc("settings_jellyfin_sign_in_btn")) {
                         model.store.signInJellyfinWithPassword(rawServerUrl: jfUrl, username: jfUser, password: jfPass)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .tint(theme.accent)
 
                     Button(model.loc("settings_jellyfin_get_code_btn")) {
@@ -468,16 +471,13 @@ struct OnboardingView: View {
             if selectedType == .xtream {
                 TextField(model.loc("source_field_server_url"), text: $xtreamUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
-                    .autocorrectionDisabled()
                 TextField(model.loc("source_field_username"), text: $xtreamUser).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
-                    .autocorrectionDisabled()
                 SecureField(model.loc("source_field_password"), text: $xtreamPass)
                     .dialbirdTextFieldStyle()
             } else {
                 TextField(model.loc("source_field_playlist_url"), text: $m3uUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
-                    .autocorrectionDisabled()
             }
 
             if !sourceValidationError.isEmpty {
@@ -494,7 +494,7 @@ struct OnboardingView: View {
             Button(isSavingSource ? model.loc("common_loading") : model.loc("source_save_and_sync")) {
                 saveInitialSource()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.dialbirdPrimary)
             .tint(theme.accent)
 
             Divider().overlay(theme.cardDivider)
@@ -538,7 +538,7 @@ struct OnboardingView: View {
                     Button(model.loc("tv_clone_import_btn")) {
                         pullClone(from: tv)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
                     .disabled(isWorking)
                 }
                 if !cloneStatus.isEmpty {
@@ -584,7 +584,7 @@ struct OnboardingView: View {
                 Text(model.loc("onboarding_title_local_stations"))
                     .font(DialbirdTheme.font(16, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
-                ScrollView(.horizontal, showsIndicators: false) {
+                DialbirdShelf {
                     HStack(spacing: 8) {
                         ForEach(st.availableRegions, id: \.self) { region in
                             Button {
@@ -678,7 +678,7 @@ struct OnboardingView: View {
             name: trimmedName,
             sourceType: selectedType.name,
             classificationMode: ClassificationMode.rawProviderSmartFilter.name,
-            priority: Int32(model.uiState.sources.count),
+            priority: Int32(model.currentState.sources.count),
             maxConnections: 1,
             includeUnmatchedGroups: false,
             includeSportsReplayVod: true,
@@ -900,7 +900,7 @@ struct DialbirdLocalDemoView: View {
                                 Button(model.loc(isSetup ? "nav_tv_guide" : "common_play")) {
                                     page = isSetup ? .guide : .watch
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.dialbirdPrimary)
                                 .tint(theme.accent)
                             }
                         }
@@ -922,19 +922,35 @@ struct DialbirdLocalDemoView: View {
     }
 }
 
+enum DemoClipTimeline {
+    static let duration = 15.0
+
+    // AVPlayer can report an indefinite time before the first frame and while seeking.
+    static func position(_ seconds: Double, previous: Double) -> Double {
+        guard seconds.isFinite else { return previous }
+        return min(duration, max(0, seconds))
+    }
+
+    static func fallbackPosition(start: TimeInterval, now: TimeInterval) -> Double {
+        position(now - start, previous: 0)
+    }
+}
+
 private struct DialbirdDemoPlaybackView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
     let onBack: () -> Void
 
-    private static let clipDurationSeconds: Double = 15.0
+    private static let clipDurationSeconds = DemoClipTimeline.duration
 
     @State private var bundledPlayer: AVPlayer? = nil
     @State private var isPlaying: Bool = true
     @State private var isEnded: Bool = false
     @State private var elapsedSec: Double = 0.0
     @State private var playbackTask: Task<Void, Never>? = nil
+    @State private var timeObserver: Any?
+    @State private var fallbackStart: TimeInterval = 0
 
     var body: some View {
         VStack(spacing: 14) {
@@ -943,30 +959,44 @@ private struct DialbirdDemoPlaybackView: View {
                 if let player = bundledPlayer {
                     VideoPlayer(player: player)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .onReceive(player.publisher(for: \.timeControlStatus)) { status in
+                            guard player === bundledPlayer else { return }
+                            let playing = status != .paused
+                            if isPlaying != playing { isPlaying = playing }
+                            if playing && isEnded { isEnded = false }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+                            guard player === bundledPlayer, let item = note.object as? AVPlayerItem,
+                                  item === player.currentItem else { return }
+                            elapsedSec = Self.clipDurationSeconds
+                            isPlaying = false
+                            isEnded = true
+                        }
                 } else {
-                    sunsetLakeCanvas(progress: min(1.0, max(0.0, elapsedSec / Self.clipDurationSeconds)))
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    // Only the generated fallback canvas animates at frame cadence.
+                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isPlaying)) { _ in
+                        let position = isPlaying
+                            ? DemoClipTimeline.fallbackPosition(start: fallbackStart, now: ProcessInfo.processInfo.systemUptime)
+                            : elapsedSec
+                        sunsetLakeCanvas(progress: position / Self.clipDurationSeconds)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .bottomLeading) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(model.loc("demo_channel"))
-                        .font(DialbirdTheme.font(12, weight: .bold))
-                        .foregroundStyle(theme.accentText)
-                    Text(model.loc("demo_summary"))
-                        .font(DialbirdTheme.font(13))
-                        .foregroundStyle(.white.opacity(0.9))
-                    ProgressView(value: min(Self.clipDurationSeconds, elapsedSec), total: Self.clipDurationSeconds)
-                        .tint(theme.accent)
-                }
-                .padding(14)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.black.opacity(0.55))
-                )
-                .padding(14)
+            // Keep captions outside the native player's own controls in both color schemes.
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.loc("demo_channel"))
+                    .font(DialbirdTheme.font(12, weight: .bold))
+                    .foregroundStyle(theme.accentText)
+                Text(model.loc("demo_summary"))
+                    .font(DialbirdTheme.font(13))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                ProgressView(value: elapsedSec, total: Self.clipDurationSeconds)
+                    .tint(theme.accent)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 12) {
                 Text(model.loc("demo_clip"))
@@ -987,7 +1017,7 @@ private struct DialbirdDemoPlaybackView: View {
                 Button(model.loc(actionKey)) {
                     togglePlayPauseOrReplay()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
                 .tint(theme.accent)
             }
         }
@@ -1089,9 +1119,18 @@ private struct DialbirdDemoPlaybackView: View {
         if let url = Bundle.main.url(forResource: "dialbird-demo", withExtension: "mp4") {
             let player = AVPlayer(url: url)
             bundledPlayer = player
+            timeObserver = player.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
+            ) { [weak player] time in
+                Task { @MainActor in
+                    guard let player, player === bundledPlayer, !isEnded else { return }
+                    elapsedSec = DemoClipTimeline.position(time.seconds, previous: elapsedSec)
+                }
+            }
             player.play()
+        } else {
+            startClockTask()
         }
-        startClockTask()
     }
 
     private func togglePlayPauseOrReplay() {
@@ -1115,12 +1154,16 @@ private struct DialbirdDemoPlaybackView: View {
     }
 
     private func startClockTask() {
+        guard bundledPlayer == nil else { return }
         playbackTask?.cancel()
+        fallbackStart = ProcessInfo.processInfo.systemUptime - elapsedSec
         playbackTask = Task { @MainActor in
             while !Task.isCancelled && isPlaying {
-                try? await Task.sleep(nanoseconds: 50_000_000)
+                try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled && isPlaying else { break }
-                elapsedSec = min(Self.clipDurationSeconds, elapsedSec + 0.05)
+                elapsedSec = DemoClipTimeline.fallbackPosition(
+                    start: fallbackStart, now: ProcessInfo.processInfo.systemUptime
+                )
                 if elapsedSec >= Self.clipDurationSeconds {
                     isPlaying = false
                     isEnded = true
@@ -1134,6 +1177,10 @@ private struct DialbirdDemoPlaybackView: View {
     private func stopPlayback() {
         playbackTask?.cancel()
         playbackTask = nil
+        if let timeObserver {
+            bundledPlayer?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
         bundledPlayer?.pause()
         bundledPlayer = nil
     }

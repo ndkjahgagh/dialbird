@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,7 +21,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -28,6 +29,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -40,6 +42,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
@@ -69,6 +72,7 @@ fun DialbirdRootApp(
     onEnterPip: () -> Unit = {},
     onRotatePlayback: () -> Unit = {},
     onVideoBoundsChange: (VideoBoundsPx?) -> Unit = {},
+    sectionStates: SaveableStateHolder = rememberSaveableStateHolder(),
 ) = ProvidePlatformBackHost {
     val state by viewModel.uiState.collectAsStateMultiplatform()
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
@@ -138,7 +142,7 @@ fun DialbirdRootApp(
     var pendingRootRailFocus by remember { mutableStateOf(false) }
     var showPhoneBottomBarGlobal by remember { mutableStateOf(false) }
     var homeContentHasFocus by remember { mutableStateOf(false) }
-    val sectionStates = rememberSaveableStateHolder()
+
     val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
     val onDemandEntryRequester = remember { FocusRequester() }
     val homeEntryRequester = remember { FocusRequester() }
@@ -152,7 +156,9 @@ fun DialbirdRootApp(
         }
     }
     val activeContentEntry = sectionEntryRequesters.getValue(effectiveSection)
-    val librarySearch = remember(effectiveSection, state.activeProfile.id) { LibrarySearchTarget() }
+    val librarySearch = remember(effectiveSection, state.activeProfile.id, onDemandEntryRequester) {
+        LibrarySearchTarget(onDemandEntryRequester)
+    }
     // M259: Track whether homeEntryRequester has an attached node so header/rail fall back to geometric search when scrolled out.
     val homeEntryAttached = remember { mutableStateOf(false) }
     val activeTabRequester = sectionRequesters.getValue(
@@ -299,18 +305,21 @@ fun DialbirdRootApp(
                     derivedStateOf { shortWindow && rootIme.getBottom(rootDensity) > 0 }
                 }
                 val isPhoneCompact = !state.isTvDevice && (maxWidth < 600.dp || shortWindow)
-                // UI-P1-04: Medium tablets (600-839dp) get a permanent compact 84dp rail; expanded (>=840dp) get a 188dp rail.
+                // Medium tablets use a compact rail. Expanded tablets have room for full labels.
                 val isMediumTablet = !state.isTvDevice && !isPhoneCompact && maxWidth < 840.dp
                 val wideHeader = !isPhoneCompact && !isTvImmersiveMultiView &&
                     (state.isTvDevice || maxWidth >= 1100.dp)
-                val showRail = !state.isTvDevice && !isPhoneCompact && !wideHeader
-                val railCompact = isMediumTablet
-                val railWidth = if (railCompact) 84.dp else 188.dp
-                val overlayTakesFullscreen = isSeedBlocked ||
-                    state.singlePlayer.isSinglePlayerOpen ||
-                    !state.onboardingCompleted ||
-                    isProfilePickerActive
-                val showPhoneBottomBar = isPhoneCompact && !(shortWindow && keyboardVisible) && !overlayTakesFullscreen
+                // In a short, wide window a bottom bar can take the last complete
+                // guide row. Keep phone controls, but move navigation to the side.
+                val landscapeRail = shortWindow && maxWidth >= 520.dp && maxWidth > maxHeight
+                val showRail = landscapeRail || (!state.isTvDevice && !isPhoneCompact && !wideHeader)
+                val railCompact = isMediumTablet || landscapeRail
+                val reservePhoneBottomBar = isPhoneCompact && !showRail && !(shortWindow && keyboardVisible) &&
+                    !isSeedBlocked && !state.singlePlayer.isSinglePlayerOpen &&
+                    state.onboardingCompleted && !state.showOnboardingOverlay
+                val showPhoneBottomBar = reservePhoneBottomBar && !isProfilePickerActive &&
+                    !state.isProfileSelectionRequired
+                var bottomBarHeight by remember(rootDensity) { mutableStateOf(0.dp) }
                 LaunchedEffect(showPhoneBottomBar) { showPhoneBottomBarGlobal = showPhoneBottomBar }
                 val immersive = isTvImmersiveMultiView
                 val safeX = if (state.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive).dp else 0.dp
@@ -353,7 +362,7 @@ fun DialbirdRootApp(
                                 activeSection = effectiveSection,
                                 onSelectSection = viewModel::selectSection,
                                 compact = railCompact,
-                                modifier = Modifier.fillMaxHeight().width(railWidth),
+                                modifier = Modifier.fillMaxHeight(),
                             )
                         }
                         Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -375,7 +384,13 @@ fun DialbirdRootApp(
                                         requesters = sectionRequesters,
                                         entry = activeContentEntry,
                                         searchLibrary = librarySearch.open,
-                                        entryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
+                                        entryAttached = {
+                                            when (effectiveSection) {
+                                                NavSection.HOME -> homeEntryAttached.value
+                                                NavSection.VOD_LIBRARY -> librarySearch.entryAttached
+                                                else -> true
+                                            }
+                                        },
                                         activeTimeZone = activeTimeZone,
                                         hasSyncError = hasSyncError,
                                         hasSources = hasEnabledIptvSource,
@@ -439,13 +454,18 @@ fun DialbirdRootApp(
                                 )
                             }
                             if (showPhoneBottomBar) {
-                                PhoneBottomNavBar(
-                                    layout = phoneNavLayout,
-                                    modules = state.enabledModules,
-                                    activeSection = effectiveSection,
-                                    onSelectSection = viewModel::selectSection,
-                                    onOpenMore = { showPhoneMoreSheet = true },
-                                )
+                                Box(Modifier.onSizeChanged { bottomBarHeight = with(rootDensity) { it.height.toDp() } }) {
+                                    PhoneBottomNavBar(
+                                        layout = phoneNavLayout,
+                                        modules = state.enabledModules,
+                                        activeSection = effectiveSection,
+                                        onSelectSection = viewModel::selectSection,
+                                        onOpenMore = { showPhoneMoreSheet = true },
+                                    )
+                                }
+                            } else if (reservePhoneBottomBar && isProfilePickerActive) {
+                                // Preserve the measured content viewport without leaving hidden navigation interactive.
+                                Spacer(Modifier.height(bottomBarHeight))
                             }
                         }
                     }
@@ -517,14 +537,11 @@ fun DialbirdRootApp(
         )
 
         // Restore TV focus back to screen content (not popping open the TV rail) when reminder banner dismisses.
-        val reminderContentTarget = when (effectiveSection) {
-            NavSection.HOME -> homeEntryRequester
-            NavSection.VOD_LIBRARY -> onDemandEntryRequester
-            else -> null
-        }
+        val onVideo = state.singlePlayer.isSinglePlayerOpen ||
+            (effectiveSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
         RestoreFocusOnOverlayDismiss(
             overlayOpen = visibleReminderBanner != null,
-            restoreTarget = reminderContentTarget,
+            restoreTarget = activeContentEntry,
             fallbackTarget = activeTabRequester,
             enabled = state.isTvDevice && !state.singlePlayer.isSinglePlayerOpen && !isTvImmersiveMultiView,
         )
@@ -536,14 +553,14 @@ fun DialbirdRootApp(
                 countdownFlow = viewModel.reminderCountdown,
                 isTvDevice = state.isTvDevice,
                 allowAutoFocusOnTv = !state.singlePlayer.isSinglePlayerOpen && !isTvImmersiveMultiView,
+                onVideo = onVideo,
                 onTuneNow = viewModel::tuneActiveReminderBanner,
                 onDismiss = viewModel::dismissReminderBanner,
                 modifier = Modifier.align(Alignment.TopEnd),
             )
         }
 
-        val onVideo = state.singlePlayer.isSinglePlayerOpen ||
-            (effectiveSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
+
         DialbirdToastOverlay(
             toastStateFlow = viewModel.toastState,
             isTvDevice = state.isTvDevice,

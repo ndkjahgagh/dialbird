@@ -44,7 +44,7 @@
       <uap:VisualElements
         DisplayName="Dialbird"
         Description="Dialbird Live TV, Multi-View &amp; DVR for Windows"
-        BackgroundColor="transparent"
+        BackgroundColor="#0B141C"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile

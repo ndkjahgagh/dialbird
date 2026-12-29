@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fam_year">आपका जन्म किस साल हुआ था?</string>
+    <string name="fam_year_help">इससे तय होता है कि आपको सामग्री कैसे दिखेगी। आपका जवाब इसी डिवाइस पर रहता है और कभी सेव नहीं होता।</string>
+    <string name="fam_digits">जन्म का साल</string>
+    <string name="fam_invalid">चार अंकों में सही साल डालें।</string>
+    <string name="fam_continue">जारी रखें</string>
+    <string name="fam_library">फ़ैमिली लाइब्रेरी</string>
+    <string name="fam_open">Dialbird खोलें</string>
+    <string name="fam_manage">फ़ैमिली लाइब्रेरी मैनेज करें</string>
+    <string name="fam_demo">डेमो देखें</string>
+    <string name="fam_privacy">गोपनीयता नीति</string>
+    <string name="fam_cancel">रद्द करें</string>
+    <string name="fam_setup">फ़ैमिली पिन बनाएँ</string>
+    <string name="fam_confirm">फ़ैमिली पिन दोबारा डालें</string>
+    <string name="fam_unlock">अपना फ़ैमिली पिन डालें</string>
+    <string name="fam_pin">फ़ैमिली पिन</string>
+    <string name="fam_pin_help">4 से 8 अंक चुनें। पिन बनाने के बाद फ़ैमिली लाइब्रेरी मैनेज करने या सामान्य प्लेयर खोलने के लिए इसकी ज़रूरत होगी।</string>
+    <string name="fam_mismatch">पिन मेल नहीं खाते। पहला पिन फिर से डालें।</string>
+    <string name="fam_retry">पिन जाँचें और फिर कोशिश करें।</string>
+    <string name="fam_locked">बहुत ज़्यादा कोशिशें हो चुकी हैं। एक मिनट बाद फिर कोशिश करें।</string>
+    <string name="fam_error">पिन की पुष्टि नहीं हो सकी। फिर कोशिश करें।</string>
+    <string name="fam_backspace">मिटाएँ</string>
+    <string name="fam_parent_failed">अभिभावक की पुष्टि नहीं हो सकी। फिर कोशिश करने के लिए परिवार की लाइब्रेरी में वापस जाएँ।</string>
+</resources>

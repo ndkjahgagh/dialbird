@@ -44,6 +44,31 @@ class Media3TileOutputTest {
     }
 
     @Test
+    fun stoppingOrRetuningDoesNotCarryAStaleMissingFrameIntoStartup() {
+        val output = Media3TileOutput()
+        val guard = VideoOutputGuard()
+        assertTrue(output.onSizeChanged(640, 360, previouslyRendered = true, guard))
+        assertEquals(0L, output.counter(null, guard))
+        output.reset(guard)
+        assertNull(output.counter(null, guard))
+        assertNull(output.counter(0L, VideoOutputGuard()))
+    }
+
+    @Test
+    fun rebindRestartsTheDeadlineWithoutGrantingAnotherRetry() {
+        val output = Media3TileOutput()
+        val guard = VideoOutputGuard()
+        fun sample(now: Long) = guard.sample(now, output.counter(null, guard), true)
+        output.onSizeChanged(640, 360, previouslyRendered = true, guard)
+        assertEquals(VideoOutputGuard.Action.NONE, sample(0L))
+        assertEquals(VideoOutputGuard.Action.RESTART, sample(12_000L))
+        output.reset(guard)
+        assertTrue(guard.attemptedRestart)
+        assertEquals(VideoOutputGuard.Action.NONE, sample(40_000L))
+        assertEquals(VideoOutputGuard.Action.FAIL, sample(52_000L))
+    }
+
+    @Test
     fun dropFallbackSurvivesLayoutUpdatesOnlyOnCrowdedTiles() {
         assertEquals(60, multiViewFrameRateCap(60, 4, 0))
         assertEquals(30, multiViewFrameRateCap(60, 4, 1))

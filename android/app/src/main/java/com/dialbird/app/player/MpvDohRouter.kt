@@ -75,12 +75,13 @@ internal class MpvDohRouter(
         subtitles: List<ExternalSubtitleConfig>,
         dohEnabled: Boolean = PublicDohResolver.isEnabled(),
         subtitleMainRequest: ResolvedPlaybackRequest = request,
+        subtitlesOnly: Boolean = false,
     ): Session? {
         val subOrigin = subtitleMainRequest.url.toHttpUrlOrNull()
         val forceProxySubtitles = subtitleMainRequest.url != request.url
         fun allowsSubtitlePrivateLan(url: String): Boolean = subtitleMainRequest.allowPrivateLan && subOrigin != null &&
             url.toHttpUrlOrNull()?.let { MpvStreamSecurity.isSameOrigin(subOrigin, it) } == true
-        val routeMedia = shouldRoute(request.url, request.allowPrivateLan, dohEnabled)
+        val routeMedia = !subtitlesOnly && shouldRoute(request.url, request.allowPrivateLan, dohEnabled)
         val routedSubtitleUrls = subtitles.map { it.url }
             .filterTo(HashSet<String>()) { subUrl ->
                 shouldRoute(subUrl, allowsSubtitlePrivateLan(subUrl), dohEnabled) ||

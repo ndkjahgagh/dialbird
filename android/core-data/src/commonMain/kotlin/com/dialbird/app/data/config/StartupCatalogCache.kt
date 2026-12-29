@@ -8,6 +8,8 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import com.dialbird.app.data.platformFileSystem
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -273,14 +275,15 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 tryAddEpg(ch.channelId)
             }
         }
+        val represented = projected.mapTo(hashSetOf()) { it.channelId }
         return StartupCatalogSnapshot(
             version = CURRENT_VERSION,
             savedAtEpochSec = nowEpochSec,
             totalVisibleCount = visibleChannels.size,
             sources = cachedSources,
             buckets = buckets.filter { it.isNotEmpty() }.distinct(),
-            favoriteOrderIds = cleanFavIds,
-            recentChannelIds = cleanRecentIds,
+            favoriteOrderIds = cleanFavIds.filter { it in represented },
+            recentChannelIds = cleanRecentIds.filter { it in represented },
             channels = projected,
             guideSummaries = guideMap,
             profileId = profileId.trim().ifBlank { "default" },
@@ -418,21 +421,45 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         }
         val tmp = tempPathFor(target)
         return try {
-            val candidates = sequenceOf(
-                snapshot,
-                snapshot.copy(guideSummaries = emptyMap()),
-                snapshot.copy(guideSummaries = emptyMap(), channels = snapshot.channels.take(1_000)),
-                snapshot.copy(guideSummaries = emptyMap(), channels = snapshot.channels.take(400)),
-            )
+            fun candidate(limit: Int, guide: Boolean): StartupCatalogSnapshot {
+                val all = snapshot.channels.mapTo(hashSetOf()) { it.channelId }
+                val keep = (snapshot.recentChannelIds.asSequence() + snapshot.favoriteOrderIds.asSequence() +
+                    snapshot.channels.asSequence().map { it.channelId })
+                    .filter { it in all }.distinct().take(limit).toSet()
+                return snapshot.copy(
+                    channels = snapshot.channels.filter { it.channelId in keep },
+                    favoriteOrderIds = snapshot.favoriteOrderIds.filter { it in keep },
+                    recentChannelIds = snapshot.recentChannelIds.filter { it in keep },
+                    guideSummaries = if (guide) snapshot.guideSummaries.filterKeys { it in keep } else emptyMap(),
+                )
+            }
+            // Serialize projections individually. Stop before allocating a second
+            // complete copy of a candidate that cannot be published.
+            fun boundedBytes(cand: StartupCatalogSnapshot): ByteArray? {
+                val header = json.encodeToJsonElement(cand.copy(channels = emptyList())).jsonObject
+                val sink = okio.Buffer().writeUtf8("{")
+                for ((key, value) in header) {
+                    if (key == "channels") continue
+                    sink.writeUtf8(json.encodeToString(key)).writeUtf8(":").writeUtf8(value.toString()).writeUtf8(",")
+                    if (sink.size > MAX_CACHE_BYTES) return null
+                }
+                sink.writeUtf8("\"channels\":[")
+                cand.channels.forEachIndexed { index, channel ->
+                    if (index != 0) sink.writeUtf8(",")
+                    sink.writeUtf8(json.encodeToString(channel))
+                    if (sink.size + 2 > MAX_CACHE_BYTES) return null
+                }
+                sink.writeUtf8("]}")
+                return if (sink.size <= MAX_CACHE_BYTES) sink.readByteArray() else null
+            }
             var chosen: StartupCatalogSnapshot? = null
             var fitBytes: ByteArray? = null
-            for (cand in candidates) {
-                val bytes = encode(cand).encodeToByteArray()
-                if (bytes.size <= MAX_CACHE_BYTES) {
-                    chosen = cand
-                    fitBytes = bytes
-                    break
-                }
+            for (tier in listOf(Int.MAX_VALUE, MAX_CACHED_CHANNELS, 1_000, 400)) {
+                val cand = candidate(tier, tier == Int.MAX_VALUE)
+                val bytes = boundedBytes(cand) ?: continue
+                chosen = cand
+                fitBytes = bytes
+                break
             }
             if (fitBytes == null || chosen == null) {
                 deleteFilesLocked(target, fs)

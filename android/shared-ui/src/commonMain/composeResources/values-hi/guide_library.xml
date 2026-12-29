@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="vod_library_heading">लाइब्रेरी</string>
-    <string name="library_minutes_left">%1$d मिनट शेष</string>
+    <plurals name="library_minutes_left">
+        <item quantity="one">%1$d मिनट शेष</item>
+        <item quantity="other">%1$d मिनट शेष</item>
+    </plurals>
 </resources>

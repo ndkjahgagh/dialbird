@@ -78,7 +78,15 @@ class DesktopViewerCapacityLeases(
     fun beginOpen(slotId: Int): Long = bumpGeneration(slotId)
 
     private fun bumpGeneration(slotId: Int): Long =
-        generationCounter.incrementAndGet().also { slotGenerations[slotId] = it }
+        synchronized(slotGenerations) { generationCounter.incrementAndGet().also { slotGenerations[slotId] = it } }
+
+    internal suspend fun failIfCurrent(slotId: Int, generation: Long, fail: () -> Unit) {
+        withContext(ownerDispatcher) {
+            synchronized(slotGenerations) {
+                if (isCurrent(slotId, generation) && !ownsLease(slotId)) fail()
+            }
+        }
+    }
 
     internal fun isCurrent(slotId: Int, generation: Long): Boolean = slotGenerations[slotId] == generation
 
@@ -132,7 +140,7 @@ class DesktopViewerCapacityLeases(
         // Atomic compare-and-bump: a newer beginOpen() racing this call either wins (and keeps its generation, so
         // nothing is released) or happens after it (and its acquire is not superseded by this release).
         val next = generationCounter.incrementAndGet()
-        if (slotGenerations.replace(slotId, generation, next)) releaseHeld(slotId)
+        if (synchronized(slotGenerations) { slotGenerations.replace(slotId, generation, next) }) releaseHeld(slotId)
     }
 
     /**
@@ -224,7 +232,10 @@ internal class CapacityLeasedSlotHandle(
                     failureScope.launch {
                         // A newer open or stop() on this slot since the hand-off owns the slot now; leave it alone.
                         if (!leases.isCurrent(slotId, generation) || leases.ownsLease(slotId)) return@launch
-                        engine.failSlot(slotId, channelId, PlaybackErrorCode.RECORDING_HANDOFF, messages().recordingHandoff())
+                        val message = messages().recordingHandoff()
+                        leases.failIfCurrent(slotId, generation) {
+                            engine.failSlot(slotId, channelId, PlaybackErrorCode.RECORDING_HANDOFF, message, inner)
+                        }
                     }
                 },
             )
@@ -233,7 +244,9 @@ internal class CapacityLeasedSlotHandle(
                 DesktopViewerCapacityLeases.AcquireResult.SUPERSEDED -> return
                 DesktopViewerCapacityLeases.AcquireResult.LIMIT_REACHED -> {
                     val message = withContext(Dispatchers.IO) { messages().providerConnectionLimit() }
-                    engine.failSlot(slotId, channelId, PlaybackErrorCode.UNAVAILABLE, message)
+                    leases.failIfCurrent(slotId, generation) {
+                        engine.failSlot(slotId, channelId, PlaybackErrorCode.UNAVAILABLE, message, inner)
+                    }
                     return
                 }
                 DesktopViewerCapacityLeases.AcquireResult.ACQUIRED -> Unit

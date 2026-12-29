@@ -48,6 +48,16 @@ data class SlotRenderFrame(
     @Transient
     internal var releaseHook: (() -> Unit)? = null
 
+    /** The frame still owns the image and its raster lease until publication succeeds. */
+    internal inline fun syncDimensionsBeforePublish(sync: () -> Unit) {
+        try {
+            sync()
+        } catch (failure: Throwable) {
+            release()
+            throw failure
+        }
+    }
+
     internal fun tryRetain(): Boolean {
         while (true) {
             val cur = refCount.get()
@@ -110,7 +120,7 @@ internal class RasterPoolSlot(
 internal class SharedGlContextRegistry {
     private val lock = Any()
     private var rootContext: Pointer? = null
-    private var rootRefCount: Int = 0
+
     private val activeHandles = LinkedHashSet<Pointer>()
 
     fun createOffscreenContext(
@@ -119,6 +129,10 @@ internal class SharedGlContextRegistry {
     ): Pair<DesktopGlContext?, Boolean> = synchronized(lock) {
         val rootShare = if (preferShared) rootContext else null
         val gl = factory(rootShare)
+        if (gl == null && rootShare != null) {
+            // A busy WGL share anchor does not mean independent hardware rendering failed.
+            return@synchronized factory(null) to false
+        }
         val shareHandle = gl?.sharedContextHandle
         var acquiredShareRef = false
         if (gl != null && preferShared && shareHandle != null) {
@@ -126,19 +140,17 @@ internal class SharedGlContextRegistry {
             if (rootContext == null) {
                 rootContext = shareHandle
             }
-            rootRefCount++
+
             acquiredShareRef = true
         }
         gl to acquiredShareRef
     }
 
-    fun releaseRef(handle: Pointer, poolIsEmpty: Boolean) {
+    fun releaseRef(handle: Pointer, @Suppress("UNUSED_PARAMETER") poolIsEmpty: Boolean) {
         synchronized(lock) {
-            activeHandles.remove(handle)
-            rootRefCount = (rootRefCount - 1).coerceAtLeast(0)
-            if (rootRefCount == 0 || poolIsEmpty) {
-                rootContext = null
-            } else if (rootContext == handle) {
+            // Slot removal precedes asynchronous renderer teardown. Only live context
+            // handles determine the share group, never the number of UI slots.
+            if (activeHandles.remove(handle) && rootContext == handle) {
                 rootContext = activeHandles.firstOrNull()
             }
         }
@@ -184,6 +196,128 @@ internal class MultiViewPacingTick(
 }
 
 /**
+ * Keep a responsive preview while dragging without replacing the entire FBO, PBO pair and
+ * raster pool at every pointer event. The last requested size always gets a timer, including
+ * when playback is paused. A lower resource cap is mandatory immediately on either axis.
+ */
+internal class ReadbackSize(
+    initial: Pair<Int, Int>,
+    private val isCap: Boolean,
+    private val schedule: (Runnable, Long) -> Unit,
+    private val onChanged: () -> Unit,
+    private val clock: () -> Long = System::nanoTime,
+) {
+    @Volatile
+    var applied = initial
+        private set
+    private var requested = initial
+    private var deadline: Long? = null
+    private var armed = false
+
+    @Synchronized
+    fun request(width: Int, height: Int) {
+        if (width <= 0 || height <= 0 || (requested.first == width && requested.second == height)) return
+        requested = width to height
+        val now = clock()
+        val lastDeadline = deadline
+        deadline = now + INTERVAL_NS
+        // Repriming a PBO drops a frame on the next read. During a drag, keep scaling the
+        // current image until either axis changes by a factor of 1.25 or input settles.
+        val largeChange = !isCap &&
+            (significant(width, applied.first) || significant(height, applied.second))
+        if (lastDeadline == null || now - lastDeadline >= 0L || largeChange) {
+            commit(requested)
+        } else if (isCap && (width < applied.first || height < applied.second)) {
+            commit(minOf(width, applied.first) to minOf(height, applied.second))
+        }
+        if (requested != applied && !armed) scheduleFlush(INTERVAL_NS)
+    }
+
+    private fun significant(next: Int, current: Int) =
+        maxOf(next, current).toLong() * 4 >= minOf(next, current).toLong() * 5
+
+    private fun scheduleFlush(delayNs: Long) {
+        armed = true
+        try {
+            schedule(Runnable { flush() }, delayNs)
+        } catch (_: RejectedExecutionException) {
+            // The owning render thread is shutting down. No replacement executor is needed.
+            armed = false
+        }
+    }
+
+    @Synchronized
+    private fun flush() {
+        armed = false
+        if (requested == applied) return
+        val now = clock()
+        val remaining = checkNotNull(deadline) - now
+        if (remaining > 0L) {
+            scheduleFlush(remaining)
+        } else {
+            deadline = now + INTERVAL_NS
+            commit(requested)
+        }
+    }
+
+    private fun commit(size: Pair<Int, Int>) {
+        if (applied == size) return
+        applied = size
+        onChanged()
+    }
+
+    private companion object {
+        const val INTERVAL_NS = 96_000_000L
+    }
+}
+
+/** Render-thread only. A normal PBO priming pass also returns no image after a successful draw. */
+internal class RenderFailurePolicy {
+    enum class Action { WAIT, RETRY, SOFTWARE, ERROR }
+
+    private var epoch = Long.MIN_VALUE
+    private var failures = 0
+    private var escalated = false
+    private var reduced = false
+
+    val retryPending: Boolean
+        get() = failures > 0 && !escalated
+
+    fun begin(currentEpoch: Long) {
+        if (currentEpoch == epoch) return
+        epoch = currentEpoch
+        failures = 0
+        reduced = false
+        escalated = false
+    }
+
+    fun onSuccess() {
+        failures = 0
+    }
+
+    fun onFailure(gl: Boolean, mayBePriming: Boolean): Action {
+        if (escalated) return Action.WAIT
+        failures++
+        if (failures == 1 && gl && mayBePriming) return Action.WAIT
+        if (failures < 3) {
+            reduced = true
+            return Action.RETRY
+        }
+        escalated = true
+        return if (gl) Action.SOFTWARE else Action.ERROR
+    }
+
+    fun boundedSize(size: Pair<Int, Int>, softwareRecovery: Boolean): Pair<Int, Int> {
+        if (!reduced && !softwareRecovery) return size
+        val w = size.first
+        val h = size.second
+        val scale = maxOf(1.0, maxOf(w, h) / 1920.0, minOf(w, h) / 1080.0)
+        if (scale == 1.0) return size
+        return (w / scale).toInt().coerceAtLeast(1) to (h / scale).toInt().coerceAtLeast(1)
+    }
+}
+
+/**
  * Owns one slot's offscreen `mpv_render_context`, dedicated single-thread OpenGL/SW render
  * executor, quad-buffered Skia raster pool, Multi-View readback pacing, and strict render-thread
  * quiesce-before-shutdown teardown.
@@ -208,6 +342,7 @@ internal class MpvRenderPipeline(
     private val ensureVideoDimensionsSynced: () -> Unit,
     private val onFramePublished: (frame: SlotRenderFrame, hasFrame: Boolean, gen: Long, owner: Any) -> Unit,
     private val currentVideoOutputOwner: () -> Any,
+    private val onRepeatedFailure: (generation: Long, useSoftware: Boolean) -> Unit = { _, _ -> },
 ) {
     private val renderCtxLock = Any()
     private val pendingRenderTeardowns = AtomicInteger(0)
@@ -225,8 +360,16 @@ internal class MpvRenderPipeline(
     @Volatile
     private var offscreenGl: DesktopGlContext? = null
 
-    @Volatile
-    private var forceRedrawPending: Boolean = false
+    private val forceRedrawPending = AtomicBoolean(false)
+    private val readbackEpoch = AtomicLong()
+    // Accessed only on the dedicated render executor.
+    private var lastReadbackEpoch = -1L
+    private var pendingVideoEpoch = -1L
+    private var pendingVideoGeneration = -1L
+    private var pendingVideoOwner: Any? = null
+    private val failurePolicy = RenderFailurePolicy()
+    private var lastSuccessfulDraw = 0L
+    @Volatile private var softwareRecovery = false
 
     private var holdsGlShareRef = false
     private var updateCallback: MpvRenderUpdateCallback? = null
@@ -242,6 +385,18 @@ internal class MpvRenderPipeline(
     private val pacingTick = MultiViewPacingTick(renderSignal, ::drainRenderSignal) { tick, delayNs ->
         renderThreadExecutor.schedule(tick, delayNs, TimeUnit.NANOSECONDS)
     }
+    val viewport = readbackSize(1280 to 720, isCap = false)
+    val multiViewCap = readbackSize(MULTI_VIEW_MAX_READBACK_W to MULTI_VIEW_MAX_READBACK_H, isCap = true)
+
+    private fun readbackSize(initial: Pair<Int, Int>, isCap: Boolean) = ReadbackSize(
+        initial = initial,
+        isCap = isCap,
+        schedule = { task, delayNs -> renderThreadExecutor.schedule(task, delayNs, TimeUnit.NANOSECONDS) },
+        onChanged = {
+            if (isPausedState() && renderCtxPtr != null) triggerPausedFrameDrain()
+        },
+    )
+
     private val lastMultiViewRenderNs = AtomicLong(0L)
 
     // Quad-buffered native raster pool so Skiko GPU upload never races PBO/SW write.
@@ -273,8 +428,13 @@ internal class MpvRenderPipeline(
         offscreenGl?.setImmediateReadbackMode(enabled)
     }
 
+    fun invalidateReadback() {
+        readbackEpoch.incrementAndGet()
+    }
+
     fun resetRenderFlags() {
-        forceRedrawPending = false
+        invalidateReadback()
+        forceRedrawPending.set(false)
         lastMultiViewRenderNs.set(0L)
         pacingTick.clear()
     }
@@ -291,7 +451,7 @@ internal class MpvRenderPipeline(
     fun triggerPausedFrameDrain() {
         if (isReleased() || isRenderPaused() || isWidMode()) return
         cancelIdleBufferReclaim()
-        forceRedrawPending = true
+        forceRedrawPending.set(true)
         offscreenGl?.requestImmediateReadback()
         if (renderSignal.compareAndSet(false, true)) {
             if (!submitToRenderThread(::drainRenderSignal)) {
@@ -387,7 +547,7 @@ internal class MpvRenderPipeline(
                 if (isReleased() || timedOut.get()) return@submitToRenderThread
                 val resRef = PointerByReference()
                 var glReady = false
-                if (!forceSoftwareRender) {
+                if (!forceSoftwareRender && !softwareRecovery) {
                     val (activeGl, shareRefAcquired) = sharedGlRegistry.createOffscreenContext(preferGlShared)
                     if (activeGl != null) {
                         val getProc = object : MpvGlGetProcAddressCallback {
@@ -415,7 +575,7 @@ internal class MpvRenderPipeline(
                             acquiredShareRef = shareRefAcquired
                             localGetProcCallback = getProc
                             localRenderCtx = resRef.value
-                            localRenderMode = if (preferGlShared) MpvRenderBackendMode.GL_SHARED_PBO else MpvRenderBackendMode.GL_PBO
+                            localRenderMode = if (shareRefAcquired) MpvRenderBackendMode.GL_SHARED_PBO else MpvRenderBackendMode.GL_PBO
                             glReady = true
                         } else {
                             if (shareRefAcquired) {
@@ -472,6 +632,7 @@ internal class MpvRenderPipeline(
                 } else {
                     localRenderCtx?.let { rCtx ->
                         runCatching { api.mpv_render_context_set_update_callback(rCtx, null, null) }
+                        localGl?.makeCurrent()
                         runCatching { api.mpv_render_context_free(rCtx) }
                     }
                     if (localGl != null) {
@@ -500,7 +661,11 @@ internal class MpvRenderPipeline(
     }
 
     private fun createRasterSlot(w: Int, h: Int): RasterPoolSlot {
-        val byteCount = (w.toLong() * h.toLong() * 4L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val pixels = w.toLong() * h
+        // Both BGRA write paths require a complete allocation. Saturating to Int.MAX_VALUE
+        // would let native code write beyond the end of the buffer on an oversized request.
+        require(w > 0 && h > 0 && pixels <= Int.MAX_VALUE / 4L) { "Invalid raster size $w x $h" }
+        val byteCount = (pixels * 4L).toInt()
         val info = ImageInfo(w, h, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
         val data = Data.makeUninitialized(byteCount)
         val pixelPtr = Pointer(data.writableData())
@@ -569,13 +734,55 @@ internal class MpvRenderPipeline(
         }
     }
 
+    fun useSoftwareAfterContextLoss() {
+        softwareRecovery = true
+    }
+
+    private fun failedOutput(gen: Long, epoch: Long, mayBePriming: Boolean) {
+        if (isReleased() || isWidMode() || epoch != readbackEpoch.get() || gen != currentOpenGeneration()) return
+        val action = failurePolicy.onFailure(offscreenGl != null, mayBePriming)
+        when (action) {
+            RenderFailurePolicy.Action.WAIT -> Unit
+            RenderFailurePolicy.Action.RETRY -> {
+                // A paused stream may never receive another mpv update. Schedule a bounded
+                // redraw, with no retry if the owner changed or another frame already won.
+                val previousSuccess = lastSuccessfulDraw
+                try {
+                    renderThreadExecutor.schedule({
+                        if (previousSuccess == lastSuccessfulDraw && epoch == readbackEpoch.get() &&
+                            gen == currentOpenGeneration() && renderCtxPtr != null
+                        ) triggerPausedFrameDrain()
+                    }, 32L, TimeUnit.MILLISECONDS)
+                } catch (_: RejectedExecutionException) {
+                    // The render executor is already shutting down.
+                }
+            }
+            RenderFailurePolicy.Action.SOFTWARE, RenderFailurePolicy.Action.ERROR ->
+                onRepeatedFailure(gen, action == RenderFailurePolicy.Action.SOFTWARE)
+        }
+    }
+
     private fun drainRenderSignal() {
+        val gen = currentOpenGeneration()
+        val epoch = readbackEpoch.get()
+        failurePolicy.begin(epoch)
+        try {
+            drainOutput()
+        } catch (_: Exception) {
+            failedOutput(gen, epoch, mayBePriming = false)
+        } catch (_: OutOfMemoryError) {
+            // Includes Skia/JNA native raster allocation failures.
+            failedOutput(gen, epoch, mayBePriming = false)
+        }
+    }
+
+    private fun drainOutput() {
         if (isReleased() || isRenderPaused() || isWidMode()) {
             pacingTick.clear()
-            forceRedrawPending = false
+            forceRedrawPending.set(false)
             return
         }
-        val forceRedraw = forceRedrawPending
+        val redrawRequested = forceRedrawPending.get()
         val paused = isPausedState()
         val multiView = isMultiView()
         val nowNs = System.nanoTime()
@@ -583,7 +790,7 @@ internal class MpvRenderPipeline(
         val intervalNs = multiViewMinFrameIntervalNs()
         val delayNs = multiViewPacingDelayNs(
             isMultiView = multiView,
-            forceRedraw = forceRedraw,
+            forceRedraw = redrawRequested,
             isPaused = paused,
             nowNs = nowNs,
             lastRenderNs = lastRenderNs,
@@ -595,7 +802,10 @@ internal class MpvRenderPipeline(
         }
 
         pacingTick.clear()
-        forceRedrawPending = false
+        // Clear signal ownership first. Any request after the atomic claim will enqueue
+        // another drain, while a request racing pacing is consumed by this one.
+        val forceRedraw = forceRedrawPending.getAndSet(false)
+        val epoch = readbackEpoch.get()
         val gen = currentOpenGeneration()
         val owner = currentVideoOutputOwner()
         val hasFrame: Boolean
@@ -611,67 +821,78 @@ internal class MpvRenderPipeline(
             if (isReleased() || isRenderPaused() || isWidMode()) return
             val rCtx = renderCtxPtr ?: return
             val flags = api.mpv_render_context_update(rCtx)
-            hasFrame = (flags and LibMpvNative.MPV_RENDER_UPDATE_FRAME) != 0L
-            if (!hasFrame && !(forceRedraw && hasNativeVideoDimensions())) return
+            val updated = (flags and LibMpvNative.MPV_RENDER_UPDATE_FRAME) != 0L
+            if (updated) {
+                pendingVideoEpoch = epoch
+                pendingVideoGeneration = gen
+                pendingVideoOwner = owner
+            }
+            // Retrying the first failed frame consumes no new mpv update. Attribute it only
+            // while the original seek, stream and output surface are still current.
+            hasFrame = updated || (forceRedraw && pendingVideoEpoch == epoch &&
+                pendingVideoGeneration == gen && pendingVideoOwner === owner)
+            if (!hasFrame && !(forceRedraw && (failurePolicy.retryPending || hasNativeVideoDimensions()))) return
 
-            val (w, h) = currentTargetDimensions()
+            val (w, h) = failurePolicy.boundedSize(currentTargetDimensions(), softwareRecovery)
             val (slot, isPooled) = acquireRasterSlot(w, h)
-            val gl = offscreenGl
-            var mpvRendered = false
-            val ok = if (gl != null) {
-                if (paused || forceRedraw) {
-                    gl.requestImmediateReadback()
-                }
-                gl.renderAndCopyBgra(w, h, slot.pixelPtr) { fbo ->
-                    fboMem.setInt(0L, fbo)
-                    fboMem.setInt(4L, w)
-                    fboMem.setInt(8L, h)
-                    fboMem.setInt(12L, DesktopGlContext.GL_RGBA8)
-                    glParams.clear()
-                    glParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_OPENGL_FBO, fboMem)
-                    glParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_FLIP_Y, flipYMem)
-                    glParams.finish()
-                    val rendered = api.mpv_render_context_render(rCtx, glParams.memory) == 0
+            try {
+                val gl = offscreenGl
+                var mpvRendered = false
+                val ok = if (gl != null) {
+                    if (paused || forceRedraw || lastReadbackEpoch != epoch) {
+                        gl.requestImmediateReadback()
+                    }
+                    gl.renderAndCopyBgra(w, h, slot.pixelPtr) { fbo ->
+                        fboMem.setInt(0L, fbo)
+                        fboMem.setInt(4L, w)
+                        fboMem.setInt(8L, h)
+                        fboMem.setInt(12L, DesktopGlContext.GL_RGBA8)
+                        glParams.clear()
+                        glParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_OPENGL_FBO, fboMem)
+                        glParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_FLIP_Y, flipYMem)
+                        glParams.finish()
+                        val rendered = api.mpv_render_context_render(rCtx, glParams.memory) == 0
+                        mpvRendered = rendered
+                        rendered
+                    }
+                } else {
+                    swSizeMem.setInt(0L, w)
+                    swSizeMem.setInt(4L, h)
+                    setSwStrideBytes(w.toLong() * 4L)
+                    swParams.clear()
+                    swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_SIZE, swSizeMem)
+                    swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_FORMAT, swFormatMem)
+                    swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_STRIDE, swStrideMem)
+                    swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_POINTER, slot.pixelPtr)
+                    swParams.finish()
+                    val rendered = api.mpv_render_context_render(rCtx, swParams.memory) == 0
                     mpvRendered = rendered
                     rendered
                 }
-            } else {
-                swSizeMem.setInt(0L, w)
-                swSizeMem.setInt(4L, h)
-                setSwStrideBytes(w.toLong() * 4L)
-                swParams.clear()
-                swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_SIZE, swSizeMem)
-                swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_FORMAT, swFormatMem)
-                swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_STRIDE, swStrideMem)
-                swParams.addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_POINTER, slot.pixelPtr)
-                swParams.finish()
-                val rendered = api.mpv_render_context_render(rCtx, swParams.memory) == 0
-                mpvRendered = rendered
-                rendered
-            }
-            if (mpvRendered && !isReleased()) {
-                api.mpv_render_context_report_swap(rCtx)
-                if (multiView && gen == currentOpenGeneration()) {
-                    val anchorNs = multiViewPacingAnchorNs(nowNs, lastRenderNs, intervalNs, forceRedraw, paused)
-                    lastMultiViewRenderNs.compareAndSet(lastRenderNs, anchorNs)
-                }
-            }
-            if (ok && !isReleased()) {
-                frameSnapshot = try {
-                    Image.makeRaster(slot.imageInfo, slot.data, w * 4)
-                } catch (t: Throwable) {
-                    if (!isPooled) {
-                        slot.close()
+                if (mpvRendered && !isReleased()) {
+                    api.mpv_render_context_report_swap(rCtx)
+                    if (multiView && gen == currentOpenGeneration()) {
+                        val anchorNs = multiViewPacingAnchorNs(nowNs, lastRenderNs, intervalNs, forceRedraw, paused)
+                        lastMultiViewRenderNs.compareAndSet(lastRenderNs, anchorNs)
                     }
-                    throw t
                 }
-                usedSlot = slot
-                usedSlotPooled = isPooled
-                renderedWidth = w
-                renderedHeight = h
-                frameNumber = poolSeq
-            } else if (!isPooled) {
-                slot.close()
+                if (!ok && !isReleased() && epoch == readbackEpoch.get()) {
+                    failedOutput(gen, epoch, mayBePriming = mpvRendered && !paused && !forceRedraw && lastReadbackEpoch == epoch)
+                }
+                if (ok && !isReleased() && epoch == readbackEpoch.get()) {
+                    lastReadbackEpoch = epoch
+                    frameSnapshot = Image.makeRaster(slot.imageInfo, slot.data, w * 4)
+                    pendingVideoOwner = null
+                    failurePolicy.onSuccess()
+                    lastSuccessfulDraw++
+                    usedSlot = slot
+                    usedSlotPooled = isPooled
+                    renderedWidth = w
+                    renderedHeight = h
+                    frameNumber = poolSeq
+                }
+            } finally {
+                if (!isPooled && usedSlot == null) slot.close()
             }
         }
 
@@ -684,9 +905,7 @@ internal class MpvRenderPipeline(
             }
             return
         }
-        if (!hasNativeVideoDimensions()) {
-            ensureVideoDimensionsSynced()
-        }
+
         ownerSlot.inUseCount.incrementAndGet()
         val frame = SlotRenderFrame(
             image = img,
@@ -702,7 +921,11 @@ internal class MpvRenderPipeline(
                 }
             }
         }
-        onFramePublished(frame, hasFrame, gen, owner)
+        frame.syncDimensionsBeforePublish {
+            if (!hasNativeVideoDimensions()) ensureVideoDimensionsSynced()
+        }
+        if (epoch == readbackEpoch.get()) onFramePublished(frame, hasFrame, gen, owner)
+        else frame.release()
     }
 
     internal fun quiesceRenderContextLocked() {
@@ -712,11 +935,13 @@ internal class MpvRenderPipeline(
             clearRasterPool()
             val rPtr = renderCtxPtr
             renderCtxPtr = null
+            val gl = offscreenGl
             if (rPtr != null) {
+                gl?.makeCurrent()
                 runCatching { LibMpvNative.api.mpv_render_context_set_update_callback(rPtr, null, null) }
                 runCatching { LibMpvNative.api.mpv_render_context_free(rPtr) }
             }
-            val gl = offscreenGl
+
             offscreenGl = null
             if (gl != null) {
                 if (holdsGlShareRef) {
@@ -747,7 +972,7 @@ internal class MpvRenderPipeline(
         timeoutMs: Long,
         shutdownExecutorAfter: Boolean,
     ): RenderQuiesceResult {
-        forceRedrawPending = false
+        forceRedrawPending.set(false)
         cancelIdleBufferReclaim()
         pacingTick.clear()
 
@@ -911,16 +1136,65 @@ internal class MpvRenderPipeline(
             isMultiView: Boolean,
             maxMultiViewW: Int = MULTI_VIEW_MAX_READBACK_W,
             maxMultiViewH: Int = MULTI_VIEW_MAX_READBACK_H,
+            aspectMode: VideoAspectMode = VideoAspectMode.FIT,
         ): Pair<Int, Int> {
             val maxW = if (isMultiView) maxMultiViewW.coerceIn(160, 3840) else 3840
             val maxH = if (isMultiView) maxMultiViewH.coerceIn(90, 2160) else 2160
             val vw = viewportW.coerceIn(160, maxW)
             val vh = viewportH.coerceIn(90, maxH)
             if (videoW <= 0 || videoH <= 0) return vw to vh
-            val scale = minOf(vw.toFloat() / videoW.toFloat(), vh.toFloat() / videoH.toFloat(), 1f)
+            val widthScale = vw.toFloat() / videoW
+            val heightScale = vh.toFloat() / videoH
+            val viewportScale = if (aspectMode == VideoAspectMode.FILL) {
+                maxOf(widthScale, heightScale)
+            } else {
+                minOf(widthScale, heightScale)
+            }
+            val scale = minOf(viewportScale, 1f, maxW.toFloat() / videoW, maxH.toFloat() / videoH)
             val targetW = ((videoW * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE // even width
             val targetH = ((videoH * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE
             return targetW to targetH
+        }
+
+        /**
+         * With native captions, libmpv must first crop or stretch the video and then composite the
+         * subtitle plane at the final display aspect. Scaling an already captioned 16:9 frame to
+         * a square viewport would otherwise cut off both sides of long lines.
+         */
+        internal fun captionTargetSize(
+            viewportW: Int,
+            viewportH: Int,
+            mode: VideoAspectMode,
+        ): Pair<Int, Int>? {
+            if (mode == VideoAspectMode.FIT || viewportW <= 0 || viewportH <= 0) return null
+            val ratio = when (mode) {
+                VideoAspectMode.RATIO_4_3 -> 4.0 / 3.0
+                VideoAspectMode.RATIO_16_9 -> 16.0 / 9.0
+                else -> viewportW.toDouble() / viewportH
+            }
+            val height = minOf(viewportH.toDouble(), viewportW / ratio, 2160.0, 3840.0 / ratio)
+            val widthPx = (height * ratio).roundToInt().coerceAtLeast(2) and -2
+            val heightPx = height.roundToInt().coerceAtLeast(2) and -2
+            return widthPx to heightPx
+        }
+
+        /**
+         * libmpv applies panscan and anamorphic overrides to source-aligned subtitles as well
+         * as the video. Fit that plane inside the requested target so neither edge cues nor
+         * authored glyph proportions are lost. Reflowable text can use the full target.
+         */
+        internal fun captionSafeAspect(
+            requested: VideoAspectMode,
+            codec: String?,
+            useLibassForAss: Boolean,
+        ): VideoAspectMode {
+            val anchored = when (codec?.lowercase()) {
+                "ass", "ssa" -> useLibassForAss
+                "hdmv_pgs_subtitle", "pgssub", "pgs", "dvd_subtitle", "dvdsub", "vobsub",
+                "dvb_subtitle", "dvbsub", "xsub" -> true
+                else -> false
+            }
+            return if (anchored) VideoAspectMode.FIT else requested
         }
 
         internal data class AspectMpvOptions(
@@ -932,8 +1206,9 @@ internal class MpvRenderPipeline(
         internal fun resolveEffectiveAspectMpvOptions(
             initializedInWidMode: Boolean,
             aspectMode: VideoAspectMode,
+            compositeCaptions: Boolean = false,
         ): AspectMpvOptions {
-            val effectiveMode = if (initializedInWidMode) aspectMode else VideoAspectMode.FIT
+            val effectiveMode = if (initializedInWidMode || compositeCaptions) aspectMode else VideoAspectMode.FIT
             val (videoAspectOverride, panscan) = SharedMpvOptions.aspectModeProperties(effectiveMode)
             return AspectMpvOptions(
                 keepAspect = "yes",

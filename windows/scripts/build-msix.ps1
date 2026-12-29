@@ -451,7 +451,11 @@ New-Item -ItemType Directory -Path $runtimeConfDir -Force | Out-Null
     "screen_magnifier_present=true"
 ) | Set-Content -Path (Join-Path $runtimeConfDir "accessibility.properties") -Encoding ASCII
 
-$iconFile = Join-Path $windowsDir "packaging\Assets\DialbirdDesktop.ico"
+$desktopArtwork = Join-Path $androidDir "app-desktop\build\generated\desktop-artwork"
+$iconFile = Join-Path $desktopArtwork "DialbirdDesktop.ico"
+if (-not (Test-Path -LiteralPath $iconFile -PathType Leaf)) {
+    throw "Desktop artwork missing. Run :app-desktop:stageDesktopJpackageInput before packaging."
+}
 $jpkgArgs = @(
     "--type", "app-image",
     "--name", "DialbirdDesktop",
@@ -865,10 +869,26 @@ try {
             $xmlWriter.Dispose()
         }
 
-        $assetsSrc = Join-Path $windowsDir "packaging\Assets"
+        $makePriExe = Find-WinSdkTool "makepri.exe" (Join-Path $windowsDir ".tools\winsdk\bin\10.0.28000.0\x64\makepri.exe")
+        if (-not $makePriExe) { throw "makepri.exe not found" }
+        $tileRoot = Join-Path $desktopArtwork "msix"
+        $assetsSrc = Join-Path $tileRoot "Assets"
         $assetsDst = Join-Path $msixLayout "Assets"
         New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
-        Copy-Item "$assetsSrc\*.png" -Destination $assetsDst -Force
+        foreach ($logo in "StoreLogo", "Square44x44Logo", "Square150x150Logo", "Wide310x150Logo") {
+            foreach ($scale in 100, 125, 150, 200, 400) {
+                $asset = Join-Path $assetsSrc "$logo.scale-$scale.png"
+                if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing tile $asset" }
+                Copy-Item -LiteralPath $asset -Destination $assetsDst -Force
+            }
+        }
+        # File qualifiers in a loose MakeAppx layout need a resource index for Windows to resolve the manifest URIs.
+        $priConfig = Join-Path $windowsDir "packaging\desktop-priconfig.xml"
+        $pri = Join-Path $msixLayout "resources.pri"
+        & $makePriExe new /pr $tileRoot /cf $priConfig /mn $manifestOutPath /of $pri /o
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pri -PathType Leaf)) {
+            throw "Failed to index scaled Windows logos ($LASTEXITCODE)"
+        }
 
         # 5-7. Stage MSIX, sign, validate WACK when requested, and atomically promote $OutputMsixPath only after all gates pass.
         if (-not [string]::IsNullOrWhiteSpace($outputParent)) {

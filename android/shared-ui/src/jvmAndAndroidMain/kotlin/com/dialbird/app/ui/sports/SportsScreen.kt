@@ -33,10 +33,13 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +61,7 @@ import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
@@ -191,7 +195,7 @@ fun SportsScreen(
                     seen.putIfAbsent(event.catchupChannelId to program.startEpochSec, event)
                 }
                 providerEvents.forEach(::consider)
-                state.myTeams.forEach { team -> team.upcoming14d.forEach(::consider) }
+                state.myTeams.forEach { team -> team.recentResults.forEach(::consider) }
                 state.games.forEach(::consider)
                 seen.values.toList()
             }
@@ -202,14 +206,8 @@ fun SportsScreen(
         if (replaysLocked) {
             false
         } else {
-            val availableReplayIds = state.sportsReplays.mapTo(HashSet()) { it.replayId }
-            state.continueWatching.any {
-                when (it.itemType.lowercase(Locale.ROOT)) {
-                    "replay", "vod" -> it.itemId in availableReplayIds
-                    "catchup" -> true
-                    else -> false
-                }
-            }
+            // Any provider replay already makes the tab visible below.
+            state.continueWatching.any { it.itemType.equals("catchup", ignoreCase = true) }
         }
     }
     val hasReplays = !replaysLocked && (catchup.isNotEmpty() || state.sportsReplays.isNotEmpty() || hasContinueWatchingReplays)
@@ -271,9 +269,28 @@ fun SportsScreen(
     }
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val tabs = rememberScrollState()
+            val edgeColor = DialbirdObsidian
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(
-                    Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
+                    Modifier.weight(1f)
+                        .drawWithCache {
+                            val fade = minOf(18.dp.toPx(), size.width / 3f)
+                            val left = Brush.horizontalGradient(listOf(edgeColor, Color.Transparent), 0f, fade)
+                            val right = Brush.horizontalGradient(listOf(Color.Transparent, edgeColor), size.width - fade, size.width)
+                            val rtl = layoutDirection == LayoutDirection.Rtl
+                            onDrawWithContent {
+                                drawContent()
+                                if (if (rtl) tabs.canScrollForward else tabs.canScrollBackward) drawRect(left)
+                                if (if (rtl) tabs.canScrollBackward else tabs.canScrollForward) drawRect(right)
+                            }
+                        }
+                        .horizontalScroll(tabs)
+                        .selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     visibleSubTabs.forEachIndexed { idx, tab ->
@@ -323,7 +340,8 @@ fun SportsScreen(
                     state = state,
                     viewModel = viewModel,
                     activeTimeZone = activeTimeZone,
-                    isPhoneCompact = isPhoneCompact,
+                isPhoneCompact = isPhoneCompact,
+                scheduleClock = nowSecState,
                     onOpenBoxScore = openBoxScore,
                     onRecordFocusForBoxScore = boxScoreFocusRestore::record,
                 )

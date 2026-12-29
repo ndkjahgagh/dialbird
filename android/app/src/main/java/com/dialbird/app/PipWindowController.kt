@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.PictureInPictureUiState
@@ -19,7 +20,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.PlayQualityPolicies
+import com.dialbird.app.ui.recording.allowsSavedRecordingPip
 import kotlin.math.roundToInt
 
 /**
@@ -36,15 +39,48 @@ internal class PipWindowController(
     private var pipReceiverRegistered = false
     private var bgAudioReceiverRegistered = false
     private var dismissedFromPip = false
+    private var automaticEntryArmed = false
+    private var manualEntryAccepted = false
     private var videoBounds: Rect? = null
+    private var lastFullWindowBounds: Rect? = null
     private var pendingBgAudioAttemptId: Long = 0L
+    private var savedPlayer: PlatformSavedRecordingPlayer? = null
+    private var savedOwnerId: String? = null
+
+    fun setSavedPlayer(player: PlatformSavedRecordingPlayer, attached: Boolean) {
+        if (attached) {
+            savedPlayer = player
+            savedOwnerId = viewModel.uiState.value.activeProfile.id
+        } else if (savedPlayer === player) {
+            savedPlayer = null
+            savedOwnerId = null
+        } else return
+        updatePipParams()
+    }
+
+    private fun canUseSavedPlayer(): Boolean {
+        val current = savedPlayer?.state?.value ?: return false
+        val state = viewModel.uiState.value
+        return !current.hasError && !current.isEnded &&
+            savedOwnerId == state.activeProfile.id && state.allowsSavedRecordingPip()
+    }
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_PIP_TOGGLE_PAUSE) {
-                viewModel.togglePauseSinglePlayer()
-                updatePipParams()
+            // A RemoteAction can outlive the recording dialog. Never forward it to live TV.
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE_PAUSE -> {
+                    if (savedPlayer != null) return
+                    viewModel.togglePauseSinglePlayer()
+                }
+                ACTION_PIP_TOGGLE_SAVED -> {
+                    val saved = savedPlayer ?: return
+                    if (!canUseSavedPlayer()) return
+                    saved.setPlayWhenReady(!saved.state.value.playWhenReady)
+                }
+                else -> return
             }
+            updatePipParams()
         }
     }
 
@@ -82,7 +118,7 @@ internal class PipWindowController(
             ContextCompat.registerReceiver(
                 activity,
                 pipActionReceiver,
-                IntentFilter(ACTION_PIP_TOGGLE_PAUSE),
+                IntentFilter(ACTION_PIP_TOGGLE_PAUSE).apply { addAction(ACTION_PIP_TOGGLE_SAVED) },
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             pipReceiverRegistered = true
@@ -126,6 +162,7 @@ internal class PipWindowController(
     }
 
     fun onResume() {
+        manualEntryAccepted = false
         dismissedFromPip = false
         if (pendingBgAudioAttemptId > 0L) {
             pendingBgAudioAttemptId = 0L
@@ -147,7 +184,10 @@ internal class PipWindowController(
         // enterPip() and onPictureInPictureModeChanged(true) / onBackgroundStop handle relocking cleanly.
         if (pipEnabled && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             val sp = viewModel.uiState.value.singlePlayer
-            if (sp.isSinglePlayerOpen && !sp.isPaused) {
+            val entering = if (savedPlayer != null) {
+                canUseSavedPlayer() && savedPlayer?.state?.value?.isPlaying == true
+            } else sp.isSinglePlayerOpen && !sp.isPaused
+            if (entering) {
                 enterPip()
                 return
             }
@@ -159,13 +199,14 @@ internal class PipWindowController(
         val shouldPrePromote = shouldPrePromoteBackgroundAudio(
             isChangingConfigurations = activity.isChangingConfigurations,
             isTvDevice = isTvDevice,
-            isInPictureInPictureMode = activity.isInPictureInPictureMode,
+            // API 35 can announce the transition before the Activity flag changes.
+            isInPictureInPictureMode = activity.isInPictureInPictureMode || viewModel.uiState.value.isInPictureInPictureMode,
             dismissedFromPip = dismissedFromPip,
             alreadyPromotedAttemptId = pendingBgAudioAttemptId,
             shouldContinueBackgroundLiveAudio = viewModel.shouldContinueBackgroundLiveAudio(),
             isInMultiWindowMode = activity.isInMultiWindowMode,
         )
-        if (!shouldPrePromote) return
+        if (!shouldPrePromote || awaitingPipEntry()) return
         val sp = viewModel.uiState.value.singlePlayer
         val attemptId = MediaPlaybackService.startTracked(
             context = activity,
@@ -177,14 +218,45 @@ internal class PipWindowController(
         }
     }
 
+    private fun awaitingPipEntry(): Boolean {
+        if (manualEntryAccepted) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !automaticEntryArmed ||
+            activity.isFinishing || savedPlayer != null
+        ) return false
+        // setPictureInPictureParams can succeed even when PiP was disabled in Settings.
+        // Do not defer a real audio handoff if the system cannot honor auto-entry.
+        val ops = activity.getSystemService(AppOpsManager::class.java) ?: return false
+        val allowed = try {
+            ops.checkOpNoThrow(
+                AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
+                android.os.Process.myUid(),
+                activity.packageName,
+            ) == AppOpsManager.MODE_ALLOWED
+        } catch (_: SecurityException) {
+            false
+        }
+        return shouldDeferForPip(
+            sdk = Build.VERSION.SDK_INT,
+            automaticEntryArmed = automaticEntryArmed,
+            stillEligible = canAutoEnter(),
+            pipAllowedBySystem = allowed,
+            interactive = activity.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true,
+        )
+    }
+
     fun onStop() {
+        manualEntryAccepted = false
         if (activity.isChangingConfigurations) return
         // A visible PiP activity remains STARTED. Stop also covers an obscured or dismissed PiP.
         val screenOff = activity.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false
-        val keepBgAudio = !isTvDevice &&
-            (screenOff || !activity.isInPictureInPictureMode) &&
-            !dismissedFromPip &&
-            viewModel.shouldContinueBackgroundLiveAudio()
+        // Recheck the real window state even if a configured entry was cancelled.
+        val keepBgAudio = shouldKeepLiveAudioAtStop(
+            isTvDevice = isTvDevice,
+            isInPip = activity.isInPictureInPictureMode,
+            dismissedFromPip = dismissedFromPip,
+            screenOff = screenOff,
+            eligible = viewModel.shouldContinueBackgroundLiveAudio(),
+        )
         if (keepBgAudio) {
             val prePromoted = pendingBgAudioAttemptId
             pendingBgAudioAttemptId = 0L
@@ -198,7 +270,8 @@ internal class PipWindowController(
                     subtitle = sp.currentProgramTitle.ifBlank { sp.subtitle },
                 )
             }
-            viewModel.onBackgroundStop(keepLiveAudioAlive = attemptId > 0L, bgHandoffAttemptId = attemptId)
+            val usable = MediaPlaybackService.usableAttempt(attemptId)
+            viewModel.onBackgroundStop(keepLiveAudioAlive = usable > 0L, bgHandoffAttemptId = usable)
         } else {
             pendingBgAudioAttemptId = 0L
             if (!isTvDevice) {
@@ -216,6 +289,7 @@ internal class PipWindowController(
     }
 
     fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, @Suppress("UNUSED_PARAMETER") newConfig: Configuration) {
+        manualEntryAccepted = false
         if (isInPictureInPictureMode) {
             dismissedFromPip = false
             if (pendingBgAudioAttemptId > 0L) {
@@ -228,64 +302,85 @@ internal class PipWindowController(
             dismissedFromPip = true
         }
         viewModel.setInPictureInPictureMode(isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            // Re-push params after exiting PiP so any bounds cleared during PiP replace
+            // AOSP's sticky mSourceRectHint using full window bounds (copyOnlySet ignores null).
+            updatePipParams()
+        }
     }
 
     fun onVideoBoundsChanged(bounds: Rect?) {
-        if (!activity.isInPictureInPictureMode &&
-            !viewModel.uiState.value.isInPictureInPictureMode &&
-            videoBounds != bounds
-        ) {
-            videoBounds = bounds
+        // Never use the shrinking PiP window as the animation source. Disposal must
+        // still invalidate the old player bounds even while the transition is in flight.
+        if (bounds != null && (activity.isInPictureInPictureMode || viewModel.uiState.value.isInPictureInPictureMode)) return
+        if (videoBounds != bounds) {
+            videoBounds = bounds?.let { Rect(it) }
             if (isPipEnabledForCurrentDevice()) {
                 updatePipParams()
             }
         }
     }
 
-    private fun buildPipParams(): PictureInPictureParams? {
-        if (!isPipEnabledForCurrentDevice()) return null
+    private fun canAutoEnter(): Boolean {
+        val recording = savedPlayer?.state?.value
+        if (recording != null) return canUseSavedPlayer() && recording.isPlaying
         val sp = viewModel.uiState.value.singlePlayer
-        val ratio = when (sp.aspectMode) {
-            VideoAspectMode.RATIO_16_9 -> Rational(16, 9)
-            VideoAspectMode.RATIO_4_3 -> Rational(4, 3)
-            VideoAspectMode.FILL -> {
-                val b = videoBounds
-                val fillRatio = if (b != null && b.width() > 0 && b.height() > 0) {
-                    (b.width().toFloat() / b.height().toFloat()).coerceIn(0.45f, 2.35f)
-                } else {
-                    sp.displayAspectRatio.coerceIn(0.45f, 2.35f)
+        return sp.isSinglePlayerOpen && !sp.isPaused && viewModel.playbackActive.value &&
+            viewModel.canEnterPictureInPicture()
+    }
+
+    private fun fullWindowBounds(): Rect? {
+        if (!activity.isInPictureInPictureMode) {
+            val rect = Rect()
+            val decor = activity.window?.decorView
+            if (decor != null && decor.getGlobalVisibleRect(rect) && !rect.isEmpty) {
+                lastFullWindowBounds = Rect(rect)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val metrics = activity.windowManager.currentWindowMetrics.bounds
+                if (!metrics.isEmpty) {
+                    lastFullWindowBounds = Rect(metrics)
                 }
-                Rational((fillRatio * 1000f).roundToInt().coerceAtLeast(1), 1000)
-            }
-            VideoAspectMode.FIT -> when {
-                sp.displayAspectRatio in 0.45f..2.35f ->
-                    Rational((sp.displayAspectRatio * 1000f).roundToInt().coerceAtLeast(1), 1000)
-                sp.decodedWidth > 0 && sp.decodedHeight > 0 -> {
-                    val r = sp.decodedWidth.toFloat() / sp.decodedHeight.toFloat()
-                    if (r in 0.45f..2.35f) Rational(sp.decodedWidth, sp.decodedHeight) else Rational(16, 9)
-                }
-                else -> Rational(16, 9)
             }
         }
+        return lastFullWindowBounds?.takeIf { !it.isEmpty }?.let(::Rect)
+    }
+
+    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams? {
+        if (!isPipEnabledForCurrentDevice()) return null
+        val sp = viewModel.uiState.value.singlePlayer
+        val recording = savedPlayer?.state?.value
+        val activeVideoBounds = videoBounds?.takeIf { recording == null && !it.isEmpty }
+        val (numerator, denominator) = if (recording != null) {
+            pipAspectRatio(VideoAspectMode.FIT, savedPlayer?.displayAspectRatio ?: 0f, 0, 0, 0, 0)
+        } else pipAspectRatio(
+            sp.aspectMode, sp.displayAspectRatio, sp.decodedWidth, sp.decodedHeight,
+            activeVideoBounds?.width() ?: 0, activeVideoBounds?.height() ?: 0,
+        )
+        val ratio = Rational(numerator, denominator)
         val toggleIntent = PendingIntent.getBroadcast(
             activity,
-            101,
-            Intent(ACTION_PIP_TOGGLE_PAUSE).setPackage(activity.packageName),
+            if (recording == null) 101 else 102,
+            Intent(if (recording == null) ACTION_PIP_TOGGLE_PAUSE else ACTION_PIP_TOGGLE_SAVED)
+                .setPackage(activity.packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val iconRes = if (sp.isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
-        val label = activity.getString(if (sp.isPaused) R.string.common_resume else R.string.common_pause)
+        val paused = recording?.let { !it.playWhenReady } ?: sp.isPaused
+        val iconRes = if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        val label = activity.getString(if (paused) R.string.common_resume else R.string.common_pause)
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(ratio)
             .setActions(listOf(RemoteAction(Icon.createWithResource(activity, iconRes), label, label, toggleIntent)))
-        videoBounds?.takeUnless { it.isEmpty }?.let { builder.setSourceRectHint(it) }
+        // AOSP PictureInPictureParams.copyOnlySet() ignores null/empty mSourceRectHint and keeps
+        // the prior hint; supply non-empty full window bounds when no live video rect applies.
+        val fullBounds = fullWindowBounds()
+        val useVideo = shouldUseVideoSourceRect(
+            isRecordingActive = recording != null,
+            videoWidth = activeVideoBounds?.width() ?: 0,
+            videoHeight = activeVideoBounds?.height() ?: 0,
+        )
+        builder.setSourceRectHint(if (useVideo) activeVideoBounds else fullBounds)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(
-                viewModel.canEnterPictureInPicture() &&
-                    sp.isSinglePlayerOpen &&
-                    !sp.isPaused &&
-                    viewModel.playbackActive.value,
-            )
+            builder.setAutoEnterEnabled(autoEnter)
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
@@ -294,27 +389,98 @@ internal class PipWindowController(
     fun updatePipParams() {
         if (!hasPipFeature) return
         if (isPipEnabledForCurrentDevice()) {
-            runCatching { buildPipParams()?.let { activity.setPictureInPictureParams(it) } }
+            val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canAutoEnter()
+            val params = buildPipParams(autoEnter) ?: return
+            val applied = runCatching { activity.setPictureInPictureParams(params) }.isSuccess
+            automaticEntryArmed = applied && autoEnter
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
-                activity.setPictureInPictureParams(
-                    PictureInPictureParams.Builder()
-                        .setAutoEnterEnabled(false)
-                        .build(),
-                )
+                val builder = PictureInPictureParams.Builder().setAutoEnterEnabled(false)
+                fullWindowBounds()?.let { builder.setSourceRectHint(it) }
+                activity.setPictureInPictureParams(builder.build())
             }
         }
     }
 
     fun enterPip() {
         if (!isPipEnabledForCurrentDevice()) return
-        if (!viewModel.uiState.value.singlePlayer.isSinglePlayerOpen || !viewModel.canEnterPictureInPicture()) return
+        if (savedPlayer != null) {
+            if (!canUseSavedPlayer()) return
+        } else if (!viewModel.uiState.value.singlePlayer.isSinglePlayerOpen || !viewModel.canEnterPictureInPicture()) return
         viewModel.relockForPictureInPicture()
-        runCatching { buildPipParams()?.let { activity.enterPictureInPictureMode(it) } }
+        val accepted = runCatching {
+            val params = buildPipParams(autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canAutoEnter()) ?: return
+            activity.enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+        manualEntryAccepted = accepted && !activity.isInPictureInPictureMode
     }
 
     companion object {
         internal const val ACTION_PIP_TOGGLE_PAUSE = "com.dialbird.app.action.PIP_TOGGLE_PAUSE"
+        private const val ACTION_PIP_TOGGLE_SAVED = "com.dialbird.app.action.PIP_TOGGLE_SAVED"
+
+        /**
+         * Returns true only when live video bounds should be passed as sourceRectHint; otherwise
+         * callers supply non-empty full window bounds so AOSP copyOnlySet() replaces stale hints.
+         */
+        internal fun shouldUseVideoSourceRect(
+            isRecordingActive: Boolean,
+            videoWidth: Int,
+            videoHeight: Int,
+        ): Boolean = !isRecordingActive && videoWidth > 0 && videoHeight > 0
+
+        internal fun pipAspectRatio(
+            mode: VideoAspectMode,
+            displayAspect: Float,
+            decodedWidth: Int,
+            decodedHeight: Int,
+            visibleWidth: Int,
+            visibleHeight: Int,
+        ): Pair<Int, Int> {
+            if (mode == VideoAspectMode.RATIO_16_9) return 16 to 9
+            if (mode == VideoAspectMode.RATIO_4_3) return 4 to 3
+
+            val dimensions = when {
+                mode == VideoAspectMode.FILL && visibleWidth > 0 && visibleHeight > 0 -> visibleWidth to visibleHeight
+                displayAspect.isFinite() && displayAspect > 0f -> {
+                    if (displayAspect >= 2.39f) return 239 to 100
+                    if (displayAspect <= 1f / 2.39f) return 100 to 239
+                    (displayAspect * 100_000).roundToInt() to 100_000
+                }
+                decodedWidth > 0 && decodedHeight > 0 -> decodedWidth to decodedHeight
+                else -> return 16 to 9
+            }
+            val (width, height) = dimensions
+            // Compare integer ratios so rounding near the portrait boundary cannot
+            // give PictureInPictureParams an out-of-range aspect.
+            if (width * 100L >= height * 239L) return 239 to 100
+            if (height * 100L >= width * 239L) return 100 to 239
+            var divisor = width
+            var rest = height
+            while (rest != 0) {
+                val remainder = divisor % rest
+                divisor = rest
+                rest = remainder
+            }
+            return width / divisor to height / divisor
+        }
+
+        internal fun shouldDeferForPip(
+            sdk: Int,
+            automaticEntryArmed: Boolean,
+            stillEligible: Boolean,
+            pipAllowedBySystem: Boolean,
+            interactive: Boolean,
+        ): Boolean = sdk >= Build.VERSION_CODES.S && automaticEntryArmed &&
+            stillEligible && pipAllowedBySystem && interactive
+
+        internal fun shouldKeepLiveAudioAtStop(
+            isTvDevice: Boolean,
+            isInPip: Boolean,
+            dismissedFromPip: Boolean,
+            screenOff: Boolean,
+            eligible: Boolean,
+        ): Boolean = !isTvDevice && (screenOff || !isInPip) && !dismissedFromPip && eligible
 
         internal fun shouldPrePromoteBackgroundAudio(
             isChangingConfigurations: Boolean,

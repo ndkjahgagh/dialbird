@@ -2,8 +2,10 @@ package com.dialbird.app.ui.guide
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
@@ -260,6 +262,50 @@ class TvGuidePagingAndFocusTest {
             replaysOnly = false,
         )
         assertEquals(listOf("Today Headline", "Recent Replay"), fallbackMerged.map { it.title })
+    }
+
+    @Test
+    fun replayGridAppliesProviderChangesAndClockExpiryWithoutRescanningTheSchedule() = runComposeUiTest {
+        val start = 1_760_000_000L
+        val day = 86_400L
+        val now = mutableStateOf(start + day + 1_800L)
+        val channel = mutableStateOf(
+            ChannelEntity(
+                channelId = "ch-1", sourceId = "src-guide", streamRef = "local", title = "News",
+                hasCatchup = true, catchupDays = 2,
+            ),
+        )
+        val programs = listOf(
+            sampleProgram("Later", start + 1_800L, start + 3_600L),
+            sampleProgram("Past window", start - 900L, start),
+            sampleProgram("Earlier", start, start + 1_800L),
+            sampleProgram("Next window", start + 3_600L, start + 7_200L),
+        )
+        var reads = 0
+        val schedule = object : AbstractList<EpgProgramEntity>() {
+            override val size = programs.size
+            override fun get(index: Int) = programs[index].also { reads++ }
+        }
+        setContent {
+            val visible = rememberTimelinePrograms(
+                schedule, start, start + 3_600L, channel.value,
+                replaysOnly = true, allowCatchup = true, nowSec = now,
+            )
+            Text(visible.joinToString { it.title }.ifEmpty { "None" })
+        }
+        onNodeWithText("Earlier, Later").assertIsDisplayed()
+        runOnIdle { channel.value = channel.value.copy(catchupDays = 1) }
+        onNodeWithText("Earlier, Later").assertIsDisplayed() // inclusive replay deadline
+        val readsBeforeTick = runOnIdle { reads }
+        runOnIdle { now.value++ }
+        onNodeWithText("Later").assertIsDisplayed()
+        runOnIdle {
+            assertEquals(readsBeforeTick, reads)
+            channel.value = channel.value.copy(hasCatchup = false)
+        }
+        onNodeWithText("None").assertIsDisplayed()
+        runOnIdle { channel.value = channel.value.copy(hasCatchup = true, catchupDays = 2) }
+        onNodeWithText("Earlier, Later").assertIsDisplayed()
     }
 
     @Test
@@ -641,6 +687,30 @@ class TvGuidePagingAndFocusTest {
         assertNull(slot.value)
         assertTrue(cache.isCovered("ch-2", 0L, 3_600L))
         assertTrue(cache.isCovered("ch-3", 0L, 3_600L))
+    }
+
+    @Test
+    fun activeGuideObserversSeeTheNextPageAfterEvictionAndFastScrolling() {
+        val cache = GuideWindowSliceCache(maxEntries = 2)
+        val focus = cache.slot("target")
+        val status = cache.loadStatusSlot("target")
+        assertNull(focus.value)
+        assertEquals(GuideSliceLoadStatus.IDLE, status.value)
+        assertEquals(0, cache.slotCountForTesting())
+        assertEquals(0, cache.statusCountForTesting())
+        cache.putFetched("target", 0L..200L, emptyList())
+        assertTrue(focus.value!!.covers(0L, 200L))
+        cache.markPending(setOf("target"), 200L, 400L, true)
+        repeat(100) {
+            cache.putFetched("other-$it", 0L..200L, emptyList())
+            cache.loadStatusSlot("other-$it").value
+        }
+        assertNull(focus.value)
+        assertTrue(status.value.isPendingFor(200L, 400L))
+        val page = cache.putFetched("target", 200L..400L, emptyList())
+        cache.markPending(setOf("target"), 200L, 400L, false)
+        assertEquals(page, focus.value)
+        assertEquals(GuideSliceLoadStatus.IDLE, status.value)
     }
 
     @Test

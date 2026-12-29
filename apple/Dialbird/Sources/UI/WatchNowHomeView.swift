@@ -1,16 +1,43 @@
 import SwiftUI
 import DialbirdCore
 
+private struct HomeDownloadShelf: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let downloads = model.plexSlice.vodDownloads
+        DialbirdShelf {
+            LazyHStack(spacing: 12) {
+                ForEach(downloads.prefix(8), id: \.downloadId) { download in
+                    DialbirdOfflineDownloadCard(
+                        download: download,
+                        isMutationRestricted: model.shellSlice.isMutationRestricted,
+                        fixedWidth: 260
+                    )
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+}
+
 struct WatchNowHomeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dialbirdExpandedRailShowsStatus) private var railShowsPassiveStatus
 
     var body: some View {
+        TimelineView(.everyMinute) { tick in
+            homeContent(now: tick.date)
+        }
+    }
+
+    @ViewBuilder
+    private func homeContent(now: Date) -> some View {
         let _ = model.shellSlice
         let _ = model.catalogSlice
         let _ = model.epgSlice
-        let _ = model.plexSlice
+        let _ = model.homePlexRevision
         let st = model.currentState
         let mods = st.enabledModules
         let showIptv = mods.iptvLive
@@ -20,11 +47,11 @@ struct WatchNowHomeView: View {
 
         // A-PERF-2: Resolve favorite/recent channels inside Kotlin so Swift never bridges 40k channels.
         let homeChannels = showIptv
-            ? AppleModelBuilders.shared.homeRecentAndFavoriteChannels(state: st, recentLimit: 10)
+            ? model.container.homeChannels(state: st, recentLimit: 10)
             : nil
         let favoriteChannels = homeChannels?.favorites ?? []
         let recentChannels = homeChannels?.recents ?? []
-        let liveGames = showSports ? Array(st.games.filter { $0.isLive }.prefix(8)) : []
+        let liveGames = showSports ? model.catalogSlice.liveGames : []
         let spoilerSafe = st.scoreAlertsSpoilerSafe
 
         let cwHubId = model.container.plexContinueWatchingHubId
@@ -75,7 +102,7 @@ struct WatchNowHomeView: View {
         let shortcutIds: [String] = {
             var seen = Set<String>()
             var ids: [String] = []
-            for ch in favoriteChannels {
+            for ch in favoriteChannels.prefix(st.simpleTvMode ? 12 : 0) {
                 if seen.insert(ch.channelId).inserted { ids.append(ch.channelId) }
             }
             for ch in recentChannels {
@@ -83,7 +110,7 @@ struct WatchNowHomeView: View {
             }
             return ids
         }()
-        let shortcutNowSec = Int64(Date().timeIntervalSince1970)
+        let shortcutNowSec = Int64(now.timeIntervalSince1970)
         let nowNextByChannel: [String: AppleNowNextProgram] = !shortcutIds.isEmpty
             ? AppleModelBuilders.shared.nowAndNextForChannels(state: st, ids: shortcutIds, nowSec: shortcutNowSec)
             : [:]
@@ -109,8 +136,8 @@ struct WatchNowHomeView: View {
 
                     if !unifiedCw.isEmpty && (showIptv || mods.hasAnyVod || mods.effectiveDvr) {
                         sectionHeader(model.loc("home_continue_watching_title"), icon: "play.circle.fill")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
+                        DialbirdShelf {
+                            LazyHStack(spacing: 12) {
                                 ForEach(unifiedCw, id: \.key) { item in
                                     unifiedContinueWatchingCard(item)
                                 }
@@ -119,8 +146,8 @@ struct WatchNowHomeView: View {
                         }
                     } else if !st.continueWatching.isEmpty && (showIptv || mods.iptvVod || mods.jellyfin) {
                         sectionHeader(model.loc("vod_continue_watching"), icon: "play.circle.fill")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
+                        DialbirdShelf {
+                            LazyHStack(spacing: 12) {
                                 ForEach(st.continueWatching, id: \.itemKey) { item in
                                     continueWatchingCard(item)
                                 }
@@ -131,8 +158,8 @@ struct WatchNowHomeView: View {
 
                     if !activeWatchlist.isEmpty {
                         sectionHeader(model.loc("home_watchlist_title"), icon: "bookmark.fill")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
+                        DialbirdShelf {
+                            LazyHStack(spacing: 12) {
                                 ForEach(activeWatchlist, id: \.itemKey) { wItem in
                                     watchlistCard(wItem)
                                 }
@@ -147,8 +174,8 @@ struct WatchNowHomeView: View {
                         } else {
                             if !plexContinueItems.isEmpty {
                                 sectionHeader(model.loc("home_plex_continue_watching"), icon: "play.circle.fill")
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 12) {
+                                DialbirdShelf {
+                                    LazyHStack(spacing: 12) {
                                         ForEach(plexContinueItems, id: \.ratingKey) { item in
                                             Button {
                                                 model.openPlexItemDetail(item)
@@ -157,6 +184,7 @@ struct WatchNowHomeView: View {
                                                     .frame(width: st.isTvDevice ? 165 : 140)
                                             }
                                             .buttonStyle(.dialbirdFocus)
+                                            .playbackLaunchFocus()
                                         }
                                     }
                                     .padding(.horizontal, 2)
@@ -165,8 +193,8 @@ struct WatchNowHomeView: View {
 
                             if !plexHistoryItems.isEmpty {
                                 sectionHeader(model.loc("plex_watch_history"), icon: "clock.arrow.circlepath")
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 12) {
+                                DialbirdShelf {
+                                    LazyHStack(spacing: 12) {
                                         ForEach(plexHistoryItems, id: \.ratingKey) { item in
                                             Button {
                                                 model.openPlexItemDetail(item)
@@ -175,6 +203,7 @@ struct WatchNowHomeView: View {
                                                     .frame(width: st.isTvDevice ? 165 : 140)
                                             }
                                             .buttonStyle(.dialbirdFocus)
+                                            .playbackLaunchFocus()
                                         }
                                     }
                                     .padding(.horizontal, 2)
@@ -183,8 +212,8 @@ struct WatchNowHomeView: View {
 
                             if !plexRecentItems.isEmpty {
                                 sectionHeader(model.loc("home_plex_recently_added"), icon: "sparkles.tv.fill")
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 12) {
+                                DialbirdShelf {
+                                    LazyHStack(spacing: 12) {
                                         ForEach(plexRecentItems, id: \.ratingKey) { item in
                                             Button {
                                                 model.openPlexItemDetail(item)
@@ -193,6 +222,7 @@ struct WatchNowHomeView: View {
                                                     .frame(width: st.isTvDevice ? 165 : 140)
                                             }
                                             .buttonStyle(.dialbirdFocus)
+                                            .playbackLaunchFocus()
                                         }
                                     }
                                     .padding(.horizontal, 2)
@@ -203,27 +233,19 @@ struct WatchNowHomeView: View {
 
                     if mods.hasAnyVod && !vodParentalLocked && !st.vodDownloads.isEmpty {
                         sectionHeader(model.loc("home_plex_downloads"), icon: "arrow.down.circle.fill")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(st.vodDownloads.prefix(8), id: \.downloadId) { dl in
-                                    DialbirdOfflineDownloadCard(
-                                        download: dl,
-                                        isMutationRestricted: st.isMutationRestricted,
-                                        fixedWidth: 260
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, 2)
-                        }
+                        HomeDownloadShelf()
                     }
 
                     if !favoriteChannels.isEmpty || !recentChannels.isEmpty {
                         if !favoriteChannels.isEmpty {
                             sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
+                            DialbirdShelf {
+                        LazyHStack(spacing: 12) {
                                     ForEach(favoriteChannels, id: \.channelId) { ch in
-                                        channelShortcutCard(ch, nowNext: nowNextByChannel[ch.channelId], state: st)
+                                let pair = AppleModelBuilders.shared.nowAndNextProgram(
+                                    state: st, channelId: ch.channelId, nowSec: shortcutNowSec
+                                )
+                                channelShortcutCard(ch, nowNext: pair, state: st)
                                     }
                                 }
                                 .padding(.horizontal, 2)
@@ -232,8 +254,8 @@ struct WatchNowHomeView: View {
 
                         if !recentChannels.isEmpty {
                             sectionHeader(model.loc("home_on_now"), icon: "clock.arrow.circlepath")
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
+                            DialbirdShelf {
+                        LazyHStack(spacing: 12) {
                                     ForEach(recentChannels, id: \.channelId) { ch in
                                         channelShortcutCard(ch, nowNext: nowNextByChannel[ch.channelId], state: st)
                                     }
@@ -265,6 +287,7 @@ struct WatchNowHomeView: View {
                                                     .foregroundStyle(theme.textMuted)
                                             }
                                             Text(game.title)
+                                                .multilineTextAlignment(.leading)
                                                 .font(DialbirdTheme.font(14, weight: .semibold))
                                                 .foregroundStyle(theme.textPrimary)
                                                 .lineLimit(2)
@@ -278,6 +301,7 @@ struct WatchNowHomeView: View {
                                     }
                                 }
                                 .buttonStyle(.dialbirdFocus)
+                                .playbackLaunchFocus()
                             }
                         }
                     }
@@ -299,8 +323,8 @@ struct WatchNowHomeView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { st.plex.detailItem != nil },
-            set: { if !$0 { model.dismissPlexDetail() } }
+            get: { !st.singlePlayer.isSinglePlayerOpen && st.plex.detailItem != nil },
+            set: { if !$0 && !model.currentState.singlePlayer.isSinglePlayerOpen { model.dismissPlexDetail() } }
         )) {
             if let plexItem = st.plex.detailItem {
                 PlexDetailSheet(item: plexItem)
@@ -360,7 +384,8 @@ struct WatchNowHomeView: View {
                 Button(model.loc("home_plex_open_btn")) {
                     model.store.selectSection(section: .vodLibrary)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.dialbirdPrimary)
+                .playbackLaunchFocus()
                 .tint(theme.accent)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -381,7 +406,8 @@ struct WatchNowHomeView: View {
                     Button(model.loc("onboarding_get_started_with_arrow", fallback: "Get Started", "→")) {
                         model.store.openOnboardingWizard(startStep: 0)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
+                    .playbackLaunchFocus()
                     .tint(theme.accent)
 
                     Button(model.loc("nav_settings")) {
@@ -404,15 +430,21 @@ struct WatchNowHomeView: View {
                         .font(DialbirdTheme.font(10, weight: .bold))
                         .foregroundStyle(theme.accentText)
                     Spacer()
-                    Button {
-                        let pid = item.profileId.isEmpty ? model.currentState.activeProfile.id : item.profileId
-                        model.store.clearWatchProgress(itemKey: item.itemKey, profileId: pid)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(theme.textSubtle)
+                    if !model.shellSlice.isMutationRestricted {
+                        Button {
+                            let current = model.currentState
+                            guard !current.isMutationRestricted,
+                                  item.profileId.isEmpty || item.profileId == current.activeProfile.id else { return }
+                            model.store.clearWatchProgress(itemKey: item.itemKey, profileId: current.activeProfile.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(theme.textSubtle)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("\(model.loc("common_clear")), \(item.title)")
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                     }
-                    .accessibilityLabel("\(model.loc("common_clear")), \(item.title)")
-                    .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                 }
                 Text(item.title)
                     .font(DialbirdTheme.font(14, weight: .semibold))
@@ -424,7 +456,8 @@ struct WatchNowHomeView: View {
                     Button(model.loc("common_resume")) {
                         model.store.openContinueWatchingItem(item: item, startOver: false)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
+                    .playbackLaunchFocus()
                     .tint(theme.accent)
                     Button(model.loc("vod_play_from_start")) {
                         model.store.openContinueWatchingItem(item: item, startOver: true)
@@ -458,7 +491,7 @@ struct WatchNowHomeView: View {
                                 .font(DialbirdTheme.font(13, weight: .semibold))
                                 .foregroundStyle(theme.textPrimary)
                                 .lineLimit(1)
-                            QualityTagBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier)
+                            QualityTagBadge(channel: ch)
                         }
                     }
                     Text(curProg?.title ?? ch.bucket)
@@ -470,12 +503,13 @@ struct WatchNowHomeView: View {
             }
         }
         .buttonStyle(.dialbirdFocus)
+        .playbackLaunchFocus()
     }
 
     @ViewBuilder
     private func quickJumpStrip(_ st: MainUiState) -> some View {
         let mods = st.enabledModules
-        ScrollView(.horizontal, showsIndicators: false) {
+        DialbirdShelf {
             HStack(spacing: 10) {
                 if mods.iptvLive {
                     Button { model.store.selectSection(section: .tvGuide) } label: {
@@ -580,14 +614,15 @@ struct WatchNowHomeView: View {
                             }
                         }
                         .buttonStyle(.dialbirdFocus)
+                        .playbackLaunchFocus()
                     }
                 }
             }
 
             if !unifiedCw.isEmpty {
                 sectionHeader(model.loc("home_continue_watching_title"), icon: "play.circle.fill")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
+                DialbirdShelf {
+                    LazyHStack(spacing: 12) {
                         ForEach(unifiedCw.prefix(8), id: \.key) { item in
                             unifiedContinueWatchingCard(item)
                         }
@@ -595,20 +630,22 @@ struct WatchNowHomeView: View {
                 }
             }
 
-            HStack(spacing: 14) {
-                if mods.iptvLive {
-                    Button { model.store.selectSection(section: .tvGuide) } label: {
-                        DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: true, icon: "tv")
+            DialbirdShelf {
+                HStack(spacing: 14) {
+                    if mods.iptvLive {
+                        Button { model.store.selectSection(section: .tvGuide) } label: {
+                            DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: true, icon: "tv")
+                        }.buttonStyle(.dialbirdPillFocus)
+                    }
+                    if st.showOnDemandTab && mods.hasAnyVod && !vodParentalLocked {
+                        Button { model.store.selectSection(section: .vodLibrary) } label: {
+                            DialbirdPill(title: model.loc("nav_on_demand"), icon: "film.stack")
+                        }.buttonStyle(.dialbirdPillFocus)
+                    }
+                    Button { model.store.selectSection(section: .settings) } label: {
+                        DialbirdPill(title: model.loc("nav_settings"), icon: "gearshape")
                     }.buttonStyle(.dialbirdPillFocus)
                 }
-                if st.showOnDemandTab && mods.hasAnyVod && !vodParentalLocked {
-                    Button { model.store.selectSection(section: .vodLibrary) } label: {
-                        DialbirdPill(title: model.loc("nav_on_demand"), icon: "film.stack")
-                    }.buttonStyle(.dialbirdPillFocus)
-                }
-                Button { model.store.selectSection(section: .settings) } label: {
-                    DialbirdPill(title: model.loc("nav_settings"), icon: "gearshape")
-                }.buttonStyle(.dialbirdPillFocus)
             }
         }
         .padding(22)
@@ -644,7 +681,8 @@ struct WatchNowHomeView: View {
                     Button(model.loc("common_resume")) {
                         model.store.openUnifiedContinueWatchingItem(item: item, startOver: false)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.dialbirdPrimary)
+                    .playbackLaunchFocus()
                     .tint(theme.accent)
                     Button(model.loc("vod_play_from_start")) {
                         model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)

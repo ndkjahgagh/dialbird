@@ -8,7 +8,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.app.ui.requestFocusSafely
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -121,7 +129,6 @@ internal fun GoBackToCatchupDialog(
                 presetLabels.forEachIndexed { idx, (mins, resId) ->
                     DialbirdActionPill(
                         label = stringResource(resId),
-                        selected = mins == 60,
                         accentTint = PlayerAccent,
                         focusRequester = if (idx == 0) firstFocus else null,
                     ) {
@@ -154,10 +161,28 @@ internal fun CatchupDiagnosticsDialog(
         closeFocusRequester = closeFocus,
         autoFocusCloseOnTv = true,
     ) {
+        val reportScroll = rememberScrollState()
+        val step = with(LocalDensity.current) { 64.dp.toPx() }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when {
+                        event.isDpadDownKey() -> {
+                            reportScroll.dispatchRawDelta(step)
+                            true
+                        }
+                        event.isDpadUpKey() -> {
+                            if (reportScroll.value == 0) closeFocus.requestFocusSafely()
+                            else reportScroll.dispatchRawDelta(-step)
+                            true
+                        }
+                        else -> false
+                    }
+                }
+                .focusable(enabled = reportScroll.maxValue > 0)
+                .verticalScroll(reportScroll),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when {
@@ -415,6 +440,12 @@ internal fun StreamVariantsDialog(
     val uniqueVariants = remember(variants) {
         variants.distinctBy { v -> v.variantId.ifBlank { "${v.channelId}_${v.streamUrl}" } }
     }
+    val initialIndex = remember(uniqueVariants, activeVariantId, activeChannelId) {
+        uniqueVariants.indexOfFirst { option ->
+            if (activeVariantId.isNullOrBlank()) option.channelId == activeChannelId
+            else option.variantId == activeVariantId
+        }.coerceAtLeast(0)
+    }
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.player_switch_stream_button),
         onDismissRequest = onDismiss,
@@ -422,11 +453,13 @@ internal fun StreamVariantsDialog(
         initialFocusRequester = firstFocus,
     ) {
         LazyColumn(
+            state = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex),
             modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(
                 uniqueVariants,
+                contentType = { _, _ -> "variant" },
                 key = { _, v -> v.variantId.ifBlank { "${v.channelId}_${v.streamUrl}" } },
             ) { idx, variant ->
                 val isActive = if (!activeVariantId.isNullOrBlank()) {
@@ -436,7 +469,7 @@ internal fun StreamVariantsDialog(
                 }
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let {
-                        if (idx == 0) it.focusRequester(firstFocus) else it
+                        if (idx == initialIndex) it.focusRequester(firstFocus) else it
                     },
                     onClick = { onSelectVariant(variant) },
                 ) {
@@ -522,6 +555,7 @@ private fun JellyfinChaptersDialogContent(
     onDismiss: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    val initialIndex = remember(uniqueChapters) { activeChapterIdx.coerceAtLeast(0) }
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.player_chapters_button),
         onDismissRequest = onDismiss,
@@ -529,17 +563,19 @@ private fun JellyfinChaptersDialogContent(
         initialFocusRequester = firstFocus,
     ) {
         LazyColumn(
+            state = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex),
             modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(
                 uniqueChapters,
+                contentType = { _, _ -> "chapter" },
                 key = { _, ch -> "${ch.index}_${ch.startMs}_${ch.name}" },
             ) { idx, ch ->
                 val isCurrent = idx == activeChapterIdx
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let {
-                        if (idx == 0) it.focusRequester(firstFocus) else it
+                        if (idx == initialIndex) it.focusRequester(firstFocus) else it
                     },
                     onClick = { onSelectChapter(ch) },
                 ) {

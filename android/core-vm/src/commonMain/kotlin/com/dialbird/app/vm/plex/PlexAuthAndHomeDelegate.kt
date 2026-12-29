@@ -814,6 +814,8 @@ internal class PlexAuthAndHomeDelegate(
         fun stillCurrent() = ctx.plexSessionGen.get() == committedSession && ctx.isPlexModuleEnabled() && switchAllowed()
         val published = withContext(ctx.mainImmediate) {
             if (!stillCurrent()) return@withContext false
+            // A member change invalidates launcher rows before the replacement library can fail.
+            ctx.platform.publishWatchNext(emptyList(), savedCfg)
             cancelPendingPlaybackPlan()
             onCancelLibraryJobs()
             plexClient.clearCache()

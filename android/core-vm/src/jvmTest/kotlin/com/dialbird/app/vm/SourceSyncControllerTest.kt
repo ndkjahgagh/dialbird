@@ -466,7 +466,13 @@ class SourceSyncControllerTest {
     }
 
     private fun Env.watch(channelId: String) {
-        ui.update { it.copy(recentChannelIds = listOf(channelId) + it.recentChannelIds) }
+        // The startup snapshot only retains recents represented by a visible channel.
+        ui.update {
+            it.copy(
+                visibleChannels = it.visibleChannels + channel(channelId, "a"),
+                recentChannelIds = listOf(channelId) + it.recentChannelIds,
+            )
+        }
         c.scheduleStartupCatalogCacheSaveForRecents()
     }
 
@@ -972,6 +978,7 @@ class SourceSyncControllerTest {
         val ui: FakeUi,
         val requests: java.util.concurrent.CopyOnWriteArrayList<String>,
         val db: DialbirdDatabase,
+        val secrets: InMemorySecretStore,
     ) {
         fun count(path: String) = requests.count { it == path }
 
@@ -1037,7 +1044,7 @@ class SourceSyncControllerTest {
                 ioDispatcher = pool,
                 mainImmediate = pool,
             )
-            block(ExtraGuideEnv(c, host, ui, requests, db))
+            block(ExtraGuideEnv(c, host, ui, requests, db, secrets))
         } finally {
             withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
             exec.shutdownNow()
@@ -1123,7 +1130,8 @@ class SourceSyncControllerTest {
     }
 
     @Test
-    fun changingTheRelayRereadsUnchangedPlaylists() = withExtraGuide(blockFirstGuide = false) { e ->
+    fun changingTheRelayRereadsOnlyUnchangedLanPlaylists() = withExtraGuide(blockFirstGuide = false) { e ->
+        e.secrets.setSecrets("s2", SourceSecrets(playlistUrl = "http://192.168.1.6/disabled.m3u"))
         e.db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "one", playlistLastModified = "day"))
         e.db.playlistSourceDao().upsert(source("s2", enabled = false).copy(playlistEtag = "two"))
         e.db.playlistSourceDao().upsert(source("xt", enabled = false, type = SourceType.XTREAM).copy(playlistEtag = "three"))
@@ -1135,7 +1143,9 @@ class SourceSyncControllerTest {
         assertEquals(true, met)
         assertEquals("three", e.db.playlistSourceDao().getById("xt")?.playlistEtag)
         e.await("the relay change to settle") { !e.c.isSyncRunning }
-        assertEquals("", e.db.playlistSourceDao().getById("s1")?.playlistEtag)
+        assertEquals("one", e.db.playlistSourceDao().getById("s1")?.playlistEtag)
+        assertEquals("day", e.db.playlistSourceDao().getById("s1")?.playlistLastModified)
+        assertEquals("a disabled LAN playlist is invalidated without a request", 0, e.count("/disabled.m3u"))
         assertEquals("a playlist outside the local network cannot use the relay", 0, e.count("/list.m3u"))
 
         e.c.saveSourceWithFilterAndSync(source("s1"), SourceSecrets(playlistUrl = "http://192.168.1.5/list.m3u"), "") {}

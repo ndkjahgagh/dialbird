@@ -79,6 +79,7 @@ class StalkerChannelImportTest {
                         }
                         "get_profile" -> """{"id":"1","blocked":"0"}"""
                         "get_genres" -> genres
+                "get_categories" -> """[{"id":"9","title":"Films","censored":"0"}]"""
                         "get_all_channels" -> """{"data":$channels}"""
                         "get_epg_info" -> guideTitle?.let {
                             """{"data":{"5":[{"name":"$it","start_timestamp":"$now","stop_timestamp":"${now + 3_600}"}]}}"""

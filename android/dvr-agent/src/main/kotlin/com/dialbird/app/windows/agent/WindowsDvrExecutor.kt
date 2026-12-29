@@ -273,7 +273,8 @@ class WindowsDvrExecutor(
                 val smbRelativePathRef = AtomicReference<String?>(null)
                 val smbBytesWritten = AtomicLong(0L)
                 val totalBytes = AtomicLong(0L)
-                val failovers = AtomicLong(activeRec.failoverCount.toLong())
+                val previousFailovers = activeRec.failoverCount.toLong()
+                val failovers = AtomicLong(previousFailovers)
                 val adMarkers = AtomicReference<List<AdBreakMarker>>(
                     if (resumed) CommercialSkipMarkers.decode(activeRec.adMarkersJson) else emptyList(),
                 )
@@ -406,7 +407,7 @@ class WindowsDvrExecutor(
                         backupRequestProvider = backupProvider,
                         onBackupFailover = { count ->
                             resolvedRequests.backupAccepted()
-                            failovers.set(count.toLong())
+                            failovers.set((previousFailovers + count).coerceAtMost(Int.MAX_VALUE.toLong()))
                         },
                         onAdMarkersUpdated = { markers ->
                             // M05: anchor markers from this capture session to its partIndex & relative media timeline.

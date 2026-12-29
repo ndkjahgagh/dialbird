@@ -1,25 +1,20 @@
 package com.dialbird.app.player
 
-import android.os.Build
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import dev.jdtech.mpv.MPVLib
-import kotlin.math.abs
+
 
 /**
  * Abstraction of an active libmpv slot holder needed by [MpvSurfaceCoordinator] to manage
- * `SurfaceView` lifecycle, aspect scaling, and seamless API 31+ frame-rate hints.
+ * `SurfaceView` lifecycle and aspect scaling. Display policy belongs to the activity.
  */
 internal interface MpvSurfaceTarget {
     val slotId: Int
     val mpv: MPVLib
     val nativeExecutor: MpvSerialExecutor
-    val isMultiView: Boolean
     val activeVo: String
     val aspectMode: VideoAspectMode
-    val videoFpsFloat: Float
-    val afrMode: AfrMode
     var attachedSurfaceView: SurfaceView?
     var surfaceAttachedToMpv: Boolean
     val nativeSurface: MpvNativeSurfaceState
@@ -28,29 +23,30 @@ internal interface MpvSurfaceTarget {
         set(value) {
             nativeSurface.attached = value
         }
-    var lastAppliedSurfaceFrameRate: Float
     fun isDisposedOrDestroying(): Boolean
     fun interruptOutputObservation()
 }
 
 /**
  * Coordinates Android `SurfaceView` attachment, `SurfaceHolder.Callback` registration,
- * `android-surface-size` updates, aspect-mode scaling (`panscan` / `video-aspect-override`),
- * and seamless `Surface.setFrameRate` hints for [AndroidMpvPlaybackEngine].
+ * `android-surface-size` updates and aspect-mode scaling for [AndroidMpvPlaybackEngine].
  */
 internal class MpvSurfaceCoordinator(
     private val stateLock: Any,
     private val isBackgroundAudioOnly: () -> Boolean,
 ) {
-    private val attachedSurfaces = LinkedHashMap<Int, SurfaceView>()
-    private val surfaceCallbacks = LinkedHashMap<Int, SurfaceHolder.Callback>()
+    private val bindings = LinkedHashMap<Int, SurfaceBinding>()
+    // Reapply on every new holder, even when Compose retained the surface across a zap.
+    var useSubtitleMargins = false
 
-    fun boundSurfaceLocked(slotId: Int): SurfaceView? = attachedSurfaces[slotId]
+    fun boundSurfaceLocked(slotId: Int): SurfaceView? = bindings[slotId]?.view
 
-    fun clearAttachedSurfacesLocked(): List<Pair<Int, SurfaceView>> {
-        val pairs = attachedSurfaces.entries.map { it.key to it.value }
-        attachedSurfaces.clear()
-        return pairs
+    // Capture the registrations themselves. A later open may reuse both the slot and the view
+    // before the main thread processes releaseAll.
+    fun clearAttachedSurfacesLocked(): List<() -> Unit> {
+        val releases = bindings.values.map { binding -> { binding.unregister() } }
+        bindings.clear()
+        return releases
     }
 
     fun attachSurfaceView(
@@ -58,172 +54,132 @@ internal class MpvSurfaceCoordinator(
         surfaceView: SurfaceView,
         holderLookup: (Int) -> MpvSurfaceTarget?,
     ) {
-        val previousSurface = synchronized(stateLock) {
-            val prev = attachedSurfaces[slotId]
-            attachedSurfaces[slotId] = surfaceView
-            prev
+        val binding = SurfaceBinding(slotId, surfaceView, holderLookup)
+        val previous = synchronized(stateLock) {
+            if (bindings[slotId]?.view === surfaceView) return
+            bindings.put(slotId, binding)
         }
-        if (previousSurface != null && previousSurface !== surfaceView) {
-            removeSurfaceCallback(slotId, previousSurface)
-        }
-        installSurfaceCallback(slotId, surfaceView, holderLookup)
-        val holder = holderLookup(slotId) ?: return
-        if (!holder.isDisposedOrDestroying()) {
-            attachSurfaceToHolder(holder, surfaceView)
-        }
+        previous?.unregister()
+        surfaceView.holder.addCallback(binding)
+        binding.update()
     }
 
-    fun detachSurfaceView(
-        slotId: Int,
-        surfaceView: SurfaceView? = null,
-        holderLookup: (Int) -> MpvSurfaceTarget?,
-    ) {
-        val removedSurface = synchronized(stateLock) {
-            val current = attachedSurfaces[slotId]
-            if (surfaceView == null || current === surfaceView) {
-                attachedSurfaces.remove(slotId)
-            } else {
-                null
-            }
-        } ?: return
-        removeSurfaceCallback(slotId, removedSurface)
-        val holder = holderLookup(slotId) ?: return
-        if (!holder.isDisposedOrDestroying() && (surfaceView == null || holder.attachedSurfaceView === surfaceView)) {
-            detachSurfaceFromHolder(holder)
+    fun detachSurfaceView(slotId: Int, surfaceView: SurfaceView? = null) {
+        val binding = synchronized(stateLock) {
+            if (surfaceView != null && bindings[slotId]?.view !== surfaceView) return
+            bindings.remove(slotId)
         }
-    }
-
-    fun installSurfaceCallback(
-        slotId: Int,
-        surfaceView: SurfaceView,
-        holderLookup: (Int) -> MpvSurfaceTarget?,
-    ) {
-        val existingForSlot = synchronized(stateLock) { surfaceCallbacks[slotId] }
-        if (existingForSlot != null) {
-            runCatching { surfaceView.holder.removeCallback(existingForSlot) }
-        }
-        val callback = object : SurfaceHolder.Callback {
-            override fun surfaceCreated(surfaceHolder: SurfaceHolder) {
-                val holder = holderLookup(slotId) ?: return
-                if (holder.isDisposedOrDestroying()) return
-                val surface = surfaceHolder.surface ?: return
-                if (!surface.isValid) return
-                holder.attachedSurfaceView = surfaceView
-                holder.surfaceAttachedToMpv = true
-                val w = surfaceView.width
-                val h = surfaceView.height
-                val audioOnly = isBackgroundAudioOnly()
-                val targetVo = holder.activeVo
-                holder.nativeExecutor.submit {
-                    if (!surface.isValid) return@submit
-                    holder.mpv.attachSurface(surface)
-                    holder.nativeSurfaceAttached = true
-                    if (w > 0 && h > 0) {
-                        holder.mpv.setOptionString("android-surface-size", "${w}x${h}")
-                    }
-                    if (!audioOnly) {
-                        holder.mpv.setPropertyString("vo", targetVo)
-                    }
-                }
-                maybeApplySeamlessSurfaceFrameRate(holder)
-            }
-
-            override fun surfaceChanged(surfaceHolder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                val holder = holderLookup(slotId) ?: return
-                val surface = surfaceHolder.surface
-                if (holder.isDisposedOrDestroying() || width <= 0 || height <= 0 || surface == null || !surface.isValid) return
-                val audioOnly = isBackgroundAudioOnly()
-                val targetVo = holder.activeVo
-                holder.surfaceAttachedToMpv = true
-                holder.nativeExecutor.submit {
-                    if (!holder.nativeSurfaceAttached && surface.isValid) {
-                        holder.mpv.attachSurface(surface)
-                        holder.nativeSurfaceAttached = true
-                        if (!audioOnly) {
-                            holder.mpv.setPropertyString("vo", targetVo)
-                        }
-                    }
-                    if (holder.nativeSurfaceAttached) {
-                        holder.mpv.setOptionString("android-surface-size", "${width}x${height}")
-                    }
-                }
-            }
-
-            override fun surfaceDestroyed(surfaceHolder: SurfaceHolder) {
-                val holder = holderLookup(slotId) ?: return
-                if (holder.isDisposedOrDestroying()) return
-                if (holder.attachedSurfaceView === surfaceView) {
-                    detachSurfaceFromHolder(holder, awaitDetach = true)
-                }
-            }
-        }
-        synchronized(stateLock) {
-            surfaceCallbacks[slotId] = callback
-        }
-        surfaceView.holder.addCallback(callback)
-    }
-
-    fun removeSurfaceCallback(slotId: Int, surfaceView: SurfaceView) {
-        val existing = synchronized(stateLock) { surfaceCallbacks.remove(slotId) }
-        if (existing != null) {
-            runCatching { surfaceView.holder.removeCallback(existing) }
-        }
+        binding?.unregister()
     }
 
     fun attachSurfaceToHolder(holder: MpvSurfaceTarget, surfaceView: SurfaceView) {
-        if (holder.isDisposedOrDestroying()) return
-        val surface = surfaceView.holder?.surface
-        val w = surfaceView.width
-        val h = surfaceView.height
-        if (holder.attachedSurfaceView === surfaceView && holder.surfaceAttachedToMpv) {
-            if (w > 0 && h > 0) {
-                holder.nativeExecutor.submit {
-                    holder.mpv.setOptionString("android-surface-size", "${w}x${h}")
+        val binding = synchronized(stateLock) { bindings[holder.slotId] } ?: return
+        if (binding.view === surfaceView) binding.update()
+    }
+
+    /**
+     * All callback bookkeeping runs on main. A retired binding ignores creation and resize, but
+     * stays registered until native detach finishes so destruction can still wait for that work.
+     */
+    private inner class SurfaceBinding(
+        val slotId: Int,
+        val view: SurfaceView,
+        val lookup: (Int) -> MpvSurfaceTarget?,
+    ) : SurfaceHolder.Callback {
+        private var owner: MpvSurfaceTarget? = null
+        private val leases = mutableSetOf<MpvNativeSurfaceState.Lease>()
+        private var retired = false
+
+        override fun surfaceCreated(surfaceHolder: SurfaceHolder) = update()
+
+        override fun surfaceChanged(surfaceHolder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            if (width > 0 && height > 0) update(width, height)
+        }
+
+        fun update(width: Int = view.width, height: Int = view.height) {
+            if (synchronized(stateLock) { bindings[slotId] !== this }) return
+            val holder = lookup(slotId) ?: return
+            if (holder.isDisposedOrDestroying()) return
+            val surface = view.holder.surface ?: return
+            if (!surface.isValid) return
+            if (holder.surfaceAttachedToMpv && holder.attachedSurfaceView !== view) {
+                detachSurfaceFromHolder(holder)
+            }
+            owner = holder
+            holder.attachedSurfaceView = view
+            holder.surfaceAttachedToMpv = true
+            val state = holder.nativeSurface
+            val lease = state.acquire { released ->
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    leases.remove(released)
+                    if (leases.isEmpty()) owner = null
+                    removeCallbackIfIdle()
                 }
             }
-            maybeApplySeamlessSurfaceFrameRate(holder)
-            return
-        }
-        if (holder.surfaceAttachedToMpv && holder.attachedSurfaceView !== surfaceView) {
-            detachSurfaceFromHolder(holder, awaitDetach = false)
-        }
-        holder.attachedSurfaceView = surfaceView
-        if (surface != null && surface.isValid) {
-            holder.surfaceAttachedToMpv = true
-            val audioOnly = isBackgroundAudioOnly()
+            leases.add(lease)
             val targetVo = holder.activeVo
             holder.nativeExecutor.submit {
-                if (!surface.isValid) return@submit
-                holder.mpv.attachSurface(surface)
-                holder.nativeSurfaceAttached = true
-                if (w > 0 && h > 0) {
-                    holder.mpv.setOptionString("android-surface-size", "${w}x${h}")
-                }
-                if (!audioOnly) {
-                    holder.mpv.setPropertyString("vo", targetVo)
+                state.attachOrResize(
+                    lease,
+                    isValid = { surface.isValid },
+                    attach = { holder.mpv.attachSurface(surface) },
+                    resize = {
+                        if (width > 0 && height > 0) {
+                            holder.mpv.setOptionString("android-surface-size", "${width}x${height}")
+                        }
+                    },
+                    restoreOutput = {
+                        if (!isBackgroundAudioOnly()) holder.mpv.setPropertyString("vo", targetVo)
+                    },
+                )
+            }
+        }
+
+        private fun retireOwner() {
+            // The slot map may already be empty or point at the next holder when destroy arrives.
+            val holder = owner ?: return
+            owner = null
+            if (holder.attachedSurfaceView === view && !holder.isDisposedOrDestroying()) {
+                detachSurfaceFromHolder(holder)
+            }
+        }
+
+        override fun surfaceDestroyed(surfaceHolder: SurfaceHolder) {
+            retireOwner()
+            // Never hold the engine lock or wait for an unrelated slot. Bound the total wait
+            // even when rapid retunes left multiple native handles draining for this view.
+            val deadline = System.nanoTime() +
+                java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(MpvSerialExecutor.DEFAULT_SURFACE_DETACH_TIMEOUT_MS)
+            for (lease in leases) {
+                val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (!lease.awaitRelease(remaining.coerceAtLeast(0L))) {
+                    android.util.Log.w("MpvSurface", "Slot $slotId native surface detach is still pending")
+                    break
                 }
             }
-            maybeApplySeamlessSurfaceFrameRate(holder)
+        }
+
+        fun unregister() {
+            retired = true
+            retireOwner()
+            removeCallbackIfIdle()
+        }
+
+        private fun removeCallbackIfIdle() {
+            if (retired && leases.isEmpty()) view.holder.removeCallback(this)
         }
     }
 
     fun detachSurfaceFromHolder(holder: MpvSurfaceTarget, awaitDetach: Boolean = false) {
         holder.interruptOutputObservation()
-        val prevView = holder.attachedSurfaceView
-        if (prevView != null && holder.lastAppliedSurfaceFrameRate > 0f) {
-            resetSurfaceFrameRate(prevView.holder?.surface)
-            holder.lastAppliedSurfaceFrameRate = 0f
-        }
         val wasAttached = holder.surfaceAttachedToMpv
+        val lease = holder.nativeSurface.retire()
         holder.surfaceAttachedToMpv = false
         holder.attachedSurfaceView = null
         if (!wasAttached || holder.isDisposedOrDestroying()) return
         val detachBlock: () -> Unit = {
-            if (holder.nativeSurfaceAttached) {
-                runCatching { holder.mpv.setPropertyString("vo", "null") }
-                runCatching { holder.mpv.detachSurface() }
-                holder.nativeSurfaceAttached = false
-            }
+            detachNative(holder)
+            holder.nativeSurface.finishDetach(lease)
         }
         if (awaitDetach) {
             holder.nativeExecutor.submitAndAwaitQuietly(block = detachBlock)
@@ -232,47 +188,21 @@ internal class MpvSurfaceCoordinator(
         }
     }
 
+    // Also called by disposal on the native executor when normal queued detach work was skipped.
+    fun detachNative(holder: MpvSurfaceTarget) {
+        if (!holder.nativeSurfaceAttached) return
+        runCatching { holder.mpv.setPropertyString("vo", "null") }
+        runCatching { holder.mpv.detachSurface() }
+        holder.nativeSurfaceAttached = false
+    }
+
     fun applyAspectMode(holder: MpvSurfaceTarget) {
         if (holder.isDisposedOrDestroying()) return
         val mode = holder.aspectMode
+        val margins = useSubtitleMargins
         holder.nativeExecutor.submit {
             applyAspectModeNative(holder.mpv, mode)
-        }
-    }
-
-    fun maybeApplySeamlessSurfaceFrameRate(holder: MpvSurfaceTarget) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (holder.isMultiView || holder.isDisposedOrDestroying()) return
-        val afrMode = holder.afrMode
-        val fps = holder.videoFpsFloat
-        val surface = holder.attachedSurfaceView?.holder?.surface
-        if (afrMode != AfrMode.SEAMLESS_ONLY || fps <= 1f || !fps.isFinite()) {
-            if (holder.lastAppliedSurfaceFrameRate > 0f && surface != null && surface.isValid) {
-                resetSurfaceFrameRate(surface)
-                holder.lastAppliedSurfaceFrameRate = 0f
-            }
-            return
-        }
-        if (surface == null || !surface.isValid) return
-        if (abs(fps - holder.lastAppliedSurfaceFrameRate) < 0.01f) return
-        runCatching {
-            surface.setFrameRate(
-                fps,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-            )
-            holder.lastAppliedSurfaceFrameRate = fps
-        }
-    }
-
-    fun resetSurfaceFrameRate(surface: Surface?) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || surface == null || !surface.isValid) return
-        runCatching {
-            surface.setFrameRate(
-                0f,
-                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-            )
+            holder.mpv.setPropertyString("sub-use-margins", if (margins) "yes" else "no")
         }
     }
 

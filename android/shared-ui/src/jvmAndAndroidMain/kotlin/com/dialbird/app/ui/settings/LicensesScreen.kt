@@ -238,17 +238,13 @@ internal fun Modifier.dialbirdKeyScrollable(
         .then(
             if (keyNavEnabled) {
                 Modifier
-                    .then(
-                        if (focusableContainer) {
-                            Modifier
-                                .onFocusChanged { onFocused(it.isFocused) }
-                                .focusable()
-                        } else {
-                            Modifier
-                        },
-                    )
+
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        // Let directional navigation move between child pills. Page keys still scroll the list.
+                        if (!focused && (ev.isDpadUpKey() || ev.isDpadDownKey())) {
+                            return@onPreviewKeyEvent false
+                        }
                         val delta = when {
                             ev.isDpadDownKey() -> if (scrollableState.canScrollForward) lineStepPx else null
                             ev.isDpadUpKey() -> if (scrollableState.canScrollBackward) -lineStepPx else null
@@ -267,6 +263,11 @@ internal fun Modifier.dialbirdKeyScrollable(
                         }
                         true
                     }
+                    .then(
+                        if (focusableContainer) {
+                            Modifier.onFocusChanged { onFocused(it.isFocused) }.focusable()
+                        } else Modifier,
+                    )
             } else {
                 Modifier
             },
@@ -450,8 +451,8 @@ private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
                         paragraph,
                         color = DialbirdWhite,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
+                        fontSize = if (tv) 13.sp else 11.sp,
+                        lineHeight = if (tv) 18.sp else 15.sp,
                         style = TextStyle(textDirection = TextDirection.Ltr),
                     )
                 }

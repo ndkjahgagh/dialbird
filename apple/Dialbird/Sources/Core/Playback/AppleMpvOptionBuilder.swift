@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreMedia
 import DialbirdCore
 
 /// Pure testable option builder for `MPVKit` (`mpvkit/MPVKit` LGPL) configuring `vo=gpu-next`
@@ -33,7 +34,40 @@ struct AppleMpvOptionProfile: Equatable {
     }
 }
 
+struct AppleCaptionStyle: Equatable {
+    let scale: Int
+    let background: Int
+    let edge: Int
+
+    func textStyleRule() -> AVTextStyleRule? {
+        let opacity = Double(min(100, max(0, background))) / 100
+        let edgeStyle: CFString
+        switch edge {
+        case 1: edgeStyle = kCMTextMarkupCharacterEdgeStyle_Uniform
+        case 2: edgeStyle = kCMTextMarkupCharacterEdgeStyle_DropShadow
+        default: edgeStyle = kCMTextMarkupCharacterEdgeStyle_None
+        }
+        return AVTextStyleRule(textMarkupAttributes: [
+            kCMTextMarkupAttribute_RelativeFontSize as String: min(200, max(50, scale)),
+            kCMTextMarkupAttribute_BackgroundColorARGB as String: [opacity, 0.0, 0.0, 0.0],
+            kCMTextMarkupAttribute_CharacterEdgeStyle as String: edgeStyle
+        ])
+    }
+}
+
 enum AppleMpvOptionBuilder {
+    static func captionOptions(scale: Int, background: Int, edge: Int) -> [String: String] {
+        // mpv expects #AARRGGBB. In outline mode the same color paints the shadow.
+        let boxAlpha = (min(100, max(0, background)) * 255 + 50) / 100
+        let alpha = boxAlpha == 0 && edge == 2 ? 255 : boxAlpha
+        return [
+            "sub-scale": String(Double(min(200, max(50, scale))) / 100),
+            "sub-back-color": String(format: "#%02X000000", alpha),
+            "sub-border-style": boxAlpha > 0 ? "background-box" : "outline-and-shadow",
+            "sub-border-size": edge == 1 ? "2" : "0",
+            "sub-shadow-offset": edge == 2 ? "2" : "0"
+        ]
+    }
     static func audioChannelsOption(engineConfig: PlayerEngineConfig, isHdmiOutput: Bool) -> String {
         if engineConfig.stereoDownmix {
             return "stereo"
@@ -77,6 +111,7 @@ enum AppleMpvOptionBuilder {
         let channelsOpt = audioChannelsOption(engineConfig: engineConfig, isHdmiOutput: isHdmiOutput)
         var opts: [String: String] = [
             "vo": "gpu-next",
+            "deinterlace": "auto",
             "gpu-api": "vulkan",
             "gpu-context": "moltenvk",
             "hwdec": effectiveSoftware ? "no" : "videotoolbox",
@@ -110,8 +145,9 @@ enum AppleMpvOptionBuilder {
             opts["hls-bitrate"] = "max"
         }
 
-        if backBytes > 0 || timeshiftSec > 0 {
-            let clampedBack = min(64 * 1024 * 1024, max(backBytes, 16 * 1024 * 1024))
+        if isMultiView || backBytes > 0 || timeshiftSec > 0 {
+            let limit = (isMultiView ? 16 : 64) * 1024 * 1024
+            let clampedBack = min(limit, max(backBytes, 16 * 1024 * 1024))
             opts["demuxer-max-back-bytes"] = "\(clampedBack)"
         }
 

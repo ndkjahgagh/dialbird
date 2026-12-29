@@ -63,6 +63,12 @@ internal fun buildFilteredGuideProgramSearch(
     )
 }
 
+/** TV program tab has one heading before live results and another before remaining airings. */
+internal fun guideSearchRenderedIndex(actionIndex: Int, liveCount: Int): Int = when {
+    liveCount == 0 -> actionIndex
+    actionIndex < liveCount -> actionIndex + 1
+    else -> actionIndex + 2
+}
 /** Stable IDs survive a reorder. Missing items fall back to the nearest surviving row. */
 internal class GuideSearchPositions {
     private val anchors = mutableMapOf<GuideSearchTab, Pair<String, Int>>()

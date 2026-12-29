@@ -119,7 +119,6 @@ internal fun PlayPausePill(
         modifier = Modifier
             .focusRequester(focusRequester)
             .heightIn(min = 48.dp)
-            .padding(vertical = 3.dp)
             .clip(DialbirdShapeControl)
             .drawWithCache {
                 val sw = if (focused) 2.5.dp.toPx() else 1.dp.toPx()
@@ -169,16 +168,16 @@ internal fun PlayPausePill(
                 indication = LocalIndication.current,
                 role = Role.Button,
             ) { onClick() }
-            .padding(horizontal = 14.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (isPaused) {
             DialbirdPlayGlyph(tint = ink, size = 14.dp)
-            Text(stringResource(Res.string.common_play), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(Res.string.common_play), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         } else {
             DialbirdPauseGlyph(tint = ink, size = 14.dp)
-            Text(stringResource(Res.string.common_pause), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(Res.string.common_pause), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -197,10 +196,12 @@ internal fun PlayerAutoSkipBanner(
     ) {
         segmentType?.let { segType ->
             val segLabel = stringResource(DialbirdStringMappers.mediaSegmentTypeRes(segType))
-            DialbirdMetadataTag(
-                text = stringResource(Res.string.player_auto_skip_label, segLabel),
-                tint = PlayerAccent,
-            )
+            Box(Modifier.clip(PlayerHudCardShape).background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.96f))) {
+                DialbirdMetadataTag(
+                    text = stringResource(Res.string.player_auto_skip_label, segLabel),
+                    tint = PlayerAccent,
+                )
+            }
         }
     }
 }
@@ -249,7 +250,7 @@ internal fun PlayerScoreAlertPill(
                     .focusProperties { canFocus = false }
                     .widthIn(min = 170.dp, max = 280.dp)
                     .clip(PlayerHudCardShape)
-                    .background(Color(0xE6080D0B))
+                    .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.92f))
                     .border(1.dp, PlayerLiveGreen, PlayerHudCardShape)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -302,7 +303,7 @@ internal fun PlayerCornerClock(
     Box(
         modifier = modifier
             .clip(PlayerClockPillShape)
-            .background(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.60f))
+            .background(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.86f))
             .border(1.dp, PlayerBorderSubtle, PlayerClockPillShape)
             .padding(horizontal = 12.dp, vertical = 5.dp),
     ) {
@@ -399,7 +400,7 @@ internal fun PlayerOsdClockPill(
         Box(
             modifier = Modifier
                 .clip(PlayerClockPillShape)
-                .background(Color(0x990A100D))
+                .background(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.86f))
                 .border(1.dp, PlayerBorderSubtle, PlayerClockPillShape)
                 .padding(horizontal = 10.dp, vertical = 5.dp),
         ) {
@@ -453,13 +454,17 @@ internal fun PlayerTopEpgSection(
         }
         val barFill = playerControlAccent
         Row(
-            modifier = Modifier.fillMaxWidth(0.62f).padding(top = 2.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = timeRangeLabel,
-                color = PlayerTextSubtle,
+                modifier = Modifier.weight(2f, fill = false).clip(PlayerClockPillShape)
+                    .background(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.86f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                color = PlayerWhite,
+                overflow = TextOverflow.Ellipsis,
                 style = TabularTextStyle,
                 fontSize = if (isTvDevice) 12.sp else 11.sp,
                 maxLines = 1,

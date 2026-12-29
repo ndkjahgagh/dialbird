@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="vod_library_heading">媒体库</string>
-    <string name="library_minutes_left">剩余 %1$d 分钟</string>
+    <plurals name="library_minutes_left">
+        <item quantity="one">剩余 %1$d 分钟</item>
+        <item quantity="other">剩余 %1$d 分钟</item>
+    </plurals>
 </resources>

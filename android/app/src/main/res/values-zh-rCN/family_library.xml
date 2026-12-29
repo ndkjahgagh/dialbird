@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_lib_title">家庭视频</string>
+    <string name="family_lib_intro">选择一个视频离线观看。</string>
+    <string name="family_lib_empty">大人可以从这台设备添加更多视频。</string>
+    <string name="family_lib_privacy">隐私</string>
+    <string name="family_lib_parent">家长专区</string>
+    <string name="family_lib_manage">选择家庭视频</string>
+    <string name="family_lib_instructions">请选择您已审核且适合儿童观看的 MP4 视频。Dialbird 会在此设备上保存私人副本，删除副本不会影响原文件。最多 12 个视频，单个不超过 512 MB，总共不超过 2 GB。</string>
+    <string name="family_lib_add">添加视频</string>
+    <string name="family_lib_done">完成</string>
+    <string name="family_lib_busy">正在更新视频…</string>
+    <string name="family_lib_added">已添加视频。</string>
+    <string name="family_lib_removed">已移除副本。</string>
+    <string name="family_lib_failed">无法更新媒体库。请检查可用空间并从本机存储选择 MP4 视频。</string>
+    <string name="family_lib_no_picker">这台设备没有兼容的文件选择器。</string>
+    <string name="family_lib_number">视频 %1$d</string>
+    <string name="family_lib_remove">移除</string>
+    <string name="family_lib_remove_number">移除视频 %1$d</string>
+    <string name="family_lib_sample">落日湖畔</string>
+    <string name="family_lib_error">此设备无法播放该视频。</string>
+    <string name="family_lib_back">返回</string>
+    <string name="family_lib_rewind">后退 10 秒</string>
+    <string name="family_lib_forward">前进 10 秒</string>
+    <string name="family_lib_play">播放</string>
+    <string name="family_lib_pause">暂停</string>
+    <string name="family_lib_replay">重播</string>
+</resources>

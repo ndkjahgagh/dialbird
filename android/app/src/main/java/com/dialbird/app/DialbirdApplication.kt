@@ -16,6 +16,7 @@ import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
+import com.dialbird.app.tvhome.TvPosterCache
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.ingest.SyncRepository
@@ -214,6 +215,7 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
         /** Resolved addresses survive a reconnect to the same network but not a move to another one. */
         internal fun invalidateDnsCaches(previous: NetworkStateFingerprint?, next: NetworkStateFingerprint) {
             if (previous == null || !shouldFlushNegativeDnsCache(previous, next)) return
+            TvPosterCache.clearPosterFailures()
             if (isDifferentNetwork(previous, next)) {
                 IptvHttpClient.clearDnsCaches()
             } else {

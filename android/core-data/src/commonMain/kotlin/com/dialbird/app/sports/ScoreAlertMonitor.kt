@@ -75,7 +75,7 @@ class ScoreAlertMonitor(
 
             if (!seeded) {
                 for (g in liveGames) {
-                    lastScoresByGameId[g.gameId] = scorePair(g)
+                    lastScoresByGameId[g.gameId] = scorePair(g) ?: continue
                     lastSeenLiveAtMsByGameId[g.gameId] = nowMs
                 }
                 pendingSinceMsByGameId.clear()
@@ -116,7 +116,7 @@ class ScoreAlertMonitor(
 
             val pending = ArrayList<IndexedValue<GameEventItem>>()
             for ((index, g) in evaluable.withIndex()) {
-                val curPair = scorePair(g)
+                val curPair = scorePair(g) ?: continue
                 val prevPair = lastScoresByGameId[g.gameId]
                 if (prevPair == null) {
                     if (!g.isCompleted) {
@@ -148,7 +148,7 @@ class ScoreAlertMonitor(
                 lastScoresByGameId.remove(winner.gameId)
                 lastSeenLiveAtMsByGameId.remove(winner.gameId)
             } else {
-                lastScoresByGameId[winner.gameId] = scorePair(winner)
+                lastScoresByGameId[winner.gameId] = checkNotNull(scorePair(winner))
             }
             pendingSinceMsByGameId.remove(winner.gameId)
             lastAlertAtMs = nowMs
@@ -157,8 +157,11 @@ class ScoreAlertMonitor(
         }
     }
 
-    private fun scorePair(g: GameEventItem): Pair<String, String> =
-        g.awayTeam.score.trim().ifBlank { "0" } to g.homeTeam.score.trim().ifBlank { "0" }
+    private fun scorePair(g: GameEventItem): Pair<String, String>? {
+        val away = g.awayTeam.score.trim()
+        val home = g.homeTeam.score.trim()
+        return if (away.isEmpty() || home.isEmpty()) null else away to home
+    }
 
     private fun buildAlert(winner: GameEventItem, spoilerSafe: Boolean, nowMs: Long): LiveScoreAlert {
         val awayAbbr = winner.awayTeam.abbreviation.ifBlank {
@@ -170,8 +173,7 @@ class ScoreAlertMonitor(
         val headline = if (spoilerSafe) {
             "$awayAbbr vs $homeAbbr"
         } else {
-            val aScore = winner.awayTeam.score.trim().ifBlank { "0" }
-            val hScore = winner.homeTeam.score.trim().ifBlank { "0" }
+            val (aScore, hScore) = checkNotNull(scorePair(winner))
             "$awayAbbr $aScore - $hScore $homeAbbr"
         }
         // Both status fields are provider text and can include the winner and final score.

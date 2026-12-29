@@ -7,10 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
 import android.view.Display
-import android.view.Surface
-import android.view.SurfaceView
 import android.view.View
-import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.player.AfrMode
@@ -33,6 +30,8 @@ internal class AfrDisplayController(
     private val onCompleteResyncPauseNow: () -> Unit,
     private val onDisplayRevalidateRequested: () -> Unit,
 ) {
+    val videoSurfaceFrameRates = VideoSurfaceFrameRates()
+    private var frameRateHintsSuspended = false
     private var displayListenerRegistered = false
     private var lastAppliedDisplayModeId = 0
     private var baselineDisplayModeId = -1
@@ -53,6 +52,7 @@ internal class AfrDisplayController(
     }
 
     fun registerDisplayListener() {
+        frameRateHintsSuspended = false
         if (displayListenerRegistered) return
         val dm = activity.getSystemService(DisplayManager::class.java) ?: return
         val listener = object : DisplayManager.DisplayListener {
@@ -76,6 +76,8 @@ internal class AfrDisplayController(
     }
 
     fun unregisterDisplayListener() {
+        frameRateHintsSuspended = true
+        clearSeamlessFrameRateFallback()
         afrDisplayListener?.let { listener ->
             runCatching { activity.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
             afrDisplayListener = null
@@ -196,49 +198,12 @@ internal class AfrDisplayController(
         }
     }
 
-    private fun findActiveVideoSurfaces(root: View): List<Surface> {
-        val surfaces = ArrayList<Surface>(2)
-        val stack = ArrayDeque<View>()
-        stack.addLast(root)
-        while (stack.isNotEmpty()) {
-            val v = stack.removeLast()
-            if (v is SurfaceView) {
-                val s = v.holder?.surface
-                if (s != null && s.isValid) {
-                    surfaces.add(s)
-                }
-            } else if (v is ViewGroup) {
-                for (i in 0 until v.childCount) {
-                    stack.addLast(v.getChildAt(i))
-                }
-            }
-        }
-        return surfaces
-    }
-
     private fun applySeamlessFrameRateFallback(fpsFloat: Float) {
-        if (fpsFloat <= 1f) return
+        if (frameRateHintsSuspended || !fpsFloat.isFinite() || fpsFloat <= 1f) return
         if (Build.VERSION.SDK_INT >= 35) {
             runCatching { activity.window.decorView.setRequestedFrameRate(fpsFloat) }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            for (surface in findActiveVideoSurfaces(activity.window.decorView)) {
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        surface.setFrameRate(
-                            fpsFloat,
-                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                            Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-                        )
-                    } else {
-                        surface.setFrameRate(
-                            fpsFloat,
-                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                        )
-                    }
-                }
-            }
-        }
+        videoSurfaceFrameRates.request(fpsFloat)
     }
 
     private fun clearSeamlessFrameRateFallback() {
@@ -247,17 +212,7 @@ internal class AfrDisplayController(
                 activity.window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE)
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            for (surface in findActiveVideoSurfaces(activity.window.decorView)) {
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        surface.clearFrameRate()
-                    } else {
-                        surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-                    }
-                }
-            }
-        }
+        videoSurfaceFrameRates.request(0f)
     }
 
     fun applyTrueAfrMode(
@@ -269,6 +224,7 @@ internal class AfrDisplayController(
         menuHold: Boolean = false,
     ) {
         if (menuHold) {
+            if (!videoActive || afrMode == AfrMode.OFF) clearSeamlessFrameRateFallback()
             // Defer AFR mode switches/resets while settings or overlay dialogs are open so TV
             // never black-screens mid-navigation.
             return
@@ -547,7 +503,7 @@ internal class AfrDisplayController(
             supportedModes: List<MainActivity.DisplayModeSpec>,
             whitelist: MainActivity.AfrModeWhitelist = MainActivity.AfrModeWhitelist(),
         ): MainActivity.AfrModeSelectionResult {
-            if (!videoActive || afrMode == AfrMode.OFF || currentMode == null || videoFpsFloat <= 1f) {
+            if (!videoActive || afrMode == AfrMode.OFF || currentMode == null || !videoFpsFloat.isFinite() || videoFpsFloat <= 1f) {
                 return MainActivity.AfrModeSelectionResult(0, baselineMode ?: currentMode, usedSeamlessArrFallback = false)
             }
             val effectiveModes = if (supportedModes.any { it.modeId == currentMode.modeId }) {
@@ -576,15 +532,16 @@ internal class AfrDisplayController(
                 )
             }
 
-            val seamlessRates = buildSet {
-                add(currentMode.refreshRate)
-                addAll(currentMode.alternativeRefreshRates)
-                add(baseSpec.refreshRate)
-                addAll(baseSpec.alternativeRefreshRates)
-            }
+            // Only the active display mode describes transitions currently available
+            // without a blackout. The saved baseline is solely a restoration target.
+            fun isSeamless(mode: MainActivity.DisplayModeSpec): Boolean =
+                mode.physicalWidth == currentMode.physicalWidth &&
+                    mode.physicalHeight == currentMode.physicalHeight &&
+                    (mode.modeId == currentMode.modeId ||
+                        currentMode.alternativeRefreshRates.any { isWithinAfrTolerance(mode.refreshRate, it) })
 
             val candidates = if (afrMode == AfrMode.SEAMLESS_ONLY) {
-                resolutionPool.filter { mode -> seamlessRates.any { rate -> isWithinAfrTolerance(mode.refreshRate, rate) } }
+                resolutionPool.filter(::isSeamless)
             } else {
                 resolutionPool
             }
@@ -594,9 +551,11 @@ internal class AfrDisplayController(
             var bestScore = Float.MAX_VALUE
             for (mode in candidates) {
                 val hdrTier = hdrSafetyTier(mode.supportedHdrTypes, activeHdrFormat, anyModeReportsHdr)
-                val isSeamless = seamlessRates.any { rate -> isWithinAfrTolerance(mode.refreshRate, rate) }
+                val seamless = isSeamless(mode)
                 val resPenalty = if (mode.physicalWidth == baseRes.first && mode.physicalHeight == baseRes.second) 0f else 0.5f
-                val seamlessPenalty = if (isSeamless) 0f else 0.05f
+                // Preserve HDR priority, then prefer uninterrupted playback at an
+                // integral cadence (including 5:5) to a black-screen mode change.
+                val seamlessPenalty = if (seamless) 0f else 2f
                 for (mult in 1..5) {
                     val targetHz = videoFpsFloat * mult
                     if (isWithinAfrTolerance(mode.refreshRate, targetHz)) {
@@ -708,6 +667,11 @@ internal class AfrDisplayController(
             val isIdle = lastAppliedDisplayModeId == 0 &&
                 preferredDisplayModeId == 0 &&
                 pendingTargetModeId == 0
+            // HDMI renegotiation can briefly report only the app's requested mode. Keep
+            // the restoration target until the switch has ended or the display changes.
+            if (!isIdle && baselineDisplayId == activeDisplayId && baselineSpec != null && resolvedBaseline == null) {
+                return Triple(baselineDisplayId, baselineDisplayModeId, baselineSpec)
+            }
             if (baselineDisplayId == activeDisplayId &&
                 isIdle &&
                 resolvedBaseline != null &&

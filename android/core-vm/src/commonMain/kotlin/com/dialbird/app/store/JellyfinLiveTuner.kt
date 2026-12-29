@@ -63,7 +63,7 @@ internal class JellyfinLiveTuner(
     private class Tuner(val slotId: Int, val channelId: String, val config: JellyfinConfig) {
         var opening: Deferred<JellyfinPlaybackPlan>? = null
         var plan: JellyfinPlaybackPlan? = null
-        var liveStreamId = ""
+        val liveStreamIds = linkedSetOf<String>()
         var wasActive = false
         var expiry: Job? = null
         var closing: Job? = null
@@ -72,6 +72,8 @@ internal class JellyfinLiveTuner(
     private val scope = CoroutineScope(SupervisorJob() + serial)
     private val tuners = ArrayList<Tuner>()
     private var slotObserver: Job? = null
+    private var retryJob: Job? = null
+    private val releasing = mutableSetOf<String>()
 
     /** The channel in each slot whose original stream failed to play. Its next attempt asks for a conversion. */
     private val failedDirect = HashMap<Int, String>()
@@ -175,8 +177,11 @@ internal class JellyfinLiveTuner(
     private fun close(tuner: Tuner): Job = tuner.closing ?: scope.launch {
         tuner.expiry?.cancel()
         tuner.opening?.join()
-        val id = tuner.liveStreamId
-        if (id.isNotEmpty() && server.close(tuner.config, id)) forget { it.endsWith(" $id") }
+        for (id in tuner.liveStreamIds) {
+            if (server.close(tuner.config, id)) {
+                forget { it.endsWith(" ${tuner.config.serverUrl} $id") }
+            } else scheduleRetry()
+        }
         tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }
             ?.let { server.stopTranscode(tuner.config, it.playSessionId) }
         tuners -= tuner
@@ -191,21 +196,47 @@ internal class JellyfinLiveTuner(
 
     /** Closes tuners that an earlier run left open, for example because the app was killed. */
     fun closeLeftovers(): Job = scope.launch {
-        val saved = prefs.getStringSet(PREF_OPEN_TUNERS)
-        if (saved.isEmpty()) return@launch
-        val current = config()
-        val held = tuners.map { it.liveStreamId }
-        for (entry in saved) {
-            val (openedAt, serverUrl, id) = entry.split(' ', limit = 3)
-            if (id in held) continue
-            val expired = nowMs() - openedAt.toLong() > LEFTOVER_LIFETIME_MS
-            if (expired || (serverUrl == current.serverUrl && server.close(current, id))) forget { it == entry }
+        if (retrySavedReleases()) scheduleRetry()
+    }
+
+    private fun scheduleRetry() {
+        if (retryJob?.isActive == true) return
+        retryJob = scope.launch {
+            for (pause in listOf(5_000L, 20_000L, 60_000L)) {
+                delay(pause)
+                if (!retrySavedReleases()) break
+            }
         }
+    }
+
+    private suspend fun retrySavedReleases(): Boolean {
+        val saved = prefs.getStringSet(PREF_OPEN_TUNERS)
+        if (saved.isEmpty()) return false
+        val current = config()
+        var retry = false
+        for (entry in saved) {
+            val fields = entry.split(' ', limit = 3)
+            val openedAt = fields.firstOrNull()?.toLongOrNull()
+            if (fields.size != 3 || openedAt == null || nowMs() - openedAt > LEFTOVER_LIFETIME_MS) {
+                forget { it == entry }
+                continue
+            }
+            val serverUrl = fields[1]
+            val id = fields[2]
+            if (serverUrl != current.serverUrl || tuners.any { it.config.serverUrl == serverUrl && id in it.liveStreamIds }) continue
+            if (!releasing.add(entry)) continue
+            try {
+                if (server.close(current, id)) forget { it == entry } else retry = true
+            } finally {
+                releasing.remove(entry)
+            }
+        }
+        return retry
     }
 
     /** Saved at once, so that a tuner can still be closed after the app was killed. The token is not saved. */
     private fun remember(tuner: Tuner, liveStreamId: String) {
-        tuner.liveStreamId = liveStreamId
+        if (!tuner.liveStreamIds.add(liveStreamId)) return
         val entry = "${nowMs()} ${tuner.config.serverUrl} $liveStreamId"
         prefs.edit(commit = true) { putStringSet(PREF_OPEN_TUNERS, prefs.getStringSet(PREF_OPEN_TUNERS) + entry) }
     }

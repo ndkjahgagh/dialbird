@@ -8,7 +8,9 @@ import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.VideoAspectMode
@@ -19,6 +21,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.SavedRecordingPlaybackState
+import com.dialbird.app.ui.SavedRecordingTracks
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +32,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -70,9 +77,11 @@ class WindowsSavedRecordingPlayer(
     internal val engine = LibMpvPlaybackEngine(
         paths = paths,
         cacheSubdirName = "mpv-saved-cache",
+        // This player renders to the SDR frame canvas and must never adopt live HDR markers.
+        displayHdrController = WindowsDisplayHdrController(initialAutoToggleEnabled = false),
         // Saved recordings do not need a redundant WinMM hotplug poller when the app already monitors endpoints.
         audioEndpointMonitor = null,
-        extraAllowedLocalRootsProvider = { listOf(WindowsRecordingStorage.resolveConfiguredRootDir(paths, effectivePrefs)) },
+        extraAllowedLocalRootsProvider = { WindowsRecordingStorage.savedPlaybackRoots(paths, effectivePrefs, recordingId) },
         sharedPlaybackProxy = sharedProxy,
     )
     private val slot = engine.acquireSlot(SAVED_SLOT_ID)
@@ -85,6 +94,24 @@ class WindowsSavedRecordingPlayer(
 
     private val _state = MutableStateFlow(SavedRecordingPlaybackState())
     override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
+    override val tracks: StateFlow<SavedRecordingTracks> = engine.slots
+        .map { slots ->
+            val current = slots[SAVED_SLOT_ID]
+            SavedRecordingTracks(current?.audioTracks.orEmpty(), current?.subtitleTracks.orEmpty())
+        }
+        .stateIn(scope, SharingStarted.WhileSubscribed(), SavedRecordingTracks())
+
+    override fun selectTrack(type: TrackType, option: MediaTrackOption?) {
+        if (released.get()) return
+        val current = engine.slots.value[SAVED_SLOT_ID] ?: return
+        val choices = when (type) {
+            TrackType.AUDIO -> current.audioTracks
+            TrackType.TEXT -> current.subtitleTracks
+            else -> return
+        }
+        if (option != null && option !in choices) return
+        slot.selectTrack(type, option?.trackId)
+    }
 
     // Guarded strictly by jobLock so setMediaItems, appendMediaItems, seekTo, advancePart, and openPart never race.
     private val rawUris = ArrayList<String>()
@@ -100,7 +127,14 @@ class WindowsSavedRecordingPlayer(
     @Volatile private var openSeq = 0L
     @Volatile private var activePartGeneration = 0L
     // Capture length at open, before a fixed-length HTTP snapshot can fall behind the server.
-    private var openedHttpBytes: Long? = null
+    private var openedRemoteBytes: Long? = null
+    private val localParts = mutableMapOf<Int, LocalRecordingSnapshot?>()
+    private val openingFile = java.util.concurrent.atomic.AtomicReference<LocalRecordingLease?>()
+
+    private fun releaseOpeningFile() {
+        openingFile.getAndSet(null)?.close()
+    }
+
     private var smbProxy: SmbLoopbackHttpProxy? = null
     private val proxyLock = Any()
     private val jobLock = Any()
@@ -125,6 +159,9 @@ class WindowsSavedRecordingPlayer(
     private val listener = object : PlaybackEngineListener {
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
             if (slotId != SAVED_SLOT_ID || released.get()) return
+            if (status == SlotPlaybackStatus.READY || status == SlotPlaybackStatus.ERROR ||
+                status == SlotPlaybackStatus.ENDED
+            ) releaseOpeningFile()
             when (status) {
                 SlotPlaybackStatus.BUFFERING -> _state.update { it.copy(isBuffering = true, playWhenReady = wantPlay, hasError = false) }
                 SlotPlaybackStatus.READY -> {
@@ -143,6 +180,7 @@ class WindowsSavedRecordingPlayer(
 
         override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
             if (slotId != SAVED_SLOT_ID) return
+            releaseOpeningFile()
             _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
         }
     }
@@ -161,8 +199,9 @@ class WindowsSavedRecordingPlayer(
     }
 
     fun applyEngineConfig(config: PlayerEngineConfig) {
-        activeEngineConfig = config
-        engine.applyLiveSettings(SAVED_SLOT_ID, config, VideoAspectMode.FIT)
+        val normalized = config.normalized()
+        activeEngineConfig = normalized
+        engine.applyLiveSettings(SAVED_SLOT_ID, normalized, VideoAspectMode.FIT)
     }
 
     /** M246: Applies app media volume fraction to the saved-recording engine and active slot. */
@@ -178,8 +217,9 @@ class WindowsSavedRecordingPlayer(
     fun setMuted(muted: Boolean) {
         currentMuted = muted
         engine.setSlotMute(SAVED_SLOT_ID, muted || currentVolumeFraction <= 0.001f)
-        slot.setVolume(if (muted) 0f else currentVolumeFraction)
     }
+
+    internal fun toggleMuted(): Boolean = (!currentMuted).also(::setMuted)
 
     internal fun currentVolumeFractionForTest(): Float = currentVolumeFraction
     internal fun isMutedForTest(): Boolean = currentMuted
@@ -195,7 +235,9 @@ class WindowsSavedRecordingPlayer(
             repeat(uriStrings.size) { partDurations.add(0L) }
             openSeq++
             activePartGeneration = 0L
-            openedHttpBytes = null
+            openedRemoteBytes = null
+            localParts.clear()
+            releaseOpeningFile()
             partEnded = false
             lastEndedResumePosMs = 0L
             currentPartIdx = startPartIndex.coerceIn(0, (uriStrings.size - 1).coerceAtLeast(0))
@@ -328,6 +370,7 @@ class WindowsSavedRecordingPlayer(
             pollJob = null
         }
         engine.removeListener(listener)
+        releaseOpeningFile()
         onReleased?.invoke(this)
         scope.cancel()
         val finishTeardown = {
@@ -348,6 +391,15 @@ class WindowsSavedRecordingPlayer(
         } else {
             finishTeardown()
         }
+    }
+
+    private fun verifiedLocalPart(uri: String): File? {
+        val path = MpvSlotSecurity.resolveVerifiedLocalFilePath(uri) ?: return null
+        val file = File(path)
+        // Segment playlists rotate independently of their media. Keep using their aggregate size.
+        if (file.extension.equals("m3u8", ignoreCase = true)) return null
+        val roots = listOf(paths.recordingsDir) + WindowsRecordingStorage.savedPlaybackRoots(paths, effectivePrefs, recordingId)
+        return file.takeIf { MpvSlotSecurity.isVerifiedLocalFile(uri, roots) { false } }
     }
 
     private fun measurePartBytes(rawUri: String?): Long {
@@ -392,8 +444,10 @@ class WindowsSavedRecordingPlayer(
             val rel = SmbRecordingStorage.parseSmbRelativePathString(rawUri)
                 ?: smbRelativePath.takeIf { it.isNotBlank() }
                 ?: return 0L
-            val cfg = smbSecretStore.getSmbDvrConfig()
-            if (!cfg.isConfigured) return 0L
+            val cfg = runCatching { smbSecretStore.getSmbDvrConfig() }.getOrNull() ?: return 0L
+            if (!cfg.isConfigured ||
+                (expectedTargetId.isNotBlank() && SmbRecordingStorage.computeTargetId(cfg) != expectedTargetId)
+            ) return 0L
             return runCatching { SmbRecordingStorage.recordingByteSize(cfg, rel) }.getOrNull() ?: 0L
         }
         val file = runCatching {
@@ -461,11 +515,11 @@ class WindowsSavedRecordingPlayer(
             val isRemoteOrHttp = isSmbPart ||
                 currentUri?.startsWith("http://", ignoreCase = true) == true ||
                 currentUri?.startsWith("https://", ignoreCase = true) == true
-            val httpSnapshot = openedHttpBytes
+            val openedBytes = openedRemoteBytes ?: localParts[partIdxSnapshot]?.bytes
             val isHttp = isRemoteOrHttp && !isSmbPart
             chasePlayJob = scope.launch {
                 if (!isActive || released.get()) return@launch
-                if (!isGrowingProvider() && httpSnapshot == null) {
+                if (!isGrowingProvider() && openedBytes == null) {
                     val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
                     if (stillCurrent) {
                         _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = true) }
@@ -474,7 +528,7 @@ class WindowsSavedRecordingPlayer(
                 }
                 // Baseline byte measurement executes strictly on Dispatchers.IO, never the event thread.
                 val waitStartedAtMs = System.nanoTime() / 1_000_000L
-                var baselineBytes = httpSnapshot ?: measurePartBytes(currentUri)
+                var baselineBytes = openedBytes ?: measurePartBytes(currentUri)
                 if (!isActive || released.get() || openSeq != expectedSeq) return@launch
                 _state.update { it.copy(isBuffering = true, playWhenReady = wantPlay, isEnded = false) }
                 var pollAttempt = 0
@@ -499,7 +553,7 @@ class WindowsSavedRecordingPlayer(
                     val updatedBytes = measurePartBytes(currentUri)
                     if (!isActive || released.get() || openSeq != expectedSeq || !wantPlay) return@launch
                     // A failed HEAD followed by a successful one is not evidence of growth.
-                    if (isHttp && baselineBytes <= 0L) baselineBytes = updatedBytes
+                    if (isRemoteOrHttp && baselineBytes <= 0L) baselineBytes = updatedBytes
                     val stillGrowing = isGrowingProvider()
                     val elapsedWaitMs = (System.nanoTime() / 1_000_000L - waitStartedAtMs).coerceAtLeast(0L)
                     // M249: Batch live-edge growth for HTTP/SMB fixed-Content-Length sources before reopening.
@@ -529,7 +583,7 @@ class WindowsSavedRecordingPlayer(
                             openPart(finalNext, 0L, autoPlay = true)
                             return@launch
                         }
-                        if ((!isHttp || baselineBytes > 0L) && measurePartBytes(currentUri) > baselineBytes) {
+                        if ((!isRemoteOrHttp || baselineBytes > 0L) && measurePartBytes(currentUri) > baselineBytes) {
                             synchronized(jobLock) {
                                 if (!released.get() && openSeq == expectedSeq && isActive && wantPlay) {
                                     openPartLocked(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
@@ -568,7 +622,9 @@ class WindowsSavedRecordingPlayer(
         val previousOpenJob = openJob
         previousOpenJob?.cancel()
         val mySeq = ++openSeq
-        openedHttpBytes = null
+        val tracked = localParts.containsKey(partIndex)
+        val previous = localParts[partIndex]
+        openedRemoteBytes = null
         partEnded = false
         currentPartIdx = partIndex
         pendingSeekMs = startPosMs.takeIf { it > 0L }
@@ -584,7 +640,7 @@ class WindowsSavedRecordingPlayer(
                 }
                 return@launch
             }
-            val resolved = resolveUriForMpv(rawUri)
+            val resolved = resolveUriForMpv(rawUri, mySeq)
             if (!isActive || released.get() || openSeq != mySeq || resolved.url.isBlank()) {
                 if (released.get()) {
                     closeSmbProxy()
@@ -608,12 +664,30 @@ class WindowsSavedRecordingPlayer(
             } else null
             if (!isActive || released.get() || openSeq != mySeq) return@launch
             openPartObserverForTest?.invoke(partIndex, resolved.url, effectiveAllowPrivateLan)
+            // Recheck the open file, even if capture has since completed or the user has paused.
+            val local = if (tracked || isGrowingProvider()) verifiedLocalPart(rawUri) else null
+            val lease = local?.let(LocalRecordingLease::acquire)
             val (effectiveStartPos, effectivePlayWhenReady) = synchronized(jobLock) {
-                if (released.get() || openSeq != mySeq) return@launch
+                if (released.get() || openSeq != mySeq) {
+                    lease?.close()
+                    return@launch
+                }
+                if (tracked && (previous == null || lease?.snapshot?.continues(previous) != true)) {
+                    // A larger file at the same path need not belong to the same recording.
+                    lease?.close()
+                    partEnded = true
+                    wantPlay = false
+                    _state.update {
+                        it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = false, hasError = true)
+                    }
+                    return@launch
+                }
+                if (local != null) localParts[partIndex] = lease?.snapshot
+                openingFile.getAndSet(lease)?.close()
                 val start = pendingSeekMs ?: startPosMs
                 pendingSeekMs = null
                 activePartGeneration = mySeq
-                openedHttpBytes = openedBytes
+                openedRemoteBytes = openedBytes
                 start to wantPlay
             }
             val currentCfg = engineConfigProvider().normalized()
@@ -646,6 +720,9 @@ class WindowsSavedRecordingPlayer(
                 slot.setPlaybackSpeed(currentSpeed)
                 // A press between reading wantPlay and slot.open() reached the slot too early to count.
                 if (wantPlay != effectivePlayWhenReady) slot.setPlayWhenReady(wantPlay)
+            } catch (failure: Throwable) {
+                if (openingFile.compareAndSet(lease, null)) lease?.close()
+                throw failure
             } finally {
                 if (released.get()) {
                     closeSmbProxy()
@@ -655,7 +732,7 @@ class WindowsSavedRecordingPlayer(
         }
     }
 
-    private fun resolveUriForMpv(rawUri: String): ResolvedUri {
+    private fun resolveUriForMpv(rawUri: String, requestSeq: Long): ResolvedUri {
         if (rawUri.startsWith("smb://", ignoreCase = true)) {
             val rel = SmbRecordingStorage.parseSmbRelativePathString(rawUri)
                 ?: smbRelativePath.takeIf { it.isNotBlank() }
@@ -682,6 +759,14 @@ class WindowsSavedRecordingPlayer(
                     configProvider = { smbSecretStore.getSmbDvrConfig() },
                     fileName = "recording.ts",
                     expectedTargetId = expectedTargetId,
+                    onResponseLength = if (!isGrowingProvider()) null else { bytes ->
+                        // Use the length served by this particular route, not a later NAS stat at EOF.
+                        synchronized(jobLock) {
+                            if (activePartGeneration == requestSeq && openSeq == requestSeq && bytes > 0L) {
+                                openedRemoteBytes = bytes
+                            }
+                        }
+                    },
                 ).orEmpty()
                 if (released.get()) {
                     closeSmbProxy()
@@ -700,30 +785,39 @@ class WindowsSavedRecordingPlayer(
     private fun startPositionPoll() {
         val job = scope.launch {
             while (isActive && !released.get()) {
+                // A paused seek updates state directly. Once duration is known, wait for a
+                // playback transition instead of querying libmpv and allocating at 4 Hz.
+                val state = _state.first {
+                    !it.isEnded && !it.hasError &&
+                        (it.playWhenReady || it.isPlaying || it.durationMs <= 0L)
+                }
                 val (isOpening, polledGen, polledPart) = synchronized(jobLock) {
                     Triple(openJob?.isActive == true, activePartGeneration, currentPartIdx)
                 }
                 if (!isOpening && polledGen > 0L) {
                     val pos = slot.currentPositionMs()
                     val dur = slot.durationMs()
-                    if ((pos != null || dur != null) && polledGen == activePartGeneration && polledPart == currentPartIdx) {
-                        val snapshotParts = synchronized(jobLock) {
-                            if (dur != null && dur > 0L && polledPart in partDurations.indices) {
-                                partDurations[polledPart] = maxOf(partDurations[polledPart], dur)
-                            }
+                    if (pos != null || dur != null) synchronized(jobLock) {
+                        if (polledGen != activePartGeneration || polledPart != currentPartIdx) return@synchronized
+                        val snapshot: List<Long>? = if (dur != null && polledPart in partDurations.indices &&
+                            dur > partDurations[polledPart]
+                        ) {
+                            partDurations[polledPart] = dur
                             partDurations.toList()
-                        }
+                        } else null
                         _state.update { cur ->
-                            cur.copy(
+                            if (snapshot == null && cur.currentPartIndex == polledPart &&
+                                (pos == null || pos == cur.currentPositionMs) && (dur == null || dur == cur.durationMs)
+                            ) cur else cur.copy(
                                 currentPartIndex = polledPart,
                                 currentPositionMs = pos ?: cur.currentPositionMs,
                                 durationMs = dur ?: cur.durationMs,
-                                partDurationsMs = snapshotParts,
+                                partDurationsMs = snapshot ?: cur.partDurationsMs,
                             )
                         }
                     }
                 }
-                delay(250L)
+                delay(if (state.playWhenReady || state.isPlaying) 250L else 1_000L)
             }
         }
         synchronized(jobLock) {

@@ -178,14 +178,18 @@ object DialbirdAudioCapabilities {
     private val KNOWN_DEVICE_ENCODINGS: IntArray by lazy { buildKnownDeviceEncodings() }
 
     private val BLUETOOTH_AUDIO_DEVICE_TYPES: Set<Int> by lazy {
-        setOf(
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_HEARING_AID,
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER,
-            AudioDeviceInfo.TYPE_BLE_BROADCAST,
-        )
+        buildSet {
+            add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+            add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            add(AudioDeviceInfo.TYPE_HEARING_AID)
+            if (Build.VERSION.SDK_INT >= 31) {
+                add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+                add(AudioDeviceInfo.TYPE_BLE_SPEAKER)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(AudioDeviceInfo.TYPE_BLE_BROADCAST)
+            }
+        }
     }
 
     fun isBluetoothAudioDeviceType(type: Int): Boolean = type in BLUETOOTH_AUDIO_DEVICE_TYPES
@@ -316,8 +320,10 @@ object DialbirdAudioCapabilities {
         encoding == AudioFormat.ENCODING_PCM_16BIT ||
             encoding == AudioFormat.ENCODING_PCM_8BIT ||
             encoding == AudioFormat.ENCODING_PCM_FLOAT ||
-            encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
-            encoding == AudioFormat.ENCODING_PCM_32BIT
+            (Build.VERSION.SDK_INT >= 31 && (
+                encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
+                    encoding == AudioFormat.ENCODING_PCM_32BIT
+                ))
 
     /** `M253`: Returns `true` when [capabilities] supports at least one compressed/encoded bitstream format. */
     fun supportsAnyEncodedBitstream(capabilities: AudioCapabilities): Boolean =

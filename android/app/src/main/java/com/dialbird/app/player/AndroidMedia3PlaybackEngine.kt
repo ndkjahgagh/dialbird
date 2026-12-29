@@ -1,8 +1,8 @@
 package com.dialbird.app.player
 
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.core.net.toUri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -29,14 +29,42 @@ import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 
-/**
- * Weakly-scoped bridge exposing Media3 Slot 0's native [Cue] list (preserving [Cue.bitmap]) and
- * HDR dimming metadata to platform Compose overlays without leaking [IptvPlayerPool] instances.
- */
+/** Small FIFO of bitmap payloads for the shared presentation queue. Guarded by the bridge lock. */
+internal class SubtitleBitmapHistory<T : Any>(
+    private val maxPixels: Long = 2 * PgsMergeSubtitleParserFactory.MAX_MERGED_PIXELS,
+    private val maxEntries: Int = 2 * PgsMergeSubtitleParserFactory.MAX_MERGED_CUES,
+) {
+    private val entries = LinkedHashMap<Long, Pair<T, Long>>()
+    private var nextId = 0L
+    private var retainedPixels = 0L
+
+    fun retain(value: T, pixels: Long): Long? {
+        if (pixels !in 1L..maxPixels || maxEntries <= 0) return null
+        while (entries.size >= maxEntries || retainedPixels > maxPixels - pixels) {
+            val oldest = entries.entries.first()
+            retainedPixels -= oldest.value.second
+            entries.remove(oldest.key)
+        }
+        retainedPixels += pixels
+        val id = ++nextId
+        entries[id] = value to pixels
+        return id
+    }
+
+    operator fun get(id: Long): T? = entries[id]?.first
+
+    fun clear() {
+        entries.clear()
+        retainedPixels = 0L
+        // Never reuse a delayed token across a slot or channel change.
+    }
+}
+
+/** Keep bitmap payloads and HDR metadata outside the shared, platform-independent cue queue. */
 @OptIn(UnstableApi::class)
 internal object NativeSubtitleCueBridge {
     data class Slot0CueSnapshot(
-        val cues: List<Cue> = emptyList(),
+        val generation: Long = 0L,
         val isMedia3Slot0Active: Boolean = false,
         val hdrFormat: String = "SDR",
         val pgsHdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT,
@@ -44,6 +72,8 @@ internal object NativeSubtitleCueBridge {
 
     private val lock = Any()
     private var ownerRef: WeakReference<IptvPlayerPool>? = null
+    private val history = SubtitleBitmapHistory<Cue>()
+    private var generation = 0L
     private val _slot0State = MutableStateFlow(Slot0CueSnapshot())
     val slot0State: StateFlow<Slot0CueSnapshot> = _slot0State.asStateFlow()
 
@@ -54,7 +84,9 @@ internal object NativeSubtitleCueBridge {
     ) {
         synchronized(lock) {
             ownerRef = WeakReference(pool)
-            _slot0State.value = _slot0State.value.copy(
+            history.clear()
+            _slot0State.value = Slot0CueSnapshot(
+                generation = ++generation,
                 isMedia3Slot0Active = true,
                 hdrFormat = hdrFormat,
                 pgsHdrBrightnessPercent = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent),
@@ -62,21 +94,13 @@ internal object NativeSubtitleCueBridge {
         }
     }
 
-    fun updateSlot0Cues(
-        pool: IptvPlayerPool,
-        cues: List<Cue>,
-        hdrFormat: String,
-        brightnessPercent: Int,
-    ) {
-        synchronized(lock) {
-            ownerRef = WeakReference(pool)
-            _slot0State.value = Slot0CueSnapshot(
-                cues = cues,
-                isMedia3Slot0Active = true,
-                hdrFormat = hdrFormat,
-                pgsHdrBrightnessPercent = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent),
-            )
-        }
+    fun retainBitmap(pool: IptvPlayerPool, cue: Cue): Long? = synchronized(lock) {
+        if (ownerRef?.get() !== pool) return@synchronized null
+        history.retain(cue, PgsMergeSubtitleParserFactory.estimateCueBitmapPixels(cue))
+    }
+
+    fun bitmap(id: Long, playbackGeneration: Long): Cue? = synchronized(lock) {
+        if (generation != playbackGeneration || ownerRef?.get() == null) null else history[id]
     }
 
     fun updateSlot0HdrState(
@@ -98,7 +122,8 @@ internal object NativeSubtitleCueBridge {
             val owner = ownerRef?.get()
             if (owner == null || owner === pool) {
                 ownerRef = null
-                _slot0State.value = Slot0CueSnapshot()
+                history.clear()
+                _slot0State.value = Slot0CueSnapshot(generation = ++generation)
             }
         }
     }
@@ -190,7 +215,10 @@ class AndroidMedia3PlaybackEngine(
             listeners.forEach { it.onTracksChanged(slotIdx) }
         }
         pool.onCuesChanged = { slotIdx, cues ->
-            val mapped = cues.map(::toTextCue)
+            val mapped = cues.map { cue ->
+                val id = if (slotIdx == 0 && cue.bitmap != null) NativeSubtitleCueBridge.retainBitmap(pool, cue) else null
+                toTextCue(cue, id)
+            }
             listeners.forEach { it.onCuesChanged(slotIdx, mapped) }
             _slots.update { cur ->
                 val prev = cur[slotIdx]
@@ -479,7 +507,8 @@ class AndroidMedia3PlaybackEngine(
         }
     }
 
-    private fun toTextCue(cue: Cue): TextCue = TextCue(
+    private fun toTextCue(cue: Cue, bitmapId: Long?): TextCue = TextCue(
+        bitmapId = bitmapId,
         text = cue.text?.toString().orEmpty(),
         line = cue.line.takeIf { it != Cue.DIMEN_UNSET },
         position = cue.position.takeIf { it != Cue.DIMEN_UNSET },
@@ -597,7 +626,7 @@ class AndroidMedia3PlaybackEngine(
             runCatching {
                 val flags = (if (sub.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
                     (if (sub.isForced) C.SELECTION_FLAG_FORCED else 0)
-                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                MediaItem.SubtitleConfiguration.Builder(sub.url.toUri())
                     .setId("dialbird-sidecar-" + sub.streamId?.toString().orEmpty())
                     .setRoleFlags(if (sub.isHearingImpaired) C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND else 0)
                     .setMimeType(sub.mimeType)

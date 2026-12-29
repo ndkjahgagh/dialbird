@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -43,15 +42,18 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -64,6 +66,8 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.ui.DialbirdCheckGlyph
+import com.dialbird.app.ui.LocalReturnToFamily
+import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isConfirmKeyPress
@@ -97,110 +101,137 @@ internal fun WelcomeStep(
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val minViewportHeight = maxHeight
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
+        val textScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val columns = when {
+            maxWidth >= 620.dp * textScale -> 4
+            maxWidth >= 292.dp * textScale -> 2
+            else -> 1
+        }
+        val wide = columns == 4
+        val palette = LocalDialbirdColors.current
+        Box(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = minViewportHeight),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                Modifier.fillMaxWidth().heightIn(min = minViewportHeight),
-                contentAlignment = Alignment.Center,
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .clip(OnboardingWelcomeCardShape)
+                    .background(palette.card)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(palette.accent.copy(alpha = if (palette.isDark) 0.10f else 0.06f), Color.Transparent),
+                            endY = with(LocalDensity.current) { 160.dp.toPx() },
+                        ),
+                    )
+                    .border(1.dp, palette.cardDivider, OnboardingWelcomeCardShape)
+                    .padding(horizontal = if (wide) 24.dp else 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (wide) 10.dp else 8.dp),
             ) {
-                val palette = LocalDialbirdColors.current
-                Column(
-                    Modifier.widthIn(max = 780.dp).fillMaxWidth()
-                        .clip(OnboardingWelcomeCardShape)
-                        .drawWithCache {
-                            val sw = 1.dp.toPx()
-                            val half = sw / 2f
-                            val r = 18.dp.toPx()
-                            val cr = CornerRadius(r, r)
-                            val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
-                            val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
-                            val stroke = Stroke(width = sw)
-                            val topAccentH = 3.dp.toPx()
-                            val fill = palette.card
-                            val border = palette.borderSubtle.copy(alpha = 0.8f)
-                            val accent = palette.accent
-                            onDrawBehind {
-                                drawRoundRect(fill, cornerRadius = cr)
-                                drawRect(accent, Offset.Zero, Size(size.width, topAccentH))
-                                drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
-                            }
-                        }
-                        .padding(horizontal = 22.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        PlayBird(Modifier.size(46.dp))
-                        Text(
-                            stringResource(Res.string.onboarding_welcome_heading),
-                            color = DialbirdWhite,
-                            fontSize = 17.sp,
-                            lineHeight = 22.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                WelcomeIntroduction(wide)
+                Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        stringResource(Res.string.onboarding_welcome_body_1),
-                        color = DialbirdTextMuted,
+                        stringResource(Res.string.common_language),
+                        color = DialbirdWhite,
                         fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        style = TextStyle(lineBreak = LineBreak.Paragraph),
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
-                    Text(
-                        stringResource(Res.string.onboarding_welcome_body_2),
-                        color = DialbirdTextMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                    )
-                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            stringResource(Res.string.common_language),
-                            color = DialbirdWhite,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        FlowRow(
-                            modifier = Modifier.selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.common_system_default),
-                                selected = appLanguageTag.isEmpty(),
-                                accentTint = DialbirdGold,
-                                selectable = true,
-                                onClick = { onSelectLanguage(DialbirdLocales.SYSTEM_TAG) },
-                            )
-                            DialbirdLocales.SUPPORTED.forEach { localeOption ->
-                                DialbirdActionPill(
-                                    label = localeOption.endonym,
-                                    selected = appLanguageTag == localeOption.tag,
-                                    accentTint = DialbirdGold,
-                                    selectable = true,
-                                    onClick = { onSelectLanguage(localeOption.tag) },
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                    // Reserve each language's column so moving focus doesn't reshuffle the choices.
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().selectableGroup(),
+                        maxItemsInEachRow = columns,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         DialbirdActionPill(
-                            stringResource(Res.string.common_privacy_policy),
-                            focusRequester = privacyFocus,
-                            onClick = onPrivacy,
+                            label = stringResource(Res.string.common_system_default),
+                            selected = appLanguageTag.isEmpty(),
+                            accentTint = DialbirdGold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = Int.MAX_VALUE,
+                            selectable = true,
+                            onClick = { onSelectLanguage(DialbirdLocales.SYSTEM_TAG) },
                         )
+                        DialbirdLocales.SUPPORTED.forEach { localeOption ->
+                            DialbirdActionPill(
+                                label = localeOption.endonym,
+                                selected = appLanguageTag == localeOption.tag,
+                                accentTint = DialbirdGold,
+                                modifier = Modifier.weight(1f),
+                                maxLines = Int.MAX_VALUE,
+                                selectable = true,
+                                onClick = { onSelectLanguage(localeOption.tag) },
+                            )
+                        }
                     }
                 }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (PlatformSystemInfo.sdkInt > 0) {
+                        LocalReturnToFamily.current?.let { returnToFamily ->
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.family_exit_library),
+                                onClick = returnToFamily,
+                            )
+                        }
+                    }
+                    DialbirdActionPill(
+                        stringResource(Res.string.common_privacy_policy),
+                        focusRequester = privacyFocus,
+                        onClick = onPrivacy,
+                    )
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeIntroduction(wide: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (wide) {
+            val accent = DialbirdGold
+            Box(Modifier.size(116.dp).background(accent.copy(alpha = 0.08f), CircleShape), contentAlignment = Alignment.Center) {
+                PlayBird(Modifier.size(76.dp))
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!wide) PlayBird(Modifier.size(40.dp))
+                Text(
+                    stringResource(Res.string.onboarding_welcome_heading),
+                    color = DialbirdWhite,
+                    fontSize = if (wide) 21.sp else 18.sp,
+                    lineHeight = if (wide) 26.sp else 23.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            }
+            Text(
+                stringResource(Res.string.onboarding_welcome_body_1),
+                color = DialbirdWhite,
+                fontSize = if (wide) 15.sp else 14.sp,
+                lineHeight = if (wide) 21.sp else 20.sp,
+                style = TextStyle(lineBreak = LineBreak.Paragraph),
+            )
+            Text(
+                stringResource(Res.string.onboarding_welcome_body_2),
+                color = DialbirdTextMuted,
+                fontSize = if (wide) 14.sp else 13.sp,
+                lineHeight = if (wide) 20.sp else 18.sp,
+                style = TextStyle(lineBreak = LineBreak.Paragraph),
+            )
         }
     }
 }
@@ -211,6 +242,7 @@ internal fun ModulesStep(
     modules: EnabledAppModules,
     showValidationError: Boolean,
     validationErrorSeq: Int = 0,
+    compact: Boolean = false,
     onUpdateModules: (EnabledAppModules) -> Unit,
 ) {
     val scrollState = rememberScrollState()
@@ -226,11 +258,14 @@ internal fun ModulesStep(
             .verticalScroll(scrollState),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = stringResource(Res.string.onboarding_modules_prompt),
-            color = DialbirdTextMuted,
-            fontSize = 13.sp,
-        )
+        val prompt: @Composable () -> Unit = {
+            Text(
+                text = stringResource(Res.string.onboarding_modules_prompt),
+                color = DialbirdTextMuted,
+                fontSize = 13.sp,
+            )
+        }
+        if (!compact) prompt()
         if (showValidationError) {
             val palette = LocalDialbirdColors.current
             Box(
@@ -300,6 +335,7 @@ internal fun ModulesStep(
             accentColor = DialbirdGold,
             onClick = { onUpdateModules(modules.copy(iptvVod = !modules.iptvVod)) },
         )
+        if (compact) prompt()
     }
 }
 
@@ -466,7 +502,7 @@ internal fun SelectableChoiceTile(
             )
             .heightIn(min = 52.dp)
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = if (LocalDensity.current.fontScale > 1.3f) Alignment.Top else Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(
@@ -494,9 +530,10 @@ internal fun SelectableChoiceTile(
             if (subtitle.isNotBlank()) {
                 Text(
                     text = subtitle,
-                    color = DialbirdTextSubtle,
-                    fontSize = 11.sp,
-                    maxLines = 1,
+                    color = DialbirdTextMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

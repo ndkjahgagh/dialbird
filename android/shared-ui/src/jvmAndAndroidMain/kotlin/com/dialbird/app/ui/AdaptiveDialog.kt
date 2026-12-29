@@ -1,6 +1,7 @@
 package com.dialbird.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,7 +19,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -42,6 +43,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -57,6 +59,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -69,7 +72,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import com.dialbird.app.ui.theme.CinemaTokens
@@ -93,6 +95,7 @@ fun AdaptiveDialog(
     onDismissRequest: () -> Unit,
     maxWidth: Dp = 640.dp,
     alignEnd: Boolean = false,
+    secure: Boolean = false,
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     val density = LocalDensity.current
@@ -122,7 +125,7 @@ fun AdaptiveDialog(
         16.dp
     }
 
-    Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismissRequest, properties = adaptiveDialogProperties(secure)) {
         ProvidePlatformBackHost {
             // Desktop scenes can receive Escape without a window navigation dispatcher.
             // Register dismissal first so nested back handlers still take precedence.
@@ -130,33 +133,38 @@ fun AdaptiveDialog(
                 PlatformBackHandler(onBack = onDismissRequest)
             }
             PlatformDialogDecorEffect()
+            if (secure) PlatformDialogWindowEffect()
             val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
             val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
-            if (alignEnd && isTv) {
+            val atEnd = alignEnd && isTv
+            val fillWindow = PlatformSystemInfo.sdkInt > 0 || atEnd
+            val frame = if (fillWindow) Modifier.fillMaxSize() else Modifier
+            Box(frame.dialbirdPlatformBackDispatch().desktopTvDpadFocusFallback(isTv)) {
+                // A full-window dialog has no native outside region. Keep the backdrop out of
+                // keyboard focus and behind the panel so inside taps never dismiss the dialog.
+                if (fillWindow) {
+                    Spacer(Modifier.matchParentSize().pointerInput(onDismissRequest) {
+                        detectTapGestures { onDismissRequest() }
+                    })
+                }
+                val margins = if (fillWindow) {
+                    Modifier.padding(horizontal = horizontalMargin / 2, vertical = verticalMargin / 2)
+                } else Modifier
                 Box(
-                    Modifier
-                        .fillMaxSize()
-                        .dialbirdPlatformBackDispatch()
-                        .imePadding()
-                        .padding(horizontal = horizontalMargin / 2, vertical = verticalMargin / 2),
-                    contentAlignment = Alignment.CenterEnd,
+                    frame.safeDrawingPadding().then(margins),
+                    contentAlignment = if (atEnd) Alignment.CenterEnd else Alignment.Center,
                 ) {
                     BoxWithConstraints(
-                        Modifier.widthIn(max = panelWidth).heightIn(max = panelHeight).fillMaxHeight(),
-                        contentAlignment = Alignment.TopCenter,
+                        Modifier
+                            .widthIn(max = panelWidth)
+                            .heightIn(max = panelHeight)
+                            .then(if (atEnd) Modifier.fillMaxHeight() else Modifier)
+                            // Participate in hit testing even in empty panel padding.
+                            .pointerInput(Unit) { },
+                        contentAlignment = if (atEnd) Alignment.TopCenter else Alignment.Center,
                         content = content,
                     )
                 }
-            } else {
-                BoxWithConstraints(
-                    Modifier
-                        .dialbirdPlatformBackDispatch()
-                        .imePadding()
-                        .widthIn(max = panelWidth)
-                        .heightIn(max = panelHeight),
-                    contentAlignment = Alignment.Center,
-                    content = content,
-                )
             }
         }
     }
@@ -165,11 +173,13 @@ fun AdaptiveDialog(
 /**
  * Standard 3-zone dialog scaffold (pinned header, weight(1f, fill = false) flexible body, pinned footer)
  * so action footers stay reachable when the soft keyboard opens or lists grow tall (U-H3, UI-P0-13, UI-P1-19).
+ * A null title lets a short, scrollable body host its own heading. The caller should
+ * keep a dismissal action in the footer when omitting the pinned header.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun AdaptiveDialogScaffold(
-    title: String,
+    title: String?,
     onDismissRequest: () -> Unit,
     maxWidth: Dp = 600.dp,
     dismissEnabled: Boolean = true,
@@ -177,6 +187,7 @@ fun AdaptiveDialogScaffold(
     initialFocusRequester: FocusRequester? = null,
     autoFocusCloseOnTv: Boolean = false,
     alignEnd: Boolean = false,
+    secure: Boolean = false,
     headerAction: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
@@ -185,12 +196,36 @@ fun AdaptiveDialogScaffold(
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val fallbackCloseFocus = remember { FocusRequester() }
     val resolvedCloseFocus = closeFocusRequester ?: fallbackCloseFocus
-    val targetInitialFocus = initialFocusRequester ?: if (autoFocusCloseOnTv) resolvedCloseFocus else null
-    AdaptiveDialog(onDismissRequest = { if (dismissEnabled) onDismissRequest() }, maxWidth = maxWidth, alignEnd = alignEnd) {
+    // Desktop Escape dispatch needs a focused child even if a mouse opened the dialog.
+    val desktop = PlatformSystemInfo.sdkInt == 0
+    val targetInitialFocus = initialFocusRequester ?: resolvedCloseFocus.takeIf {
+        autoFocusCloseOnTv || (desktop && title != null && headerAction == null && dismissEnabled)
+    }
+    AdaptiveDialog(
+        onDismissRequest = { if (dismissEnabled) onDismissRequest() },
+        maxWidth = maxWidth,
+        alignEnd = alignEnd,
+        secure = secure,
+    ) {
+        // Keep the action targets intact when the keyboard or a short TV window limits the body.
+        val compactHeight = maxHeight < 340.dp
+        // Landscape IMEs can leave only 120 dp. Reserve the row and its touch target
+        // before allocating ornamental padding to a pinned header.
+        val shortHeader = maxHeight < 160.dp && title != null && footer == null
+        val verticalPadding = when {
+            shortHeader -> 2.dp
+            compactHeight -> 8.dp
+            else -> 18.dp
+        }
+        val sectionGap = when {
+            shortHeader -> 2.dp
+            compactHeight -> 5.dp
+            else -> 10.dp
+        }
         val windowInfo = LocalWindowInfo.current
         var initialFocusApplied by remember(targetInitialFocus) { mutableStateOf(false) }
         LaunchedEffect(targetInitialFocus, isTv, isKeyboardMode, windowInfo.isWindowFocused) {
-            if ((isTv || isKeyboardMode) && targetInitialFocus != null && !initialFocusApplied) {
+            if ((desktop || isTv || isKeyboardMode) && targetInitialFocus != null && !initialFocusApplied) {
                 val maxAttempts = if (windowInfo.isWindowFocused) 5 else 1
                 repeat(maxAttempts) {
                     if (initialFocusApplied) return@repeat
@@ -228,44 +263,46 @@ fun AdaptiveDialogScaffold(
                             drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
                         }
                     }
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = 18.dp, vertical = verticalPadding),
+                verticalArrangement = Arrangement.spacedBy(sectionGap),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = title,
-                        color = DialbirdWhite,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.2).sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                            .semantics { heading() },
-                    )
-                    if (headerAction != null) {
-                        headerAction()
-                    } else {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.common_close),
-                            focusRequester = resolvedCloseFocus,
-                            enabled = dismissEnabled,
-                            modifier = Modifier.focusProperties {
-                                start = FocusRequester.Cancel
-                                end = FocusRequester.Cancel
-                                up = FocusRequester.Cancel
-                            },
-                            onClick = onDismissRequest,
+                if (title != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = title,
+                            color = DialbirdWhite,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.2).sp,
+                            maxLines = if (shortHeader) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                                .semantics { heading() },
                         )
+                        if (headerAction != null) {
+                            headerAction()
+                        } else {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_close),
+                                focusRequester = resolvedCloseFocus,
+                                enabled = dismissEnabled,
+                                modifier = Modifier.focusProperties {
+                                    start = FocusRequester.Cancel
+                                    end = FocusRequester.Cancel
+                                    up = FocusRequester.Cancel
+                                },
+                                onClick = onDismissRequest,
+                            )
+                        }
                     }
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 }
-                Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 Column(
                     modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -348,6 +385,15 @@ class TvFocusRestoreScope(
 
     private var lastFocusedKey: String? = null
 
+    // Keep the saveable key outside snapshot state. Lazy items can create requesters and
+    // evict the oldest entry while composing. The saver reads this key only at save time.
+    private var savedKey: String? = null
+        get() = if (savedKeyState != null) savedKeyState.value else field
+        set(value) {
+            field = value
+            savedKeyState?.value = value
+        }
+
     private val keyedRequesters = LinkedHashMap<String, FocusRequester>(32, 0.75f, true)
 
     fun containsKey(key: String): Boolean = key in keyedRequesters
@@ -364,16 +410,14 @@ class TvFocusRestoreScope(
     }
 
     fun mark(key: String) {
-        savedKeyState?.value = key
+        savedKey = key
         lastFocusedKey = key
         lastFocused = rememberRequester(key)
     }
 
     fun evict(key: String) {
         val removed = keyedRequesters.remove(key)
-        if (savedKeyState?.value == key) {
-            savedKeyState.value = null
-        }
+        if (savedKey == key) savedKey = null
         if (lastFocusedKey == key || (removed != null && lastFocused === removed)) {
             lastFocused = null
             lastFocusedKey = null
@@ -384,7 +428,7 @@ class TvFocusRestoreScope(
         keyedRequesters.clear()
         lastFocused = null
         lastFocusedKey = null
-        savedKeyState?.value = null
+        savedKey = null
     }
 
     fun restoreTarget(): FocusRequester? {
@@ -393,11 +437,8 @@ class TvFocusRestoreScope(
             lastFocused = null
             lastFocusedKey = null
         }
-        val savedKey = savedKeyState?.value
-        if (savedKey != null && savedKey !in keyedRequesters) {
-            savedKeyState.value = null
-        }
-        return lastFocused ?: savedKeyState?.value?.let { keyedRequesters[it] }
+        // A lookup before the saved lazy item attaches is not an eviction.
+        return lastFocused ?: savedKey?.let { keyedRequesters[it] }
     }
 
     private fun trimToMaxEntries() {
@@ -411,9 +452,7 @@ class TvFocusRestoreScope(
     }
 
     private fun onEntryEvicted(key: String, requester: FocusRequester) {
-        if (savedKeyState?.value == key) {
-            savedKeyState.value = null
-        }
+        if (savedKey == key) savedKey = null
         if (lastFocusedKey == key || lastFocused === requester) {
             lastFocused = null
             lastFocusedKey = null
@@ -422,6 +461,15 @@ class TvFocusRestoreScope(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 128
+
+        internal val scopeSaver = Saver<TvFocusRestoreScope, Any>(
+            save = { it.savedKey },
+            restore = { restored ->
+                // Older versions saved the key inside a MutableState.
+                val key = if (restored is MutableState<*>) restored.value as? String else restored as? String
+                TvFocusRestoreScope().apply { savedKey = key }
+            },
+        )
     }
 }
 
@@ -434,8 +482,7 @@ fun rememberTvFocusRestoreScope(): TvFocusRestoreScope = remember { TvFocusResto
  */
 @Composable
 fun rememberSaveableTvFocusRestoreScope(): TvFocusRestoreScope {
-    val savedKey = rememberSaveable { mutableStateOf<String?>(null) }
-    return remember { TvFocusRestoreScope(savedKey) }
+    return rememberSaveable(saver = TvFocusRestoreScope.scopeSaver) { TvFocusRestoreScope() }
 }
 
 /**
@@ -504,21 +551,33 @@ fun DialbirdDatePickerDialog(
     onDismiss: () -> Unit,
 ) {
     val isTv = LocalIsTvDevice.current
-    val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    // Restrict the zero-IME D-pad stepper to TV; phones/tablets with keyboard input mode
+    // (or after typing in a form field) should keep the standard calendar DatePicker.
+    val useStepperPicker = isTv
+    var stepYear by remember(initialDate) { mutableStateOf(initialDate.year.coerceIn(2000, 2100)) }
+    var stepMonth by remember(initialDate) { mutableStateOf(initialDate.monthValue) }
+    var stepDay by remember(initialDate) { mutableStateOf(initialDate.dayOfMonth) }
+    val steppedDate = remember(stepYear, stepMonth, stepDay) {
+        val maxDay = java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth()
+        LocalDate.of(stepYear, stepMonth, stepDay.coerceIn(1, maxDay))
+    }
     val initialUtcMs = remember(initialDate) {
         initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
     }
     val pickerState = rememberDatePickerState(
         initialSelectedDateMillis = initialUtcMs,
-        initialDisplayMode = if (isTv || isKeyboardMode) DisplayMode.Input else DisplayMode.Picker,
+        initialDisplayMode = DisplayMode.Picker,
     )
     val palette = LocalDialbirdColors.current
-    val cancelFocus = remember { FocusRequester() }
+    val initialFocus = remember { FocusRequester() }
+    val yearLabel = stringResource(Res.string.settings_picker_year_label)
+    val monthLabel = stringResource(Res.string.settings_picker_month_label)
+    val dayLabel = stringResource(Res.string.settings_picker_day_label)
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onDismiss,
         maxWidth = 420.dp,
-        initialFocusRequester = cancelFocus,
+        initialFocusRequester = initialFocus,
         footer = {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -527,49 +586,155 @@ fun DialbirdDatePickerDialog(
             ) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_cancel),
-                    focusRequester = cancelFocus,
+                    focusRequester = if (useStepperPicker) null else initialFocus,
                     onClick = onDismiss,
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_confirm),
                     selected = true,
                     accentTint = DialbirdGold,
-                    enabled = pickerState.selectedDateMillis != null,
+                    enabled = useStepperPicker || pickerState.selectedDateMillis != null,
                     onClick = {
-                        val ms = pickerState.selectedDateMillis ?: return@DialbirdActionPill
-                        val chosen = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate()
-                        onDateSelected(chosen)
+                        if (useStepperPicker) {
+                            onDateSelected(steppedDate)
+                        } else {
+                            val ms = pickerState.selectedDateMillis ?: return@DialbirdActionPill
+                            val chosen = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate()
+                            onDateSelected(chosen)
+                        }
                     },
                 )
             }
         },
     ) {
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-            DatePicker(
-                state = pickerState,
-                title = null,
-                headline = null,
-                showModeToggle = true,
-                colors = DatePickerDefaults.colors(
-                    containerColor = palette.card,
-                    titleContentColor = palette.textPrimary,
-                    headlineContentColor = palette.textPrimary,
-                    weekdayContentColor = palette.textMuted,
-                    subheadContentColor = palette.textMuted,
-                    navigationContentColor = palette.textPrimary,
-                    yearContentColor = palette.textPrimary,
-                    currentYearContentColor = palette.accentText,
-                    selectedYearContentColor = palette.onAccent,
-                    selectedYearContainerColor = palette.accent,
-                    dayContentColor = palette.textPrimary,
-                    disabledDayContentColor = palette.textSubtle,
-                    selectedDayContentColor = palette.onAccent,
-                    selectedDayContainerColor = palette.accent,
-                    todayContentColor = palette.accentText,
-                    todayDateBorderColor = palette.accentText,
-                    dividerColor = palette.cardDivider,
-                ),
-            )
+        if (useStepperPicker) {
+            val activeLocale = rememberActiveDialbirdLocale()
+            val formattedDate = remember(steppedDate, activeLocale) {
+                com.dialbird.app.i18n.LocaleFormatters.formatDayDate(
+                    steppedDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+                    ZoneOffset.UTC,
+                    activeLocale,
+                )
+            }
+            val displayMonth = remember(steppedDate.monthValue, activeLocale) {
+                steppedDate.month.getDisplayName(java.time.format.TextStyle.SHORT_STANDALONE, activeLocale)
+            }
+            val maxDayInMonth = java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth()
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = formattedDate,
+                    color = DialbirdWhite,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = com.dialbird.app.ui.theme.TabularTextStyle,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(yearLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        DialbirdActionPill(
+                            label = "+",
+                            contentDescription = stringResource(Res.string.settings_picker_increase_a11y, yearLabel),
+                            focusRequester = initialFocus,
+                        ) {
+                            stepYear = (stepYear + 1).coerceAtMost(2100)
+                        }
+                        Text(
+                            text = stepYear.toString(),
+                            color = DialbirdWhite,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        )
+                        DialbirdActionPill(
+                            label = "−",
+                            contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, yearLabel),
+                        ) {
+                            stepYear = (stepYear - 1).coerceAtLeast(2000)
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(monthLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        DialbirdActionPill(
+                            label = "+",
+                            contentDescription = stringResource(Res.string.settings_picker_increase_a11y, monthLabel),
+                        ) {
+                            stepMonth = if (stepMonth >= 12) 1 else stepMonth + 1
+                            stepDay = stepDay.coerceIn(1, java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth())
+                        }
+                        Text(
+                            text = displayMonth,
+                            color = DialbirdWhite,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        DialbirdActionPill(
+                            label = "−",
+                            contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, monthLabel),
+                        ) {
+                            stepMonth = if (stepMonth <= 1) 12 else stepMonth - 1
+                            stepDay = stepDay.coerceIn(1, java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth())
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(dayLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        DialbirdActionPill(
+                            label = "+",
+                            contentDescription = stringResource(Res.string.settings_picker_increase_a11y, dayLabel),
+                        ) {
+                            stepDay = if (stepDay >= maxDayInMonth) 1 else stepDay + 1
+                        }
+                        Text(
+                            text = steppedDate.dayOfMonth.toString().padStart(2, '0'),
+                            color = DialbirdWhite,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        )
+                        DialbirdActionPill(
+                            label = "−",
+                            contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, dayLabel),
+                        ) {
+                            stepDay = if (stepDay <= 1) maxDayInMonth else stepDay - 1
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                DatePicker(
+                    state = pickerState,
+                    title = null,
+                    headline = null,
+                    showModeToggle = true,
+                    colors = DatePickerDefaults.colors(
+                        containerColor = palette.card,
+                        titleContentColor = palette.textPrimary,
+                        headlineContentColor = palette.textPrimary,
+                        weekdayContentColor = palette.textMuted,
+                        subheadContentColor = palette.textMuted,
+                        navigationContentColor = palette.textPrimary,
+                        yearContentColor = palette.textPrimary,
+                        currentYearContentColor = palette.accentText,
+                        selectedYearContentColor = palette.onAccent,
+                        selectedYearContainerColor = palette.accent,
+                        dayContentColor = palette.textPrimary,
+                        disabledDayContentColor = palette.textSubtle,
+                        selectedDayContentColor = palette.onAccent,
+                        selectedDayContainerColor = palette.accent,
+                        todayContentColor = palette.accentText,
+                        todayDateBorderColor = palette.accentText,
+                        dividerColor = palette.cardDivider,
+                    ),
+                )
+            }
         }
     }
 }
@@ -589,7 +754,11 @@ fun DialbirdTimePickerDialog(
 ) {
     val isTv = LocalIsTvDevice.current
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    val useStepperPicker = isTv || isKeyboardMode
+    // Dismissing the Android IME can leave a phone in keyboard mode. Keep
+    // its touch dial available, just like the calendar in the date picker.
+    val useStepperPicker = remember(isTv) {
+        isTv || (PlatformSystemInfo.sdkInt == 0 && isKeyboardMode)
+    }
     var stepHour by remember(initialHour) { mutableStateOf(initialHour.coerceIn(0, 23)) }
     var stepMinute by remember(initialMinute) { mutableStateOf(initialMinute.coerceIn(0, 59)) }
     val pickerState = rememberTimePickerState(

@@ -54,6 +54,7 @@ import com.dialbird.app.vm.core.LanOnboardingCallbacks
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CoroutineScope
@@ -684,6 +685,43 @@ class V355StoreRemediationTest {
         assertNotNull(skippedTitle)
         assertEquals(80_000L, engine.seekCalls.last().second)
     }
+
+    @Test
+    fun providerFlagsAreFilteredBeforeWatchlistReloadAndEditPublication() =
+        runIsolatedStoreTest { store, _, _, prefs, _, _ ->
+            val owner = store.uiState.value.activeProfile.id
+            fun entry(id: String, flag: Boolean?) = VodWatchlistItem(
+                profileId = owner, itemKey = "iptv_movie:source:$id", itemKind = "iptv_movie",
+                itemId = id, sourceId = "source", title = "Feature $id", isAdult = flag,
+            )
+            val rows = listOf(entry("1", true), entry("2", null), entry("3", false))
+            UxPreferencesStore.replaceVodWatchlistAll(prefs, rows + entry("4", false).copy(profileId = "other"))
+            store.submitParentPin("4321", create = true)
+            store.changeParentRules(store.uiState.value.parent.copy(blockAdult = true, lockReplays = false))
+            store.uiStateAccess.update {
+                it.copy(
+                    enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),
+                    modulesConfigured = true,
+                    vodWatchlist = rows,
+                    iptvVod = it.iptvVod.copy(
+                        categories = listOf(VodCategory("a", "Features", VodKind.MOVIE, isAdult = true)),
+                        selectedCategoryId = "a",
+                    ),
+                )
+            }
+            store.lockParentalControls()
+            assertTrue(store.uiState.value.iptvVod.categories.isEmpty())
+            assertNull(store.uiState.value.iptvVod.selectedCategoryId)
+            // Exercise the two publishers directly, before any later projection can mask a leak.
+            store.uxPersonalization.reloadUxAndProfilePrefs(owner)
+            assertEquals(listOf("3"), store.uiState.value.vodWatchlist.map { it.itemId })
+            assertTrue(store.uxPersonalization.toggleVodWatchlist(entry("5", false)))
+            assertEquals(setOf("3", "5"), store.uiState.value.vodWatchlist.map { it.itemId }.toSet())
+            store.uxPersonalization.reloadUxAndProfilePrefs("other")
+            assertEquals(setOf("3", "5"), store.uiState.value.vodWatchlist.map { it.itemId }.toSet())
+            assertNull(store.submitParentPin("4321", create = false))
+            assertEquals(setOf("1", "2", "3", "5"), store.uiState.value.vodWatchlist.map { it.itemId }.toSet())
+        }
 
     // ==================== P1-19: Watchlist Partial Restore on Unlock ====================
 

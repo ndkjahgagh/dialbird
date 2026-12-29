@@ -6,11 +6,15 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -115,6 +119,28 @@ private val MvHudFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, 
 private val MvNoticeBackdrop = CinemaGlassDarkPalette.warning.copy(alpha = 0.14f)
 private val MvNoticeBorder = CinemaGlassDarkPalette.warning.copy(alpha = 0.33f)
 
+@Composable
+internal fun BoxScope.MultiViewHudScrollFades(
+    canScrollBackward: Boolean,
+    canScrollForward: Boolean,
+    isRtl: Boolean,
+) {
+    Box(Modifier.matchParentSize()) {
+        if (canScrollBackward) {
+            Box(
+                Modifier.align(Alignment.CenterStart).width(24.dp).fillMaxHeight()
+                    .background(if (isRtl) MvHudFadeRight else MvHudFadeLeft),
+            )
+        }
+        if (canScrollForward) {
+            Box(
+                Modifier.align(Alignment.CenterEnd).width(24.dp).fillMaxHeight()
+                    .background(if (isRtl) MvHudFadeLeft else MvHudFadeRight),
+            )
+        }
+    }
+}
+
 private class MultiViewBookkeepingState(
     var prevHasTiles: Boolean,
     var hadReminderBanner: Boolean,
@@ -179,6 +205,7 @@ fun MultiViewScreen(
     var showControlsHud by remember { mutableStateOf(true) }
     val hudKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
     fun bumpHudTimer() { hudKeepAlive.trySend(Unit) }
+    val toolbarScroll = rememberScrollState()
     var toolbarHasFocus by remember { mutableStateOf(false) }
     val toolbarFocus = remember { FocusRequester() }
     var focusToolbar by remember { mutableStateOf(false) }
@@ -235,14 +262,24 @@ fun MultiViewScreen(
         }
     }
     val focusedTileHasError = mv.tileErrors[mv.focusedTileIndex] != null
+    suspend fun requestFocusedTileWhenReady(shouldAbort: () -> Boolean = { false }): Boolean {
+        val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
+        if (renderedCount <= 0) return false
+        val target = tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)]
+        repeat(5) {
+            withFrameNanos { }
+            if (shouldAbort()) return false
+            if (target.requestFocusSafely()) return true
+        }
+        return false
+    }
     LaunchedEffect(mv.focusedTileIndex, focusedTileHasError, state.isTvDevice) {
         if (state.isTvDevice && mv.tileChannels.isNotEmpty() && !toolbarHasFocus &&
             !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null
         ) {
-            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-            if (renderedCount > 0) {
-                withFrameNanos { }
-                runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
+            requestFocusedTileWhenReady {
+                toolbarHasFocus || showChannelPicker || showPresetsDialog ||
+                    swapTargetTileIndex != null || liveMatchTargetTileIndex != null
             }
         }
     }
@@ -279,8 +316,21 @@ fun MultiViewScreen(
     // M01: Use the player's accessibility-adjusted timeout and suspend auto-hide while ANY toolbar
     // control (including pinned Stop) has focus.
     val hudTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(5_000)
-    LaunchedEffect(showControlsHud, toolbarHasFocus, mv.tileChannels.size, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex, hudTimeoutMs) {
-        if (showControlsHud && !toolbarHasFocus && mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
+    LaunchedEffect(
+        showControlsHud,
+        toolbarHasFocus,
+        toolbarScroll.isScrollInProgress,
+        mv.tileChannels.size,
+        showChannelPicker,
+        showPresetsDialog,
+        swapTargetTileIndex,
+        liveMatchTargetTileIndex,
+        hudTimeoutMs,
+    ) {
+        if (showControlsHud && !toolbarHasFocus && !toolbarScroll.isScrollInProgress &&
+            mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog &&
+            swapTargetTileIndex == null && liveMatchTargetTileIndex == null
+        ) {
             while (hudKeepAlive.tryReceive().isSuccess) { }
             while (true) {
                 val signal = awaitKeepAliveOrDelay(hudTimeoutMs, hudKeepAlive)
@@ -402,10 +452,11 @@ fun MultiViewScreen(
     ) {
         if (mv.tileChannels.isEmpty()) {
             // UI-P1-18: Place empty-state toolbar and info card in one vertical layout so they never collide in short landscape.
+            BoxWithConstraints(Modifier.fillMaxSize()) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(min = maxHeight),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (availablePresets.size > 1) {
@@ -439,8 +490,11 @@ fun MultiViewScreen(
                         }
                     }
                 }
+                // Let the card measure at its natural height inside the scroll
+                // container. Only the space around it may collapse on short screens.
+                Spacer(Modifier.weight(1f))
                 Box(
-                    modifier = Modifier.weight(1f, fill = true).fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -467,6 +521,8 @@ fun MultiViewScreen(
                         }
                     }
                 }
+                Spacer(Modifier.weight(1f))
+            }
             }
         } else {
             val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -508,6 +564,7 @@ fun MultiViewScreen(
                         gapPx,
                         containerHinge,
                         verticalHinge,
+                        state.isTvDevice,
                         primaryIdx,
                         mv.zoomedTileIndex,
                     ) {
@@ -519,6 +576,7 @@ fun MultiViewScreen(
                             gap = gapPx,
                             hinge = containerHinge,
                             verticalHinge = verticalHinge,
+                            tvSafeArea = state.isTvDevice,
                             primaryTileIndex = primaryIdx,
                             zoomedTileIndex = mv.zoomedTileIndex,
                         )
@@ -527,6 +585,7 @@ fun MultiViewScreen(
                         layoutKey = mv.layout,
                         modifier = Modifier.fillMaxSize(),
                         separating = fold,
+                        tvSafeArea = state.isTvDevice,
                         containerOrigin = if (fold != null) tileContainerOrigin else null,
                         primaryTileIndex = primaryIdx,
                         zoomedTileIndex = mv.zoomedTileIndex,
@@ -537,8 +596,15 @@ fun MultiViewScreen(
                             val touchesLeft = state.isTvDevice && tileRect != null && tileRect.left <= 2
                             val touchesRight = state.isTvDevice && tileRect != null && tileRect.right >= containerWidthPx - 2
                             val touchesBottom = state.isTvDevice && tileRect != null && tileRect.bottom >= containerHeightPx - 2
-                            val overlayStartInset = if (isRtl) (if (touchesRight) tvSafeX else 0.dp) else (if (touchesLeft) tvSafeX else 0.dp)
-                            val overlayEndInset = if (isRtl) (if (touchesLeft) tvSafeX else 0.dp) else (if (touchesRight) tvSafeX else 0.dp)
+                            val leftInset = if (touchesLeft) tvSafeX else 0.dp
+                            // The PiP video sits at physical bottom-right even in RTL.
+                            // Reserve its strip so the main title and audio badge stay visible.
+                            val rightInset = if (pipPair && i == primaryIdx && mv.zoomedTileIndex == null && tileRect != null) {
+                                val pip = predictedRegions[1 - primaryIdx]
+                                with(density) { (tileRect.right - pip.left).coerceAtLeast(0).toDp() }
+                            } else if (touchesRight) tvSafeX else 0.dp
+                            val overlayStartInset = if (isRtl) rightInset else leftInset
+                            val overlayEndInset = if (isRtl) leftInset else rightInset
                             val overlayBottomInset = if (touchesBottom) tvSafeY else 0.dp
                             val isPipSecondary = pipPair && mv.zoomedTileIndex == null && i != primaryIdx
                             val isZoomedOutHidden = mv.zoomedTileIndex != null && mv.zoomedTileIndex != i
@@ -556,7 +622,10 @@ fun MultiViewScreen(
                                 overlayStartInset = overlayStartInset,
                                 overlayEndInset = overlayEndInset,
                                 overlayBottomInset = overlayBottomInset,
-                                showHudInlineFullscreen = !showControlsHud,
+                                compactBadge = tileRect != null && with(density) {
+                                    tileRect.width.toDp() - leftInset - rightInset < 220.dp * fontScale
+                                },
+                                showHudInlineFullscreen = !showControlsHud && !isPipSecondary,
                                 tileFocusRequester = tileFocus[i],
                                 onFocusTile = {
                                     if (mvFlags.suppressHudOnNextTileFocus) {
@@ -617,9 +686,13 @@ fun MultiViewScreen(
                         val hudPadX = if (state.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive = false).dp else 0.dp
                         val hudPadTop = if (state.isTvDevice) PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 0.dp
                         val hudShape = if (state.isTvDevice) MvToolbarShapeTv else RectangleShape
-                        val toolbarScroll = rememberScrollState()
                         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                         val firstControlIsPreset = availablePresets.size > 1
+                        val compactHud = maxWidth < 600.dp * LocalDensity.current.fontScale
+                        val stopLimit = if (compactHud) maxWidth * 0.42f else maxWidth
+                        val countLabel = pluralStringResource(
+                            Res.plurals.multiview_tiles_of_max, effectiveMaxTiles, mv.tileChannels.size, effectiveMaxTiles,
+                        )
                         val compactDesktop = PlatformSystemInfo.sdkInt == 0 && !state.isTvDevice && maxWidth < 960.dp
                         Column(
                             modifier = Modifier
@@ -791,38 +864,29 @@ fun MultiViewScreen(
                                             },
                                         )
                                     }
+                                    if (compactHud) DialbirdMetadataTag(text = countLabel, tint = DialbirdAccentText)
                                 }
-                                if (toolbarScroll.canScrollBackward) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.CenterStart)
-                                            .width(24.dp)
-                                            .height(48.dp)
-                                            .background(if (isRtl) MvHudFadeRight else MvHudFadeLeft),
-                                    )
-                                }
-                                if (toolbarScroll.canScrollForward) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.CenterEnd)
-                                            .width(24.dp)
-                                            .height(48.dp)
-                                            .background(if (isRtl) MvHudFadeLeft else MvHudFadeRight),
-                                    )
-                                }
+                                MultiViewHudScrollFades(
+                                    canScrollBackward = toolbarScroll.canScrollBackward,
+                                    canScrollForward = toolbarScroll.canScrollForward,
+                                    isRtl = isRtl,
+                                )
                             }
-                            // W-02: Pin Stop Multi-View and active tile count outside the scrollable chip bar
-                            // so adding Swap in PiP never clips Stop Multi-View or hides the tile count.
+                            // Pin Stop, but leave the count in the scroll strip when width is scarce.
                             Row(
+                                modifier = Modifier.widthIn(max = stopLimit),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                DialbirdActionPill(stringResource(Res.string.multiview_stop), accentTint = DialbirdRose, maxLines = 1, onClick = viewModel::releaseMultiViewPlayers)
-                                val maxForLayout = effectiveMaxTiles
-                                DialbirdMetadataTag(
-                                    text = pluralStringResource(Res.plurals.multiview_tiles_of_max, maxForLayout, mv.tileChannels.size, maxForLayout),
-                                    tint = DialbirdAccentText,
+                                val fullStop = stringResource(Res.string.multiview_stop)
+                                DialbirdActionPill(
+                                    label = if (compactHud) stringResource(Res.string.common_stop) else fullStop,
+                                    contentDescription = fullStop.takeIf { compactHud },
+                                    accentTint = DialbirdRose,
+                                    maxLines = if (compactHud) 2 else 1,
+                                    onClick = viewModel::releaseMultiViewPlayers,
                                 )
+                                if (!compactHud) DialbirdMetadataTag(text = countLabel, tint = DialbirdAccentText)
                             }
                             }
                             if (mv.statusNotice.isNotBlank()) {

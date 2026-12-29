@@ -7,6 +7,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performScrollToIndex
 import android.graphics.Rect
 import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -16,10 +18,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.requestFocus
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainActivity
-import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -31,10 +31,10 @@ class SourceEditorWindowTest {
     @get:Rule(order = 1) val compose = createAndroidComposeRule<MainActivity>()
 
     @Test fun sourceEditorActionsFitTheActualActivitySafeAreaWhenFieldsScroll() {
+        val model = compose.activityRule.scenario.enterPlayerForTest()
         val activity = compose.activity
         var isTv = false
         compose.runOnIdle {
-            val model = ViewModelProvider(activity)[MainViewModel::class.java]
             model.finishOnboarding()
             model.selectSection(NavSection.SETTINGS)
             isTv = model.uiState.value.isTvDevice
@@ -85,10 +85,20 @@ class SourceEditorWindowTest {
             assertEquals("$label clipped horizontally", node.size.width.toFloat(), node.boundsInWindow.width, 1f)
             return rect
         }
+        fun assertSecureSourceWindow() {
+            compose.runOnIdle {
+                val window = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
+                assertTrue("Expected a separate editor window", window !== decor)
+                val flags = (window.layoutParams as WindowManager.LayoutParams).flags
+                assertTrue("Source credentials must be protected", flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            }
+        }
+        assertSecureSourceWindow()
         val labels = listOf("Cancel", "Save & Sync Source")
         val initial = labels.map(::actualBounds)
         compose.onNodeWithText("Advanced options").performScrollTo().performClick()
         compose.onNodeWithText("EPG Offset (min)").performScrollTo()
         assertEquals(initial, labels.map(::actualBounds))
+        assertSecureSourceWindow()
     }
 }

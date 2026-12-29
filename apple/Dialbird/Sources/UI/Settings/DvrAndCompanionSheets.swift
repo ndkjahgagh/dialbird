@@ -2,6 +2,7 @@ import SwiftUI
 import DialbirdCore
 
 struct SmbDvrSheet: View {
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var enabled = false
@@ -16,7 +17,7 @@ struct SmbDvrSheet: View {
     @State private var missingAddress = false
 
     var body: some View {
-        let smb = model.uiState.smbDvr
+        let smb = model.settingsSlice.smbDvr
         NavigationStack {
             Form {
                 Toggle(model.loc("settings_dvr_smb_enable_title"), isOn: $enabled)
@@ -29,14 +30,15 @@ struct SmbDvrSheet: View {
                 Toggle(model.loc("settings_dvr_smb_legacy_title"), isOn: $allowSmb2)
 
                 if missingAddress {
-                    Text(model.loc("settings_dvr_smb_err_host_share")).foregroundStyle(.red)
+                    Text(model.loc("settings_dvr_smb_err_host_share")).foregroundStyle(theme.error)
                 } else if smb.testing {
                     ProgressView(model.loc("settings_dvr_smb_testing"))
                 } else if let msg = smb.testResultMessage {
-                    Text(msg).foregroundStyle((smb.testResultOk?.boolValue == true) ? .green : .red)
+                    Text(msg).foregroundStyle((smb.testResultOk?.boolValue == true) ? theme.liveGreen : theme.error)
                 }
 
                 Button(model.loc("settings_dvr_smb_test_btn")) {
+                    guard !model.currentState.isMutationRestricted, !model.currentState.smbDvr.testing else { return }
                     model.store.testSmbDvrConnection(
                         host: host,
                         share: share,
@@ -48,10 +50,11 @@ struct SmbDvrSheet: View {
                         allowUnencryptedSmb2Fallback: allowSmb2
                     )
                 }
+                .disabled(smb.testing || model.shellSlice.isMutationRestricted)
                 Button(model.loc("common_save")) {
                     missingAddress = enabled && (host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                         share.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    guard !missingAddress, !model.uiState.isMutationRestricted else { return }
+                    guard !missingAddress, !model.shellSlice.isMutationRestricted else { return }
                     pendingRevision = smb.saveRevision
                     model.store.saveSmbDvrConfig(
                         enabled: enabled,
@@ -65,8 +68,8 @@ struct SmbDvrSheet: View {
                         allowUnencryptedSmb2Fallback: allowSmb2
                     )
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(smb.testing || model.uiState.isMutationRestricted)
+                .buttonStyle(.dialbirdPrimary)
+                .disabled(smb.testing || model.shellSlice.isMutationRestricted)
             }
             .onChange(of: smb.saveRevision) { _, revision in
                 if let pendingRevision, revision > pendingRevision { dismiss() }
@@ -130,11 +133,14 @@ struct CompanionPairingSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Button(model.loc("companion_unpair_btn"), role: .destructive) {
-                            guard !model.uiState.isMutationRestricted else {
+                            guard !model.shellSlice.isMutationRestricted else {
                                 status = model.loc("parental_access_required")
                                 return
                             }
-                            Task {
+                            guard !busy else { return }
+                            busy = true
+                            pairTask = Task {
+                                defer { busy = false }
                                 do {
                                     try await model.companionClient.unpairAsync()
                                     status = ""
@@ -144,13 +150,13 @@ struct CompanionPairingSheet: View {
                                 }
                             }
                         }
-                        .disabled(model.uiState.isMutationRestricted)
+                        .disabled(busy || model.shellSlice.isMutationRestricted)
                     }
                 }
 
                 Section(model.loc("companion_discover_section")) {
                     Button(model.loc("companion_scan_btn")) {
-                        guard !model.uiState.isMutationRestricted else {
+                        guard !model.shellSlice.isMutationRestricted else {
                             status = model.loc("parental_access_required")
                             return
                         }
@@ -166,14 +172,14 @@ struct CompanionPairingSheet: View {
                             busy = false
                         }
                     }
-                    .disabled(busy || model.uiState.isMutationRestricted)
+                    .disabled(busy || model.shellSlice.isMutationRestricted)
                     ForEach(discovered) { srv in
                         Button("\(srv.name) (\(srv.host):\(srv.port))") {
                             host = srv.host
                             port = "\(srv.port)"
                             friendlyName = srv.name
                         }
-                        .disabled(model.uiState.isMutationRestricted)
+                        .disabled(model.shellSlice.isMutationRestricted)
                     }
                 }
 
@@ -181,7 +187,7 @@ struct CompanionPairingSheet: View {
                     TextField(model.loc("companion_host_label"), text: $host).textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField(model.loc("companion_port_label"), text: $port)
                     Button(model.loc("companion_probe_btn")) {
-                        guard !model.uiState.isMutationRestricted else {
+                        guard !model.shellSlice.isMutationRestricted else {
                             status = model.loc("parental_access_required")
                             return
                         }
@@ -206,12 +212,12 @@ struct CompanionPairingSheet: View {
                             busy = false
                         }
                     }
-                    .disabled(busy || model.uiState.isMutationRestricted)
+                    .disabled(busy || model.shellSlice.isMutationRestricted)
                     Text(model.loc("apple_companion_pin_hint")).font(.caption)
                     TextField(model.loc("companion_fingerprint_label"), text: $fingerprint).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField(model.loc("companion_secret_label"), text: $pairingSecret)
                     Button(model.loc("companion_pair_action")) {
-                        guard !model.uiState.isMutationRestricted else {
+                        guard !model.shellSlice.isMutationRestricted else {
                             status = model.loc("parental_access_required")
                             return
                         }
@@ -243,8 +249,8 @@ struct CompanionPairingSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || model.uiState.isMutationRestricted || fingerprint.filter(\.isHexDigit).count != 64)
+                    .buttonStyle(.dialbirdPrimary)
+                    .disabled(busy || model.shellSlice.isMutationRestricted || fingerprint.filter(\.isHexDigit).count != 64)
                     if !status.isEmpty {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }

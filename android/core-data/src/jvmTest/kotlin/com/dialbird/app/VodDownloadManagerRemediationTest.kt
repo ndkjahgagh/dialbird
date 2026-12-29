@@ -77,6 +77,108 @@ class VodDownloadManagerRemediationTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Test
+    fun stagedMediaSurvivesDeathOnEitherSideOfTheRename() = runTest {
+        val fs = FakeFileSystem()
+        val dir = "/offline".toPath().also { fs.createDirectories(it) }
+        val dao = ThreadSafeVodDownloadDao()
+        val manager = VodDownloadManager(dao = dao, downloadsDir = dir, fileSystem = fs)
+        val plex = PlexTranscodeDownloader(dao, dir, PlexClient(IptvHttpClient()), fs)
+        for (kind in listOf("iptv_movie", VodDownloadManager.CATCHUP, "plex_movie")) {
+            val path = dir / "$kind.mp4"
+            val staged = VodDownloadEntity(
+                downloadId = kind, sourceId = if (kind == "plex_movie") "plex" else "src",
+                itemKind = kind, itemId = "1", title = "Movie", streamRef = "", localPath = path.toString(),
+                bytesDownloaded = 5L, totalBytes = 5L, posterUrl = "/offline/poster.jpg",
+                downloadMode = if (kind == "plex_movie") "TRANSCODED_720P_4M" else "ORIGINAL",
+                status = VodDownloadEntity.STATUS_DOWNLOADING, errorDetail = com.dialbird.app.vod.DownloadPromotion.STAGED,
+            )
+            dao.upsert(staged)
+            fs.write(if (kind == VodDownloadManager.CATCHUP) manager.partPathFor(path) else path) { writeUtf8("movie") }
+            fs.write(manager.checkpointPathFor(path)) { writeUtf8("stale") }
+            if (kind == "plex_movie") plex.reconcileInterruptedDownloads() else manager.reconcileInterruptedDownloads()
+            val done = assertNotNull(dao.getById(kind))
+            assertEquals(VodDownloadEntity.STATUS_COMPLETED, done.status)
+            assertEquals(staged.posterUrl, done.posterUrl)
+            assertEquals("movie", fs.read(path) { readUtf8() })
+            assertFalse(fs.exists(manager.checkpointPathFor(path)))
+            // The promotion marker alone cannot authenticate a truncated or replaced target.
+            dao.upsert(staged.copy(totalBytes = 6L, bytesDownloaded = 6L))
+            if (kind == "plex_movie") plex.reconcileInterruptedDownloads() else manager.reconcileInterruptedDownloads()
+            assertEquals(VodDownloadEntity.STATUS_PAUSED, dao.getById(kind)?.status)
+        }
+    }
+
+    @Test
+    fun aShortLocalWriteCannotPromoteOrTriggerANetworkRetry() = runTest {
+        val fs = FakeFileSystem()
+        val dir = "/partial".toPath().also { fs.createDirectories(it) }
+        val url = "https://cdn.example.org/video.mp4"
+        for (throwAfterWrite in listOf(false, true)) {
+            val storage = object : okio.ForwardingFileSystem(fs) {
+                override fun sink(file: okio.Path, mustCreate: Boolean): okio.Sink {
+                    val sink = super.sink(file, mustCreate)
+                    if (!file.name.endsWith(".part")) return sink
+                    return object : okio.ForwardingSink(sink) {
+                        override fun write(source: Buffer, byteCount: Long) {
+                            super.write(source, byteCount - 1)
+                            source.skip(1L)
+                            if (throwAfterWrite) throw IOException("storage write failed")
+                        }
+                    }
+                }
+            }
+            var requests = 0
+            val manager = VodDownloadManager(
+                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = storage,
+                minHostRequestIntervalMs = 0L, streamOpener = { _, _, _, _ ->
+                    requests++
+                    HttpBufferedResponse(Buffer().writeUtf8("A".repeat(128)), code = 200, finalUrl = url,
+                        contentLength = 128L, etagHeader = "\"stable\"")
+                },
+            )
+            val row = manager.enqueue("short-$throwAfterWrite", sourceId = "iptv", itemKind = "iptv_movie", itemId = "1", title = "Movie", streamRef = url)
+            val result = manager.download(row.downloadId, ResolvedPlaybackRequest(url, "UA"))
+            assertEquals(VodDownloadEntity.STATUS_FAILED, result.status)
+            assertFalse(fs.exists(row.localPath.toPath()))
+            assertEquals(1, requests)
+        }
+    }
+
+    @Test
+    fun wifiLossAbortsOptionalAttachmentReadAndBlocksTheNextRequest() = runTest {
+        val fs = FakeFileSystem()
+        val dir = "/wifi".toPath().also { fs.createDirectories(it) }
+        val url = "https://cdn.example.org"
+        val row = VodDownloadEntity(
+            downloadId = "wifi", sourceId = "plex", itemKind = "plex_movie", itemId = "1",
+            title = "Movie", streamRef = "", localPath = "/wifi/movie.mp4",
+            status = VodDownloadEntity.STATUS_DOWNLOADING,
+            subtitleSidecarsJson = """[{"streamId":7,"url":"$url/en.srt"}]""",
+        )
+        var wifi = true
+        var opened = 0
+        val (subtitles, poster) = com.dialbird.app.vod.OfflineSidecarFetcher.downloadPlexSidecarsAndPoster(
+            downloadId = row.downloadId, entry = row, downloadsDir = dir, fileSystem = fs,
+            openStreamFn = { target, _, _, _ ->
+                opened++
+                val source = object : okio.ForwardingSource(Buffer().writeUtf8("words")) {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        wifi = false
+                        return super.read(sink, byteCount)
+                    }
+                }
+                HttpBufferedResponse(source.buffer(), 200, target, contentLength = 5L)
+            },
+            userAgent = "UA", authHeaders = emptyMap(), allowPrivateLan = false,
+            trustedOriginUrl = url, posterSourceUrl = "$url/poster.jpg", networkAllowed = { wifi },
+        )
+        assertEquals(1, opened)
+        assertTrue("en.srt" in subtitles)
+        assertTrue(poster.isEmpty())
+        assertTrue(fs.list(dir).isEmpty())
+    }
+
+    @Test
     fun deletingLockedMediaRetainsTheDownloadForRetry() = runTest {
         val fs = FakeFileSystem()
         val dir = "/offline".toPath().also { fs.createDirectories(it) }
@@ -1024,6 +1126,7 @@ class VodDownloadManagerRemediationTest {
                 val body = when {
                     "action=handshake" in url -> """{"js":{"token":"st-tok-1"}}"""
                     "action=get_profile" in url -> """{"js":{"id":"1"}}"""
+                    "action=get_categories" in url -> """{"js":[{"id":"movies","title":"Movies","censored":"1"}]}"""
                     "action=get_ordered_list" in url -> {
                         stalkerPageCalls.incrementAndGet()
                         """{"js":{"total_items":"1","max_page_items":"14","data":[{"id":"55","name":"Stalker Movie","cmd":"/media/55.mpg","is_series":"0"}]}}"""

@@ -420,7 +420,12 @@ internal fun SourceEditorDispatcharrSection(
         }
     }
     form.dispatcharrFindNotice?.let { note ->
-        Text(note, color = DialbirdTextMuted, fontSize = 12.sp)
+        Text(
+            note,
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
     form.dispatcharrTestMessage?.let { msg ->
         Text(
@@ -497,7 +502,12 @@ internal fun SourceEditorHdHomeRunSection(
         }
     }
     form.hdhrScanNotice?.let { note ->
-        Text(note, color = DialbirdTextMuted, fontSize = 12.sp)
+        Text(
+            note,
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
     SourceTextField(
         value = form.hdhomerunHost,
@@ -525,15 +535,23 @@ internal fun SourceEditorHdHomeRunSection(
             fontSize = 13.sp,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
+        val invalidDispatcharrUrl = stringResource(Res.string.source_dispatcharr_err_url)
         DialbirdActionPill(
             label = stringResource(Res.string.source_hdhr_use_dispatcharr),
             selected = true,
             accentTint = DialbirdGold,
             enabled = fieldsEnabled,
         ) {
-            val base = DispatcharrEditorValidation.baseUrlFromHdhrBase(HdHomeRunClient.normalizeBase(form.hdhomerunHost))
+            val host = form.hdhomerunHost.trim()
+            val base = DispatcharrEditorValidation.baseUrlFromHdhrBase(
+                if (host.startsWith("https://", true)) host else HdHomeRunClient.normalizeBase(host),
+            )
+            if (base.isEmpty()) {
+                form.validationError = invalidDispatcharrUrl
+                return@DialbirdActionPill
+            }
+            form.updateDispatcharrUrl(base)
             form.sourceType = SourceType.DISPATCHARR
-            if (base.isNotEmpty()) form.dispatcharrUrl = base
             form.dispatcharrAutoConnections = true
             form.dispatcharrTestMessage = null
             if (existing == null && !form.nameEditedByUser) {

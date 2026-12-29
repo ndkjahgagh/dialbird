@@ -16,6 +16,7 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.lazy.items
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.jellyfin.JellyfinClient
@@ -71,7 +73,33 @@ internal fun findCachedTmdbMetadata(
     year: String = "",
 ): VodMetadataCacheEntity? {
     val exact = VodMetadataEnricher.buildCacheKey(kind, title, year)
-    return cache[exact] ?: cache[VodMetadataEnricher.buildCacheKey(kind, title, "")]
+    return cache[exact]
+}
+
+// A long overview can leave the entire season row uncomposed. Reveal its parent
+// before scrolling the nested LazyRow, which waits for its own first layout.
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun RevealSeriesAction(
+    details: LazyListState,
+    seasons: LazyListState,
+    actionRow: Int,
+    seasonIndex: Int?,
+    requester: FocusRequester,
+) {
+    val useFocus = LocalIsTvDevice.current || LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    LaunchedEffect(requester, actionRow, seasonIndex, useFocus) {
+        if (useFocus && details.layoutInfo.visibleItemsInfo.none { it.index == actionRow }) {
+            details.scrollToItem(actionRow)
+        }
+        if (seasonIndex != null) seasons.scrollToItem(seasonIndex)
+        if (useFocus) {
+            repeat(4) {
+                withFrameNanos { }
+                if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
@@ -107,7 +135,8 @@ internal fun JellyfinDetailDialog(
     var markWatchedBusy by remember(item.id) { mutableStateOf(false) }
     var markWatchedFailed by remember(item.id) { mutableStateOf(false) }
     val actionScope = rememberCoroutineScope()
-    val primaryActionFocus = remember { FocusRequester() }
+    val primaryActionFocus = remember(item.id) { FocusRequester() }
+    val detailListState = rememberLazyListState()
     val seasonRowState = rememberLazyListState()
     val effectiveSeasonId = remember(distinctSeasons, selectedSeasonId) {
         selectedSeasonId?.takeIf { id -> distinctSeasons.any { it.id == id } } ?: distinctSeasons.firstOrNull()?.id
@@ -116,64 +145,14 @@ internal fun JellyfinDetailDialog(
         distinctSeasons.indexOfFirst { it.id == effectiveSeasonId }.coerceAtLeast(0)
     }
     val hasPrimaryTarget = !isSeries || distinctSeasons.isNotEmpty() || (!isLoading && distinctEpisodes.isNotEmpty())
-    val isTvDialog = LocalIsTvDevice.current
-    val isKeyboardDialog = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    LaunchedEffect(isSeries, effectiveSeasonIdx, distinctSeasons.size, isTvDialog, isKeyboardDialog) {
-        if (isSeries && distinctSeasons.isNotEmpty()) {
-            seasonRowState.scrollToItem(effectiveSeasonIdx)
-            if (isTvDialog || isKeyboardDialog) {
-                withFrameNanos { }
-                runCatching { primaryActionFocus.requestFocus() }
-            }
-        }
-    }
-    val targetId = item.primaryImageItemId.ifBlank {
-        if (item.type.equals("Episode", true) && item.primaryImageTag.isBlank() && item.seriesId.isNotBlank()) item.seriesId else item.id
-    }
-    val imageType = item.primaryImageType.ifBlank { "Primary" }
-    val heroPosterUrl = remember(serverUrl, targetId, imageType, item.primaryImageTag, imageLoader) {
-        if (imageLoader == null) "" else JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = item.primaryImageTag,
-            maxWidth = 280,
-            allowTagless = true,
-            forceJpg = false,
-            rawOriginal = false,
-        )
-    }
-    val heroRawOriginalUrl = remember(serverUrl, targetId, imageType, item.primaryImageTag, imageLoader) {
-        if (imageLoader == null) "" else JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = item.primaryImageTag,
-            maxWidth = 280,
-            allowTagless = true,
-            forceJpg = false,
-            rawOriginal = true,
-        )
-    }
-    val heroForceJpgUrl = remember(serverUrl, targetId, imageType, item.primaryImageTag, imageLoader) {
-        if (imageLoader == null) "" else JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = item.primaryImageTag,
-            maxWidth = 280,
-            allowTagless = true,
-            forceJpg = true,
-            rawOriginal = false,
-        )
-    }
-    val heroCacheKey = remember(cacheAccountKey, targetId, imageType, item.primaryImageTag) {
-        if (item.primaryImageTag.isNotBlank()) {
-            "jf4:$cacheAccountKey:$targetId:$imageType:${item.primaryImageTag}:280"
-        } else {
-            "jf4:$cacheAccountKey:$targetId:$imageType:280"
-        }
-    }
+    val showMarkWatched = canToggleWatched && onToggleWatched != null
+    val hero = remember(item, hideUnstartedEpisodeSpoilers) {
+        item.artworkTarget(wide = false, hideSpoilers = hideUnstartedEpisodeSpoilers)
+    }.takeIf { imageLoader != null }
+    val heroPosterUrl = remember(serverUrl, hero) { hero?.url(serverUrl, 280).orEmpty() }
+    val heroRawOriginalUrl = remember(serverUrl, hero) { hero?.url(serverUrl, 280, rawOriginal = true).orEmpty() }
+    val heroForceJpgUrl = remember(serverUrl, hero) { hero?.url(serverUrl, 280, forceJpg = true).orEmpty() }
+    val heroCacheKey = remember(cacheAccountKey, hero) { hero?.cacheKey(cacheAccountKey, 280) }
 
     val downloadsByItem = remember(downloads) {
         downloads.asReversed().filter { it.sourceId == "jellyfin" }.associateBy { it.itemId }
@@ -203,7 +182,17 @@ internal fun JellyfinDetailDialog(
         autoFocusCloseOnTv = true,
         footer = movieFooter,
     ) {
+        if (isSeries && hasPrimaryTarget) {
+            RevealSeriesAction(
+                details = detailListState,
+                seasons = seasonRowState,
+                actionRow = if (showMarkWatched) 2 else 1,
+                seasonIndex = effectiveSeasonIdx.takeIf { distinctSeasons.isNotEmpty() },
+                requester = primaryActionFocus,
+            )
+        }
         LazyColumn(
+            state = detailListState,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 520.dp),
@@ -244,7 +233,7 @@ internal fun JellyfinDetailDialog(
                     onFilterPerson = onFilterPerson,
                 )
             }
-            if (canToggleWatched && onToggleWatched != null) {
+            if (showMarkWatched) {
                 item(key = "jf_mark_watched") {
                     val targetWatched = !item.played
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -336,7 +325,7 @@ internal fun JellyfinDetailDialog(
                             (ep.resumePositionMs.toFloat() / ep.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
                         val hideEpSpoiler = hideUnstartedEpisodeSpoilers && !ep.played && ep.resumePositionMs <= 0L
-                        val epStillUrl = remember(serverUrl, ep.id, ep.episodeStillImageTag, hideEpSpoiler) {
+                        val epStillUrl = remember(serverUrl, ep.id, ep.episodeStillImageTag, hideEpSpoiler, imageLoader) {
                             if (hideEpSpoiler || imageLoader == null || ep.episodeStillImageTag.isBlank()) ""
                             else JellyfinClient.buildItemImageUrl(
                                 serverUrl = serverUrl,
@@ -415,6 +404,8 @@ internal fun IptvVodDetailDialog(
     retryGeneration: Int = 0,
     isLoading: Boolean,
     progressByKey: Map<String, PlaybackProgressEntity>,
+    watchedThresholdPercent: Int = 90,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
     tmdbMeta: VodMetadataCacheEntity? = null,
     downloads: List<VodDownloadEntity> = emptyList(),
     canDownload: Boolean = true,
@@ -448,23 +439,13 @@ internal fun IptvVodDetailDialog(
             }
         }
     }
-    val primaryActionFocus = remember { FocusRequester() }
+    val primaryActionFocus = remember(item.id) { FocusRequester() }
+    val detailListState = rememberLazyListState()
     val seasonRowState = rememberLazyListState()
     val hasPrimaryTarget = isMovie || sortedSeasons.isNotEmpty()
     val effectiveSeason = if (selectedSeason in sortedSeasons) selectedSeason else (sortedSeasons.firstOrNull() ?: selectedSeason)
     val effectiveSeasonIdx = remember(sortedSeasons, effectiveSeason) {
         sortedSeasons.indexOf(effectiveSeason).coerceAtLeast(0)
-    }
-    val isTvDialog = LocalIsTvDevice.current
-    val isKeyboardDialog = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    LaunchedEffect(!isMovie, effectiveSeasonIdx, sortedSeasons.size, isTvDialog, isKeyboardDialog) {
-        if (!isMovie && sortedSeasons.isNotEmpty()) {
-            seasonRowState.scrollToItem(effectiveSeasonIdx)
-            if (isTvDialog || isKeyboardDialog) {
-                withFrameNanos { }
-                runCatching { primaryActionFocus.requestFocus() }
-            }
-        }
     }
 
     val downloadsByItem = remember(downloads, item.sourceId) {
@@ -496,7 +477,17 @@ internal fun IptvVodDetailDialog(
         autoFocusCloseOnTv = true,
         footer = movieFooter,
     ) {
+        if (!isMovie && sortedSeasons.isNotEmpty()) {
+            RevealSeriesAction(
+                details = detailListState,
+                seasons = seasonRowState,
+                actionRow = 1,
+                seasonIndex = effectiveSeasonIdx,
+                requester = primaryActionFocus,
+            )
+        }
         LazyColumn(
+            state = detailListState,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 520.dp),
@@ -539,11 +530,11 @@ internal fun IptvVodDetailDialog(
                             // Only indexed metadata can drive the library's person filter.
                             if (fallbackDirectors.isNotEmpty()) {
                                 Text(stringResource(Res.string.vod_director_label), color = DialbirdTextMuted, fontSize = 11.sp)
-                                Text(fallbackDirectors.joinToString(", "))
+                                Text(fallbackDirectors.joinToString(", "), color = DialbirdWhite)
                             }
                             if (fallbackCast.isNotEmpty()) {
                                 Text(stringResource(Res.string.vod_cast_label), color = DialbirdTextMuted, fontSize = 11.sp)
-                                Text(fallbackCast.joinToString(", "))
+                                Text(fallbackCast.joinToString(", "), color = DialbirdWhite)
                             }
                         }
                     } else {
@@ -584,7 +575,10 @@ internal fun IptvVodDetailDialog(
                     items(episodes, key = { it.id }, contentType = { "vod_episode" }) { ep ->
                         val nextEp = nextByEpisodeId[ep.id]
                         val epProg = findIptvVodProgress(progressByKey, ep.id)
-                        val hasResume = epProg != null && epProg.positionMs >= 5_000L
+                        val watched = epProg != null && UxPersonalizationAndDiagnosticsController.hasReachedWatchedThreshold(
+                            epProg.positionMs, epProg.durationMs, watchedThresholdPercent,
+                        )
+                        val hasResume = !watched && epProg != null && epProg.positionMs >= 5_000L
                         val epFrac = if (epProg != null && epProg.durationMs > 0L && hasResume) {
                             (epProg.positionMs.toFloat() / epProg.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
@@ -592,7 +586,8 @@ internal fun IptvVodDetailDialog(
                             title = "S${ep.seasonNumber}E${ep.episodeNumber} · ${ep.title}",
                             durationMinutes = if (ep.durationSec > 0) (ep.durationSec / 60).coerceAtLeast(1) else null,
                             overview = ep.overview,
-                            watched = false,
+                            hideOverview = hideUnstartedEpisodeSpoilers && (epProg?.positionMs ?: 0L) <= 0L,
+                            watched = watched,
                             hasResume = hasResume,
                             progressFraction = epFrac,
                             existingDownload = downloadsByItem[ep.id],

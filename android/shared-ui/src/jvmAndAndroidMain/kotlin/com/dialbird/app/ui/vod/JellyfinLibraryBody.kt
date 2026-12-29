@@ -37,6 +37,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -130,7 +132,7 @@ internal fun JellyfinLibraryBody(
     val fallbackViewRowRequester = remember { FocusRequester() }
     val resolvedViewRowRequester = entryFocusRequester ?: fallbackViewRowRequester
     val searchFieldFocusRequester = remember { FocusRequester() }
-    FocusLibrarySearch(searchFieldFocusRequester)
+    FocusLibrarySearch(searchFieldFocusRequester, resolvedViewRowRequester)
     val bodyContentEntryRequester = remember { FocusRequester() }
     val uniqueViews = remember(jf.views) { jf.views.distinctBy { it.id } }
     val activeViewIndex = remember(jf.selectedViewId, uniqueViews) {
@@ -164,9 +166,14 @@ internal fun JellyfinLibraryBody(
     val isJellyfinInWatchlist: (JellyfinItem) -> Boolean = remember(watchlistIndex) {
         { item -> watchlistIndex.containsJellyfin(item) }
     }
-    val personFilteredResume = remember(jf.resumeItems, state.personFilterQuery, state.tmdbMetadataByKey, showGrid) {
-        if (showGrid) emptyList()
-        else filterJellyfinItemsByPerson(jf.resumeItems, state.personFilterQuery, state.tmdbMetadataByKey)
+    val personFilteredResume = remember(
+        jf.resumeItems, state.unifiedContinueWatching, state.personFilterQuery, state.tmdbMetadataByKey, showGrid,
+    ) {
+        if (showGrid) emptyList() else {
+            val presented = state.unifiedContinueWatching.mapNotNullTo(HashSet()) { it.jellyfinItem?.id }
+            filterJellyfinItemsByPerson(jf.resumeItems, state.personFilterQuery, state.tmdbMetadataByKey)
+                .filterNot { it.id in presented }
+        }
     }
     val personFilteredNextUp = remember(jf.nextUpItems, state.personFilterQuery, state.tmdbMetadataByKey, showGrid) {
         if (showGrid) emptyList()
@@ -222,7 +229,7 @@ internal fun JellyfinLibraryBody(
                     modifier = Modifier
                         .then(if (!attachEntryToRow && entryViewKey == "jf_home") Modifier.focusRequester(resolvedViewRowRequester) else Modifier)
                         .focusProperties {
-                            start = navigationFocusRequester ?: FocusRequester.Default
+                            start = navigationFocusRequester ?: FocusRequester.Cancel
                             up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                             down = searchFieldFocusRequester
                         },
@@ -305,7 +312,10 @@ internal fun JellyfinLibraryBody(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(err, color = DialbirdWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(
+                    err, color = DialbirdWhite, fontSize = 13.sp,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                )
                 Spacer(Modifier.width(8.dp))
                 DialbirdActionPill(
                     stringResource(Res.string.common_retry),
@@ -348,7 +358,9 @@ internal fun JellyfinLibraryBody(
                             items = state.unifiedContinueWatching,
                             imageLoader = defaultImageLoader,
                             jfImageLoader = imageLoader,
-                            plex = state.plex,
+                            state = state,
+                            focusRestore = focusRestore,
+                            upFocus = searchFieldFocusRequester,
                             retryGeneration = retryGeneration,
                             isTvDevice = state.isTvDevice,
                             isPhoneCompact = isPhoneCompact,
@@ -359,6 +371,9 @@ internal fun JellyfinLibraryBody(
                     if (activeWatchlist.isNotEmpty()) {
                         VodWatchlistShelf(
                             items = activeWatchlist,
+                            state = state,
+                            focusRestore = focusRestore,
+                            upFocus = if (firstShelfKey == "jf_watchlist") searchFieldFocusRequester else null,
                             imageLoader = defaultImageLoader,
                             jfImageLoader = imageLoader,
                             retryGeneration = retryGeneration,
@@ -371,7 +386,8 @@ internal fun JellyfinLibraryBody(
                     }
                     if (personFilteredResume.isNotEmpty()) {
                         JellyfinShelfRow(
-                            title = stringResource(Res.string.vod_continue_watching),
+                            title = if (state.unifiedContinueWatching.isEmpty()) stringResource(Res.string.vod_continue_watching)
+                            else stringResource(Res.string.jellyfin_label) + " · " + stringResource(Res.string.vod_continue_watching),
                             items = personFilteredResume,
                             serverUrl = serverUrl,
                             cacheAccountKey = cacheAccountKey,
@@ -444,7 +460,7 @@ internal fun JellyfinLibraryBody(
                             },
                         )
                     }
-                    if (personFilteredResume.isEmpty() && personFilteredNextUp.isEmpty() && personFilteredLatest.isEmpty() && !jf.isLoadingHome) {
+                    if (firstShelfKey == null && !jf.isLoadingHome) {
                         Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
                             Box(Modifier.widthIn(max = 520.dp)) {
                                 DialbirdInfoCard(
@@ -488,7 +504,7 @@ internal fun JellyfinLibraryBody(
                     }
                 }
             } else {
-                val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
+                val minCell = if (state.isTvDevice) 144.dp else if (isPhoneCompact) 104.dp else 132.dp
                 VodPosterGridScaffold(
                     items = visibleBrowseItems,
                     itemKey = { it.id },
@@ -510,6 +526,7 @@ internal fun JellyfinLibraryBody(
                         cacheAccountKey = cacheAccountKey,
                         imageLoader = imageLoader,
                         retryGeneration = retryGeneration,
+                        hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                         isInWatchlist = watchlistIndex.containsJellyfin(item),
                         onToggleWatchlist = {
                             viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
@@ -569,7 +586,7 @@ private fun JellyfinShelfRow(
                 .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (isTvDevice) 10.dp else 4.dp),
         ) {
             itemsIndexed(uniqueItems, key = { _, it -> it.id }, contentType = { _, _ -> "jf_shelf" }) { idx, item ->
                 val isFirst = idx == 0
@@ -600,25 +617,43 @@ private fun JellyfinShelfRow(
     }
 }
 
-internal fun jellyfinWatchlistPosterUrl(serverUrl: String, item: JellyfinItem): String {
-    if (serverUrl.isBlank()) return ""
-    val targetId = item.primaryImageItemId.ifBlank {
-        if (item.type.equals("Episode", true) && item.primaryImageTag.isBlank() && item.seriesId.isNotBlank()) {
-            item.seriesId
-        } else {
-            item.id
-        }
-    }
-    val imageType = item.primaryImageType.ifBlank { "Primary" }
-    return JellyfinClient.buildItemImageUrl(
-        serverUrl = serverUrl,
-        itemId = targetId,
-        imageType = imageType,
-        tag = item.primaryImageTag,
-        maxWidth = 360,
-        allowTagless = true,
-    )
+internal data class JellyfinArtworkTarget(val itemId: String, val type: String, val tag: String) {
+    fun url(serverUrl: String, width: Int, rawOriginal: Boolean = false, forceJpg: Boolean = false): String =
+        if (itemId.isBlank() || serverUrl.isBlank()) "" else JellyfinClient.buildItemImageUrl(
+            serverUrl = serverUrl, itemId = itemId, imageType = type, tag = tag,
+            maxWidth = width, allowTagless = true, rawOriginal = rawOriginal, forceJpg = forceJpg,
+        )
+
+    fun cacheKey(account: String, width: Int): String =
+        if (tag.isBlank()) "jf4:$account:$itemId:$type:$width" else "jf4:$account:$itemId:$type:$tag:$width"
 }
+
+/** Choose the owner before creating a request or fallback. Jellyfin may have
+ * resolved the primary image to the episode itself when its series lacks art.
+ */
+internal fun JellyfinItem.artworkTarget(wide: Boolean, hideSpoilers: Boolean): JellyfinArtworkTarget? {
+    val episode = type.equals("Episode", ignoreCase = true)
+    val hidden = hideSpoilers && episode && !played && resumePositionMs <= 0L
+    fun String.isParent() = isNotBlank() && !equals(id, ignoreCase = true)
+    if (wide && episode && !hidden && episodeStillImageTag.isNotBlank()) {
+        return JellyfinArtworkTarget(id, "Primary", episodeStillImageTag)
+    }
+    if (wide && backdropImageTag.isNotBlank() && (!hidden || backdropImageItemId.isParent())) {
+        return JellyfinArtworkTarget(backdropImageItemId.ifBlank { id }, "Backdrop", backdropImageTag)
+    }
+    if (hidden && !primaryImageItemId.isParent()) {
+        return seriesId.takeIf { it.isParent() }?.let { JellyfinArtworkTarget(it, "Primary", "") }
+    }
+    val owner = primaryImageItemId.ifBlank {
+        if (episode && primaryImageTag.isBlank() && seriesId.isNotBlank()) seriesId else id
+    }
+    return JellyfinArtworkTarget(owner, primaryImageType.ifBlank { "Primary" }, primaryImageTag)
+}
+
+// Persist series art for watchlist rows even when spoilers are currently enabled.
+// A saved episode still must not reappear after the preference changes.
+internal fun jellyfinWatchlistPosterUrl(serverUrl: String, item: JellyfinItem): String =
+    item.artworkTarget(wide = false, hideSpoilers = true)?.url(serverUrl, 360).orEmpty()
 
 @Composable
 fun JellyfinPosterCard(
@@ -638,86 +673,19 @@ fun JellyfinPosterCard(
 ) {
     val wide = landscape
     val imageWidth = if (wide) 448 else 280
-    // F2 / VP2-01: Landscape episode cards prefer the episode's own still; other wide cards prefer Backdrop
-    // using the backdrop's owning item ID (own ID or parent/series ID).
     val isEp = item.type.equals("Episode", ignoreCase = true)
-    val hideEpStill = hideUnstartedEpisodeSpoilers && isEp && !item.played && item.resumePositionMs <= 0L
-    val useEpStill = wide && isEp && !hideEpStill && item.episodeStillImageTag.isNotBlank()
-    val useBackdrop = wide && !useEpStill && item.backdropImageTag.isNotBlank()
-    val targetId = when {
-        useEpStill -> item.id
-        useBackdrop -> item.backdropImageItemId.ifBlank { item.id }
-        hideEpStill && item.seriesId.isNotBlank() -> item.seriesId
-        else -> item.primaryImageItemId.ifBlank {
-            if (isEp && item.primaryImageTag.isBlank() && item.seriesId.isNotBlank()) item.seriesId else item.id
-        }
-    }
-    val imageType = when {
-        useEpStill -> "Primary"
-        useBackdrop -> "Backdrop"
-        hideEpStill -> "Primary"
-        else -> item.primaryImageType.ifBlank { "Primary" }
-    }
-    val imageTag = when {
-        useEpStill -> item.episodeStillImageTag
-        useBackdrop -> item.backdropImageTag
-        hideEpStill -> ""
-        else -> item.primaryImageTag
-    }
-    val imageUrl = remember(serverUrl, targetId, imageType, imageTag, imageWidth) {
-        JellyfinClient.buildItemImageUrl(
-            serverUrl = serverUrl,
-            itemId = targetId,
-            imageType = imageType,
-            tag = imageTag,
-            maxWidth = imageWidth,
-            allowTagless = true,
-            forceJpg = false,
-            rawOriginal = false,
-        )
+    val target = remember(item, wide, hideUnstartedEpisodeSpoilers) {
+        item.artworkTarget(wide, hideUnstartedEpisodeSpoilers)
     }
     val hasLoader = imageLoader != null
-    val rawOriginalUrlProvider: (() -> String)? = remember(hasLoader, serverUrl, targetId, imageType, imageTag, imageWidth) {
-        if (!hasLoader) null
-        else {
-            {
-                JellyfinClient.buildItemImageUrl(
-                    serverUrl = serverUrl,
-                    itemId = targetId,
-                    imageType = imageType,
-                    tag = imageTag,
-                    maxWidth = imageWidth,
-                    allowTagless = true,
-                    forceJpg = false,
-                    rawOriginal = true,
-                )
-            }
-        }
+    val imageUrl = remember(serverUrl, target, imageWidth) { target?.url(serverUrl, imageWidth).orEmpty() }
+    val rawOriginalUrlProvider: (() -> String)? = remember(serverUrl, target, imageWidth) {
+        target?.let { art -> { art.url(serverUrl, imageWidth, rawOriginal = true) } }
     }
-    val forceJpgUrlProvider: (() -> String)? = remember(hasLoader, serverUrl, targetId, imageType, imageTag, imageWidth) {
-        if (!hasLoader) null
-        else {
-            {
-                JellyfinClient.buildItemImageUrl(
-                    serverUrl = serverUrl,
-                    itemId = targetId,
-                    imageType = imageType,
-                    tag = imageTag,
-                    maxWidth = imageWidth,
-                    allowTagless = true,
-                    forceJpg = true,
-                    rawOriginal = false,
-                )
-            }
-        }
+    val forceJpgUrlProvider: (() -> String)? = remember(serverUrl, target, imageWidth) {
+        target?.let { art -> { art.url(serverUrl, imageWidth, forceJpg = true) } }
     }
-    val stableCacheKey = remember(cacheAccountKey, targetId, imageType, imageTag, imageWidth) {
-        if (imageTag.isNotBlank()) {
-            "jf4:$cacheAccountKey:$targetId:$imageType:$imageTag:$imageWidth"
-        } else {
-            "jf4:$cacheAccountKey:$targetId:$imageType:$imageWidth"
-        }
-    }
+    val stableCacheKey = remember(cacheAccountKey, target, imageWidth) { target?.cacheKey(cacheAccountKey, imageWidth) }
     val progressFrac = if (item.durationMs > 0L && item.resumePositionMs > 0L) {
         (item.resumePositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f

@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,6 +25,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,10 +37,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -172,6 +179,7 @@ internal fun LeagueStandingsTab(
                         if (count == 1) "standings_group_$base" else "standings_group_${base}_$count"
                     }
                 }
+                val rowsPerCard = if (LocalDensity.current.fontScale >= 1.5f) 2 else 6
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -195,7 +203,7 @@ internal fun LeagueStandingsTab(
                     standings.groups.forEachIndexed { groupIdx, group ->
                         val usePoints = group.entries.none { it.winPercent.isNotBlank() } && group.entries.any { it.points.isNotBlank() }
                         itemsIndexed(
-                            group.entries.chunked(6).ifEmpty { listOf(emptyList()) },
+                            group.entries.chunked(rowsPerCard).ifEmpty { listOf(emptyList()) },
                             key = { chunk, _ -> "${stableGroupKeys[groupIdx]}_$chunk" },
                             contentType = { _, _ -> "standings_group" },
                         ) { chunk, rows ->
@@ -212,70 +220,132 @@ internal fun LeagueStandingsTab(
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text("#", color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(24.dp))
-                                    Text(stringResource(Res.string.sports_standings_col_team), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                    Text(stringResource(Res.string.sports_standings_col_wl), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(58.dp), textAlign = TextAlign.End)
-                                    Text(stringResource(if (usePoints) Res.string.sports_standings_col_pts else Res.string.sports_standings_col_pct), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp), textAlign = TextAlign.End)
-                                    Text(stringResource(Res.string.sports_standings_col_gb), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(38.dp), textAlign = TextAlign.End)
-                                }
-                                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-                                rows.forEachIndexed { idx, row ->
-                                    val wl = if (row.ties.isNotBlank() && row.ties != "0") {
-                                        "${row.wins}-${row.losses}-${row.ties}"
-                                    } else {
-                                        "${row.wins}-${row.losses}"
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = (row.seed ?: (chunk * 6 + idx + 1)).toString(),
-                                            color = DialbirdTextMuted,
-                                            style = TabularTextStyle,
-                                            fontSize = 12.sp,
-                                            modifier = Modifier.width(24.dp),
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                                    val stacked = maxWidth < 360.dp * scale
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        StandingsLine(
+                                            rank = "#",
+                                            team = stringResource(Res.string.sports_standings_col_team),
+                                            record = stringResource(Res.string.sports_standings_col_wl),
+                                            points = stringResource(if (usePoints) Res.string.sports_standings_col_pts else Res.string.sports_standings_col_pct),
+                                            behind = stringResource(Res.string.sports_standings_col_gb),
+                                            scale = scale,
+                                            stacked = stacked,
+                                            header = true,
                                         )
-                                        Text(
-                                            text = row.teamName.ifBlank { row.abbreviation },
-                                            color = DialbirdWhite,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Text(
-                                            text = wl.ifBlank { "—" },
-                                            color = DialbirdWhite,
-                                            style = TabularTextStyle,
-                                            fontSize = 12.sp,
-                                            textAlign = TextAlign.End,
-                                            modifier = Modifier.width(58.dp),
-                                        )
-                                        Text(
-                                            text = (if (usePoints) row.points else row.winPercent).ifBlank { "—" },
-                                            color = DialbirdTextMuted,
-                                            style = TabularTextStyle,
-                                            fontSize = 12.sp,
-                                            textAlign = TextAlign.End,
-                                            modifier = Modifier.width(46.dp),
-                                        )
-                                        Text(
-                                            text = row.gamesBack.ifBlank { "—" },
-                                            color = DialbirdTextMuted,
-                                            style = TabularTextStyle,
-                                            fontSize = 12.sp,
-                                            textAlign = TextAlign.End,
-                                            modifier = Modifier.width(38.dp),
-                                        )
+                                        Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
+                                        rows.forEachIndexed { idx, row ->
+                                            val ties = row.ties.takeIf { it.isNotBlank() && it != "0" }
+                                            StandingsLine(
+                                                rank = (row.seed ?: (chunk * rowsPerCard + idx + 1)).toString(),
+                                                team = row.teamName.ifBlank { row.abbreviation },
+                                                record = listOfNotNull(row.wins, row.losses, ties).joinToString("-"),
+                                                points = if (usePoints) row.points else row.winPercent,
+                                                behind = row.gamesBack,
+                                                scale = scale,
+                                                stacked = stacked,
+                                            )
+                                        }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StandingsLine(
+    rank: String,
+    team: String,
+    record: String,
+    points: String,
+    behind: String,
+    scale: Float,
+    stacked: Boolean,
+    header: Boolean = false,
+) {
+    val statColor = if (header) DialbirdTextSubtle else DialbirdTextMuted
+    val size = if (header) 11.sp else 12.sp
+    val statStyle = if (header) TabularTextStyle else TabularTextStyle.copy(textDirection = TextDirection.Ltr)
+    val stats: @Composable RowScope.() -> Unit = {
+        Text(
+            record.ifBlank { "—" },
+            color = if (header) statColor else DialbirdWhite,
+            style = statStyle,
+            fontSize = size,
+            textAlign = TextAlign.Center,
+            modifier = if (stacked) Modifier.weight(1.5f) else Modifier.width(74.dp * scale),
+        )
+        Text(
+            points.ifBlank { "—" },
+            color = statColor,
+            style = statStyle,
+            fontSize = size,
+            textAlign = TextAlign.Center,
+            modifier = if (stacked) Modifier.weight(1f) else Modifier.width(50.dp * scale),
+        )
+        Text(
+            behind.ifBlank { "—" },
+            color = statColor,
+            style = statStyle,
+            fontSize = size,
+            textAlign = TextAlign.Center,
+            modifier = if (stacked) Modifier.weight(1f) else Modifier.width(42.dp * scale),
+        )
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(rank, color = statColor, style = TabularTextStyle, fontSize = size, modifier = Modifier.width(24.dp * scale))
+            Text(
+                team,
+                color = if (header) statColor else DialbirdWhite,
+                fontSize = if (header) size else 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = if (stacked) 2 else 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (!stacked) stats()
+        }
+        if (stacked) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = stats)
+        }
+    }
+}
+
+@Composable
+internal fun PeriodScores(scores: List<String>, periodCount: Int) {
+    if (periodCount <= 0) return
+    // Both teams reserve the same cells, including extra innings or a skipped final period.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val cell = 28.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val columns = (maxWidth / cell).toInt().coerceIn(1, periodCount)
+            Column {
+                for (first in 0 until periodCount step columns) {
+                    Row(Modifier.fillMaxWidth()) {
+                        repeat(columns) { offset ->
+                            val period = first + offset
+                            if (period >= periodCount) {
+                                Box(Modifier.weight(1f))
+                            } else {
+                                Text(
+                                    text = scores.getOrNull(period)?.takeIf { it.isNotBlank() } ?: "—",
+                                    color = DialbirdTextMuted,
+                                    style = TabularTextStyle,
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
@@ -344,12 +414,13 @@ internal fun BoxScoreDialog(
                     val away = boxScore.awayTeam
                     val home = boxScore.homeTeam
                     if (away != null || home != null) {
-                        item(key = "box_score_header") {
+                        item(key = "box_score_header", contentType = "box_score_header") {
                             FocusableSportsInfoCard(
                                 backgroundColor = DialbirdObsidian,
                                 padding = 10.dp,
                                 verticalSpacing = 6.dp,
                             ) {
+                                val periods = maxOf(away?.linescores?.size ?: 0, home?.linescores?.size ?: 0)
                                 listOfNotNull(away, home).forEach { team ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -363,15 +434,7 @@ internal fun BoxScoreDialog(
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        if (team.linescores.isNotEmpty()) {
-                                            Text(
-                                                text = team.linescores.joinToString("  "),
-                                                color = DialbirdTextMuted,
-                                                style = TabularTextStyle,
-                                                fontSize = 12.sp,
-                                                modifier = Modifier.padding(horizontal = 8.dp),
-                                            )
-                                        }
+
                                         Text(
                                             text = team.score.ifBlank { "—" },
                                             color = DialbirdLiveGreen,
@@ -380,13 +443,14 @@ internal fun BoxScoreDialog(
                                             fontWeight = FontWeight.Bold,
                                         )
                                     }
+                                    PeriodScores(team.linescores, periods)
                                 }
                             }
                         }
                     }
 
                     if (boxScore.leadersSummary.isNotEmpty()) {
-                        item(key = "box_leaders") {
+                        item(key = "box_leaders", contentType = "box_leaders") {
                             FocusableSportsInfoCard(
                                 backgroundColor = DialbirdCardSurface,
                                 padding = 10.dp,
@@ -402,7 +466,7 @@ internal fun BoxScoreDialog(
                     listOfNotNull(away, home).forEachIndexed { teamIdx, team ->
                         val teamKey = team.teamId.ifBlank { team.abbreviation.ifBlank { "team_$teamIdx" } }
                         team.teamStats.chunked(6).forEachIndexed { chunk, stats ->
-                            item(key = "team_stats_${teamKey}_${teamIdx}_$chunk") {
+                            item(key = "team_stats_${teamKey}_${teamIdx}_$chunk", contentType = "box_team_stats") {
                                 FocusableSportsInfoCard(
                                     backgroundColor = DialbirdCardSurface,
                                     padding = 10.dp,
@@ -431,7 +495,7 @@ internal fun BoxScoreDialog(
                                 // UI-PB-P2-6: Show ALL athletes (no silent 12-item truncation); chunk into focusable cards for smooth TV scroll.
                                 val athleteChunks = cat.athletes.chunked(BOX_SCORE_ATHLETE_CHUNK_SIZE)
                                 athleteChunks.forEachIndexed { chunkIdx, chunk ->
-                                    item(key = "players_${teamKey}_${teamIdx}_${cat.name}_${catIdx}_$chunkIdx") {
+                                    item(key = "players_${teamKey}_${teamIdx}_${cat.name}_${catIdx}_$chunkIdx", contentType = "box_players") {
                                         FocusableSportsInfoCard(
                                             backgroundColor = DialbirdCardSurface,
                                             padding = 10.dp,

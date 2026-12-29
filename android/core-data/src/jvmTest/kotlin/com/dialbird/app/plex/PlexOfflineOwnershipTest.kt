@@ -38,14 +38,19 @@ class PlexOfflineOwnershipTest {
     private val db = DialbirdDatabase.buildJvmInMemoryDatabase()
     private val dir = Files.createTempDirectory("plex-offline-").toFile()
     private val outbox = db.plexOfflineProgressOutboxDao()
+    private var rewatchOffset = 0L
     private val client = PlexClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
         val req = chain.request()
         requests.add(req)
         val status = if (req.header("X-Plex-Token") == "expired") 401 else 200
         val body = when (req.url.encodedPath) {
             "/library/metadata/100/allLeaves" -> """{"MediaContainer":{"Metadata":[
-                {"type":"episode","ratingKey":"101","title":"Watched","viewCount":1,"grandparentRatingKey":"100"}
+                {"type":"episode","ratingKey":"101","title":"Watched","viewCount":1,"viewOffset":$rewatchOffset,"grandparentRatingKey":"100"}
             ]}}"""
+            "/library/metadata/newer" -> """{"MediaContainer":{"Metadata":[
+                {"type":"episode","ratingKey":"newer","title":"Rewatch","viewCount":1,"viewOffset":30,"lastViewedAt":20}
+            ]}}"""
+            "/library/metadata/incomplete" -> """{"MediaContainer":{"Metadata":[{"ratingKey":"incomplete"}]}}"""
             "/library/metadata/replay" -> """{"MediaContainer":{"Metadata":[
                 {"type":"episode","ratingKey":"replay","title":"Unwatched","viewCount":0}
             ]}}"""
@@ -139,6 +144,28 @@ class PlexOfflineOwnershipTest {
         assertFalse(File(current.localPath).exists())
     }
 
+    @Test
+    fun previouslyWatchedEpisodeBeingReplayedRemainsOnDisk() = runBlocking {
+        val current = episode("B")
+        rewatchOffset = 30L
+        assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
+        assertIntact(current)
+    }
+
+    @Test
+    fun newerServerRewatchWinsAndMalformedMetadataKeepsItsOutboxEntry() = runBlocking {
+        outbox.upsert(pending("owner", "newer", 1_000L).copy(markedWatched = true))
+        outbox.upsert(pending("owner", "incomplete", 2_000L).copy(markedWatched = true))
+        assertEquals(1, PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "TV", { 30_000L }))
+        assertFalse(outbox.getByKey("default", "owner", "B", "newer")!!.markedWatched)
+        assertEquals(listOf("incomplete"), outbox.getPending().map { it.ratingKey })
+        assertTrue(requests.none { it.url.encodedPath.startsWith("/:/") })
+        assertTrue(runCatching {
+            PlexClient.parseMetadataDetail("""{"MediaContainer":{"Metadata":[{"ratingKey":"x","title":"Other"}]}}""", "y")
+        }.isFailure)
+        assertNull(PlexClient.parseMetadataDetail("""{"MediaContainer":{"size":0}}""", "x"))
+    }
+
     private fun checkQueue(blocked: Int, rejected: Boolean = false) = runBlocking {
         repeat(blocked) { outbox.upsert(pending("absent", it.toString(), 1_000L + it)) }
         outbox.upsert(pending("owner", "replay", 1_000L + blocked))
@@ -185,7 +212,7 @@ class PlexOfflineOwnershipTest {
         fun row(key: String, user: String = "u1", serverId: String = server, watched: Boolean = false) =
             pending(user, key, 50_000L).copy(serverMachineId = serverId, markedWatched = watched)
         val rows = listOf(
-            row("part"), row("done", watched = true), row("newer"), row("seen"), row("gone"),
+            row("part"), row("done", watched = true), row("newer", watched = true), row("seen"), row("gone"),
             row("part", user = "u2"), row("part", serverId = PlexOfflineOutboxSyncer.jellyfinServerId("$base/other")),
         )
         rows.forEach { outbox.upsert(it) }

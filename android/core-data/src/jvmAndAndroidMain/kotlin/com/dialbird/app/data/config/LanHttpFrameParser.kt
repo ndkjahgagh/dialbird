@@ -407,9 +407,9 @@ internal object LanHttpFrameParser {
                     def.setLevel(Deflater.BEST_SPEED)
                 }
             }
-            writeBody(gz)
-            gz.finish()
-            gz.flush()
+            // ChunkedOutputStream.close inherits OutputStream's no-op close.
+            // Closing gzip releases the native deflater on failure as well.
+            gz.use { writeBody(it) }
         } else {
             writeBody(chunkedOut)
             chunkedOut.flush()

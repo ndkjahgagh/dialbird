@@ -106,6 +106,26 @@ class PlexRelayTest {
     }
 
     @Test
+    fun higherDecisionBitrateTriggersConversionAndPreservesTheReportedRate() = runBlocking {
+        val planner = PlexPlaybackPlanner(transcodeDecisionFetcher = { _, _, _ ->
+            PlexTranscodeDecision(generalDecisionCode = 1000, videoDecision = "copy", bitrateKbps = 8_000)
+        })
+        val plan = planner.planPlayback(
+            config = PlexConfig(enabled = true, accountToken = "fixture", serverAccessToken = "token", remoteMaxBitrateKbps = 2_000),
+            item = PlexMediaItem(
+                ratingKey = "42", key = "/library/metadata/42", type = "movie", title = "Film",
+                media = listOf(PlexMediaVersion(parts = listOf(PlexMediaPart(id = 7L, key = "/library/parts/7/file.mkv")))),
+            ),
+            route = PlexEndpointProbeResult(baseUrl = direct, tier = PlexRouteTier.WAN, machineIdentifier = "srv-1"),
+            modeOverride = PlexPlaybackMode.AUTO,
+        )
+        assertTrue(plan.isTranscode)
+        assertEquals(2_000, plan.requestedBitrateKbps)
+        assertEquals(8_000, plan.bitrateKbps)
+        assertTrue("maxVideoBitrate=2000" in plan.primaryUrl)
+    }
+
+    @Test
     fun aPublicPlexAddressKeepsItsNameForThePlayer() {
         for (public in listOf("$relay/video/start.m3u8?a=1", "$direct/library/parts/7/file.mkv")) {
             assertEquals(public to null, LanHostAddressPolicy.rewritePlexDirectForMpv(public))

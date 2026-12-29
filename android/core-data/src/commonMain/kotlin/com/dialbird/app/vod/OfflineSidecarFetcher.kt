@@ -538,6 +538,7 @@ internal object OfflineSidecarFetcher {
         posterSourceUrl: String? = null,
         trustedOriginUrl: String? = null,
         remainingQuotaBytes: Long = Long.MAX_VALUE,
+        networkAllowed: () -> Boolean = { true },
         onFileCreated: (Path) -> Unit = {},
     ): Pair<String, String> {
         val normalizedDir = downloadsDir.normalized()
@@ -582,6 +583,7 @@ internal object OfflineSidecarFetcher {
                     maxBytes = effectiveCap,
                     fileSystem = fileSystem,
                     openStreamFn = openStreamFn,
+                    networkAllowed = networkAllowed,
                     userAgent = userAgent,
                     headers = scopedHeaders,
                     allowPrivateLan = isLan && isSameTrustedOrigin,
@@ -635,6 +637,7 @@ internal object OfflineSidecarFetcher {
                     maxBytes = effectiveCap,
                     fileSystem = fileSystem,
                     openStreamFn = openStreamFn,
+                    networkAllowed = networkAllowed,
                     userAgent = userAgent,
                     headers = scopedHeaders,
                     allowPrivateLan = isLan && isSameTrustedOrigin,
@@ -679,8 +682,9 @@ internal object OfflineSidecarFetcher {
         userAgent: String,
         headers: Map<String, String>,
         allowPrivateLan: Boolean,
+        networkAllowed: () -> Boolean,
     ): Long {
-        if (maxBytes <= 0L) return -1L
+        if (maxBytes <= 0L || !networkAllowed()) return -1L
         val partPath = "${targetPath}.part".toPath()
         var promoted = false
         return try {
@@ -695,6 +699,7 @@ internal object OfflineSidecarFetcher {
                 try {
                     while (true) {
                         currentCoroutineContext().ensureActive()
+                        if (!networkAllowed()) return@use -1L
                         val read = resp.source.read(scratch, CHUNK_BYTES)
                         if (read < 0L) break
                         if (read > 0L) {

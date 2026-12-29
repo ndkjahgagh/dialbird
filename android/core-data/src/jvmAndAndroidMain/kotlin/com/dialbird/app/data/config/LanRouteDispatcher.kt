@@ -4,6 +4,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.recording.SmbRecordingStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToStream
@@ -40,6 +41,7 @@ internal class LanRouteDispatcher(
     data class SessionSnapshot(
         val cloneExportMode: Boolean,
         val cloneIncludeCredentials: Boolean,
+        val onCloneTransferComplete: () -> Unit = {},
     )
 
     suspend fun dispatch(
@@ -257,7 +259,19 @@ internal class LanRouteDispatcher(
                 exported.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                 if (exported.isSuccess) {
                     val backupStr = exported.getOrThrow()
-                    LanHttpFrameParser.writeResponse(out, 200, "application/json", """{"ok":true,"backupJson":${esc(backupStr)}}""")
+                    kotlinx.coroutines.coroutineScope {
+                        // SO_TIMEOUT only bounds reads. Close the socket if the receiving TV stops reading.
+                        val watchdog = launch(kotlinx.coroutines.Dispatchers.IO) {
+                            kotlinx.coroutines.delay(30_000L)
+                            runCatching { socket.close() }
+                        }
+                        try {
+                            LanHttpFrameParser.writeResponse(out, 200, "application/json", """{"ok":true,"backupJson":${esc(backupStr)}}""")
+                        } finally {
+                            watchdog.cancel()
+                            session.onCloneTransferComplete()
+                        }
+                    }
                 } else {
                     LanHttpFrameParser.writeResponse(out, 500, "application/json", """{"ok":false,"error":${esc(strings.errCloneExportFailed)}}""")
                 }
@@ -277,6 +291,13 @@ internal class LanRouteDispatcher(
                 }
                 val cleanHost = sub.host.trim()
                 val cleanShareRaw = sub.share.trim()
+                if (sub.enabled && (cleanHost.isEmpty() || cleanShareRaw.isEmpty())) {
+                    val smb = LanOnboardingI18n.smbStringsFor(lang)
+                    val missing = if (cleanHost.isEmpty()) smb.hostLabel else smb.shareLabel
+                    val error = "${strings.errSaveFailed} ($missing)"
+                    LanHttpFrameParser.writeResponse(out, 400, "application/json", """{"ok":false,"error":${esc(error)}}""")
+                    return
+                }
                 if (cleanHost.length > MAX_NAME_LENGTH || cleanShareRaw.length > MAX_NAME_LENGTH ||
                     sub.subdir.length > MAX_NAME_LENGTH || sub.username.length > MAX_NAME_LENGTH ||
                     sub.password.length > MAX_HEADER_LENGTH || sub.domain.length > MAX_NAME_LENGTH

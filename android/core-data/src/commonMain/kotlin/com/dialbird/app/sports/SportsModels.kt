@@ -169,6 +169,7 @@ data class MyTeamCard(
     val liveGame: GameEventItem? = null,
     val nextGame: GameEventItem? = null,
     val upcoming14d: List<GameEventItem> = emptyList(),
+    val recentResults: List<GameEventItem> = emptyList(),
 )
 
 data class LeagueMeta(
@@ -257,6 +258,22 @@ data class GameBoxScore(
 object ChannelDirectoryPolicy {
     private val TOKEN_SPLIT_RE = Regex("""[\s_./:-]+""")
 
+    // fpsTier ranks alternate feeds. UHD, FHD and RAW can all raise it without a stated rate.
+    private const val RATE = """23\.976|24|25|29\.97|30|48|50|59\.94|60|90|100|120"""
+    private val declaredRate = Regex(
+        """\b(?:UHD|FHD|HD|4K|2160P|1080P|720P|480P)\s*[-@/]?\s*($RATE)(?!\.\d)(?:\s*FPS)?\b""" +
+            """|(?:^|[^\w.])($RATE)\s*FPS\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Provider hint only. A measured playback badge takes precedence over this text. */
+    fun formatChannelHint(heightPx: Int, title: String, tvgName: String): String {
+        if (heightPx <= 0) return ""
+        val resolution = formatQualityBadge(heightPx, fpsTier = 1)
+        val match = declaredRate.find(title) ?: declaredRate.find(tvgName) ?: return resolution
+        return resolution + match.groupValues[1].ifEmpty { match.groupValues[2] }
+    }
+
     fun formatQualityBadge(heightPx: Int, fpsTier: Int): String = when {
         heightPx >= 2160 && fpsTier >= 2 -> "4K60"
         heightPx >= 2160 -> "4K"
@@ -327,12 +344,28 @@ object EpgSelectionPolicy {
         programs: List<EpgProgramEntity>,
         nowSec: Long,
     ): Pair<EpgProgramEntity?, EpgProgramEntity?> {
-        val active = programs.filter { it.endEpochSec > nowSec }.sortedBy { it.startEpochSec }
-        if (active.isEmpty()) return null to null
-        val current = active.firstOrNull { it.startEpochSec <= nowSec } ?: return null to active.first()
-        val next = active.firstOrNull { it !== current && it.startEpochSec >= current.endEpochSec }
-            ?: active.firstOrNull { it !== current && it.startEpochSec > current.startEpochSec }
-        return current to next
+        // Called for each guide row and channel change. Keep the first item on ties, as the
+        // previous stable sort did, without copying or sorting a channel's entire schedule.
+        var earliest: EpgProgramEntity? = null
+        for (p in programs) {
+            if (p.endEpochSec > nowSec && (earliest == null || p.startEpochSec < earliest.startEpochSec)) {
+                earliest = p
+            }
+        }
+        val current = earliest ?: return null to null
+        if (current.startEpochSec > nowSec) return null to current
+
+        var next: EpgProgramEntity? = null
+        var overlap: EpgProgramEntity? = null
+        for (p in programs) {
+            if (p.endEpochSec <= nowSec || p.startEpochSec <= current.startEpochSec) continue
+            if (p.startEpochSec >= current.endEpochSec) {
+                if (next == null || p.startEpochSec < next.startEpochSec) next = p
+            } else if (overlap == null || p.startEpochSec < overlap.startEpochSec) {
+                overlap = p
+            }
+        }
+        return current to (next ?: overlap)
     }
 }
 
@@ -408,6 +441,7 @@ object MyTeamsSchedulePolicy {
         putGame(team.liveGame)
         putGame(team.nextGame)
         for (g in team.upcoming14d) putGame(g)
+        for (g in team.recentResults) putGame(g)
         return byId.values
             .filter { g ->
                 val statusLow = "${g.statusName} ${g.statusDetail}".lowercase()
@@ -460,6 +494,7 @@ object MyTeamsSchedulePolicy {
             register(team.key, team.liveGame)
             register(team.key, team.nextGame)
             for (g in team.upcoming14d) register(team.key, g)
+            for (g in team.recentResults) register(team.key, g)
         }
 
         val effTzId = timeZoneId.ifBlank { platformCurrentTimeZoneId() }

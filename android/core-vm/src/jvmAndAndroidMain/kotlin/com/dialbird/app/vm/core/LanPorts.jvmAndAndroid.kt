@@ -16,6 +16,7 @@ fun buildJvmLanOnboardingEndpoint(callbacks: LanOnboardingCallbacks): LanOnboard
         onTimeoutStop = callbacks.onTimeoutStop,
         defaultLangTag = callbacks.defaultLangTag,
         onExportBackupJson = callbacks.onExportBackupJson,
+        onCloneTransferComplete = callbacks.onCloneTransferComplete,
         onLockoutStop = callbacks.onLockoutStop,
         zoneIdProvider = {
             val tzId = callbacks.timeZoneProvider().id

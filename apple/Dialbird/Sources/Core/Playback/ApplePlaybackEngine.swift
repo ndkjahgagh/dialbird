@@ -21,7 +21,13 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     var handles: [Int32: ApplePlayerSlotHandle] = [:]
     /// When the last stream of each provider account was closed. Released slots do not live long enough to know.
     private var closeTimes: [String: DispatchTime] = [:]
-    private var surfaceRefs: [Int32: AppleVideoSurfaceView] = [:]
+    // A sheet can temporarily present the same slot as the screen beneath it.
+    // The engine keeps the render view alive but must not retain dismissed hosts.
+    private final class SurfaceRef {
+        weak var view: AppleVideoSurfaceView?
+        init(_ view: AppleVideoSurfaceView) { self.view = view }
+    }
+    private var surfaceRefs: [Int32: [SurfaceRef]] = [:]
     private var slotRenderViews: [Int32: AppleSlotRenderView] = [:]
     private var surfaceLock = NSLock()
     private var _focusedAudioSlotId: Int32 = 0
@@ -33,9 +39,40 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         return _singlePlayerVolume
     }
     private var _backgroundAudioOnly: Bool = false
+    private var sceneSuspendsMpv = false
+
+    var mpvVideoSuspended: Bool {
+        telemetryLock.lock()
+        defer { telemetryLock.unlock() }
+        return sceneSuspendsMpv || _backgroundAudioOnly
+    }
+
+    // Stop Metal presentation before the background transition. AVPlayer PiP is
+    // managed separately and must not be detached during inactive transitions.
+    func setMpvSceneSuspended(_ suspended: Bool) {
+        telemetryLock.lock()
+        let changed = sceneSuspendsMpv != suspended && !_backgroundAudioOnly
+        sceneSuspendsMpv = suspended
+        telemetryLock.unlock()
+        guard changed else { return }
+        handlesLock.lock()
+        let copy = Array(handles.values)
+        handlesLock.unlock()
+        for handle in copy { handle.refreshMpvVideoVisibility() }
+    }
     private var _captionOffsetMs: Int64 = 0
     private var _pictureAdjustments: PictureAdjustments = PictureAdjustments.companion.DEFAULT
     private var _subUseMargins: Bool = false
+    private var _captionOptions: [String: String] = [:]
+    private var avCaptionStyle: AppleCaptionStyle?
+
+    func avCaptionRules() -> [AVTextStyleRule]? {
+        telemetryLock.lock()
+        let style = avCaptionStyle
+        telemetryLock.unlock()
+        guard let rule = style?.textStyleRule() else { return nil }
+        return [rule]
+    }
     private var _audioSyncOffsetMs: Int32 = 0
     private var _loudnessMode: BroadcastLoudnessMode = .off
     private let telemetryLock = NSLock()
@@ -47,6 +84,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     var audioSessionConfiguredForHdmi: Bool? = nil
     /// H40: Invoked on main queue when slot 0 exits Picture-in-Picture (used to suspend playback if backgrounded).
     var onSlot0PipEnded: (() -> Void)? = nil
+    var onPipAvailabilityChanged: (() -> Void)?
 
     var backgroundAudioOnly: Bool {
         telemetryLock.lock()
@@ -119,7 +157,18 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         handlesLock.lock()
         let copy = Array(handles.values)
         handlesLock.unlock()
-        for handle in copy { handle.currentAvPlayerRef()?.allowsExternalPlayback = false }
+        ApplePlayerSlotHandle.runOnMainAsync {
+            for handle in copy {
+                handle.currentAvPlayerRef()?.allowsExternalPlayback = false
+                #if !os(tvOS)
+                handle.stateLock.lock()
+                let pip = handle.pipController
+                handle.stateLock.unlock()
+                pip?.canStartPictureInPictureAutomaticallyFromInline = false
+                if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
+                #endif
+            }
+        }
     }
 
     var plexConfigProvider: (() -> PlexConfig?)?
@@ -180,8 +229,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         if !renderViewsToRemove.isEmpty {
             let cleanup: () -> Void = {
                 for renderView in renderViewsToRemove {
-                    renderView.avPlayerLayer.player = nil
-                    renderView.avPlayerLayer.isHidden = true
+                    renderView.presentAvPlayer(nil, visible: false)
                     renderView.removeFromSuperview()
                 }
             }
@@ -232,8 +280,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
 
         if let renderViewToRemove {
             let cleanup: () -> Void = {
-                renderViewToRemove.avPlayerLayer.player = nil
-                renderViewToRemove.avPlayerLayer.isHidden = true
+                renderViewToRemove.presentAvPlayer(nil, visible: false)
                 renderViewToRemove.removeFromSuperview()
             }
             if Thread.isMainThread {
@@ -286,12 +333,16 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
 
     override func setBackgroundAudioOnly(enabled: Bool) {
         telemetryLock.lock()
+        let refreshVideo = _backgroundAudioOnly != enabled && !sceneSuspendsMpv
         _backgroundAudioOnly = enabled
         telemetryLock.unlock()
         handlesLock.lock()
         let copy = Array(handles.values)
         handlesLock.unlock()
-        copy.forEach { $0.setBackgroundAudioOnly(enabled) }
+        for handle in copy {
+            if refreshVideo { handle.refreshMpvVideoVisibility() }
+            handle.setBackgroundAudioOnly(enabled)
+        }
     }
 
     override func setFocusedAudioSlot(slotId: Int32) {
@@ -335,6 +386,31 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         #endif
     }
 
+    var captionOptions: [String: String] {
+        telemetryLock.lock()
+        defer { telemetryLock.unlock() }
+        return _captionOptions
+    }
+
+    func setCaptionStyle(_ style: CaptionStylePrefs) {
+        let caption = AppleCaptionStyle(
+            scale: Int(style.textScalePercent), background: Int(style.bgAlphaPercent), edge: Int(style.edgeType)
+        )
+        let options = AppleMpvOptionBuilder.captionOptions(
+            scale: caption.scale, background: caption.background, edge: caption.edge
+        )
+        telemetryLock.lock()
+        let changed = caption != avCaptionStyle
+        avCaptionStyle = caption
+        _captionOptions = options
+        telemetryLock.unlock()
+        if changed {
+            handlesLock.lock()
+            let copy = Array(handles.values)
+            handlesLock.unlock()
+            copy.forEach { $0.applyCaptionOptions() }
+        }
+    }
     func setSubUseMargins(_ enabled: Bool) {
         telemetryLock.lock()
         _subUseMargins = enabled
@@ -495,6 +571,16 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
             view.attachedSlotId = slotId
             view.attachedAspectMode = aspectMode
 
+            self.surfaceLock.lock()
+            var hosts = self.surfaceRefs[slotId, default: []].filter { $0.view != nil }
+            if !hosts.contains(where: { $0.view === view }) {
+                hosts.append(SurfaceRef(view))
+            }
+            self.surfaceRefs[slotId] = hosts
+            self.surfaceLock.unlock()
+            // A SwiftUI refresh of the obscured host must not steal video from a sheet.
+            guard hosts.last?.view === view else { return }
+
             var needsLayout = false
             if renderView.superview !== view {
                 renderView.removeFromSuperview()
@@ -509,10 +595,6 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
             if needsLayout {
                 renderView.setNeedsLayout()
             }
-
-            self.surfaceLock.lock()
-            self.surfaceRefs[slotId] = view
-            self.surfaceLock.unlock()
 
             self.handlesLock.lock()
             let handle = self.handles[slotId]
@@ -533,14 +615,18 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         let apply: () -> Void = { [weak self] in
             guard let self else { return }
             self.surfaceLock.lock()
-            if self.surfaceRefs[slotId] === view {
-                self.surfaceRefs.removeValue(forKey: slotId)
+            let hosts = self.surfaceRefs[slotId, default: []].filter {
+                $0.view != nil && $0.view !== view
             }
+            self.surfaceRefs[slotId] = hosts.isEmpty ? nil : hosts
             let renderView = self.slotRenderViews[slotId]
             self.surfaceLock.unlock()
 
-            if let renderView, renderView.superview === view {
-                renderView.removeFromSuperview()
+            guard let renderView, renderView.superview === view else { return }
+            renderView.removeFromSuperview()
+            if let previous = hosts.last?.view, previous.attachedEngine === self,
+               previous.attachedSlotId == slotId, let aspect = previous.attachedAspectMode {
+                self.attachSurface(previous, forSlotId: slotId, aspectMode: aspect)
             }
         }
         if Thread.isMainThread {
@@ -601,6 +687,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             bufferPhase = .starting
             rebufferCount = 0
             lastMpvTimes.removeAll()
+            firstMpvOutputGeneration = nil
             cachedMpvDiagnostics = MpvCachedDiagnostics()
             cachedMpvLiveBehindMs = nil
             lastMpvDiagSampleUptime = 0
@@ -629,6 +716,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var lastAppliedAfrKey: String? = nil
     var pendingAfr: (generation: UInt64, key: String)?
     var rateObserver: NSKeyValueObservation?
+    var displayReadyObserver: NSKeyValueObservation?
+    weak var observedDisplayLayer: AVPlayerLayer?
+    var firstMpvOutputGeneration: UInt64?
     var endObserver: NSObjectProtocol?
     var stallObserver: NSObjectProtocol?
     var errorObserver: NSObjectProtocol?
@@ -639,8 +729,37 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             self.owner = owner
             super.init()
         }
+        func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+            guard let owner else { return }
+            owner.stateLock.lock()
+            if owner.pipController === controller { owner.pipStarting = true }
+            owner.stateLock.unlock()
+        }
+        func pictureInPictureController(
+            _ controller: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            guard let owner, let view = owner.currentBoundRenderView(),
+                  let player = owner.currentAvPlayerRef(), controller.playerLayer === view.avPlayerLayer,
+                  view.window != nil, owner.engine?.externalHandoffAllowed?() == true else {
+                completionHandler(false)
+                return
+            }
+            view.presentAvPlayer(player, visible: true)
+            completionHandler(true)
+        }
         func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            owner?.setPipActiveFlag(true)
+            guard let owner else { return }
+            owner.stateLock.lock()
+            let current = owner.pipController === pictureInPictureController
+            let primary = ApplePlayerSlotHandle.primaryPipEligible(slotId: owner.cachedSlotId, isMultiView: owner.currentConfig?.isMultiView)
+            owner.stateLock.unlock()
+            guard current, primary, owner.engine?.externalHandoffAllowed?() == true else {
+                pictureInPictureController.stopPictureInPicture()
+                if current { owner.setPipActiveFlag(false) }
+                return
+            }
+            owner.setPipActiveFlag(true)
         }
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             owner?.setPipActiveFlag(false)
@@ -652,6 +771,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var pipController: AVPictureInPictureController?
     var pipDelegate: PipStateDelegate?
     var pipActiveFlag: Bool = false
+    var pipStarting = false
+    var pipAvailabilityObserver: NSKeyValueObservation?
     #endif
 
     // MediaSession / NowPlaying state
@@ -659,6 +780,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var playCommandTarget: Any?
     var pauseCommandTarget: Any?
     var togglePlayPauseCommandTarget: Any?
+    var removeRemoteSeekTargets: (() -> Void)?
 
     // Libmpv backend state — per-session coordinator prevents reuse races & main-thread watchdog stalls.
     let mpvSessionQueue = DispatchQueue(label: "com.dialbird.mpv.session")
@@ -782,6 +904,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.lock()
         openGeneration &+= 1
         stateLock.unlock()
+        clearMediaSessionIfIneligible(config)
         // currentConfig stays: openResolvedStream compares its channel to decide whether track choices are kept.
         engine?.beginOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: request.url)
         detachCurrentStream()
@@ -842,6 +965,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         currentLoudnessMode = config.loudnessMode
         stateLock.unlock()
 
+        clearMediaSessionIfIneligible(config)
         AppleSmbClient.shared.revokeStreamingLoopbackUrl(oldLoopback)
 
         engine?.beginOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: resolved.url)
@@ -939,24 +1063,20 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     private func startStallSampling() {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard stallTimer == nil else { return }
+        guard stallTimer == nil, currentConfig?.playWhenReady == true else { return }
         let detector = AppleModelBuilders.shared.makeVideoStallDetector()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
         timer.setEventHandler { [weak self] in
-            self?.sampleFileTimes()
+            if let self {
+                self.sampleAvFirstOutput(generation: self.currentOpenGeneration())
+            }
             self?.sampleVideoOutput(detector)
         }
         timer.resume()
         stallTimer = timer
     }
 
-    private func sampleFileTimes() {
-        mpvSessionQueue.async { [weak self] in
-            _ = self?.currentPositionMs()
-            _ = self?.durationMs()
-        }
-    }
 
     /// The detector is only used on the main queue. mpv is read on its session queue because it can block.
     private func sampleVideoOutput(_ detector: VideoFrameStallDetector) {
@@ -1058,7 +1178,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
 
         configureAudioSessionIfNeeded(isPrimarySlot: !config.isMultiView)
-        if config.enableMediaSession && !config.isMultiView {
+        if slotId == 0 && config.enableMediaSession && !config.isMultiView {
             installRemoteCommandsIfNeeded()
         }
 
@@ -1172,49 +1292,40 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         switch activeBackend {
         case .avPlayer:
             let bgOnly = engine?.backgroundAudioOnly == true && !isPictureInPictureActive()
-            renderView.avPlayerLayer.isHidden = bgOnly
-            renderView.avPlayerLayer.player = bgOnly ? nil : player
+            renderView.presentAvPlayer(bgOnly ? nil : player, visible: !bgOnly)
             renderView.setAvAspect(aspectMode)
+            observeDisplayReadiness(renderView.avPlayerLayer, generation: gen)
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         case .mpv:
-            renderView.avPlayerLayer.isHidden = true
-            renderView.avPlayerLayer.player = nil
-            // A SwiftUI refresh can rebind the same layer after mpv identified an SDR stream.
-            // Keep that negotiated pixel format until a new surface or stream is attached.
-            if !hadRenderView {
-                renderView.configureMetalLayerForHdr(enabled: cfgSnapshot?.isMultiView != true)
-            }
+            renderView.presentAvPlayer(nil, visible: false)
             #if canImport(Libmpv) || canImport(MPVKit)
             let shouldApplyAspect = !hadRenderView || previousMpvAspectMode != aspectMode
             guard shouldApplyAspect else { return }
-            let needsRestart = lifecycle?.withActiveHandle { mpv -> Bool in
+            guard let lifecycle else { return }
+            let layerAddress = Int(bitPattern: Unmanaged.passUnretained(renderView.metalLayer).toOpaque())
+            updateMpv(lifecycle, generation: gen) { [weak self, renderView] mpv in
+                guard let self, self.currentBoundRenderView() === renderView else { return }
                 if !hadRenderView {
-                    let layerAddress = Int(bitPattern: Unmanaged.passUnretained(renderView.metalLayer).toOpaque())
                     var wid = Int64(layerAddress)
-                    let err = mpv_set_property(mpv, "wid", MPV_FORMAT_INT64, &wid)
-                    if err < 0 {
-                        return true
+                    if mpv_set_property(mpv, "wid", MPV_FORMAT_INT64, &wid) < 0 {
+                        guard let url = URL(string: urlSnapshot), let cfg = cfgSnapshot else { return }
+                        let position = cfg.isLive ? nil : self.currentPositionMs()?.int64Value
+                        Self.runOnMainAsync { [weak self] in
+                            guard let self, self.isCurrentGeneration(gen),
+                                  self.currentBoundRenderView() === renderView else { return }
+                            self.startMpv(url: url, headers: hdrSnapshot, config: cfg,
+                                          renderView: renderView, expectedGeneration: gen,
+                                          overrideStartPositionMs: position)
+                        }
+                        return
                     }
                 }
-                applyMpvAspect(mpv, aspectMode: aspectMode)
-                return false
-            } ?? false
-            if !needsRestart && lifecycle != nil {
-                stateLock.lock()
-                if mpvLifecycle === lifecycle {
-                    lastAppliedMpvAspectMode = aspectMode
+                self.applyMpvAspect(mpv, aspectMode: aspectMode)
+                self.stateLock.lock()
+                if self.mpvLifecycle === lifecycle && self.openGeneration == gen {
+                    self.lastAppliedMpvAspectMode = aspectMode
                 }
-                stateLock.unlock()
-            }
-            if needsRestart, let url = URL(string: urlSnapshot), let cfg = cfgSnapshot {
-                startMpv(
-                    url: url,
-                    headers: hdrSnapshot,
-                    config: cfg,
-                    renderView: renderView,
-                    expectedGeneration: gen
-                )
-                return
+                self.stateLock.unlock()
             }
             #endif
         case .none:
@@ -1231,11 +1342,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             guard let self else { return }
             self.currentBoundRenderView()?.setAvAspect(mode)
             #if canImport(Libmpv) || canImport(MPVKit)
-            let applied = lifecycle?.withActiveHandle { mpv -> Bool in
+            self.updateMpv(lifecycle) { [weak self] mpv in
+                guard let self else { return }
                 self.applyMpvAspect(mpv, aspectMode: mode)
-                return true
-            } ?? false
-            if applied, let lifecycle {
                 self.stateLock.lock()
                 if self.mpvLifecycle === lifecycle {
                     self.lastAppliedMpvAspectMode = mode
@@ -1273,43 +1382,68 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let isMpvBackend = (backend == .mpv)
         let lifecycle = mpvLifecycle
         stateLock.unlock()
+        if !isMpvBackend && config.stereoDownmix { handoffToMpvForAudioProcessing() }
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
             let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
             let channels = AppleMpvOptionBuilder.audioChannelsOption(engineConfig: config, isHdmiOutput: isHdmi)
             let downmix = AppleMpvOptionBuilder.audioDownmixOption(engineConfig: config)
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 _ = mpv_set_property_string(mpv, "sub-ass", config.useLibassForAss ? "yes" : "no")
                 _ = mpv_set_property_string(mpv, "audio-channels", channels)
                 _ = mpv_set_property_string(mpv, "ad-lavc-downmix", downmix)
-                applyMpvPgsHdrBrightness(mpv, percent: Int(config.clampedPgsHdrBrightnessPercent))
+                self.applyMpvPgsHdrBrightness(mpv, percent: Int(config.clampedPgsHdrBrightnessPercent))
             }
         }
         #endif
     }
 
-    func setBackgroundAudioOnly(_ enabled: Bool) {
-        stateLock.lock()
-        let isMpvBackend = (backend == .mpv)
-        let lifecycle = mpvLifecycle
-        stateLock.unlock()
+    /// Never wait for the media core on the UI thread. A warm player handle
+    /// may survive a zap, so handle identity alone is insufficient.
+    func updateMpv(
+        _ lifecycle: AppleMpvLifecycleCoordinator?,
+        generation: UInt64? = nil,
+        _ update: @escaping (OpaquePointer) -> Void
+    ) {
+        guard let lifecycle else { return }
+        let expected = generation ?? currentOpenGeneration()
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let current = self.openGeneration == expected && self.mpvLifecycle === lifecycle && self.backend == .mpv
+            self.stateLock.unlock()
+            guard current else { return }
+            _ = lifecycle.withActiveHandle(update)
+        }
+        if Thread.isMainThread {
+            mpvSessionQueue.async(execute: apply)
+        } else {
+            // Startup configures the handle here before issuing loadfile.
+            apply()
+        }
+    }
+
+    func refreshMpvVideoVisibility() {
         #if canImport(Libmpv) || canImport(MPVKit)
-        if isMpvBackend {
-            // M214: Disable video track decoding & Metal/Vulkan presentation while background audio-only is active on iOS.
-            lifecycle?.withActiveHandle { mpv in
-                _ = mpv_set_property_string(mpv, "vid", enabled ? "no" : "auto")
-            }
+        stateLock.lock()
+        let lifecycle = mpvLifecycle
+        let generation = openGeneration
+        stateLock.unlock()
+        updateMpv(lifecycle, generation: generation) { [weak self] mpv in
+            guard let engine = self?.engine else { return }
+            _ = mpv_set_property_string(mpv, "vid", engine.mpvVideoSuspended ? "no" : "auto")
         }
         #endif
+    }
+
+    func setBackgroundAudioOnly(_ enabled: Bool) {
         Self.runOnMainAsync { [weak self] in
             guard let self else { return }
             let renderView = self.currentBoundRenderView()
             if enabled && !self.isPictureInPictureActive() {
-                renderView?.avPlayerLayer.player = nil
-                renderView?.avPlayerLayer.isHidden = true
+                renderView?.presentAvPlayer(nil, visible: false)
             } else if self.currentBackend() == .avPlayer {
-                renderView?.avPlayerLayer.isHidden = false
-                renderView?.avPlayerLayer.player = self.currentAvPlayerRef()
+                renderView?.presentAvPlayer(self.currentAvPlayerRef(), visible: true)
             }
         }
     }
@@ -1323,7 +1457,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 var seconds = Double(clamped) / 1000.0
                 mpv_set_property(mpv, "sub-delay", MPV_FORMAT_DOUBLE, &seconds)
             }
@@ -1331,6 +1465,28 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         #endif
     }
 
+    func applyCaptionOptions() {
+        if currentBackend() == .avPlayer {
+            Self.runOnMainAsync { [weak self] in
+                guard let self, self.currentBackend() == .avPlayer else { return }
+                self.currentAvPlayerRef()?.currentItem?.textStyleRules = self.engine?.avCaptionRules()
+            }
+            return
+        }
+        #if canImport(Libmpv) || canImport(MPVKit)
+        mpvSessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let lifecycle = self.backend == .mpv ? self.mpvLifecycle : nil
+            self.stateLock.unlock()
+            lifecycle?.withActiveHandle { mpv in
+                for (key, value) in self.engine?.captionOptions ?? [:] {
+                    _ = mpv_set_property_string(mpv, key, value)
+                }
+            }
+        }
+        #endif
+    }
     func applySubUseMargins(_ enabled: Bool) {
         #if canImport(Libmpv) || canImport(MPVKit)
         stateLock.lock()
@@ -1338,7 +1494,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let lifecycle = mpvLifecycle
         stateLock.unlock()
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 mpv_set_property_string(mpv, "sub-use-margins", enabled ? "yes" : "no")
             }
         }
@@ -1357,6 +1513,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             currentConfig = cfg.withPlayWhenReady(playWhenReady: true)
         }
         stateLock.unlock()
+        startStallSampling()
         switch activeBackend {
         case .avPlayer:
             Self.runOnMainAsync { [weak self] in
@@ -1367,7 +1524,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             mpvStateLock.lock()
             mpvPaused = false
             mpvStateLock.unlock()
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle, generation: generation) { mpv in
                 var pauseFlag: Int32 = 0
                 mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             }
@@ -1390,6 +1547,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if let cfg = currentConfig {
             currentConfig = cfg.withPlayWhenReady(playWhenReady: false)
         }
+        stallTimer?.cancel()
+        stallTimer = nil
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
@@ -1401,7 +1560,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             mpvStateLock.lock()
             mpvPaused = true
             mpvStateLock.unlock()
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle, generation: generation) { mpv in
                 var pauseFlag: Int32 = 1
                 mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             }
@@ -1425,8 +1584,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
                 // A seek within loaded media can finish without a timeControlStatus change.
                 guard finished else { return }
                 Self.runOnMainAsync {
-                    guard player?.timeControlStatus == .playing else { return }
-                    self?.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+                    guard let self, let player, self.isCurrentGeneration(generation), self.currentAvPlayerRef() === player else { return }
+                    let playing = player.timeControlStatus == .playing
+                    self.updateNowPlayingInfo(isPlaying: playing)
+                    if playing {
+                        self.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+                    }
                 }
             }
         }
@@ -1445,11 +1608,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             seekAvPlayer(to: time, generation: generation)
         case .mpv:
             // A seek past the end finishes the file before a new time can be read.
-            rememberMpvTime("time-pos", Int64(sec * 1000.0), generation: generation)
+            rememberMpvTime("time-pos", max(0, positionMs), generation: generation)
+            updateNowPlayingInfo(isPlaying: engine?.slotState(slotId: slotId)?.isPlaying == true)
             #if canImport(Libmpv) || canImport(MPVKit)
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle, generation: generation) { mpv in
                 let secStr = String(format: "%.3f", sec)
-                mpvCommand(mpv, args: ["seek", secStr, "absolute"])
+                self.mpvCommand(mpv, args: ["seek", secStr, "absolute"])
             }
             #endif
         case .none:
@@ -1509,30 +1673,30 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     override func setAudioGainPercent(percent: Int32) {
         let clamped = PlaybackConstants.shared.clampAudioGainPercent(percent: percent)
-        let snapshotPosMs = currentPositionMs()?.int64Value
-
         stateLock.lock()
         let previousGain = currentAudioGainPercent
         currentAudioGainPercent = clamped
+        stateLock.unlock()
+        engine?.updateSlotAudioGainPercent(slotId: slotId, percent: clamped)
+        if clamped > 100 && previousGain <= 100 { handoffToMpvForAudioProcessing() }
+        applyEffectiveVolume()
+    }
+
+    func handoffToMpvForAudioProcessing() {
         #if canImport(Libmpv) || canImport(MPVKit)
-        var mpvHandoff: (url: URL, headers: [String: String], config: SlotPlaybackConfig, gen: UInt64, resumeMs: Int64?)? = nil
+        let snapshotPosMs = currentPositionMs()?.int64Value
+        stateLock.lock()
+        var mpvHandoff: (url: URL, headers: [String: String], config: SlotPlaybackConfig, gen: UInt64, resumeMs: Int64?)?
         if backend == .avPlayer,
-           clamped > 100,
-           previousGain <= 100,
            let cfg = currentConfig,
            !currentUrl.isEmpty,
            let url = URL(string: currentUrl),
            Self.isAllowedMediaURL(url) {
             openGeneration &+= 1
-            let resumeMs: Int64? = (!cfg.isLive && (snapshotPosMs ?? 0) > 1000) ? snapshotPosMs : nil
+            let resumeMs: Int64? = cfg.isLive ? nil : snapshotPosMs
             mpvHandoff = (url: url, headers: currentHeaders, config: cfg, gen: openGeneration, resumeMs: resumeMs)
         }
-        #endif
         stateLock.unlock()
-
-        engine?.updateSlotAudioGainPercent(slotId: slotId, percent: clamped)
-
-        #if canImport(Libmpv) || canImport(MPVKit)
         if let handoff = mpvHandoff {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentGeneration(handoff.gen) else { return }
@@ -1546,11 +1710,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
                     overrideStartPositionMs: handoff.resumeMs
                 )
             }
-            return
         }
         #endif
-
-        applyEffectiveVolume()
     }
 
     static func computeMpvVolumePercent(baseVolume: Float, audioGainPercent: Int32) -> Double {
@@ -1576,7 +1737,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             }
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 var pct = Self.computeMpvVolumePercent(baseVolume: vol, audioGainPercent: gain)
                 mpv_set_property(mpv, "volume", MPV_FORMAT_DOUBLE, &pct)
             }
@@ -1600,14 +1761,15 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             }
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 var sp = Double(speed)
                 mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &sp)
             }
             #endif
         case .none:
-            break
+            return
         }
+        updateNowPlayingInfo(isPlaying: engine?.slotState(slotId: slotId)?.isPlaying == true)
     }
 
     override func setAudioDelayMs(delayMs: Int64) {
@@ -1616,9 +1778,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let isMpvBackend = (backend == .mpv)
         let lifecycle = mpvLifecycle
         stateLock.unlock()
+        if !isMpvBackend && delayMs != 0 { handoffToMpvForAudioProcessing() }
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 var sec = Double(delayMs) / 1000.0
                 mpv_set_property(mpv, "audio-delay", MPV_FORMAT_DOUBLE, &sec)
             }
@@ -1632,9 +1795,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let isMpvBackend = (backend == .mpv)
         let lifecycle = mpvLifecycle
         stateLock.unlock()
+        if !isMpvBackend && mode != .off { handoffToMpvForAudioProcessing() }
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 let filter: String
                 switch mode {
                 case .off: filter = ""
@@ -1656,17 +1820,23 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if type == .text { selectedSubtitleOverride = selection }
         let activeBackend = backend
         let lifecycle = mpvLifecycle
+        let generation = openGeneration
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
             selectAvPlayerTrack(type: type, trackId: trackId)
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            lifecycle?.withActiveHandle { mpv in
-                let prop = type == .audio ? "aid" : "sid"
-                let val = (trackId?.isEmpty == false) ? (trackId ?? "auto") : "no"
-                mpv_set_property_string(mpv, prop, val)
-                refreshMpvTracks(mpv)
+            let property = type == .audio ? "aid" : "sid"
+            mpvSessionQueue.async { [weak self] in
+                guard let self, self.isCurrentGeneration(generation), let lifecycle,
+                      lifecycle.acceptedGenerationMatches(generation) else { return }
+                lifecycle.withActiveHandle { mpv in
+                    guard self.isCurrentGeneration(generation) else { return }
+                    if mpv_set_property_string(mpv, property, selection) >= 0 {
+                        self.refreshMpvTracks(mpv, expectedGeneration: generation)
+                    }
+                }
             }
             #endif
         case .none:
@@ -1686,7 +1856,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
-            lifecycle?.withActiveHandle { mpv in
+            updateMpv(lifecycle) { mpv in
                 mpv_set_property_string(mpv, "hwdec", effectiveMode == .software ? "no" : "videotoolbox")
             }
         }
@@ -1715,6 +1885,22 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         return 0
     }
 
+    static func avBufferedPositionMs(position: CMTime, loadedRanges: [NSValue]) -> Int64 {
+        let playhead = bufferMilliseconds(CMTimeGetSeconds(position))
+        let ahead = avBufferAheadMs(position: position, loadedRanges: loadedRanges)
+        return playhead + min(ahead, Int64.max - playhead)
+    }
+
+    static func thermalSeverity(_ state: ProcessInfo.ThermalState) -> Int32 {
+        switch state {
+        case .nominal: return 0
+        case .fair: return 1
+        case .serious: return 3
+        case .critical: return 4
+        @unknown default: return 0
+        }
+    }
+
     override func snapshotDiagnostics() -> StreamDiagnosticsSnapshot {
         let st = engine?.slotState(slotId: slotId)
         stateLock.lock()
@@ -1727,9 +1913,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let mpvDiag = cachedMpvDiagnostics
         stateLock.unlock()
 
-        var videoCodec = activeBackend == .avPlayer ? "HLS/AVFoundation" : mpvDiag.videoCodec
         var audioMime = ""
         let telemetry = engine?.formatTelemetry(forSlotId: slotId) ?? AppleFormatBadgeTelemetry()
+        let videoCodec = activeBackend == .avPlayer ? telemetry.videoCodec : mpvDiag.videoCodec
         var audioChannels: Int32 = telemetry.audioChannels > 0 ? telemetry.audioChannels : 2
         var audioSampleRate: Int32 = telemetry.audioSampleRateHz > 0 ? telemetry.audioSampleRateHz : 48000
         var bufferAheadMs: Int64 = 0
@@ -1793,7 +1979,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             dolbyVisionProfile: telemetry.dolbyVisionProfile,
             audioObjectFormat: telemetry.audioObjectFormat,
             isImaxEnhanced: telemetry.isImaxEnhanced,
-            thermalStatus: 0,
+            thermalStatus: Self.thermalSeverity(ProcessInfo.processInfo.thermalState),
             audioOutput: nil
         )
     }
@@ -1876,9 +2062,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
-            guard let range = playerRef?.currentItem?.loadedTimeRanges.first?.timeRangeValue else { return 0 }
-            let endSec = CMTimeGetSeconds(CMTimeAdd(range.start, range.duration))
-            return endSec.isFinite ? Int64(endSec * 1000.0) : 0
+            guard let item = playerRef?.currentItem else { return 0 }
+            return Self.avBufferedPositionMs(position: item.currentTime(), loadedRanges: item.loadedTimeRanges)
         case .mpv:
             if let cacheTimeMs, cacheTimeMs >= 0 {
                 return cacheTimeMs
@@ -1989,11 +2174,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         forceSoftwareDecoder: Bool = false,
         hasExternalSubtitles: Bool = false,
         requiresAudioBoost: Bool = false,
-        requiresAudioDsp: Bool = false
+        requiresAudioDsp: Bool = false,
+        requiresPictureAdjustments: Bool = false
     ) -> String {
         guard hasLibmpv else { return "AVPlayer" }
         // M234/M236: Route HLS to libmpv when Broadcast Loudness, Audio Sync, or Stereo Downmix is active.
-        if forceSoftwareDecoder || isMultiView || preferExtensionAudio || requiresAudioBoost || requiresAudioDsp {
+        if forceSoftwareDecoder || isMultiView || preferExtensionAudio || requiresAudioBoost || requiresAudioDsp || requiresPictureAdjustments {
             return "libmpv"
         }
         switch preference {
@@ -2047,7 +2233,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             forceSoftwareDecoder: effectiveSoftware,
             hasExternalSubtitles: !config.activeSubtitles.isEmpty,
             requiresAudioBoost: effectiveGain > 100,
-            requiresAudioDsp: effectiveLoudnessActive || effectiveAudioDelayActive || config.engineConfig.stereoDownmix
+            requiresAudioDsp: effectiveLoudnessActive || effectiveAudioDelayActive || config.engineConfig.stereoDownmix,
+            requiresPictureAdjustments: engine?.currentPictureAdjustmentsSnapshot().isDefault == false
         ) == "libmpv"
     }
 
@@ -2114,6 +2301,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let tracksObsToInvalidate = tracksObserver
         tracksObserver = nil
         lastAvPresentationSize = .zero
+        let displayReadyToInvalidate = displayReadyObserver
+        displayReadyObserver = nil
+        observedDisplayLayer = nil
         let rateObsToInvalidate = rateObserver
         rateObserver = nil
         let endObsToRemove = endObserver
@@ -2127,10 +2317,15 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         #if !os(tvOS)
         let pipControllerToClear: AVPictureInPictureController?
         let pipDelegateToClear: PipStateDelegate?
+        let pipAvailabilityToClear: NSKeyValueObservation?
         if preserveAvPlayerForReuse {
             pipControllerToClear = nil
             pipDelegateToClear = nil
+            pipAvailabilityToClear = nil
         } else {
+            pipAvailabilityToClear = pipAvailabilityObserver
+            pipAvailabilityObserver = nil
+            pipStarting = false
             pipControllerToClear = pipController
             pipController = nil
             pipDelegateToClear = pipDelegate
@@ -2153,6 +2348,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             statusObsToInvalidate?.invalidate()
             presentationSizeObsToInvalidate?.invalidate()
             tracksObsToInvalidate?.invalidate()
+            displayReadyToInvalidate?.invalidate()
             rateObsToInvalidate?.invalidate()
             if let endObsToRemove {
                 NotificationCenter.default.removeObserver(endObsToRemove)
@@ -2166,10 +2362,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             if !preserveAvPlayerForReuse,
                let renderViewToClear,
                renderViewToClear.avPlayerLayer.player == nil || renderViewToClear.avPlayerLayer.player === playerToRelease {
-                renderViewToClear.avPlayerLayer.player = nil
-                renderViewToClear.avPlayerLayer.isHidden = true
+                renderViewToClear.presentAvPlayer(nil, visible: false)
             }
             #if !os(tvOS)
+            pipAvailabilityToClear?.invalidate()
             pipControllerToClear?.delegate = nil
             _ = pipDelegateToClear
             #endif

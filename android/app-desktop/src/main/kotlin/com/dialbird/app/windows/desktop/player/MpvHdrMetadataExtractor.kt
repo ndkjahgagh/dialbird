@@ -44,6 +44,7 @@ internal object MpvHdrMetadataExtractor {
         "height" to LibMpvNative.MPV_FORMAT_INT64,
         "estimated-vf-fps" to LibMpvNative.MPV_FORMAT_DOUBLE,
         "track-list/count" to LibMpvNative.MPV_FORMAT_INT64,
+        "sid" to LibMpvNative.MPV_FORMAT_STRING,
         "video-params/colormatrix" to LibMpvNative.MPV_FORMAT_STRING,
         "video-params/primaries" to LibMpvNative.MPV_FORMAT_STRING,
         "video-params/gamma" to LibMpvNative.MPV_FORMAT_STRING,
@@ -51,6 +52,7 @@ internal object MpvHdrMetadataExtractor {
         "audio-params/channel-count" to LibMpvNative.MPV_FORMAT_INT64,
         "video-frame-info/interlaced" to LibMpvNative.MPV_FORMAT_FLAG,
         "audio-device-list" to LibMpvNative.MPV_FORMAT_STRING,
+        "current-tracks/video/dolby-vision-profile" to LibMpvNative.MPV_FORMAT_INT64,
         "video-params/dolby-vision-profile" to LibMpvNative.MPV_FORMAT_INT64,
         "video-params/scene-max-r" to LibMpvNative.MPV_FORMAT_DOUBLE,
         "video-params/scene-max-g" to LibMpvNative.MPV_FORMAT_DOUBLE,
@@ -71,6 +73,7 @@ internal object MpvHdrMetadataExtractor {
         "video-params/colormatrix",
         "video-params/primaries",
         "video-params/gamma",
+        "current-tracks/video/dolby-vision-profile",
         "video-params/dolby-vision-profile",
         "video-params/scene-max-r",
         "video-params/scene-max-g",
@@ -116,6 +119,14 @@ internal object MpvHdrMetadataExtractor {
         return base
     }
 
+    internal fun dolbyVisionProfile(read: (String) -> Long?): Int {
+        // Current libmpv reports the profile on the selected track. Preserve older runtime fallbacks.
+        val profile = read("current-tracks/video/dolby-vision-profile")
+            ?: read("video-params/dolby-vision-profile")
+            ?: read("dovi")
+        return profile?.takeIf { it in 1L..255L }?.toInt() ?: 0
+    }
+
     fun readClassifiedStreamFormatsLocked(
         liveMpv: Pointer,
         aspect: Float,
@@ -124,9 +135,7 @@ internal object MpvHdrMetadataExtractor {
         val colormatrix = LibMpvNative.getStringProp(liveMpv, "video-params/colormatrix").orEmpty()
         val primaries = LibMpvNative.getStringProp(liveMpv, "video-params/primaries").orEmpty()
         val gamma = LibMpvNative.getStringProp(liveMpv, "video-params/gamma").orEmpty()
-        val doviProfileProp = LibMpvNative.getIntProp(liveMpv, "video-params/dolby-vision-profile")?.toInt()
-            ?: LibMpvNative.getIntProp(liveMpv, "dovi")?.toInt()
-            ?: 0
+        val doviProfileProp = dolbyVisionProfile { name -> LibMpvNative.getIntProp(liveMpv, name) }
         // mpv exposes MaxRGB from HDR10+ metadata separately from container tags.
         val hasHdr10PlusSceneMetadata = listOf("scene-max-r", "scene-max-g", "scene-max-b").any { component ->
             LibMpvNative.getDoubleProp(liveMpv, "video-params/$component")
