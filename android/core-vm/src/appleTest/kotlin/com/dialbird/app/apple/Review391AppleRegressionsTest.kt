@@ -19,7 +19,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -132,13 +136,14 @@ class Review391AppleRegressionsTest {
             override fun tune(channel: ChannelEntity, gameId: String?) = Unit
         }
 
+        val parentScope = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + disp)
         val controller = ReminderController(
-            parent = backgroundScope,
+            parent = parentScope,
             ui = ui,
             host = host,
             store = storePort,
             alarms = alarms,
-            toasts = ToastController(backgroundScope, mainImmediate = disp),
+            toasts = ToastController(parentScope, mainImmediate = disp),
             strings = KeyTokenStrings,
             ioDispatcher = disp,
             mainImmediate = disp,
@@ -165,6 +170,7 @@ class Review391AppleRegressionsTest {
             assertTrue(safeReminder.reminderId in scheduled)
         } finally {
             controller.onCleared()
+            parentScope.cancel()
         }
     }
 
