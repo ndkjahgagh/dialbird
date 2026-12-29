@@ -335,6 +335,7 @@ internal class StoreBootstrapCoordinator(
             } else {
                 null
             }
+            var hydrationCompleted = false
             try {
             if (!skipCustomSeed && runCustomSeedBootstrap != null) {
                 val seedOutcome = runCustomSeedBootstrap.invoke()
@@ -593,6 +594,7 @@ internal class StoreBootstrapCoordinator(
                     }
                 }
             }
+            hydrationCompleted = true
             withContext(mainImmediate) {
                 uiStateHolder.update { cur ->
                     cur.copy(
@@ -666,7 +668,7 @@ internal class StoreBootstrapCoordinator(
                             hostLifecycle.onForegroundStart()
                         }
                     }
-                    if (!startupStateHydrated) {
+                    if (hydrationCompleted && !startupStateHydrated) {
                         startupStateHydrated = true
                         deepLinks.maybeExecutePendingDeepLink()
                     }

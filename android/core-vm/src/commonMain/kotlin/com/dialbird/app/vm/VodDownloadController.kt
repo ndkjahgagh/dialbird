@@ -123,6 +123,8 @@ class VodDownloadController(
         } else null
 
     private val transfers = platform.transferRegistry ?: VodTransferRegistry(scope)
+    private val serviceTimeoutHandler: () -> Unit = { pauseAllForServiceTimeout() }
+    @Volatile private var cleared = false
     private val activeJobs get() = transfers.activeJobs
     private val pendingControls get() = transfers.pendingControls
     private val activeSmartTransferIds get() = transfers.activeSmartTransferIds
@@ -138,6 +140,14 @@ class VodDownloadController(
     private val managerCacheLock = SynchronizedObject()
     private var cachedManagerPair: Pair<String, VodDownloadManager>? = null
     private var cachedTranscoderPair: Pair<String, PlexTranscodeDownloader>? = null
+
+    init {
+        if (platform.transferRegistry != null &&
+            (activeJobs.size > 0 || activeSmartTransferIds.size > 0 || activeSmartEvalTokens.size > 0)
+        ) {
+            transfers.timeoutHandler = serviceTimeoutHandler
+        }
+    }
 
     val vodDownloads: List<VodDownloadEntity> get() = ui.value.vodDownloads
 
@@ -357,7 +367,7 @@ class VodDownloadController(
             if (!capacity.watch(owner, quota, { false }) {
                     val close = manager.detachPreemptedTransfer(row.downloadId)
                     job.cancel()
-                    if (close != null) scope.launch(ioDispatcher) { close() }
+                    if (close != null) transfers.scope.launch(ioDispatcher) { close() }
                 }
             ) {
                 return@withContext onLimitReached()
@@ -450,7 +460,7 @@ class VodDownloadController(
     ): String {
         if (itemKind == VodDownloadManager.CATCHUP) return ""
         val st = ui.value
-        if (!OfflineDownloadPolicy.allowsEnqueue(subtitle, contentRating, st)) {
+        if (!OfflineDownloadPolicy.allowsEnqueue(subtitle, contentRating, st, isAdult = isAdult)) {
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }
@@ -473,9 +483,11 @@ class VodDownloadController(
             userIdentity = userIdentity,
             isAdult = isAdult,
         )
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrDefault(downloadId)
         val transfer = if (itemKind.startsWith("iptv_")) {
             IptvTransfer(VodDownloadManager.iptvIdentityKey(profileId, sourceId, itemKind, itemId))
         } else null
+        if (activeJobs[transfer?.key ?: cleanId]?.isActive == true) return downloadId
         startDownloadJob(downloadId, transfer) {
             val enqueued = withContext(ioDispatcher) {
                 manager.enqueue(
@@ -539,7 +551,7 @@ class VodDownloadController(
             toasts.showToast(strings.str(VmStringKey.ERR_MODULE_DISABLED, "IPTV VOD"))
             return ""
         }
-        if (!OfflineDownloadPolicy.allowsEnqueue(item.categoryName, item.rating, st)) {
+        if (!OfflineDownloadPolicy.allowsEnqueue(item.categoryName, item.rating, st, isAdult = item.isAdult)) {
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }
@@ -769,6 +781,8 @@ class VodDownloadController(
         val streamRef = resolvedRequest?.url ?: item.primaryPart?.key.orEmpty()
 
         val dlDirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() }?.toPath()
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrDefault(downloadId)
+        if (activeJobs[cleanId]?.isActive == true) return downloadId
 
         startDownloadJob(downloadId) {
             if (dlDirPath != null) {
@@ -966,8 +980,10 @@ class VodDownloadController(
                     },
                     onTransferStateChanged = { downloadId, activeTitle ->
                         if (activeTitle != null) {
-                            activeSmartTransferIds[downloadId] = activeTitle
-                            notifyActiveDownloads(activeTitle)
+                            if (activeSmartEvalTokens[evalToken]?.isActive == true) {
+                                activeSmartTransferIds[downloadId] = activeTitle
+                                notifyActiveDownloads(activeTitle)
+                            }
                             scope.launch {
                                 refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
                             }
@@ -1076,12 +1092,23 @@ class VodDownloadController(
     }
 
     private suspend fun cancelAndJoinSmartSyncJob() {
-        val sj = smartSyncJob ?: return
+        val sj = smartSyncJob
         smartSyncJob = null
-        if (sj !== currentCoroutineContext()[Job]) {
-            sj.cancelAndJoin()
-        } else {
-            sj.cancel()
+        if (sj != null) {
+            if (sj !== currentCoroutineContext()[Job]) {
+                sj.cancelAndJoin()
+            } else {
+                sj.cancel()
+            }
+        }
+        val evals = activeSmartEvalTokens.snapshot()
+        for ((token, evalJob) in evals) {
+            if (evalJob !== currentCoroutineContext()[Job]) {
+                evalJob.cancelAndJoin()
+            } else {
+                evalJob.cancel()
+            }
+            activeSmartEvalTokens.remove(token, evalJob)
         }
     }
 
@@ -1166,7 +1193,9 @@ class VodDownloadController(
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
                 return@launchDownloadControl
             }
-            startDownloadJob(cleanId, existing.iptvTransfer()) {
+            val iptvTransfer = existing.iptvTransfer()
+            if (activeJobs[iptvTransfer?.key ?: cleanId]?.isActive == true) return@launchDownloadControl
+            startDownloadJob(cleanId, iptvTransfer) {
                 if (!OfflineDownloadPolicy.canMutate(existing, ui.value)) return@startDownloadJob
                 notifyActiveDownloads(existing.title)
                 val mode = PlexDownloadMode.fromString(existing.downloadMode)
@@ -1446,8 +1475,14 @@ class VodDownloadController(
             for (entry in entries) {
                 val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(entry.downloadId) }.getOrNull()
                 if (cleanId != null) {
+                    while (true) {
+                        val pending = pendingControls[cleanId] ?: break
+                        pending.await()
+                    }
                     activeSmartTransferIds.remove(cleanId)
-                    cancelAndJoinActiveJob(entry.iptvTransfer()?.key ?: cleanId)
+                    val iptvKey = entry.iptvTransfer()?.key
+                    if (iptvKey != null) cancelAndJoinActiveJob(iptvKey)
+                    cancelAndJoinActiveJob(cleanId)
                     if (!cancelEntryOrFallback(cleanId, entry, manager, transcoder)) removed = false
                 } else {
                     db.vodDownloadDao().deleteById(entry.downloadId)
@@ -1648,11 +1683,27 @@ class VodDownloadController(
 
     /** Stops every evaluation. Unfinished rows stay resumable, as after a service timeout. */
     fun cancelPlexSmartSync() {
-        activeSmartEvalTokens.snapshot().values.forEach { it.cancel() }
-        smartSyncJob?.cancel()
+        val evals = activeSmartEvalTokens.snapshot()
+        val runningSmart = smartSyncJob
         smartSyncJob = null
-        activeSmartTransferIds.clear()
-        notifyActiveDownloads(null)
+        evals.values.forEach { it.cancel() }
+        runningSmart?.cancel()
+        if (evals.isEmpty() && runningSmart == null) {
+            activeSmartTransferIds.clear()
+            notifyActiveDownloads(null)
+            return
+        }
+        transfers.scope.launch(ioDispatcher) {
+            for ((token, evalJob) in evals) {
+                evalJob.join()
+                activeSmartEvalTokens.remove(token, evalJob)
+            }
+            runningSmart?.join()
+            if (activeSmartEvalTokens.size == 0) {
+                activeSmartTransferIds.clear()
+            }
+            notifyActiveDownloads(null)
+        }
     }
 
     private fun notifyActiveDownloads(activeTitle: String?) {
@@ -1664,16 +1715,27 @@ class VodDownloadController(
         } else {
             null
         }
-        transfers.timeoutHandler = if (count > 0) ::pauseAllForServiceTimeout else null
+        if (count > 0) {
+            if (!cleared) transfers.timeoutHandler = serviceTimeoutHandler
+        } else if (transfers.timeoutHandler === serviceTimeoutHandler) {
+            transfers.timeoutHandler = null
+        }
         platform.onDownloadActiveChanged(count, effectiveTitle)
     }
 
     override fun onCleared() {
+        cleared = true
         super.onCleared()
+        if (transfers.timeoutHandler === serviceTimeoutHandler) {
+            transfers.timeoutHandler = null
+        }
         // Only the owner of the registry can stop the service and cancel active transfers.
         if (platform.transferRegistry != null) return
         smartSyncJob?.cancel()
         smartSyncJob = null
+        for (job in activeSmartEvalTokens.snapshot().values) {
+            job.cancel()
+        }
         for (job in activeJobs.snapshot().values) {
             job.cancel()
         }

@@ -188,6 +188,7 @@ internal class CatalogProjectionCoordinator(
     val catalogProjectionGen = VmAtomicLong(0L)
 
     internal val channelGroupingMutex = Mutex()
+    private val favoriteMutex = Mutex()
     private var dbObserverJobs: List<Job> = emptyList()
 
     fun clearProfileIndexes() {
@@ -1633,26 +1634,29 @@ internal class CatalogProjectionCoordinator(
         val profileId = owner.activeProfile.id
         val wasRestricted = owner.isMutationRestricted
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-            val removedExisting = store.db.runInWriteTransaction {
-                val all = store.db.favoriteDao().getAll(profileId)
-                val existing = all.firstOrNull { it.channelId == channelId }
-                if (existing != null) {
-                    store.db.favoriteDao().deleteById(channelId, profileId)
-                    existing
-                } else {
-                    val nextSortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1
-                    store.db.favoriteDao().upsert(
-                        FavoriteChannelEntity(
-                            profileId = profileId,
-                            channelId = channelId,
-                            addedEpochSec = store.storePlatform.currentTimeMs() / 1000L,
-                            sortOrder = nextSortOrder,
-                        ),
-                    )
-                    null
+            val removedExisting = favoriteMutex.withLock {
+                val removed = store.db.runInWriteTransaction {
+                    val all = store.db.favoriteDao().getAll(profileId)
+                    val existing = all.firstOrNull { it.channelId == channelId }
+                    if (existing != null) {
+                        store.db.favoriteDao().deleteById(channelId, profileId)
+                        existing
+                    } else {
+                        val nextSortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                        store.db.favoriteDao().upsert(
+                            FavoriteChannelEntity(
+                                profileId = profileId,
+                                channelId = channelId,
+                                addedEpochSec = store.storePlatform.currentTimeMs() / 1000L,
+                                sortOrder = nextSortOrder,
+                            ),
+                        )
+                        null
+                    }
                 }
+                store.userSync.recordFavoriteChange(profileId, channelId, deleted = removed != null)
+                removed
             }
-            store.userSync.recordFavoriteChange(profileId, channelId, deleted = removedExisting != null)
             if (channelTitle.isNotEmpty()) {
                 withContext(store.mainImmediate) {
                     if (removedExisting != null) {
@@ -1669,8 +1673,10 @@ internal class CatalogProjectionCoordinator(
                                     return@ToastAction
                                 }
                                 store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-                                    store.db.favoriteDao().upsert(removedExisting)
-                                    store.userSync.recordFavoriteChange(profileId, channelId, deleted = false)
+                                    favoriteMutex.withLock {
+                                        store.db.favoriteDao().upsert(removedExisting)
+                                        store.userSync.recordFavoriteChange(profileId, channelId, deleted = false)
+                                    }
                                 }
                                 store.showToast(store.str(VmStringKey.ERR_FAV_RESTORED, channelTitle))
                             },
@@ -1692,29 +1698,31 @@ internal class CatalogProjectionCoordinator(
             val visibleIds = state.favoriteChannelIds.filterTo(HashSet()) {
                 it in positions && (state.showUnhealthyFeeds || it !in state.unhealthyChannelIds)
             }
-            var changedIds: List<String> = emptyList()
-            store.db.runInWriteTransaction {
-                val all = store.db.favoriteDao().getAll(profileId)
-                val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
-                // Preserve the slots belonging to hidden favorites during reordering.
-                val idx = visibleFavs.indexOfFirst { it.channelId == channelId }
-                val targetIdx = idx + delta
-                if (idx < 0 || targetIdx !in visibleFavs.indices) return@runInWriteTransaction
-                val item = visibleFavs.removeAt(idx)
-                visibleFavs.add(targetIdx, item)
-                val reordered = visibleFavs.iterator()
-                val renumbered = all.mapIndexed { i, fav ->
-                    val next = if (fav.channelId in visibleIds) reordered.next() else fav
-                    next.copy(sortOrder = i)
+            favoriteMutex.withLock {
+                var changedIds: List<String> = emptyList()
+                store.db.runInWriteTransaction {
+                    val all = store.db.favoriteDao().getAll(profileId)
+                    val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
+                    // Preserve the slots belonging to hidden favorites during reordering.
+                    val idx = visibleFavs.indexOfFirst { it.channelId == channelId }
+                    val targetIdx = idx + delta
+                    if (idx < 0 || targetIdx !in visibleFavs.indices) return@runInWriteTransaction
+                    val item = visibleFavs.removeAt(idx)
+                    visibleFavs.add(targetIdx, item)
+                    val reordered = visibleFavs.iterator()
+                    val renumbered = all.mapIndexed { i, fav ->
+                        val next = if (fav.channelId in visibleIds) reordered.next() else fav
+                        next.copy(sortOrder = i)
+                    }
+                    val beforeOrderById = all.associate { it.channelId to it.sortOrder }
+                    val changed = renumbered.filter { beforeOrderById[it.channelId] != it.sortOrder }
+                    if (changed.isNotEmpty()) store.db.favoriteDao().upsertAll(changed)
+                    changedIds = changed.map { it.channelId }
                 }
-                val beforeOrderById = all.associate { it.channelId to it.sortOrder }
-                val changed = renumbered.filter { beforeOrderById[it.channelId] != it.sortOrder }
-                if (changed.isNotEmpty()) store.db.favoriteDao().upsertAll(changed)
-                changedIds = changed.map { it.channelId }
-            }
-            if (changedIds.isNotEmpty()) {
-                // M30: Record sync timestamps for every displaced row so moving a favorite up survives sync.
-                store.userSync.recordFavoritesChanged(profileId, changedIds, deleted = false)
+                if (changedIds.isNotEmpty()) {
+                    // M30: Record sync timestamps for every displaced row so moving a favorite up survives sync.
+                    store.userSync.recordFavoritesChanged(profileId, changedIds, deleted = false)
+                }
             }
         }
     }

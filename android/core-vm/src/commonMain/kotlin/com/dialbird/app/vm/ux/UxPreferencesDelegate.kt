@@ -18,6 +18,7 @@ import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.store.ParentalSessionCoordinator
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.IntroDbClient
 import com.dialbird.app.vod.IntroDbSegment
@@ -31,9 +32,12 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlin.concurrent.Volatile
 
 /** TMDB enrichment & cast filter, synced UX preferences, DoH, IntroDB, and per-VOD caption offsets. */
 internal class UxPreferencesDelegate(
@@ -41,7 +45,10 @@ internal class UxPreferencesDelegate(
     private val continueWatching: UnifiedContinueWatchingProjector,
     introDbClientOverride: IntroDbClient?,
 ) {
+    @Volatile
     private var tmdbEnrichJob: Job? = null
+    private val tmdbConfigMutex = Mutex()
+    private val tmdbTokenGen = VmAtomicLong(0L)
     private var introDbLookupJob: Job? = null
 
     private val captionOffsetLock = SynchronizedObject()
@@ -88,25 +95,51 @@ internal class UxPreferencesDelegate(
         if (clean.isEmpty()) {
             tmdbEnrichJob?.cancel()
             tmdbEnrichJob = null
-            runCatching { ctx.tmdbSecretStore.clearTmdbConfig() }
-                .onFailure {
-                    ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
-                    return
-                }
-            refreshConfiguredSecretsForRedaction(TmdbConfig())
-            ctx.ui.update { it.copy(tmdbConfigured = false) }
-            ctx.showToast(ctx.str(VmStringKey.TMDB_KEY_CLEARED))
-            return
         }
-        val cfg = TmdbConfig(enabled = true, apiReadAccessToken = clean)
-        runCatching { ctx.tmdbSecretStore.setTmdbConfig(cfg) }
-            .onFailure {
-                ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
-                return
+        val myGen = tmdbTokenGen.incrementAndGet()
+        ctx.scope.launch(ctx.ioDispatcher) {
+            tmdbConfigMutex.withLock {
+                if (tmdbTokenGen.get() != myGen) return@withLock
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    withContext(ctx.mainImmediate) {
+                        ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+                    }
+                    return@withLock
+                }
+                if (clean.isEmpty()) {
+                    val cleared = runSuspendCatching { ctx.tmdbSecretStore.clearTmdbConfig() }.isSuccess
+                    if (!cleared) {
+                        withContext(ctx.mainImmediate) {
+                            ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
+                        }
+                        return@withLock
+                    }
+                    refreshConfiguredSecretsForRedaction(TmdbConfig())
+                    withContext(ctx.mainImmediate) {
+                        if (tmdbTokenGen.get() == myGen) {
+                            ctx.ui.update { it.copy(tmdbConfigured = false) }
+                            ctx.showToast(ctx.str(VmStringKey.TMDB_KEY_CLEARED))
+                        }
+                    }
+                    return@withLock
+                }
+                val cfg = TmdbConfig(enabled = true, apiReadAccessToken = clean)
+                val saved = runSuspendCatching { ctx.tmdbSecretStore.setTmdbConfig(cfg) }.isSuccess
+                if (!saved) {
+                    withContext(ctx.mainImmediate) {
+                        ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
+                    }
+                    return@withLock
+                }
+                refreshConfiguredSecretsForRedaction(cfg)
+                withContext(ctx.mainImmediate) {
+                    if (tmdbTokenGen.get() == myGen) {
+                        ctx.ui.update { it.copy(tmdbConfigured = cfg.isConfigured) }
+                        ctx.showToast(ctx.str(VmStringKey.TMDB_KEY_SAVED))
+                    }
+                }
             }
-        refreshConfiguredSecretsForRedaction(cfg)
-        ctx.ui.update { it.copy(tmdbConfigured = cfg.isConfigured) }
-        ctx.showToast(ctx.str(VmStringKey.TMDB_KEY_SAVED))
+        }
     }
 
     fun cancelTmdbEnrichment() {
@@ -128,7 +161,7 @@ internal class UxPreferencesDelegate(
         title: String,
         year: String = "",
     ): VodMetadataCacheEntity? {
-        if (!ctx.ui.value.enabledModules.hasAnyVod && !ctx.ui.value.tmdbConfigured) return null
+        if (!ctx.ui.value.enabledModules.hasAnyVod) return null
         val cleanTitle = VodMetadataEnricher.cleanSearchTitle(title)
         if (cleanTitle.isEmpty()) return null
         val key = VodMetadataEnricher.buildCacheKey(kind, title, year)
@@ -352,8 +385,12 @@ internal class UxPreferencesDelegate(
             return emptyList()
         }
         val effectiveCat = ctx.host.resolveVodCategoryName(item, st)
-        if ((st.effectiveParentRules.restricted &&
-                (st.effectiveParentRules.lockReplays || !ParentalGate.allowsVodCategory(effectiveCat, st.effectiveParentRules, item.rating))) ||
+        if (!ParentalGate.allowsVodItem(
+                categoryName = effectiveCat,
+                rules = st.effectiveParentRules,
+                contentRating = item.rating,
+                isAdult = item.isAdult,
+            ) ||
             !ProfileController.allowsVodCategory(effectiveCat, st.activeProfile)
         ) {
             return emptyList()

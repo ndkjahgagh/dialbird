@@ -378,8 +378,13 @@ internal class PlexLibraryDelegate(
                     ctx.loadedHomeRevision.set(requestedRevision)
                     ctx.homeLoadedAtMs.set(ctx.clock())
                     ctx.platform.publishWatchNext(continueItems, cfg, usedEp.baseUrl)
+                    var published = false
                     ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
+                        if (!canPublish(cur)) {
+                            published = false
+                            return@update cur
+                        }
+                        published = true
                         cur.copy(
                             plex = cur.plex.copy(
                                 isLoadingHome = false,
@@ -389,6 +394,7 @@ internal class PlexLibraryDelegate(
                             ),
                         )
                     }
+                    if (!published) return@onSuccess
                     // PU-R5: Do not stamp smart-download throttle timestamp while on Relay, where smart downloads are skipped.
                     if (usedEp.tier != PlexRouteTier.RELAY) {
                         val nowMs = ctx.clock()
@@ -401,6 +407,7 @@ internal class PlexLibraryDelegate(
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     ctx.ui.update { cur ->
+                        if (!canPublish(cur)) return@update cur
                         cur.copy(
                             plex = cur.plex.copy(
                                 isLoadingHome = false,
@@ -656,7 +663,7 @@ internal class PlexLibraryDelegate(
                 val plexClient = ctx.getOrCreateClient()
                 withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        router.executeWithRouteRetry(ep) { activeEp ->
+                        val (usedEp, fetched) = router.executeWithRouteRetry(ep) { activeEp ->
                             plexClient.fetchMetadataDetail(
                                 baseUrl = activeEp.baseUrl,
                                 token = token,
@@ -664,7 +671,29 @@ internal class PlexLibraryDelegate(
                                 ratingKey = cleanKey,
                                 forceRefresh = true,
                             )
-                        }.second
+                        }
+                        var item = fetched ?: return@runSuspendCatching null
+                        if (item.contentRating.isBlank()) {
+                            val ancestorKeys = listOf(item.grandparentRatingKey.trim(), item.parentRatingKey.trim())
+                                .filter { it.isNotEmpty() && it != item.ratingKey }
+                                .distinct()
+                            for (ancestorKey in ancestorKeys) {
+                                val ancestor = runSuspendCatching {
+                                    plexClient.fetchMetadataDetail(
+                                        baseUrl = usedEp.baseUrl,
+                                        token = token,
+                                        clientIdentifier = latestCfg.clientIdentifier,
+                                        ratingKey = ancestorKey,
+                                        forceRefresh = false,
+                                    )
+                                }.getOrNull()
+                                if (ancestor != null) {
+                                    item = item.inheriting(ancestor.contentRating, ancestor.librarySectionTitle)
+                                    if (item.contentRating.isNotBlank()) break
+                                }
+                            }
+                        }
+                        item
                     }.getOrNull()
                 }
             } else {
@@ -690,6 +719,7 @@ internal class PlexLibraryDelegate(
             )
         }
 
+        if (!current()) return
         if (resolved == null) {
             ctx.showToast(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
             return

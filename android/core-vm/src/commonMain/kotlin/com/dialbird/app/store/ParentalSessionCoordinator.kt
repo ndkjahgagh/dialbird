@@ -336,7 +336,9 @@ internal class ParentalSessionCoordinator(
         applyParentRules(store.parental.rules())
     }
 
-    fun lockParentalControls() {
+    fun lockParentalControls() = lockParentalControls(preserveAllowedPlayback = false)
+
+    internal fun lockParentalControls(preserveAllowedPlayback: Boolean = false) {
         lockKidsSettings()
         if (!store.uiStateHolder.value.parent.enabled) return
         parentSession++
@@ -348,14 +350,19 @@ internal class ParentalSessionCoordinator(
         store.multiView.cancelHydrate()
         store.castBridge.pendingCastTarget = null
         store.castBridge.pendingCastStartPosMs = 0L
-        store.uiStateHolder.update { it.copy(showCastCredentialWarning = false) }
+        store.uiStateHolder.update { it.copy(showCastCredentialWarning = false, canReturnToMultiView = false) }
         val lockedRules = store.parental.rules(unlocked = false)
         store.castBridge.onParentalRulesChanged(lockedRules)
-        store.closeSinglePlayer()
-        store.stopGuidePreview()
-        store.releaseMultiViewPlayers()
-        store.dismissReminderBanner(acknowledge = false)
-        store.selectSection(NavSection.TV_GUIDE)
+        if (!preserveAllowedPlayback) {
+            store.closeSinglePlayer()
+            store.stopGuidePreview()
+            store.releaseMultiViewPlayers()
+            store.dismissReminderBanner(acknowledge = false)
+            store.selectSection(NavSection.TV_GUIDE)
+        } else {
+            store.stopGuidePreview()
+            store.dismissReminderBanner(acknowledge = false)
+        }
         applyParentRules(lockedRules)
     }
 
@@ -624,26 +631,16 @@ internal class ParentalSessionCoordinator(
                 return@launchKeyed
             }
             val cachedRaw = store.catalogProjection.catalogIndex.channels
-            when {
-                cachedRaw.isNotEmpty() -> {
-                    store.catalogProjection.projectCatalogOffMain(
-                        sources = store.uiStateHolder.value.sources,
-                        rawAllEnabled = cachedRaw,
-                        recomputeConnectionBudget = true,
-                        rebuildEpgAndSports = true,
-                        triggerPostLoadActions = false,
-                    )
-                }
-                curSnap.allEnabledChannels.isNotEmpty() -> {
-                    store.catalogProjection.projectCatalogOffMain(
-                        sources = curSnap.sources,
-                        rawAllEnabled = curSnap.allEnabledChannels,
-                        recomputeConnectionBudget = true,
-                        rebuildEpgAndSports = true,
-                        triggerPostLoadActions = false,
-                    )
-                }
-                else -> store.catalogProjection.reloadCatalogFromDb(force = true)
+            if (cachedRaw.isNotEmpty()) {
+                store.catalogProjection.projectCatalogOffMain(
+                    sources = store.uiStateHolder.value.sources,
+                    rawAllEnabled = cachedRaw,
+                    recomputeConnectionBudget = true,
+                    rebuildEpgAndSports = true,
+                    triggerPostLoadActions = false,
+                )
+            } else {
+                store.catalogProjection.reloadCatalogFromDb(force = true)
             }
         }
         store.tvHomeHook.invalidateCache()

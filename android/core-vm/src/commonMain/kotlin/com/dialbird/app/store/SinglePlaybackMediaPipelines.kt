@@ -872,7 +872,10 @@ internal class SinglePlaybackMediaPipelines(
         resumePlayback: Boolean = true,
         preserveTrackOverrides: Boolean = false,
     ) {
-        if (!store.hostLifecycle.isHostForeground) return
+        if (!store.hostLifecycle.isHostForeground) {
+            store.jellyfin.discardPlaybackPlan(target.plan)
+            return
+        }
         val req = buildJellyfinPlaybackRequest(target.plan, target.usingTranscode)
         val extSubs = target.plan.externalSubtitles.map { sub ->
             ExternalSubtitleConfig(
@@ -1265,6 +1268,8 @@ internal class SinglePlaybackMediaPipelines(
             else -> PlaybackConstants.TIME_UNSET
         }
         val priorPart = replacingSession?.let(::selectedPlexPart)
+        val effectiveAutomaticSubtitles = automaticSubtitles ||
+            (selectedSubtitleStreamId == null && replacingSession?.plan?.automaticSubtitles == true)
         store.plexController.plexPlaybackPlanJob = store.plexController.playbackPlanScope.launch {
             var candidate: PlexPlaybackPlan? = null
             var submittedToReceiver = false
@@ -1283,7 +1288,7 @@ internal class SinglePlaybackMediaPipelines(
                             positionForItem = { startAt(it).coerceAtLeast(0L) },
                             previousPart = priorPart,
                             savedTracks = trackScope?.let { store.storePlatform.getVodTrackPref(it) },
-                            automaticSubtitles = automaticSubtitles,
+                            automaticSubtitles = effectiveAutomaticSubtitles,
                         ).also { candidate = it.second }
                     }
                 }
@@ -1420,7 +1425,7 @@ internal class SinglePlaybackMediaPipelines(
                             selectedAudioStreamId = selectedAudioStreamId,
                             selectedSubtitleStreamId = selectedSubtitleStreamId,
                             replacingSession = replacingSession,
-                            automaticSubtitles = automaticSubtitles,
+                            automaticSubtitles = effectiveAutomaticSubtitles,
                             exactPosition = retryPosMs,
                             resumeAfterEnd = resumeAfterEnd,
                             videoDecoderOverride = videoDecoderOverride,
@@ -1753,8 +1758,15 @@ internal class SinglePlaybackMediaPipelines(
         if (playback.activePlexSessionId == null) return
         playback.activePlexSessionId = null
         val rawPos = posMs ?: if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
-        val safeFallback = store.plexController.plexBackgroundResumePosMs.takeIf { it > 0L }
-        val finalPosMs = (rawPos?.takeIf { it > 0L } ?: safeFallback ?: rawPos ?: 0L).coerceAtLeast(0L)
+        val partSpan = plexTarget.plan.partSpan
+        // plexBackgroundResumePosMs is already stored in whole-title time by HostLifecycleCoordinator;
+        // apply partSpan.titleTime only to part-relative player offsets.
+        val titlePosMs = when {
+            rawPos != null && rawPos > 0L -> partSpan?.titleTime(rawPos) ?: rawPos
+            store.plexController.plexBackgroundResumePosMs > 0L -> store.plexController.plexBackgroundResumePosMs
+            rawPos != null && rawPos >= 0L -> partSpan?.titleTime(rawPos) ?: rawPos
+            else -> 0L
+        }.coerceAtLeast(0L)
         val durMs = (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().durationMs() else null)
             ?.takeIf { it > 0L }
             ?: plexTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
@@ -1763,7 +1775,7 @@ internal class SinglePlaybackMediaPipelines(
             item = plexTarget.item,
             sessionIdentifier = plexTarget.plan.sessionIdentifier,
             state = "stopped",
-            positionMs = plexTarget.plan.partSpan?.titleTime(finalPosMs) ?: finalPosMs,
+            positionMs = titlePosMs,
             durationMs = plexReportDuration(plexTarget, durMs),
             forceOffline = plexTarget.plan.isOffline,
             owner = plexTarget.plan.owner,

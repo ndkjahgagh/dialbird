@@ -124,8 +124,11 @@ private data class BackupExtensions(
     override fun toString(): String = "BackupExtensions([redacted])"
 
     companion object {
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
         fun read(raw: String?): BackupExtensions =
-            if (raw == null) BackupExtensions() else Json.decodeFromString<BackupExtensions>(raw)
+            if (raw.isNullOrBlank()) BackupExtensions()
+            else runCatching { json.decodeFromString<BackupExtensions>(raw) }.getOrDefault(BackupExtensions())
     }
 }
 
@@ -1623,6 +1626,14 @@ internal class BackupRestoreService(
                 }
                 store.storePlatform.onEnabledAppModulesChanged(rc.effectiveRestoredModules)
                 store.settings.applyModuleTransitionEffects(prev = rc.prevModulesBeforeRestore, normalized = rc.effectiveRestoredModules)
+                if (rc.effectiveRestoredModules.jellyfin &&
+                    rc.prevModulesBeforeRestore.jellyfin &&
+                    rc.restoredJellyfinConfig?.isConfigured == true &&
+                    rc.restoredJfCredGen >= 0L &&
+                    store.jellyfin.jellyfinCredentialGen.get() == rc.restoredJfCredGen
+                ) {
+                    store.loadJellyfinHome(forceRefresh = true)
+                }
                 store.multiView.refreshProfileBudget()
                 store.settings.reprojectForDisplaySettings()
                 store.sync.reschedulePeriodicSyncAsync(forceUpdate = true)
@@ -1916,12 +1927,20 @@ internal class BackupRestoreService(
                         countryFilterJson = incoming.countryFilterJson,
                         clearAllowedGroups = incoming.allowedGroupsJson.isNullOrBlank(),
                         clearCountryFilter = incoming.countryFilterJson.isNullOrBlank(),
+                        plexHomeUserUuid = incoming.plexHomeUserUuid,
+                        clearPlexHomeUserUuid = incoming.plexHomeUserUuid.isNullOrBlank(),
+                    )
+                    val changesPlexHomeUser = ProfileController.changesPlexHomeUser(
+                        existing = existing,
+                        plexHomeUserUuid = incoming.plexHomeUserUuid,
+                        clearPlexHomeUserUuid = incoming.plexHomeUserUuid.isNullOrBlank(),
                     )
                     val auth = ProfileController.manageAuthRequirement(
                         existing = existing,
                         changesPin = changesPin,
                         turnsOffKids = turnsOffKids,
                         widensKidsScope = widensKidsScope,
+                        changesPlexHomeUser = changesPlexHomeUser,
                         deleting = false,
                         adminPinSet = adminPinSet,
                         parentalEnabled = uiState.parent.enabled,
@@ -1933,6 +1952,7 @@ internal class BackupRestoreService(
                             isKidsProfile = existing.isKidsProfile,
                             allowedGroupsJson = existing.allowedGroupsJson,
                             countryFilterJson = existing.countryFilterJson,
+                            plexHomeUserUuid = existing.plexHomeUserUuid,
                         )
                     } else {
                         incoming.copy(pinHash = effectivePin)

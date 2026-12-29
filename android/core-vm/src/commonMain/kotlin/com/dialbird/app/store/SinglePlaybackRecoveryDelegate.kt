@@ -9,6 +9,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.data.config.CatchupTemplateEngine
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.player.UpNextPlaybackPolicy
 import com.dialbird.app.data.db.ChannelEntity
@@ -1401,8 +1402,19 @@ internal class SinglePlaybackRecoveryDelegate(
             store.showToast(store.str(VmStringKey.JELLYFIN_TRANSCODE_FALLBACK))
             // P1-20: Track Jellyfin transcode fallback coroutine in store.jobs.
             store.jobs.launchTracked(store.parentScope) {
-                val cfg = withContext(store.ioDispatcher) { store.jellyfinSecretStore.getJellyfinConfig() }
-                if (!cfg.isConfigured || store.jellyfin.jellyfinSessionGen.get() != expectedSessionGen || jfClient == null) return@launchTracked
+                val cfg = withContext(store.ioDispatcher) {
+                    runSuspendCatching { store.jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                }
+                if (store.jellyfin.jellyfinSessionGen.get() != expectedSessionGen ||
+                    store.activeTarget !== curTarget ||
+                    store.slotState0Internal()?.prepGen != expectedGen
+                ) {
+                    return@launchTracked
+                }
+                if (!cfg.isConfigured || jfClient == null) {
+                    failSinglePlayer(failure)
+                    return@launchTracked
+                }
                 val ffmpegOk = store.playbackEngine.supportsJellyfinFfmpegAudio()
                 val transcodePlan = runSuspendCatching {
                     withContext(store.ioDispatcher) {
@@ -1419,11 +1431,15 @@ internal class SinglePlaybackRecoveryDelegate(
                         }
                     }
                 }.getOrNull()
-                if (store.activeTarget !== curTarget || store.slotState0Internal()?.prepGen != expectedGen) {
+                if (!store.hostLifecycle.isHostForeground ||
+                    store.activeTarget !== curTarget ||
+                    store.slotState0Internal()?.prepGen != expectedGen ||
+                    store.jellyfin.jellyfinSessionGen.get() != expectedSessionGen
+                ) {
                     transcodePlan?.let(store.jellyfin::discardPlaybackPlan)
                     return@launchTracked
                 }
-                if (transcodePlan?.transcodeHlsUrl != null && store.jellyfin.jellyfinSessionGen.get() == expectedSessionGen) {
+                if (transcodePlan?.transcodeHlsUrl != null) {
                     if (curTarget.plan.playSessionId != transcodePlan.playSessionId) {
                         playback.mediaPipelines.stopActiveJellyfinSessionIfNeeded(
                             target = curTarget,
@@ -1444,6 +1460,7 @@ internal class SinglePlaybackRecoveryDelegate(
                         preserveTrackOverrides = true,
                     )
                 } else {
+                    transcodePlan?.let(store.jellyfin::discardPlaybackPlan)
                     failSinglePlayer(failure)
                 }
             }

@@ -677,7 +677,11 @@ internal class DispatcharrDvrDelegate(
                 tokenTracker.onTokenRefreshed,
             )?.copy(accountScope = rec.accountScope) ?: return@runSuspendCatching null
             if (!DispatcharrProgress.canPlay(fresh) || !stillAllowed(fresh, profileId, id)) return@runSuspendCatching null
-            val media = resolveDispatcharrRecordingPlayback(fresh) ?: return@runSuspendCatching null
+            val media = resolveDispatcharrRecordingPlaybackInternal(
+                rec = fresh,
+                preferredSecrets = tokenTracker.requestSecrets,
+                expectedPersistedToken = tokenTracker.persistedToken,
+            ) ?: return@runSuspendCatching null
             bookmarkLock.withLock {
                 if (openPlaybackGen.get() != myOpenGen) return@withLock null
                 val row = ctx.db.playbackProgressDao().getByKey(
@@ -737,6 +741,17 @@ internal class DispatcharrDvrDelegate(
 
     suspend fun resolveDispatcharrRecordingPlayback(
         rec: DispatcharrServerRecording,
+    ): Triple<String, Map<String, String>, String>? =
+        resolveDispatcharrRecordingPlaybackInternal(
+            rec = rec,
+            preferredSecrets = null,
+            expectedPersistedToken = null,
+        )
+
+    private suspend fun resolveDispatcharrRecordingPlaybackInternal(
+        rec: DispatcharrServerRecording,
+        preferredSecrets: SourceSecrets?,
+        expectedPersistedToken: String?,
     ): Triple<String, Map<String, String>, String>? {
         val profile = ctx.ui.value.activeProfile
         fun canPlay(): Boolean {
@@ -750,9 +765,20 @@ internal class DispatcharrDvrDelegate(
         val provider = ctx.sourceSecretProvider ?: return null
         return withContext(ctx.ioDispatcher) {
             if (!canPlay()) return@withContext null
-            val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@withContext null
-            val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@withContext null
-            var effectiveSecrets = secrets
+            val storedSecrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@withContext null
+            var effectiveSecrets = if (preferredSecrets != null) {
+                if (!sameDispatcharrIdentity(preferredSecrets, storedSecrets)) return@withContext null
+                if (storedSecrets.dispatcharrApiToken == expectedPersistedToken &&
+                    preferredSecrets.dispatcharrApiToken.isNotBlank()
+                ) {
+                    preferredSecrets
+                } else {
+                    storedSecrets
+                }
+            } else {
+                storedSecrets
+            }
+            val cfg = DispatcharrConfig.fromSecrets(effectiveSecrets) ?: return@withContext null
             if (effectiveSecrets.dispatcharrApiToken.isBlank() &&
                 DispatcharrDvrClient.hasDvrCredentials(effectiveSecrets)
             ) {
@@ -766,7 +792,7 @@ internal class DispatcharrDvrDelegate(
                     )
                 }
                 val refreshed = runCatching { provider.getSecrets(rec.sourceId) }.getOrDefault(effectiveSecrets)
-                if (!sameDispatcharrIdentity(secrets, refreshed)) return@withContext null
+                if (!sameDispatcharrIdentity(effectiveSecrets, refreshed)) return@withContext null
                 effectiveSecrets = if (refreshed.dispatcharrApiToken == tokenTracker.persistedToken &&
                     tokenTracker.requestSecrets.dispatcharrApiToken.isNotBlank()
                 ) {

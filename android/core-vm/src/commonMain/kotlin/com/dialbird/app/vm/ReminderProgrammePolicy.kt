@@ -30,12 +30,31 @@ object ReminderProgrammePolicy {
         return runSuspendCatching {
             val shifts = db.playlistSourceDao().getEnabled().associate { it.id to it.epgOffsetMinutes }
             val whenSec = reminder.triggerEpochSec
+            val followProviderStartSec = if (reminder.followRuleId() != null) {
+                reminder.reminderId.substringAfterLast('_').toLongOrNull()
+            } else {
+                null
+            }
+            val minAnchor = if (followProviderStartSec != null) minOf(whenSec, followProviderStartSec) else whenSec
+            val maxAnchor = if (followProviderStartSec != null) maxOf(whenSec, followProviderStartSec) else whenSec
             val channelOffset = channel.tvgShiftMinutes + (pref?.epgOffsetMinutes ?: 0)
-            val rows = db.epgProgramDao().getProgramsForTvgsInWindow(
-                listOf(guideId), whenSec - 86_400L, whenSec + 86_401L,
-            ).filter { row ->
-                row.title == reminder.title &&
+            val candidates = db.epgProgramDao().getProgramsForTvgsInWindow(
+                listOf(guideId), minAnchor - 86_400L, maxAnchor + 86_401L,
+            ).filter { it.title == reminder.title }
+            val rows = if (followProviderStartSec != null) {
+                val exactProviderMatches = candidates.filter { it.providerStartEpochSec() == followProviderStartSec }
+                if (exactProviderMatches.isNotEmpty()) {
+                    exactProviderMatches
+                } else {
+                    candidates.filter { row ->
+                        val displayStart = row.withDisplayOffset(channelOffset + (shifts[row.sourceId] ?: 0)).startEpochSec
+                        displayStart == followProviderStartSec || displayStart == whenSec
+                    }
+                }
+            } else {
+                candidates.filter { row ->
                     row.withDisplayOffset(channelOffset + (shifts[row.sourceId] ?: 0)).startEpochSec == whenSec
+                }
             }
             rows.isNotEmpty() && rows.all {
                 it.contentRating.isNotBlank() && ParentalGate.allowsRating(it.contentRating, ownerRules) &&

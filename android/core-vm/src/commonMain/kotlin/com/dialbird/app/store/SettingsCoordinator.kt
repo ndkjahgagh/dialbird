@@ -455,6 +455,7 @@ class SettingsCoordinator internal constructor(
     }
 
     fun setThemeLightStartMin(minuteOfDay: Int) {
+        if (!requireUnlocked()) return
         val cur = store.uiStateHolder.value
         val next = resolveNonEqualThemeScheduleMinute(
             currentMin = cur.themeLightStartMin,
@@ -466,6 +467,7 @@ class SettingsCoordinator internal constructor(
     }
 
     fun setThemeDarkStartMin(minuteOfDay: Int) {
+        if (!requireUnlocked()) return
         val cur = store.uiStateHolder.value
         val next = resolveNonEqualThemeScheduleMinute(
             currentMin = cur.themeDarkStartMin,
@@ -797,17 +799,20 @@ class SettingsCoordinator internal constructor(
 
     suspend fun runSafeVacuum(force: Boolean = false): StorageMaintenancePolicy.VacuumEligibility? {
         if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return null
-        if (SyncRepository.hasRunningRecordingsHook()) return null
-        if (!SyncRepository.globalSyncMutex.tryLock()) return null
-        return try {
-            DialbirdDatabase.runSafeVacuum(
-                db = store.db,
-                usableDiskBytes = store.storePlatform.usableDiskBytes(),
-                force = force,
-                availableRamBytes = DialbirdDatabase.availableRamBytes(),
-            )
-        } finally {
-            SyncRepository.globalSyncMutex.unlock()
+        return withContext(store.ioDispatcher) {
+            if (store.uiStateHolder.value.isMutationRestricted || store.uiStateHolder.value.isProfileSelectionRequired) return@withContext null
+            if (SyncRepository.hasRunningRecordingsHook()) return@withContext null
+            if (!SyncRepository.globalSyncMutex.tryLock()) return@withContext null
+            try {
+                DialbirdDatabase.runSafeVacuum(
+                    db = store.db,
+                    usableDiskBytes = store.storePlatform.usableDiskBytes(),
+                    force = force,
+                    availableRamBytes = DialbirdDatabase.availableRamBytes(),
+                )
+            } finally {
+                SyncRepository.globalSyncMutex.unlock()
+            }
         }
     }
 

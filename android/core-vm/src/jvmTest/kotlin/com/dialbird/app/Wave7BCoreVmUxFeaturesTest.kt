@@ -914,6 +914,16 @@ class Wave7BCoreVmUxFeaturesTest {
         assertEquals(185.5, speedEntry!!.downloadMbps, 0.01)
         assertEquals(1, store.uiState.value.speedTest.history.size)
 
+        val diagCh = ChannelEntity(
+            channelId = "ch-diag",
+            sourceId = "src-vod",
+            streamRef = "https://xt.example.com/live/u/p/ch-diag.ts",
+            title = "Diag Channel HD",
+            rawGroup = "News",
+            bucket = "News",
+            visibility = "visible",
+        )
+        store.mutableUiState.update { it.copy(allEnabledChannels = it.allEnabledChannels + diagCh) }
         engine.diagnosticsSequence = mutableListOf(
             StreamDiagnosticsSnapshot.EMPTY.copy(videoBitrateKbps = 6000, bufferedDurationMs = 3000L, frameRate = 60f, rebufferCount = 0),
             StreamDiagnosticsSnapshot.EMPTY.copy(videoBitrateKbps = 7000, bufferedDurationMs = 3500L, frameRate = 60f, rebufferCount = 1),

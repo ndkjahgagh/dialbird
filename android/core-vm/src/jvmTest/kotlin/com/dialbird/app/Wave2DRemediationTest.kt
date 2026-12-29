@@ -567,11 +567,24 @@ class Wave2DRemediationTest {
             ))
             db.channelDao().insertBatch(listOf("News", "Kids").map { group ->
                 ChannelEntity(
-                    channelId = "ch-$group", sourceId = "src", title = "$group channel", rawGroup = group, bucket = group,
+                    channelId = "ch-$group", sourceId = "src", tvgId = "ch-$group", tvgIdLower = "ch-${group.lowercase()}",
+                    title = "$group channel", rawGroup = group, bucket = group,
                     streamRef = "https://example.invalid/$group.ts",
                 )
             })
             val trigger = System.currentTimeMillis() / 1000L + 24L * 3600L
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "src", tvgIdLower = "ch-kids", startEpochSec = trigger, endEpochSec = trigger + 3600L,
+                        title = "Kids show", contentRating = "TV-Y7",
+                    ),
+                    EpgProgramEntity(
+                        sourceId = "src", tvgIdLower = "ch-news", startEpochSec = trigger, endEpochSec = trigger + 3600L,
+                        title = "News show", contentRating = "TV-PG",
+                    ),
+                ),
+            )
             for (group in listOf("News", "Kids")) {
                 db.reminderDao().upsert(ReminderEntity(
                     reminderId = "r-$group", title = "$group show", subtitle = "$group channel",

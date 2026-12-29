@@ -370,6 +370,10 @@ class ReminderController(
     internal suspend fun registerPersistedReminder(entity: ReminderEntity): Boolean? {
         var current = entity
         while (true) {
+            if (alarms.deliversWithoutAppCode && !allowsDelivery(current)) {
+                withdrawDelivery(current.reminderId)
+                return null
+            }
             val scheduled = alarms.scheduleConfirmed(current)
             val pending = store.getById(entity.reminderId)
             if (pending == null || pending.fired) {
@@ -394,7 +398,11 @@ class ReminderController(
         // The locked start-up placeholder is not a viewer: keep what the last profile was allowed.
         if (!alarms.deliversWithoutAppCode || ui.value.isProfileSelectionRequired) return
         deliveryAccessJob?.cancel()
-        ui.value.reminders.forEach { if (!host.allowsChannelId(it.channelId)) withdrawDelivery(it.reminderId) }
+        ui.value.reminders.forEach {
+            if (!hasActiveFollow(it) || !visibleChannel(it) || !host.allowsChannelId(it.channelId)) {
+                withdrawDelivery(it.reminderId)
+            }
+        }
         deliveryAccessJob = scope.launch(ioDispatcher) {
             deliveryAccessMutex.withLock {
                 for (reminder in ui.value.reminders) {
@@ -419,9 +427,35 @@ class ReminderController(
     }
 
     private suspend fun allowsDelivery(reminder: ReminderEntity): Boolean {
-        if (host.allowsChannelId(reminder.channelId)) return true
-        val channel = store.channelById(reminder.channelId) ?: return false
-        return host.allowsStoredChannel(channel, store.customGroupFor(reminder.channelId))
+        if (reminder.fired || !hasActiveFollow(reminder) || !visibleChannel(reminder)) return false
+        val st = ui.value
+        if (st.isProfileSelectionRequired) return false
+        val profile = st.activeProfile
+        val alarmParentRules = alarms.parentRules()
+        val baseParent = if (alarmParentRules.enabled) alarmParentRules else st.parent
+        val externalRules = ParentalGate.forExternalLauncher(
+            ParentalGate.effectiveRules(baseParent, profile),
+        )
+        val channel = host.enabledChannel(reminder.channelId) ?: store.channelById(reminder.channelId)
+        if (channel?.visibility == "hidden") return false
+        val customGroup = if (channel != null) {
+            st.channelPrefs[reminder.channelId]?.customGroup ?: store.customGroupFor(reminder.channelId)
+        } else {
+            null
+        }
+        if (externalRules.restricted && reminder.channelId.isNotBlank()) {
+            if (channel == null) return false
+            if (!ParentalGate.allowsChannel(channel, externalRules, customGroup)) return false
+        }
+        val channelAllowed = host.allowsChannelId(reminder.channelId) ||
+            (channel != null && host.allowsStoredChannel(channel, customGroup))
+        if (!channelAllowed) return false
+        if (ReminderProgrammePolicy.needsRating(reminder, externalRules) &&
+            !host.allowsProgramme(reminder, externalRules)
+        ) {
+            return false
+        }
+        return ui.value.activeProfile == profile
     }
 
     private fun withdrawDelivery(reminderId: String) {

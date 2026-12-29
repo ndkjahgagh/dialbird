@@ -81,6 +81,17 @@ internal class FollowAndWatchlistDelegate(
         val effectiveKey = item.itemKey.trim().ifEmpty {
             buildVodWatchlistKey(item.itemId, item.itemKind, item.sourceId)
         }
+        val alreadyListed = isInVodWatchlist(effectiveKey) ||
+            isInVodWatchlist(item.itemId, item.itemKind, item.sourceId)
+        if (!alreadyListed &&
+            ParentalSessionCoordinator.visibleWatchlist(
+                listOf(item.copy(profileId = profileId, deleted = false)),
+                st,
+            ).isEmpty()
+        ) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return false
+        }
         val (added, updated) = UxPreferencesStore.toggleVodWatchlistItem(
             prefs = ctx.prefs,
             profileId = profileId,

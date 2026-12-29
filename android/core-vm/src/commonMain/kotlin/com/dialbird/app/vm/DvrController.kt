@@ -57,6 +57,8 @@ interface DvrHost {
     suspend fun ensureEffectiveGuideIds(state: MainUiState): Map<String, String> = state.effectiveGuideIds
     /** M18: Called after a recording is moved into or restored from per-profile local trash. */
     fun onLocalTrashChanged() = Unit
+    /** Records a cross-device UserSync progress tombstone when recording playback progress is deleted. */
+    fun recordProgressDeleted(profileId: String, itemKey: String, previousUpdatedAtMs: Long = 0L) = Unit
 }
 
 /**

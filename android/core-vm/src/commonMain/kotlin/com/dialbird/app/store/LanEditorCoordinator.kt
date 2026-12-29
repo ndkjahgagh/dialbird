@@ -19,6 +19,9 @@ import com.dialbird.app.data.config.EditorExtraEpgItem
 import com.dialbird.app.data.config.EditorGroupItem
 import com.dialbird.app.data.config.EditorProbeTarget
 import com.dialbird.app.data.config.LanPlaylistEditorHandler
+import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.mapping.TitleOptimizer
+import com.dialbird.app.data.mapping.TitleOptimizerConfig
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.vm.core.VmStringKey
@@ -181,14 +184,39 @@ internal class LanEditorCoordinator(
                 }
                 val curSp = store.uiStateHolder.value.singlePlayer
                 if (curSp.isSinglePlayerOpen && curSp.isLiveStream) {
-                    val patchForActive = patches.lastOrNull { it.channelId == curSp.activeChannelId }
+                    val patchForActive = patches.lastOrNull {
+                        it.channelId == curSp.activeChannelId && it.customTitle != null
+                    }
                     val rawPatchTitle = patchForActive?.customTitle
                     if (rawPatchTitle != null) {
-                        val newTitle = rawPatchTitle.trim().take(120)
-                        if (newTitle.isNotEmpty()) {
+                        val trimmedTitle = rawPatchTitle.trim().take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)
+                        val resolvedTitle = if (trimmedTitle.isNotEmpty()) {
+                            trimmedTitle
+                        } else {
+                            val st = store.uiStateHolder.value
+                            val rawCh = store.catalogProjection.rawEnabledChannelsById[curSp.activeChannelId]
+                                ?: st.allEnabledChannels.firstOrNull { it.channelId == curSp.activeChannelId }
+                                ?: store.db.channelDao().getById(curSp.activeChannelId)
+                            if (rawCh != null && st.titleOptimizerEnabled && !SmartChannelMapper.isDispatcharrRow(rawCh)) {
+                                TitleOptimizer.cleanSingle(
+                                    rawTitle = rawCh.title,
+                                    config = TitleOptimizerConfig(
+                                        enabled = true,
+                                        stripCountryPrefixes = st.titleOptimizerStripCountryPrefixes,
+                                        words = st.titleOptimizerWords,
+                                    ),
+                                )
+                            } else {
+                                rawCh?.title.orEmpty()
+                            }
+                        }
+                        if (resolvedTitle.isNotEmpty()) {
                             store.uiStateHolder.update { cur ->
-                                if (cur.singlePlayer.activeChannelId == curSp.activeChannelId) {
-                                    cur.copy(singlePlayer = cur.singlePlayer.copy(title = newTitle))
+                                if (cur.singlePlayer.isSinglePlayerOpen &&
+                                    cur.singlePlayer.isLiveStream &&
+                                    cur.singlePlayer.activeChannelId == curSp.activeChannelId
+                                ) {
+                                    cur.copy(singlePlayer = cur.singlePlayer.copy(title = resolvedTitle))
                                 } else cur
                             }
                         }
@@ -204,36 +232,57 @@ internal class LanEditorCoordinator(
             withContext(store.ioDispatcher) {
                 check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                 var updatedGroupKeys: List<String> = emptyList()
+                val deletedGroupKeys = linkedSetOf<String>()
                 val movedIds = linkedSetOf<String>()
                 store.channelPrefMutex.withLock {
                     store.groupPrefMutex.withLock {
                         store.db.runInWriteTransaction {
                             check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                             val dao = store.db.groupPrefDao()
+                            val prefDao = store.db.channelPrefDao()
                             val accumulated = LinkedHashMap<String, GroupPrefEntity>()
                             val existingByKey = dao.getAll().associateBy { it.groupKey }
+                            val hasRenames = patches.any { p ->
+                                val k = p.groupKey.trim().take(120)
+                                val dest = p.renameTo?.trim()
+                                k.isNotEmpty() && dest != null && dest != k
+                            }
+                            val channels = if (hasRenames) store.db.channelDao().getAllEnabledChannels() else emptyList()
+                            val mutablePrefs = if (hasRenames) {
+                                prefDao.getAll().associateByTo(HashMap()) { it.channelId }
+                            } else {
+                                HashMap()
+                            }
+                            val accumulatedChannelPrefs = LinkedHashMap<String, ChannelPrefEntity>()
+                            fun group(ch: com.dialbird.app.data.db.ChannelEntity): String =
+                                mutablePrefs[ch.channelId]?.customGroup?.takeIf { it.isNotBlank() }
+                                    ?: ch.bucket.ifBlank { ch.rawGroup }
                             for (p in patches) {
                                 val key = p.groupKey.trim().take(120)
                                 if (key.isEmpty()) continue
-                                val cur = accumulated[key] ?: existingByKey[key]
+                                val cur = accumulated[key] ?: existingByKey[key].takeIf { key !in deletedGroupKeys }
                                 val destination = p.renameTo?.trim()
                                 if (destination != null && destination != key) {
                                     require(destination.length in 1..ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)
-                                    val prefDao = store.db.channelPrefDao()
-                                    val prefs = prefDao.getAll().associateBy { it.channelId }
-                                    val channels = store.db.channelDao().getAllEnabledChannels()
-                                    fun group(ch: com.dialbird.app.data.db.ChannelEntity): String =
-                                        prefs[ch.channelId]?.customGroup?.takeIf { it.isNotBlank() }
-                                            ?: ch.bucket.ifBlank { ch.rawGroup }
+                                    val destinationHasChannels = channels.any { group(it) == destination }
                                     val moved = channels.filter { group(it) == key }.map { ch ->
-                                        (prefs[ch.channelId] ?: ChannelPrefEntity(channelId = ch.channelId)).copy(customGroup = destination)
+                                        (mutablePrefs[ch.channelId] ?: ChannelPrefEntity(channelId = ch.channelId))
+                                            .copy(customGroup = destination)
                                     }
                                     require(moved.isNotEmpty())
-                                    prefDao.upsertAll(moved)
-                                    moved.mapTo(movedIds) { it.channelId }
+                                    for (entry in moved) {
+                                        mutablePrefs[entry.channelId] = entry
+                                        accumulatedChannelPrefs[entry.channelId] = entry
+                                        movedIds.add(entry.channelId)
+                                    }
+                                    accumulated.remove(key)
+                                    if (key in existingByKey) {
+                                        deletedGroupKeys.add(key)
+                                    }
                                     // Existing groups keep their ordering and visibility. For a new
                                     // destination, move both settings in the same Room transaction.
-                                    if (channels.none { group(it) == destination }) {
+                                    if (!destinationHasChannels) {
+                                        deletedGroupKeys.remove(destination)
                                         accumulated[destination] = GroupPrefEntity(
                                             groupKey = destination,
                                             hidden = p.hidden ?: cur?.hidden ?: false,
@@ -242,11 +291,18 @@ internal class LanEditorCoordinator(
                                     }
                                     continue
                                 }
+                                deletedGroupKeys.remove(key)
                                 accumulated[key] = GroupPrefEntity(
                                     groupKey = key,
                                     hidden = p.hidden ?: cur?.hidden ?: false,
                                     sortOrder = p.sortOrder ?: cur?.sortOrder ?: (Int.MAX_VALUE / 2),
                                 )
+                            }
+                            if (accumulatedChannelPrefs.isNotEmpty()) {
+                                prefDao.upsertAll(accumulatedChannelPrefs.values.toList())
+                            }
+                            if (deletedGroupKeys.isNotEmpty()) {
+                                dao.deleteByKeys(deletedGroupKeys.toList())
                             }
                             if (accumulated.isNotEmpty()) {
                                 val list = accumulated.values.toList()
@@ -254,10 +310,11 @@ internal class LanEditorCoordinator(
                                 updatedGroupKeys = list.map { it.groupKey }
                             }
                         }
+                        if (movedIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(movedIds)
+                        if (deletedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsDeleted(deletedGroupKeys)
+                        if (updatedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(updatedGroupKeys)
                     }
                 }
-                if (movedIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(movedIds)
-                if (updatedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(updatedGroupKeys)
                 EditorApplyResult(ok = true, updated = patches.size, message = store.str(VmStringKey.COMMON_DONE))
             }
         },

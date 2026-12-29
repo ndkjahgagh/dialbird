@@ -15,12 +15,21 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
 
 /** Auto-DVR rule management and EPG rule evaluation. */
 internal class AutoDvrDelegate(
     private val ctx: DvrSharedContext,
 ) {
+    private sealed interface SaveRecurringOutcome {
+        data object Saved : SaveRecurringOutcome
+        data object Missing : SaveRecurringOutcome
+        data object LimitReached : SaveRecurringOutcome
+        data class Overlap(val conflictingLabel: String) : SaveRecurringOutcome
+    }
+
+    @Volatile
     private var autoDvrEvalJob: Job? = null
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -111,6 +120,8 @@ internal class AutoDvrDelegate(
         val cleanQuery = matchQuery.trim().take(120)
         if (cleanId.isEmpty() || cleanQuery.isEmpty()) return
         val normalizedType = AutoDvrRuleTypes.normalize(ruleType)
+        // A repeating rule needs a schedule, see [saveRecurringRule].
+        if (normalizedType == AutoDvrRuleTypes.RECURRING) return
         val cleanChannelId = channelId?.trim()?.takeIf { it.isNotEmpty() }
         if (normalizedType == AutoDvrRuleTypes.CHANNEL_SHOW && cleanChannelId == null) return
         val cleanLabel = label.trim().take(80).ifBlank { cleanQuery.take(80) }
@@ -171,14 +182,16 @@ internal class AutoDvrDelegate(
             var current: AutoDvrRuleEntity? = null
             val saved = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
-                ctx.db.runInWriteTransaction {
+                ctx.db.runInWriteTransaction<SaveRecurringOutcome> {
                     val dao = ctx.db.autoDvrRuleDao()
                     val existing = dao.getAll()
                     val edited = editedId?.let { target -> existing.firstOrNull { it.id == target } }
                     // Deleted while the editor was open.
-                    if (editedId != null && edited == null) return@runInWriteTransaction null
+                    if (editedId != null && edited == null) return@runInWriteTransaction SaveRecurringOutcome.Missing
                     val added = recurrences.size - if (edited != null) 1 else 0
-                    if (added > 0 && existing.size + added > ConfigBackupCodec.MAX_AUTO_DVR_RULES) return@runInWriteTransaction false
+                    if (added > 0 && existing.size + added > ConfigBackupCodec.MAX_AUTO_DVR_RULES) {
+                        return@runInWriteTransaction SaveRecurringOutcome.LimitReached
+                    }
                     val name = label.trim().take(80).ifBlank {
                         ctx.db.channelDao().getById(cleanChannelId)?.title?.trim()?.take(80).orEmpty()
                     }.ifBlank { cleanChannelId.take(80) }
@@ -211,18 +224,35 @@ internal class AutoDvrDelegate(
                             )
                         }
                     }
+                    if (base.enabled) {
+                        val checked = if (edited != null) {
+                            existing.filterNot { it.id == edited.id }.toMutableList()
+                        } else {
+                            existing.toMutableList()
+                        }
+                        for (row in rows) {
+                            val conflict = RecurringSchedule.overlapWhenEnabled(checked, row)
+                            if (conflict != null) {
+                                return@runInWriteTransaction SaveRecurringOutcome.Overlap(conflict.label)
+                            }
+                            checked.add(row)
+                        }
+                    }
                     if (edited != null && rows.first() != edited) {
                         previous = edited
                         current = rows.first()
                     }
                     dao.upsertAll(rows)
-                    true
+                    SaveRecurringOutcome.Saved
                 }
             }
             when (saved) {
-                null -> return@launchDvr
-                false -> ctx.showToast(ctx.str(VmStringKey.ERR_LIMIT_AUTODVR_RULES, ConfigBackupCodec.MAX_AUTO_DVR_RULES))
-                true -> {
+                SaveRecurringOutcome.Missing -> return@launchDvr
+                SaveRecurringOutcome.LimitReached ->
+                    ctx.showToast(ctx.str(VmStringKey.ERR_LIMIT_AUTODVR_RULES, ConfigBackupCodec.MAX_AUTO_DVR_RULES))
+                is SaveRecurringOutcome.Overlap ->
+                    ctx.showToast(ctx.str(VmStringKey.RECURRING_ERR_OVERLAP, saved.conflictingLabel))
+                SaveRecurringOutcome.Saved -> {
                     previous?.let { releaseBookingsOf(it, current) }
                     evaluateAutoDvrRules()
                 }

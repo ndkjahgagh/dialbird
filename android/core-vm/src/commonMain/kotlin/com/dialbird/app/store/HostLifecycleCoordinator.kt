@@ -276,6 +276,7 @@ internal class HostLifecycleCoordinator(
         store.parentalSession.parentSession++
         isHostForeground = false
         store.deepLinks.cancelCatchupLookup()
+        store.jobs.cancel(JOB_CONTINUE_WATCHING_CATCHUP)
         backgroundedSinceLaunch = true
         store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true) }
         deferredForegroundStartPending = false
@@ -295,7 +296,11 @@ internal class HostLifecycleCoordinator(
         store.jellyfin.cancelPlanOnly()
         store.plexController.cancelPendingPlaybackPlan()
         // Relock parental/Kids sessions before checking whether PiP or background audio may stay active.
-        if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
+        if (store.uiStateHolder.value.parent.unlocked) {
+            store.lockParentalControls(preserveAllowedPlayback = keepPictureInPicture || keepLiveAudioAlive)
+        } else {
+            store.lockKidsSettings()
+        }
         store.sync.flushRecentsCacheSave()
         val preState = store.uiStateHolder.value
         val canKeepPip = keepPictureInPicture &&
@@ -402,7 +407,11 @@ internal class HostLifecycleCoordinator(
         hostWindowTrayHidden = true
         setHostWindowHidden(true, playbackVisibleElsewhere = playbackVisibleElsewhere)
         store.stopGuidePreview()
-        if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
+        if (store.uiStateHolder.value.parent.unlocked) {
+            store.lockParentalControls(preserveAllowedPlayback = playbackVisibleElsewhere)
+        } else {
+            store.lockKidsSettings()
+        }
         if (playbackVisibleElsewhere) {
             // M111: Reassign released Multi-View tiles when popping out while hidden to the tray.
             if (multiViewReleasedByTrayHide) {
@@ -644,5 +653,6 @@ internal class HostLifecycleCoordinator(
         internal const val JOB_BACKGROUND_INIT = "background_init"
         internal const val JOB_UP_NEXT = "up_next_countdown"
         internal const val JOB_OPEN_SLOT0 = "open_slot0"
+        internal const val JOB_CONTINUE_WATCHING_CATCHUP = "continue_watching_catchup"
     }
 }

@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.jellyfin.JellyfinPlayMethod
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.StreamFormat
@@ -13,6 +14,7 @@ import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -69,7 +71,8 @@ internal class JellyfinLiveTuner(
         var closing: Job? = null
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + serial)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + serial + exceptionHandler)
     private val tuners = ArrayList<Tuner>()
     private var slotObserver: Job? = null
     private var retryJob: Job? = null
@@ -175,16 +178,22 @@ internal class JellyfinLiveTuner(
 
     /** Closes [tuner] once, with the account that opened it, and waits for its id if it is still opening. */
     private fun close(tuner: Tuner): Job = tuner.closing ?: scope.launch {
-        tuner.expiry?.cancel()
-        tuner.opening?.join()
-        for (id in tuner.liveStreamIds) {
-            if (server.close(tuner.config, id)) {
-                forget { it.endsWith(" ${tuner.config.serverUrl} $id") }
-            } else scheduleRetry()
+        try {
+            tuner.expiry?.cancel()
+            tuner.opening?.join()
+            for (id in tuner.liveStreamIds) {
+                val closed = runSuspendCatching { server.close(tuner.config, id) }.getOrDefault(false)
+                if (closed) {
+                    runSuspendCatching { forget { it.endsWith(" ${tuner.config.serverUrl} $id") } }
+                } else {
+                    scheduleRetry()
+                }
+            }
+            tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }
+                ?.let { runSuspendCatching { server.stopTranscode(tuner.config, it.playSessionId) } }
+        } finally {
+            tuners -= tuner
         }
-        tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }
-            ?.let { server.stopTranscode(tuner.config, it.playSessionId) }
-        tuners -= tuner
     }.also { tuner.closing = it }
 
     fun closeAll(): Job = scope.launch { tuners.map(::close).joinAll() }
@@ -226,7 +235,11 @@ internal class JellyfinLiveTuner(
             if (serverUrl != current.serverUrl || tuners.any { it.config.serverUrl == serverUrl && id in it.liveStreamIds }) continue
             if (!releasing.add(entry)) continue
             try {
-                if (server.close(current, id)) forget { it == entry } else retry = true
+                if (runSuspendCatching { server.close(current, id) }.getOrDefault(false)) {
+                    runSuspendCatching { forget { it == entry } }
+                } else {
+                    retry = true
+                }
             } finally {
                 releasing.remove(entry)
             }

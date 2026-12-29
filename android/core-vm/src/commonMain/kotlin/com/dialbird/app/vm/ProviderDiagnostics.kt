@@ -4,6 +4,8 @@ import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrClient
+import com.dialbird.app.data.ingest.DispatcharrProbeError
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.XtreamClient
 import kotlinx.coroutines.CancellationException
@@ -43,19 +45,25 @@ internal class ProviderDiagnostics(
 
     fun check(source: PlaylistSourceEntity, defaultUserAgent: String) {
         if (!source.enabled || source.id in pending) return
-        val job = scope.launch(main, start = CoroutineStart.LAZY) {
+        lateinit var job: Job
+        job = scope.launch(main, start = CoroutineStart.LAZY) {
             val start = elapsedMs()
             val result = try {
-                withTimeoutOrNull(10_000L) {
-                    withContext(io) { probe(source, defaultUserAgent) }
-                } ?: ProviderCheckStatus.TIMEOUT
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // HTTP exceptions can contain the request URI, including credentials.
-                ProviderCheckStatus.FAILED
+                try {
+                    withTimeoutOrNull(10_000L) {
+                        withContext(io) { probe(source, defaultUserAgent) }
+                    } ?: ProviderCheckStatus.TIMEOUT
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // HTTP exceptions can contain the request URI, including credentials.
+                    ProviderCheckStatus.FAILED
+                }
+            } finally {
+                if (pending[source.id] === job) {
+                    pending.remove(source.id)
+                }
             }
-            pending.remove(source.id)
             reliability.check(source.id, ProviderCheck(result, (elapsedMs() - start).coerceAtLeast(0L)))
         }
         pending[source.id] = job
@@ -100,6 +108,24 @@ internal class ProviderDiagnostics(
                 if (looksLikePlaylist(header)) {
                     ProviderCheckStatus.PLAYLIST
                 } else ProviderCheckStatus.FAILED
+            }
+            SourceType.DISPATCHARR -> {
+                val rawUrl = credentials.dispatcharrUrl.trim()
+                if (rawUrl.isEmpty()) return ProviderCheckStatus.UNSUPPORTED
+                val res = DispatcharrClient(http).probeAsync(
+                    rawUrl = rawUrl,
+                    profile = credentials.dispatcharrProfile,
+                    username = credentials.xtreamUsername,
+                    password = credentials.xtreamPassword,
+                    userAgent = agent,
+                )
+                when {
+                    res.ok -> ProviderCheckStatus.ACTIVE
+                    res.error == DispatcharrProbeError.TIMEOUT -> ProviderCheckStatus.TIMEOUT
+                    res.error == DispatcharrProbeError.AUTH_REQUIRED ||
+                        res.error == DispatcharrProbeError.FORBIDDEN -> ProviderCheckStatus.INACTIVE
+                    else -> ProviderCheckStatus.FAILED
+                }
             }
             else -> ProviderCheckStatus.UNSUPPORTED
         }

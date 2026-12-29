@@ -63,7 +63,6 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import kotlinx.coroutines.CoroutineScope
@@ -445,23 +444,36 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                             IptvVodUiState()
                         } else {
                             val allowedCats = cur.iptvVod.categories.filter {
-                                ParentalGate.allowsVodCategory(it.name, effRules) &&
+                                ParentalGate.allowsVodItem(it.name, effRules, isAdult = it.isAdult) &&
                                     ProfileController.allowsVodCategory(it.name, next)
                             }
                             val keptCatId = cur.iptvVod.selectedCategoryId?.takeIf { sel ->
                                 allowedCats.any { it.id == sel }
                             }
+                            val keptItems = if (cur.iptvVod.selectedCategoryId == null || keptCatId != null) {
+                                cur.iptvVod.items.filter {
+                                    ParentalGate.allowsVodItem(
+                                        it.categoryName,
+                                        effRules,
+                                        contentRating = it.rating,
+                                        isAdult = it.isAdult,
+                                    ) && ProfileController.allowsVodCategory(it.categoryName, next)
+                                }
+                            } else {
+                                emptyList()
+                            }
                             val keptDetail = cur.iptvVod.selectedDetail?.takeIf {
-                                ParentalGate.allowsVodCategory(it.item.categoryName, effRules, contentRating = it.item.rating) &&
-                                    ProfileController.allowsVodCategory(it.item.categoryName, next)
+                                ParentalGate.allowsVodItem(
+                                    it.item.categoryName,
+                                    effRules,
+                                    contentRating = it.item.rating,
+                                    isAdult = it.item.isAdult,
+                                ) && ProfileController.allowsVodCategory(it.item.categoryName, next)
                             }
                             cur.iptvVod.copy(
                                 categories = allowedCats,
                                 selectedCategoryId = keptCatId,
-                                items = cur.iptvVod.items.filter {
-                                    ParentalGate.allowsVodCategory(it.categoryName, effRules, contentRating = it.rating) &&
-                                        ProfileController.allowsVodCategory(it.categoryName, next)
-                                },
+                                items = keptItems,
                                 selectedDetail = keptDetail,
                                 isLoadingDetail = if (keptDetail == null) false else cur.iptvVod.isLoadingDetail,
                             )
@@ -620,10 +632,15 @@ internal fun DialbirdStore.createReminders(): ReminderController = ReminderContr
         override suspend fun allowsProgramme(
             reminder: com.dialbird.app.data.db.ReminderEntity,
             rules: com.dialbird.app.data.config.ParentRules,
-        ): Boolean = com.dialbird.app.vm.ReminderProgrammePolicy.allows(
-            db, reminder, catalogProjection.enabledChannelsById[reminder.channelId],
-            uiStateHolder.value.channelPrefs[reminder.channelId], rules, rules,
-        )
+        ): Boolean {
+            val channel = catalogProjection.enabledChannelsById[reminder.channelId]
+                ?: db.channelDao().getById(reminder.channelId)
+            val pref = uiStateHolder.value.channelPrefs[reminder.channelId]
+                ?: db.channelPrefDao().getById(reminder.channelId)
+            return com.dialbird.app.vm.ReminderProgrammePolicy.allows(
+                db, reminder, channel, pref, rules, rules,
+            )
+        }
         override fun allowsChannelId(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
         override fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean =
             parentalSession.allowsChannelWithPrefs(
@@ -669,6 +686,8 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
             uxPersonalization.refreshUnifiedContinueWatching()
             catalogProjection.scheduleTvHomeWatchNextSync(uiStateHolder.value.continueWatching)
         }
+        override fun recordProgressDeleted(profileId: String, itemKey: String, previousUpdatedAtMs: Long) =
+            userSync.recordProgressDeleted(profileId, itemKey, previousUpdatedAtMs)
     },
     platform = resolvedDvrPlatform,
     secretStore = smbSecretStore,
@@ -713,7 +732,7 @@ internal fun DialbirdStore.createJellyfinLiveTuner(): JellyfinLiveTuner {
         config = { runCatching { jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig()) },
         requestFor = { plan -> singlePlayback.mediaPipelines.buildJellyfinPlaybackRequest(plan, usingTranscode = false) },
         nowMs = storePlatform::currentTimeMs,
-        serial = vmIoDispatcher.limitedParallelism(1),
+        serial = runCatching { ioDispatcher.limitedParallelism(1) }.getOrDefault(ioDispatcher),
     )
 }
 

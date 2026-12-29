@@ -456,7 +456,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     fun reportVideoStall(slotId: Int) {
         val slot = slotState(slotId) ?: return
         snapshotListeners().forEach { it.onVideoStall(slotId, slot.channelId) }
-        if (!slot.isMultiView && !slot.currentStreamUrl.startsWith("file:")) {
+        if (!slot.isMultiView && !slot.currentStreamUrl.startsWith("file:", ignoreCase = true)) {
             emitSlotError(slotId, PlaybackErrorCode.UNAVAILABLE, null, null, null, isBehindLiveWindow = true)
         }
     }
@@ -916,7 +916,7 @@ object AppleModelBuilders {
             if (replaysOnly && !ch.hasCatchup) continue
             val pref = if (selectedBucket != null || hasQuery) prefs[ch.channelId] else null
             if (selectedBucket != null) {
-                val effectiveGroup = pref?.customGroup?.takeIf { it.isNotEmpty() } ?: ch.bucket
+                val effectiveGroup = pref?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: ch.bucket
                 if (effectiveGroup != selectedBucket) continue
             }
             if (hasQuery) {
@@ -1045,9 +1045,7 @@ object AppleModelBuilders {
         if (extId != null) {
             candidates.firstOrNull { it.id == extId }?.let { return it }
         }
-        return candidates.singleOrNull { stream ->
-            PlexTrackMatcher.match(item, stream.id, options, subtitles)?.trackId == track.trackId
-        } ?: candidates.firstOrNull { stream ->
+        return candidates.firstOrNull { stream ->
             PlexTrackMatcher.match(item, stream.id, options, subtitles)?.trackId == track.trackId
         }
     }

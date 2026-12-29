@@ -168,7 +168,7 @@ internal class SinglePlaybackProgressDelegate(
     suspend fun awaitPendingWatchProgressWrites() {
         val snapshot = synchronized(activeWatchProgressLock) { activeWatchProgressJobs.toList() }
         for (job in snapshot) {
-            runCatching { job.join() }
+            runSuspendCatching { job.join() }
         }
     }
 
@@ -260,16 +260,26 @@ internal class SinglePlaybackProgressDelegate(
                 }
             }
             "catchup" -> {
-                val chId = item.channelId ?: item.itemId.substringBefore(':')
-                val targetStartSec = item.itemId.substringAfter(':', "").toLongOrNull()
+                val chId = item.channelId?.takeIf { it.isNotBlank() } ?: item.itemId.substringBeforeLast(':')
+                val targetStartSec = item.itemId.substringAfterLast(':', "").toLongOrNull()
                 val ch = playback.lookupEnabledChannelById(chId)
                 if (ch == null) {
                     store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
                     return
                 }
+                val entryProfileId = st.activeProfile.id
+                val entryTargetSeq = playback.singlePlayerTargetSeq
+                fun isStillValid(): Boolean {
+                    val cur = store.uiStateHolder.value
+                    return store.hostLifecycle.isHostForeground &&
+                        !cur.isProfileSelectionRequired &&
+                        cur.activeProfile.id == entryProfileId &&
+                        playback.singlePlayerTargetSeq == entryTargetSeq
+                }
                 // P1-20 + M82: Support direct catch-up, synthetic catch-up, manual archives, and 0..30 day catch-up windows.
-                store.jobs.launchTracked(store.parentScope) {
+                store.jobs.launchKeyed(store.parentScope, HostLifecycleCoordinator.JOB_CONTINUE_WATCHING_CATCHUP) {
                     val progs = store.epgGuide.loadChannelCatchupPrograms(ch, targetStartSec = targetStartSec)
+                    if (!isStillValid()) return@launchKeyed
                     val nowSec = store.storePlatform.currentTimeMs() / 1000L
                     val matched = targetStartSec?.let { ts ->
                         progs.firstOrNull { it.providerStartEpochSec() == ts || it.startEpochSec == ts }
@@ -287,9 +297,10 @@ internal class SinglePlaybackProgressDelegate(
                         val rating = runSuspendCatching {
                             store.epgGuide.strictestBroadcastRating(ch, targetStartSec, endSec, providerStartSec = targetStartSec)
                         }.getOrNull()
+                        if (!isStillValid()) return@launchKeyed
                         if (rating == null) {
                             store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
-                            return@launchTracked
+                            return@launchKeyed
                         }
                         val syntheticProg = EpgProgramEntity(
                             sourceId = ch.sourceId,

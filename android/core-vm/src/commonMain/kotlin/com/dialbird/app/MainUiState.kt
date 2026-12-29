@@ -83,6 +83,7 @@ import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vod.IntroDbSegment
+import kotlin.concurrent.Volatile
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
@@ -163,8 +164,8 @@ sealed interface ActivePlaybackTarget {
         val usingTranscode: Boolean = false,
         // Filled in place when the season list lands after playback has started. Recovery, Up Next and
         // Cast compare targets by identity, so replacing the active target would cancel them.
-        var nextEpisode: JellyfinItem? = null,
-        var episodeQueue: List<JellyfinItem> = emptyList(),
+        @Volatile var nextEpisode: JellyfinItem? = null,
+        @Volatile var episodeQueue: List<JellyfinItem> = emptyList(),
     ) : ActivePlaybackTarget
 
     data class PlexItemTarget(

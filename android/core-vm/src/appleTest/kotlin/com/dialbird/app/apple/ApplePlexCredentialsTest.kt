@@ -81,21 +81,36 @@ class ApplePlexCredentialsTest {
         AppleSecretStore(keychain).setPlexConfig(original)
         val saved = keychain.stored
         val store = AppleSecretStore(keychain)
-        for (unavailable in listOf(true, false)) {
-            keychain.unavailable = unavailable
-            if (!unavailable) keychain.stored = "{broken"
-            assertNull(store.readPlexConfigOrNull())
-            val fallback = store.getPlexConfig()
-            assertFalse(fallback.isConfigured)
-            assertTrue(fallback.homeSessionLocked)
-            assertFailsWith<IllegalStateException> { store.setPlexConfig(PlexConfig()) }
-            assertFailsWith<IllegalStateException> { store.clearPlexConfig() }
-            assertEquals(1, keychain.attempts)
-        }
-        keychain.stored = saved
+        // Temporarily unavailable Keychain preserves existing credentials against both edit and disconnect.
+        keychain.unavailable = true
+        assertNull(store.readPlexConfigOrNull())
+        val unavailableFallback = store.getPlexConfig()
+        assertFalse(unavailableFallback.isConfigured)
+        assertTrue(unavailableFallback.homeSessionLocked)
+        assertFailsWith<IllegalStateException> { store.setPlexConfig(PlexConfig()) }
+        assertFailsWith<IllegalStateException> { store.clearPlexConfig() }
+        assertEquals(1, keychain.attempts)
+
+        // Recovery after Keychain becomes readable still rejects blind edits until a fresh read succeeds.
+        keychain.unavailable = false
         assertFailsWith<IllegalStateException> { store.setPlexConfig(PlexConfig()) }
         assertEquals(saved, keychain.stored)
         assertEquals(original, store.readPlexConfigOrNull())
         assertEquals(original, store.getPlexConfig())
+
+        // Corrupt JSON in an accessible Keychain still blocks edits, while explicit clearPlexConfig()
+        // deletes the corrupt entry and unblocks fresh Plex sign-in (VM-H-14).
+        keychain.stored = "{broken"
+        val corruptStore = AppleSecretStore(keychain)
+        assertNull(corruptStore.readPlexConfigOrNull())
+        val corruptFallback = corruptStore.getPlexConfig()
+        assertFalse(corruptFallback.isConfigured)
+        assertTrue(corruptFallback.homeSessionLocked)
+        assertFailsWith<IllegalStateException> { corruptStore.setPlexConfig(PlexConfig()) }
+        corruptStore.clearPlexConfig()
+        assertNull(keychain.stored)
+        assertEquals(PlexConfig(), corruptStore.readPlexConfigOrNull())
+        corruptStore.setPlexConfig(original)
+        assertEquals(original, corruptStore.getPlexConfig())
     }
 }

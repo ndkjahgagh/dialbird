@@ -36,6 +36,7 @@ import com.dialbird.app.data.config.TmdbSecretStore
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.data.config.UserSyncSecretStore
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
@@ -92,6 +93,7 @@ import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmAtomicBoolean
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.platformOsBootCount
@@ -114,6 +116,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -185,7 +188,9 @@ private class AppleReminderAlarms(
         return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             native.submit(reminder, immediate, object : AppleReminderCompletion {
                 override fun complete(accepted: Boolean) {
-                    continuation.resumeWith(Result.success(accepted))
+                    if (continuation.isActive) {
+                        continuation.resumeWith(Result.success(accepted))
+                    }
                 }
             })
             continuation.invokeOnCancellation { native.cancel(reminder.reminderId) }
@@ -419,9 +424,12 @@ internal class AppleSecretStore(
     }
 
     override fun clearPlexConfig() = synchronized(lock) {
-        requireReadablePlexItem()
+        // Keep a temporarily locked/unavailable Keychain item intact, while allowing explicit disconnect
+        // to delete a corrupt/malformed payload so Plex re-authentication is never bricked (VM-H-14).
+        check(!keychain.readCredential(schema.plexKey).failed) { "Plex credentials unavailable" }
         check(keychain.updateCredential(schema.plexKey, null)) { "Plex credential delete failed" }
         cachedPlexConfig = null
+        plexReadFailed = false
     }
 }
 
@@ -580,6 +588,52 @@ class AppleDvrPlatform(
         withContext(Dispatchers.IO) {
             val db = dbProvider() ?: return@withContext
             val byId = items.associateBy { it.id }
+            val preRows = db.recordingDao().getAll()
+            val corroboratedTargetIds = HashMap<String, String>()
+            val activeSmbCfg = runSuspendCatching { smbSecretStore?.getSmbDvrConfig() }.getOrNull()
+                ?.takeIf { it.isConfigured }
+            val activeSmbTargetId = activeSmbCfg?.let { SmbRecordingStorage.computeTargetId(it) }
+            if (activeSmbCfg != null && !activeSmbTargetId.isNullOrBlank()) {
+                val canonicalSubdir = SmbRecordingStorage.sanitizeSubdir(activeSmbCfg.subdir).orEmpty()
+                val needsCorroboration = preRows.mapNotNull { row ->
+                    if (row.sourceId == Recording.NAS_SHARED_SOURCE_ID || row.status == Recording.DELETING) return@mapNotNull null
+                    val remote = byId[row.id] ?: return@mapNotNull null
+                    val remoteRel = remote.smbRelativePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val rowRel = row.smbRelativePath?.takeIf { it.isNotBlank() }
+                    val remoteTarget = remote.smbTargetId?.takeIf { it.isNotBlank() }
+                    val rowTarget = row.smbTargetId?.takeIf { it.isNotBlank() }
+                    val alreadyResolved = remoteTarget != null ||
+                        (rowTarget != null && (rowRel == null || rowRel == remoteRel))
+                    if (alreadyResolved) return@mapNotNull null
+                    val cleanRel = SmbRecordingStorage.sanitizeRelativeFilePath(remoteRel) ?: return@mapNotNull null
+                    val relSubdir = cleanRel.substringBeforeLast('\\', "")
+                    if (!relSubdir.equals(canonicalSubdir, ignoreCase = true)) return@mapNotNull null
+                    row.id to cleanRel
+                }
+                if (needsCorroboration.isNotEmpty()) {
+                    withTimeoutOrNull(2_500L) {
+                        val sharedIndex = runSuspendCatching { SmbSharedDvrIndex.readIndex(activeSmbCfg) }.getOrNull()
+                        val indexById = sharedIndex?.entries?.associateBy { it.id }.orEmpty()
+                        for ((id, cleanRel) in needsCorroboration) {
+                            ensureActive()
+                            val entry = indexById[id]
+                            val expectedRel = entry?.let {
+                                if (canonicalSubdir.isEmpty()) it.fileName else "$canonicalSubdir\\${it.fileName}"
+                            }
+                            if (expectedRel != null && cleanRel.equals(expectedRel, ignoreCase = true)) {
+                                corroboratedTargetIds[id] = activeSmbTargetId
+                                continue
+                            }
+                            val sizeRes = runSuspendCatching {
+                                SmbRecordingStorage.recordingSizeResult(activeSmbCfg, cleanRel)
+                            }.getOrNull()
+                            if (sizeRes is SmbSizeResult.Found) {
+                                corroboratedTargetIds[id] = activeSmbTargetId
+                            }
+                        }
+                    }
+                }
+            }
             db.runInWriteTransaction {
                 val dao = db.recordingDao()
                 val localRows = dao.getAll()
@@ -600,16 +654,23 @@ class AppleDvrPlatform(
                     if (row.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
                     val remote = byId[row.id]
                     if (remote != null) {
+                        val remoteRel = remote.smbRelativePath?.takeIf { it.isNotBlank() }
+                        val rowRel = row.smbRelativePath?.takeIf { it.isNotBlank() }
+                        val remoteTarget = remote.smbTargetId?.takeIf { it.isNotBlank() }
+                        val rowTarget = row.smbTargetId?.takeIf { it.isNotBlank() }
+                        val nextTargetId = when {
+                            remoteRel == null -> rowTarget
+                            rowRel == null || remoteRel == rowRel -> rowTarget ?: remoteTarget ?: corroboratedTargetIds[row.id]
+                            else -> remoteTarget ?: corroboratedTargetIds[row.id]
+                        }
                         val updated = row.copy(
                             status = remote.status,
                             detail = remote.detail,
                             detailCode = remote.detailCode,
                             startMs = remote.startMs,
                             endMs = remote.endMs,
-                    smbRelativePath = remote.smbRelativePath?.takeIf { it.isNotBlank() } ?: row.smbRelativePath,
-                    smbTargetId = if (remote.smbRelativePath.isNullOrBlank() || remote.smbRelativePath == row.smbRelativePath) {
-                        row.smbTargetId
-                    } else null,
+                            smbRelativePath = remoteRel ?: row.smbRelativePath,
+                            smbTargetId = nextTargetId,
                             failoverCount = remote.failoverCount,
                             adMarkersJson = remote.adMarkersJson?.takeIf { it.isNotBlank() } ?: row.adMarkersJson,
                         )
@@ -899,7 +960,7 @@ class ApplePlexPlatform(
         val probePath = trimmedRel.ifEmpty { ".dialbird_smb_probe" }
         val res = withContext(Dispatchers.IO) {
             withTimeoutOrNull(2_500L) {
-                runCatching {
+                runSuspendCatching {
                     SmbRecordingStorage.recordingSizeResult(smbCfg, probePath)
                 }.getOrDefault(SmbSizeResult.Unreachable)
             } ?: SmbSizeResult.Unreachable
@@ -1744,8 +1805,8 @@ class DialbirdAppleContainer(
     val upNextCountdownSec: StateFlow<Int> get() = store.upNextCountdownSecFlow
     val currentUpNextCountdownSec: Int get() = upNextCountdownSec.value
 
-    private var lastInteractionMs = platformOsElapsedRealtimeMs()
-    fun noteParentalActivity() { lastInteractionMs = platformOsElapsedRealtimeMs() }
+    private val lastInteractionMs = VmAtomicLong(platformOsElapsedRealtimeMs())
+    fun noteParentalActivity() { lastInteractionMs.set(platformOsElapsedRealtimeMs()) }
 
     init {
         scope.launch {
@@ -1762,7 +1823,7 @@ class DialbirdAppleContainer(
                 ParentalIdleRelockPolicy.runTimer(
                     minutes, unlocked, playing,
                     nowMs = { platformOsElapsedRealtimeMs() },
-                    lastActivityMs = { lastInteractionMs },
+                    lastActivityMs = { lastInteractionMs.get() },
                 ) {
                     store.lockKidsSettings()
                     store.lockParentalControls()

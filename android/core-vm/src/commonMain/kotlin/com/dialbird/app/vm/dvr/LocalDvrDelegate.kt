@@ -267,6 +267,7 @@ internal class LocalDvrDelegate(
                 val indexIds = effectiveIndex.entries.map { it.id }.toSet()
                 val indexById = effectiveIndex.entries.associateBy { it.id }
                 var mergedCount = 0
+                val staleDeletedProgress = ArrayList<PlaybackProgressEntity>()
                 ctx.db.runInWriteTransaction {
                     for (rec in upserts) {
                         if (ctx.platform.isRecordingDeleting(rec.id)) continue
@@ -297,13 +298,19 @@ internal class LocalDvrDelegate(
                             if (!staleSubdir.equals(canonicalSubdir, ignoreCase = true)) continue
                             if (stale.id !in indexIds) {
                                 if (ctx.db.recordingDao().deleteSharedIndexCacheRow(stale.id) > 0) {
-                                    ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
-                                        PlaybackProgressEntity.buildKey("recording", stale.id),
+                                    val key = PlaybackProgressEntity.buildKey("recording", stale.id)
+                                    val progressDao = ctx.db.playbackProgressDao()
+                                    staleDeletedProgress.addAll(
+                                        progressDao.getAllAcrossProfiles().filter { it.itemKey == key },
                                     )
+                                    progressDao.deleteByKeyAllProfiles(key)
                                 }
                             }
                         }
                     }
+                }
+                for (row in staleDeletedProgress) {
+                    ctx.host.recordProgressDeleted(row.profileId, row.itemKey, row.updatedAtEpochMs)
                 }
                 if (targetId != null) {
                     // M35: Reconcile owned NAS-only recordings that disappeared from the shared index
@@ -329,16 +336,23 @@ internal class LocalDvrDelegate(
                         }
                     }
                     if (missingOwnedIds.isNotEmpty()) {
+                        val missingDeletedProgress = ArrayList<PlaybackProgressEntity>()
                         ctx.db.runInWriteTransaction {
                             for (missingId in missingOwnedIds) {
                                 if (ctx.platform.isRecordingDeleting(missingId)) continue
                                 if (ctx.platform.isRecordingServiceRunning(missingId)) continue
                                 if (ctx.db.recordingDao().deleteIdle(missingId) > 0) {
-                                    ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
-                                        PlaybackProgressEntity.buildKey("recording", missingId),
+                                    val key = PlaybackProgressEntity.buildKey("recording", missingId)
+                                    val progressDao = ctx.db.playbackProgressDao()
+                                    missingDeletedProgress.addAll(
+                                        progressDao.getAllAcrossProfiles().filter { it.itemKey == key },
                                     )
+                                    progressDao.deleteByKeyAllProfiles(key)
                                 }
                             }
+                        }
+                        for (row in missingDeletedProgress) {
+                            ctx.host.recordProgressDeleted(row.profileId, row.itemKey, row.updatedAtEpochMs)
                         }
                     }
                 }
@@ -500,6 +514,25 @@ internal class LocalDvrDelegate(
         }
     }
 
+    private suspend fun deleteRecordingProgressAllProfiles(recordingId: String) {
+        val itemKey = PlaybackProgressEntity.buildKey("recording", recordingId)
+        val deletedRows = ctx.db.runInWriteTransaction {
+            val dao = ctx.db.playbackProgressDao()
+            val existing = dao.getAllAcrossProfiles().filter { it.itemKey == itemKey }
+            dao.deleteByKeyAllProfiles(itemKey)
+            existing
+        }
+        val activeProfileId = ctx.ui.value.activeProfile.id
+        var recordedActive = false
+        for (row in deletedRows) {
+            if (row.profileId == activeProfileId) recordedActive = true
+            ctx.host.recordProgressDeleted(row.profileId, row.itemKey, row.updatedAtEpochMs)
+        }
+        if (!recordedActive && activeProfileId.isNotBlank()) {
+            ctx.host.recordProgressDeleted(activeProfileId, itemKey, 0L)
+        }
+    }
+
     fun removeRecording(item: Recording) {
         if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
             ctx.host.openSettings()
@@ -510,9 +543,7 @@ internal class LocalDvrDelegate(
             when (val res = ctx.platform.removeRecording(item, forceRemoveRowOnly = false)) {
                 is RecordingRemoveResult.Removed -> {
                     withContext(ctx.ioDispatcher) {
-                        ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
-                            PlaybackProgressEntity.buildKey("recording", item.id),
-                        )
+                        deleteRecordingProgressAllProfiles(item.id)
                     }
                 }
                 is RecordingRemoveResult.BlockedActive -> {
@@ -552,9 +583,7 @@ internal class LocalDvrDelegate(
             val res = ctx.platform.removeRecording(pending.recording, forceRemoveRowOnly = true)
             if (res is RecordingRemoveResult.Removed) {
                 withContext(ctx.ioDispatcher) {
-                    ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
-                        PlaybackProgressEntity.buildKey("recording", pending.recording.id),
-                    )
+                    deleteRecordingProgressAllProfiles(pending.recording.id)
                 }
             } else if (res is RecordingRemoveResult.BlockedActive) {
                 ctx.showToast(ctx.str(VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE))

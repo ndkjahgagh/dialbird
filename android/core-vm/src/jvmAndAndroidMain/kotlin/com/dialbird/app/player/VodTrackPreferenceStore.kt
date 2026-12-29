@@ -179,12 +179,20 @@ class VodTrackPreferenceStore(
         }
     }
 
-    fun resetSubtitle(scopeKey: String) {
-        ensureLoadedOffLock(System.currentTimeMillis())
+    fun resetSubtitle(
+        scopeKey: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (scopeKey.isBlank()) return
+        ensureLoadedOffLock(nowMs)
         synchronized(lock) {
             val previous = entries[scopeKey] ?: return
             if (previous.audio == null) entries.remove(scopeKey)
-            else entries[scopeKey] = previous.copy(subtitleMode = SavedSubtitleMode.UNSET, subtitle = null)
+            else entries[scopeKey] = previous.copy(
+                subtitleMode = SavedSubtitleMode.UNSET,
+                subtitle = null,
+                updatedAtMs = nowMs,
+            )
             persistLocked()
         }
     }

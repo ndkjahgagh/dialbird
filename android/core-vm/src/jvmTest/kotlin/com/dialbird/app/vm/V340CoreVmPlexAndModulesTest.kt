@@ -1761,7 +1761,8 @@ class V340CoreVmPlexAndModulesTest {
             withTimeout(5_000L) { firstStarted.await() }
             val job1 = controller.activeJobForTest(id1)!!
 
-            // Enqueue replacement for the exact same downloadId while job1 is running
+            // Enqueue duplicate tap for the exact same downloadId while job1 is running:
+            // VM-L-10 short-circuits without cancelling or restarting the active job.
             val id2 = controller.enqueueIptvVodDownload(
                 item = item,
                 resolvedRequest = ResolvedPlaybackRequest(
@@ -1771,17 +1772,29 @@ class V340CoreVmPlexAndModulesTest {
             )
             assertEquals(id1, id2)
             val job2 = controller.activeJobForTest(id1)!!
-            assertFalse(job1 === job2)
+            assertTrue(job1 === job2)
+            assertEquals(1, callCount.get())
 
-            // Wait for job1 to finish cancelling and run its finally block
+            releaseFirst.complete(Unit)
             withTimeout(5_000L) { job1.join() }
-            withTimeout(5_000L) { secondStarted.await() }
-            // job2 MUST STILL be registered in activeJobs after job1's finally ran!
-            assertTrue(controller.activeJobForTest(id1) === job2)
-
-            releaseSecond.complete(Unit)
-            withTimeout(5_000L) { job2.join() }
             assertNull(controller.activeJobForTest(id1))
+            assertEquals(1, callCount.get())
+
+            // A distinct item enqueues and cleans up its active job cleanly after completion.
+            val id3 = controller.enqueueIptvVodDownload(
+                item = item.copy(id = "998", title = "Scoped Movie 2"),
+                resolvedRequest = ResolvedPlaybackRequest(
+                    url = "https://203.0.113.10/movie2.mp4",
+                    userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                ),
+            )
+            assertNotEquals(id1, id3)
+            withTimeout(5_000L) { secondStarted.await() }
+            val job3 = controller.activeJobForTest(id3)!!
+            assertFalse(job1 === job3)
+            releaseSecond.complete(Unit)
+            withTimeout(5_000L) { job3.join() }
+            assertNull(controller.activeJobForTest(id3))
         } finally {
             releaseFirst.cancel()
             releaseSecond.cancel()

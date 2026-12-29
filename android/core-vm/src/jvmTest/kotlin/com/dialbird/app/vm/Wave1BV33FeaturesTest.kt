@@ -891,6 +891,7 @@ class Wave1BV33FeaturesTest {
         val h = createHarness(interceptor = interceptor)
         try {
             val store = h.store
+            store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
             assertFalse(store.uiState.value.tmdbConfigured)
 
             // ZERO network calls when TMDB token is blank
@@ -898,8 +899,9 @@ class Wave1BV33FeaturesTest {
             assertNull(unconfiguredResult)
             assertEquals(0, networkHits.get())
 
-            // Configure opt-in TMDB token
+            // Configure opt-in TMDB token (VM-M-21 persists off-main on ioDispatcher)
             store.setTmdbReadToken("tmdb-user-token-xyz")
+            withTimeout(5_000L) { store.uiState.first { it.tmdbConfigured } }
             assertTrue(store.uiState.value.tmdbConfigured)
 
             val enriched = store.enrichVodMetadataNow(VodKind.MOVIE, "Space Voyage", "2024")

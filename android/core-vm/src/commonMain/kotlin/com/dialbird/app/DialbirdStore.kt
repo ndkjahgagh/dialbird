@@ -570,6 +570,8 @@ class DialbirdStore(
     fun changeParentRules(rules: ParentRules) = parentalSession.changeParentRules(rules)
     fun disableParentalControls() = parentalSession.disableParentalControls()
     fun lockParentalControls() = parentalSession.lockParentalControls()
+    internal fun lockParentalControls(preserveAllowedPlayback: Boolean = false) =
+        parentalSession.lockParentalControls(preserveAllowedPlayback)
 
     // ==================== EPG, GUIDE & SEARCH ====================
 
@@ -1298,7 +1300,7 @@ class DialbirdStore(
     suspend fun runInProcessPeriodicRefresh(allowWhileBusy: Boolean): PeriodicRefreshOutcome =
         hostLifecycle.runInProcessPeriodicRefresh(allowWhileBusy)
     suspend fun flushShutdownWatchProgress(timeoutMs: Long = 1_500L) {
-        withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+        withContext(mainImmediate) {
             singlePlayback.persistActiveNonLiveProgress()
             kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { singlePlayback.awaitPendingWatchProgressWrites() }
         }

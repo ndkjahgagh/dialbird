@@ -546,8 +546,24 @@ internal class JellyfinAuthDelegate(
                 return@launch
             } ?: return@launch
 
+            var stopTarget: ActivePlaybackTarget.JellyfinItemTarget? = activeJfTarget
+            var stopPosMs: Long = activeJfPosMs
             val clientToClear = withContext(NonCancellable + ctx.mainImmediate) {
                 val existingClient = ctx.jellyfinClientInstance
+                val liveCastJf = ctx.host.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget
+                val liveLocalJf = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+                val liveTarget = liveCastJf ?: liveLocalJf
+                if (liveTarget != null) {
+                    stopTarget = liveTarget
+                    val liveObsPosMs = if (liveCastJf != null) {
+                        ctx.host.castPositionMs().coerceAtLeast(0L)
+                    } else {
+                        ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                            ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
+                            ?: 0L
+                    }
+                    stopPosMs = safeReportPosition(liveTarget.plan.playSessionId, liveObsPosMs) ?: liveObsPosMs
+                }
                 ctx.jellyfinClientInstance = null
                 ctx.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
                 cancelAllJobs()
@@ -557,10 +573,10 @@ internal class JellyfinAuthDelegate(
                 if (ctx.host.pendingCastTarget is ActivePlaybackTarget.JellyfinItemTarget) {
                     ctx.host.cancelCastCredentialWarning()
                 }
-                if (prevCastJf != null) {
+                if (liveCastJf != null) {
                     ctx.host.disconnectCast()
                 }
-                if (prevLocalJf != null) {
+                if (liveLocalJf != null) {
                     ctx.playback.closeSinglePlayer()
                 }
                 ctx.ui.update { cur ->
@@ -584,15 +600,16 @@ internal class JellyfinAuthDelegate(
             ctx.jellyfinReportMutex.withLock {
                 if (prevCfg.isConfigured) {
                     val logoutClient = clientToClear ?: ctx.clientFactory()
-                    if (activeJfTarget != null && activeJfTarget.plan.playSessionId.isNotBlank() &&
-                        ctx.markSessionStopped(activeJfTarget.plan.playSessionId)
+                    val finalTarget = stopTarget
+                    if (finalTarget != null && finalTarget.plan.playSessionId.isNotBlank() &&
+                        ctx.markSessionStopped(finalTarget.plan.playSessionId)
                     ) {
                         runSuspendCatching {
                             logoutClient.reportPlaybackStoppedAsync(
                                 config = prevCfg,
-                                plan = activeJfTarget.plan,
-                                positionMs = activeJfPosMs,
-                                isTranscoding = activeJfTarget.usingTranscode,
+                                plan = finalTarget.plan,
+                                positionMs = stopPosMs,
+                                isTranscoding = finalTarget.usingTranscode,
                                 deviceName = devName,
                             )
                         }

@@ -94,6 +94,7 @@ internal class GuideProgramFilter(
     localAllowed: (Recording) -> Boolean = { true },
     serverAllowed: (DispatcharrServerRecording) -> Boolean = { true },
 ) {
+    private val trimmedCategory = search.category.trim()
     private val recordingsByChannelId: Map<String, List<Recording>>
     private val recordingsByFeedKey: Map<String, List<Recording>>
     private val serverBySourceAndChannelName: Map<Pair<String, String>, List<DispatcharrServerRecording>>
@@ -137,7 +138,7 @@ internal class GuideProgramFilter(
     }
 
     fun accepts(channel: ChannelEntity, program: EpgProgramEntity): Boolean {
-        if (!program.category.contains(search.category, ignoreCase = true)) return false
+        if (trimmedCategory.isNotEmpty() && !program.category.contains(trimmedCategory, ignoreCase = true)) return false
         if (search.time != GuideSearchTime.ANY) {
             // Convert each shifted programme separately so daylight-saving changes stay local.
             val start = Instant.fromEpochSeconds(program.startEpochSec).toLocalDateTime(zone)

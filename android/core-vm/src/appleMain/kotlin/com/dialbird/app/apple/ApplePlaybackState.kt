@@ -24,8 +24,10 @@ object ApplePlaybackState {
             val favoritesOnly = current.activeSection == NavSection.FAVORITES || current.tvGuideFavoritesOnly
             val replaysOnly = current.activeSection == NavSection.TV_GUIDE && current.tvGuideReplaysOnly
             val state = current.copy(visibleChannels = current.visibleChannels.filter { channel ->
-                val bucket = current.channelPrefs[channel.channelId]?.customGroup?.takeIf { it.isNotEmpty() } ?: channel.bucket
-                (!favoritesOnly || channel.channelId in current.favoriteChannelIds) &&
+                val listed = current.showUnhealthyFeeds || channel.channelId !in current.unhealthyChannelIds
+                val bucket = current.channelPrefs[channel.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: channel.bucket
+                listed &&
+                    (!favoritesOnly || channel.channelId in current.favoriteChannelIds) &&
                     (!replaysOnly || channel.hasCatchup) &&
                     (current.selectedBucket == null || current.selectedBucket == bucket)
             })

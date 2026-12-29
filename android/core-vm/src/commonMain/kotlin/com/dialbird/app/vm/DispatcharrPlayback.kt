@@ -73,7 +73,7 @@ internal object DispatcharrProgress {
 
     fun finished(status: DispatcharrRecordingStatus, ended: Boolean, position: Long, duration: Long): Boolean =
         ended && status == DispatcharrRecordingStatus.COMPLETED && duration > 0 &&
-            position > 0 && position >= duration - 1_500L && position <= duration + 1_500L
+            position > 0 && position >= duration - 1_500L
 
     fun row(id: String, profile: String, position: Long, duration: Long, now: Long) = PlaybackProgressEntity(
         profileId = profile, itemType = TYPE, itemKey = PlaybackProgressEntity.buildKey(TYPE, id),

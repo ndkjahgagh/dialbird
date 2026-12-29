@@ -55,6 +55,7 @@ import com.dialbird.app.vm.core.SyncPreferenceKeys
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.SyncPrefs
+import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.vmCurrentTimeMs
@@ -63,7 +64,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -154,21 +157,80 @@ class SourceSyncController(
     val queuedSyncSourceIds: StateFlow<Set<String>> = _queuedSyncSourceIds.asStateFlow()
 
     private val queuedSourceIds = LinkedHashSet<String>()
+    private val queuedGuideSourceIds = LinkedHashSet<String>()
+    private val queuedExtraEpgIds = LinkedHashSet<String>()
+    private var queuedEpgOnlyAll = false
+    private var queuedExtraEpgAll = false
     private val completedPlaylistIds = HashSet<String>()
     private val completedGuideIds = HashSet<String>()
     private val queueLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val extraEpgSyncJobs = SynchronizedVmMap<String, Job>()
+
+    private data class QueuedSyncBatch(
+        val fullIds: Set<String>,
+        val guideIds: Set<String>,
+        val epgOnlyAll: Boolean,
+        val extraEpgAll: Boolean,
+        val extraEpgIds: Set<String>,
+    ) {
+        val isEmpty: Boolean
+            get() = fullIds.isEmpty() && guideIds.isEmpty() && !epgOnlyAll && !extraEpgAll && extraEpgIds.isEmpty()
+    }
 
     private fun enqueueSource(sourceId: String) {
         if (sourceId.isBlank()) return
         kotlinx.atomicfu.locks.synchronized(queueLock) {
             queuedSourceIds.add(sourceId)
+            queuedGuideSourceIds.remove(sourceId)
             _queuedSyncSourceIds.value = queuedSourceIds.toSet()
+        }
+    }
+
+    private fun enqueueGuideSource(sourceId: String) {
+        if (sourceId.isBlank()) return
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            if (!queuedEpgOnlyAll && sourceId !in queuedSourceIds) {
+                queuedGuideSourceIds.add(sourceId)
+            }
+        }
+    }
+
+    private fun enqueueEpgOnlyAll() {
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            queuedEpgOnlyAll = true
+            queuedGuideSourceIds.clear()
+            queuedExtraEpgIds.clear()
+            queuedExtraEpgAll = false
+        }
+    }
+
+    private fun enqueueExtraEpgAll() {
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            if (!queuedEpgOnlyAll) {
+                queuedExtraEpgAll = true
+                queuedExtraEpgIds.clear()
+            }
+        }
+    }
+
+    private fun removeQueuedExtraEpg(extraId: String) {
+        if (extraId.isBlank()) return
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            queuedExtraEpgIds.remove(extraId)
+        }
+    }
+
+    private fun cancelAllExtraEpgSyncJobs() {
+        for ((id, job) in extraEpgSyncJobs.snapshot()) {
+            extraEpgSyncJobs.remove(id, job)
+            job.cancel()
         }
     }
 
     private fun removeQueuedSource(sourceId: String) {
         if (sourceId.isBlank()) return
         kotlinx.atomicfu.locks.synchronized(queueLock) {
+            queuedGuideSourceIds.remove(sourceId)
             if (queuedSourceIds.remove(sourceId)) {
                 _queuedSyncSourceIds.value = queuedSourceIds.toSet()
             }
@@ -180,24 +242,76 @@ class SourceSyncController(
             if (queuedSourceIds.isNotEmpty()) {
                 queuedSourceIds.clear()
             }
+            queuedGuideSourceIds.clear()
+            queuedExtraEpgIds.clear()
+            queuedEpgOnlyAll = false
+            queuedExtraEpgAll = false
             _queuedSyncSourceIds.value = emptySet()
         }
     }
 
     private fun drainQueuedSourcesIfIdle(finishingJob: Job? = null) {
-        val nextIds = kotlinx.atomicfu.locks.synchronized(queueLock) {
+        val batch = kotlinx.atomicfu.locks.synchronized(queueLock) {
             val active = syncJob
-            if ((active != null && active !== finishingJob && active.isActive) || queuedSourceIds.isEmpty()) return
-            val copy = queuedSourceIds.toSet()
+            if (active != null && active !== finishingJob && active.isActive) return
+            val snapshot = QueuedSyncBatch(
+                fullIds = queuedSourceIds.toSet(),
+                guideIds = queuedGuideSourceIds.toSet(),
+                epgOnlyAll = queuedEpgOnlyAll,
+                extraEpgAll = queuedExtraEpgAll,
+                extraEpgIds = queuedExtraEpgIds.toSet(),
+            )
+            if (snapshot.isEmpty) return
             queuedSourceIds.clear()
+            queuedGuideSourceIds.clear()
+            queuedExtraEpgIds.clear()
+            queuedEpgOnlyAll = false
+            queuedExtraEpgAll = false
             _queuedSyncSourceIds.value = emptySet()
-            copy
+            snapshot
         }
         if (ui.value.isMutationRestricted) return
         if (finishingJob != null && syncJob === finishingJob) {
             syncJob = null
         }
-        syncSources(nextIds)
+        when {
+            batch.fullIds.isNotEmpty() -> {
+                if (!batch.epgOnlyAll && !batch.extraEpgAll && batch.guideIds.isEmpty() && batch.extraEpgIds.isEmpty()) {
+                    syncSources(batch.fullIds)
+                } else {
+                    val guideOnlyIds = if (batch.epgOnlyAll) {
+                        ui.value.sources.filter { it.enabled && it.id !in batch.fullIds }.mapTo(mutableSetOf()) { it.id }
+                    } else {
+                        batch.guideIds - batch.fullIds
+                    }
+                    val dueExtra = if (batch.epgOnlyAll || batch.extraEpgAll) null else batch.extraEpgIds
+                    syncDueSources(
+                        LaunchSyncPlan(
+                            action = LaunchSyncAction.FULL_SYNC,
+                            duePlaylistIds = batch.fullIds,
+                            dueExtraEpgIds = dueExtra,
+                            guideOnlyPlaylistIds = guideOnlyIds,
+                        ),
+                    )
+                }
+            }
+            batch.epgOnlyAll -> syncEpgOnlyNow()
+            batch.guideIds.isNotEmpty() -> syncDueSources(
+                LaunchSyncPlan(
+                    action = LaunchSyncAction.EPG_ONLY,
+                    duePlaylistIds = batch.guideIds,
+                    dueExtraEpgIds = if (batch.extraEpgAll) null else batch.extraEpgIds,
+                ),
+            )
+            batch.extraEpgAll -> syncExtraEpgSourcesNow()
+            batch.extraEpgIds.isNotEmpty() -> syncDueSources(
+                LaunchSyncPlan(
+                    action = LaunchSyncAction.EPG_ONLY,
+                    duePlaylistIds = emptySet(),
+                    dueExtraEpgIds = batch.extraEpgIds,
+                ),
+            )
+        }
     }
 
     private fun resetActiveRunTracking() {
@@ -352,13 +466,31 @@ class SourceSyncController(
                 }
             }
             is ActiveSyncScope.Sources -> {
-                val merged = buildSet {
+                val fullIds = buildSet {
                     addAll(operation.ids)
                     removeAll(donePlaylists)
                     addAll(includeSourceIds)
                     if (excludeSourceId != null) remove(excludeSourceId)
                 }
-                syncSources(merged)
+                val guideIds = ((operation.ids intersect donePlaylists) - doneGuides) - fullIds - listOfNotNull(excludeSourceId)
+                when {
+                    guideIds.isEmpty() -> syncSources(fullIds)
+                    fullIds.isEmpty() -> syncDueSources(
+                        LaunchSyncPlan(
+                            action = LaunchSyncAction.EPG_ONLY,
+                            duePlaylistIds = guideIds,
+                            dueExtraEpgIds = emptySet(),
+                        ),
+                    )
+                    else -> syncDueSources(
+                        LaunchSyncPlan(
+                            action = LaunchSyncAction.FULL_SYNC,
+                            duePlaylistIds = fullIds,
+                            dueExtraEpgIds = emptySet(),
+                            guideOnlyPlaylistIds = guideIds,
+                        ),
+                    )
+                }
             }
         }
         if (interrupted != null && syncJob === interrupted.job) {
@@ -386,7 +518,8 @@ class SourceSyncController(
     private val startupCacheGen = VmAtomicLong(0L)
     private var startupCacheSaveJob: Job? = null
     private var recentsCacheSaveJob: Job? = null
-    private var activeSyncCount = 0
+    @Volatile private var activeSyncCount = 0
+    private val syncCountLock = kotlinx.atomicfu.locks.SynchronizedObject()
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val db: DialbirdDatabase get() = dbProvider()
@@ -495,6 +628,7 @@ class SourceSyncController(
         cancelPendingLaunchSync()
         activeSyncScope = null
         clearQueuedSources()
+        cancelAllExtraEpgSyncJobs()
         syncJob?.cancel()
     }
 
@@ -503,6 +637,7 @@ class SourceSyncController(
         cancelPendingLaunchSync()
         activeSyncScope = null
         clearQueuedSources()
+        cancelAllExtraEpgSyncJobs()
         syncJob?.cancel()
         syncJob = null
         dispatcharrWatchJob?.cancel()
@@ -517,6 +652,7 @@ class SourceSyncController(
         super.onCleared()
         cancelPendingLaunchSync()
         clearQueuedSources()
+        cancelAllExtraEpgSyncJobs()
         syncJob?.cancel()
         syncJob = null
         dispatcharrWatchJob?.cancel()
@@ -943,6 +1079,38 @@ class SourceSyncController(
         }
     }
 
+    private suspend fun runTrackedExtraEpgSync(entity: ExtraEpgSourceEntity): String? {
+        var syncError: String? = null
+        val job = scope.launch(ioDispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            var started = false
+            var ended = false
+            try {
+                withContext(mainImmediate) {
+                    beginSync(str(VmStringKey.ERR_SYNCING_EXTRA_EPG))
+                    started = true
+                }
+                syncError = syncExtraEpgSourcesLocked(listOf(entity))
+                ended = true
+                withContext(NonCancellable + mainImmediate) { endSync(syncError) }
+            } finally {
+                if (started && !ended) {
+                    withContext(NonCancellable + mainImmediate) { endSync(null) }
+                }
+            }
+        }
+        extraEpgSyncJobs.replace(entity.id, job)?.cancel()
+        job.start()
+        try {
+            job.join()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            job.cancel()
+            throw cancel
+        } finally {
+            extraEpgSyncJobs.remove(entity.id, job)
+        }
+        return syncError
+    }
+
     fun addExtraEpgSource(name: String, url: String): String? {
         if (ui.value.isMutationRestricted) {
             host.openSettings()
@@ -1014,7 +1182,8 @@ class SourceSyncController(
                 ui.update { it.copy(extraEpgDisplayHosts = extraHosts) }
             }
             showToast(str(VmStringKey.ERR_EXTRA_EPG_ADDED, cleanName))
-            val syncedErr = syncExtraEpgSourcesLocked(listOf(entity))
+            val syncedErr = runTrackedExtraEpgSync(entity)
+            if (db.extraEpgSourceDao().getById(entity.id) == null) return@launch
             withContext(mainImmediate) {
                 host.rebuildEpgAndSportsIndex()
                 if (syncedErr == null) runPostSyncHooks(refreshSports = false, forceSports = false)
@@ -1054,7 +1223,8 @@ class SourceSyncController(
             error(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
         }
         if (needsSync != null) {
-            syncExtraEpgSourcesLocked(listOf(needsSync))
+            runTrackedExtraEpgSync(needsSync)
+            if (db.extraEpgSourceDao().getById(id) == null) return@withContext
         }
         withContext(mainImmediate) {
             host.rebuildEpgAndSportsIndex()
@@ -1074,6 +1244,13 @@ class SourceSyncController(
     }
 
     internal suspend fun deleteExtraEpgSourceAndAwait(id: String) = withContext(ioDispatcher) {
+        if (ui.value.isMutationRestricted) {
+            error(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+        }
+        removeQueuedExtraEpg(id)
+        extraEpgSyncJobs.remove(id)?.let { job ->
+            if (job !== currentCoroutineContext()[Job]) job.cancelAndJoin() else job.cancel()
+        }
         var blockedByParental = false
         configMutex.withLock {
             if (ui.value.isMutationRestricted) {
@@ -1138,6 +1315,7 @@ class SourceSyncController(
             if (initialStatus != null) {
                 startSync(initialStatus)
             }
+            var failedWithThrowable = false
             try {
                 val synced = try {
                     body(::startSync, ::finishSync)
@@ -1156,6 +1334,7 @@ class SourceSyncController(
                         if (errorToast != null) showToast(errorToast)
                         false
                     } else {
+                        failedWithThrowable = true
                         throw err
                     }
                 }
@@ -1163,6 +1342,7 @@ class SourceSyncController(
                     runPostSyncHooks(refreshSports = refreshSportsOnSuccess, forceSports = forceSportsOnSuccess)
                 }
             } finally {
+                finishSync(if (failedWithThrowable) errorStatus else null)
                 if (activeSyncScope == scopeTag) activeSyncScope = null
                 if (currentCoroutineContext().isActive) {
                     drainQueuedSourcesIfIdle(thisJob)
@@ -1173,7 +1353,10 @@ class SourceSyncController(
 
     fun syncExtraEpgSourcesNow() {
         cancelPendingLaunchSync()
-        if (syncJob?.isActive == true) return
+        if (syncJob?.isActive == true) {
+            enqueueExtraEpgAll()
+            return
+        }
         launchManagedSync(
             scopeTag = ActiveSyncScope.ExtraEpg,
             initialStatus = null,
@@ -1198,6 +1381,11 @@ class SourceSyncController(
 
     fun retryGuideForSource(id: String) {
         if (id.isBlank() || ui.value.isMutationRestricted) return
+        cancelPendingLaunchSync()
+        if (syncJob?.isActive == true) {
+            enqueueGuideSource(id)
+            return
+        }
         syncDueSources(LaunchSyncPlan(LaunchSyncAction.EPG_ONLY, setOf(id), emptySet()))
     }
 
@@ -1250,7 +1438,10 @@ class SourceSyncController(
 
     fun syncEpgOnlyNow() {
         cancelPendingLaunchSync()
-        if (syncJob?.isActive == true) return
+        if (syncJob?.isActive == true) {
+            enqueueEpgOnlyAll()
+            return
+        }
         launchManagedSync(
             scopeTag = ActiveSyncScope.EpgOnly,
             initialStatus = str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING),
@@ -1305,39 +1496,48 @@ class SourceSyncController(
         val byId = sources.associateBy { it.id }
         val nowSec = nowMs() / 1000L
         var firstError: String? = null
-        for (res in results) {
-            val prev = byId[res.id] ?: continue
-            val succeeded = res.error.isNullOrBlank()
-            if (firstError == null && !succeeded) {
-                firstError = "${prev.name}: ${res.error}"
+        var anySucceeded = false
+        configMutex.withLock {
+            for (res in results) {
+                val prev = byId[res.id] ?: continue
+                if (db.extraEpgSourceDao().getById(res.id) == null) continue
+                val succeeded = res.error.isNullOrBlank()
+                if (succeeded) anySucceeded = true
+                if (firstError == null && !succeeded) {
+                    firstError = "${prev.name}: ${res.error}"
+                }
+                db.extraEpgSourceDao().updateSyncMeta(
+                    id = res.id,
+                    etag = res.etag,
+                    lastSyncEpochSec = if (succeeded) nowSec else prev.lastSyncEpochSec,
+                    programCount = if (succeeded) res.programCount else prev.programCount,
+                    lastError = res.error,
+                )
+                syncRepository.recordExtraEpgOutcome(
+                    extraEpgId = res.id,
+                    sourceName = prev.name,
+                    attemptEpochSec = nowSec,
+                    errorMessage = res.error,
+                )
             }
-            db.extraEpgSourceDao().updateSyncMeta(
-                id = res.id,
-                etag = res.etag,
-                lastSyncEpochSec = if (succeeded) nowSec else prev.lastSyncEpochSec,
-                programCount = if (succeeded) res.programCount else prev.programCount,
-                lastError = res.error,
-            )
-            syncRepository.recordExtraEpgOutcome(
-                extraEpgId = res.id,
-                sourceName = prev.name,
-                attemptEpochSec = nowSec,
-                errorMessage = res.error,
-            )
         }
-        return ExtraRefresh(firstError, results.any { it.error.isNullOrBlank() })
+        return ExtraRefresh(firstError, anySucceeded)
     }
 
     internal fun beginSync(status: String) {
-        activeSyncCount += 1
+        kotlinx.atomicfu.locks.synchronized(syncCountLock) {
+            activeSyncCount += 1
+        }
         _syncStatusText.value = status
         ui.update { it.copy(isSyncing = true) }
         host.onGuideHealthUpdated()
     }
 
     internal fun endSync(customStatus: String? = null) {
-        activeSyncCount = (activeSyncCount - 1).coerceAtLeast(0)
-        val stillSyncing = activeSyncCount > 0
+        val stillSyncing = kotlinx.atomicfu.locks.synchronized(syncCountLock) {
+            activeSyncCount = (activeSyncCount - 1).coerceAtLeast(0)
+            activeSyncCount > 0
+        }
         ui.update { it.copy(isSyncing = stillSyncing) }
         if (!stillSyncing) {
             val cur = ui.value
@@ -1525,7 +1725,24 @@ class SourceSyncController(
             refreshSportsOnSuccess = true,
             forceSportsOnSuccess = false,
         ) { _, finishSync ->
-            val err = syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs())
+            val summary = syncRepository.syncAllEnabledSources(
+                globalDefaultUserAgent = ui.value.defaultUserAgent,
+                marketPrefs = host.buildUserMarketPrefs(),
+                onlySourceIds = setOf(sourceId),
+                onPlaylistFinished = ::markPlaylistDone,
+                onGuideFinished = ::markGuideDone,
+                onSourceProgress = ::recordSourceProgress,
+            )
+            val err = if (summary.syncedSources == 0 && summary.failedSources == 0 && summary.errorMessages.isEmpty()) {
+                syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs()).also { singleErr ->
+                    if (singleErr == null) {
+                        markPlaylistDone(sourceId)
+                        markGuideDone(sourceId)
+                    }
+                }
+            } else {
+                summary.errorMessages.firstOrNull()
+            }
             val srcName = if (err != null) {
                 ui.value.sources.firstOrNull { it.id == sourceId }?.name
                     ?: try {
@@ -1827,7 +2044,7 @@ class SourceSyncController(
                             db.playlistSourceDao().upsert(source.copy(
                                 maxConnections = when {
                                     isDispatcharr -> DispatcharrConnectionBudget.effective(dispatcharrOverride)
-                                    source.sourceType == SourceType.XTREAM.name -> requested
+                                    source.sourceType == SourceType.XTREAM.name -> minOf(requested, 1)
                                     else -> requested
                                 },
                                 providerConnectionLimit = null,

@@ -313,7 +313,15 @@ internal class DeepLinkCoordinator(
                         store.singlePlayback.singlePlayerTargetSeq != sequence ||
                         store.catalogProjection.enabledChannelsById[ch.channelId] != ch
                     ) return@launchKeyed
+                    if (!store.parentalSession.allowsChannelWithPrefs(ch, effectiveRules, current.channelPrefs, current.activeProfile)) {
+                        store.selectSection(NavSection.SETTINGS)
+                        return@launchKeyed
+                    }
                     if (prog != null) {
+                        if (!ParentalGate.allowsEpgProgramRating(prog.contentRating, effectiveRules)) {
+                            store.selectSection(NavSection.SETTINGS)
+                            return@launchKeyed
+                        }
                         store.openCatchupProgram(ch, prog)
                     } else {
                         store.openChannelInSinglePlayer(ch)

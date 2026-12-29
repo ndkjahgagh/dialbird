@@ -11,6 +11,7 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.recording.Recording
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 
 /** Policy snapshot for a request delivered outside the unlocked application UI. */
 class ExternalProfilePolicy private constructor(
@@ -27,7 +28,7 @@ class ExternalProfilePolicy private constructor(
     )
 
     private val snapshotMutex = Mutex()
-    private var cachedSnapshot: CatalogSnapshot? = null
+    @Volatile private var cachedSnapshot: CatalogSnapshot? = null
 
     val mutationRestricted: Boolean get() = profile == null || rules.restricted
     val canScheduleAllowedChannel: Boolean get() = profile != null && !profile.isKidsProfile

@@ -592,8 +592,8 @@ class ProfileController(
             avatarColor = cleanColor,
             isKidsProfile = isKidsProfile,
             pinHash = cleanPinHash,
-            allowedGroupsJson = allowedGroupsJson?.trim()?.takeIf { it.isNotEmpty() },
-            countryFilterJson = countryFilterJson?.trim()?.takeIf { it.isNotEmpty() },
+            allowedGroupsJson = if (isKidsProfile) allowedGroupsJson?.trim()?.takeIf { it.isNotEmpty() } else null,
+            countryFilterJson = if (isKidsProfile) countryFilterJson?.trim()?.takeIf { it.isNotEmpty() } else null,
             createdAtEpochMs = nowMs(),
             plexHomeUserUuid = plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() },
         )
@@ -637,8 +637,9 @@ class ProfileController(
         if (newPin != null && !PIN_RE.matches(newPin.trim())) {
             throw ParentalPinFormatException("PIN must be 4 to 8 digits")
         }
-        // D-18: changing/clearing a protected PIN or turning Kids Mode off needs the target's current PIN or
-        // the admin / parent PIN (Kids-off accepts only the latter).
+        // D-18: changing/clearing a protected PIN, rebinding a protected/Kids profile's Plex Home user,
+        // or turning Kids Mode off needs the target's current PIN or the admin / parent PIN (Kids-off and
+        // Kids-scope widening accept only the latter).
         val widens: (UserProfileEntity) -> Boolean = { current ->
             widensKidsScope(
                 existing = current,
@@ -646,6 +647,15 @@ class ProfileController(
                 countryFilterJson = countryFilterJson,
                 clearAllowedGroups = clearAllowedGroups,
                 clearCountryFilter = clearCountryFilter,
+                plexHomeUserUuid = plexHomeUserUuid,
+                clearPlexHomeUserUuid = clearPlexHomeUserUuid,
+            )
+        }
+        val changesPlex: (UserProfileEntity) -> Boolean = { current ->
+            changesPlexHomeUser(
+                existing = current,
+                plexHomeUserUuid = plexHomeUserUuid,
+                clearPlexHomeUserUuid = clearPlexHomeUserUuid,
             )
         }
         val authorized = authorizeProfileManagement(
@@ -655,6 +665,7 @@ class ProfileController(
             deleting = false,
             authPin = authPin,
             widensKidsScope = widens,
+            changesPlexHomeUser = changesPlex,
         ) ?: return null
         if (!authorized.ok) {
             throw IllegalStateException(authorized.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
@@ -671,30 +682,38 @@ class ProfileController(
             check(authorized.allowsWidening || !widens(existing)) {
                 strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
             }
+            check(authorized.allowsPlexChange || !changesPlex(existing)) {
+                strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
+            }
             val nextPinHash = when {
                 clearPin -> ""
                 preHashedPin != null -> preHashedPin
                 else -> existing.pinHash
             }
-            val nextAllowedGroups = when {
-                clearAllowedGroups -> null
-                allowedGroupsJson != null -> allowedGroupsJson.trim().takeIf { it.isNotEmpty() }
-                else -> existing.allowedGroupsJson
-            }
-            val nextCountryFilter = mergeCountryFilterJson(
-                existingJson = existing.countryFilterJson,
-                incomingJson = countryFilterJson,
-                clearCountryFilter = clearCountryFilter,
-            )
-            val nextPlexHomeUserUuid = when {
-                clearPlexHomeUserUuid -> null
-                plexHomeUserUuid != null -> plexHomeUserUuid.trim().takeIf { it.isNotEmpty() }
-                else -> existing.plexHomeUserUuid
-            }
             val nextIsKids = if (existing.id == UserProfileEntity.DEFAULT_ID) {
                 false
             } else {
                 isKidsProfile ?: existing.isKidsProfile
+            }
+            val clearKidsOnlyFilters = isKidsProfile == false
+            val nextAllowedGroups = when {
+                clearKidsOnlyFilters || clearAllowedGroups -> null
+                allowedGroupsJson != null -> allowedGroupsJson.trim().takeIf { it.isNotEmpty() }
+                else -> existing.allowedGroupsJson
+            }
+            val nextCountryFilter = if (clearKidsOnlyFilters) {
+                null
+            } else {
+                mergeCountryFilterJson(
+                    existingJson = existing.countryFilterJson,
+                    incomingJson = countryFilterJson,
+                    clearCountryFilter = clearCountryFilter,
+                )
+            }
+            val nextPlexHomeUserUuid = when {
+                clearPlexHomeUserUuid -> null
+                plexHomeUserUuid != null -> plexHomeUserUuid.trim().takeIf { it.isNotEmpty() }
+                else -> existing.plexHomeUserUuid
             }
             val next = existing.copy(
                 name = name?.trim()?.take(40)?.ifBlank { existing.name } ?: existing.name,
@@ -1193,6 +1212,8 @@ class ProfileController(
         val lockoutMessage: String? = null,
         /** Whether this authorization also covers widening a Kids profile's allowed groups / country filter. */
         val allowsWidening: Boolean = true,
+        /** Whether this authorization also covers modifying or clearing a profile's Plex Home user binding. */
+        val allowsPlexChange: Boolean = true,
     )
 
     /** D-18: returns null when the profile no longer exists. */
@@ -1203,6 +1224,7 @@ class ProfileController(
         deleting: Boolean,
         authPin: String?,
         widensKidsScope: (UserProfileEntity) -> Boolean = { false },
+        changesPlexHomeUser: (UserProfileEntity) -> Boolean = { false },
     ): ManageAuthOutcome? {
         val (existing, adminPinHash) = withContext(ioDispatcher) {
             val target = db.userProfileDao().getById(profileId)
@@ -1217,11 +1239,13 @@ class ProfileController(
         val parentalEnabled = parental.rules().enabled
         val parentPinVerified = ui.value.isParentPinVerified
         val widens = widensKidsScope(existing)
+        val changesPlex = changesPlexHomeUser(existing)
         val requirement = manageAuthRequirement(
             existing = existing,
             changesPin = changesPin,
             turnsOffKids = turnsOffKids,
             widensKidsScope = widens,
+            changesPlexHomeUser = changesPlex,
             deleting = deleting,
             adminPinSet = adminPinSet,
             parentalEnabled = parentalEnabled,
@@ -1234,6 +1258,19 @@ class ProfileController(
                 changesPin = changesPin,
                 turnsOffKids = turnsOffKids,
                 widensKidsScope = true,
+                changesPlexHomeUser = changesPlex,
+                deleting = deleting,
+                adminPinSet = adminPinSet,
+                parentalEnabled = parentalEnabled,
+                parentPinVerified = parentPinVerified,
+            ) == requirement
+        val allowsPlexChange = changesPlex || requirement == ProfileManageAuth.ADMIN_ONLY ||
+            manageAuthRequirement(
+                existing = existing,
+                changesPin = changesPin,
+                turnsOffKids = turnsOffKids,
+                widensKidsScope = widens || existing.isKidsProfile,
+                changesPlexHomeUser = true,
                 deleting = deleting,
                 adminPinSet = adminPinSet,
                 parentalEnabled = parentalEnabled,
@@ -1245,6 +1282,7 @@ class ProfileController(
                 pinHash = existing.pinHash,
                 isKids = existing.isKidsProfile,
                 allowsWidening = allowsWidening,
+                allowsPlexChange = allowsPlexChange,
             )
         }
         val outcome = pinVerifyMutex.withLock {
@@ -1263,6 +1301,7 @@ class ProfileController(
             isKids = existing.isKidsProfile,
             lockoutMessage = outcome.lockoutMessage,
             allowsWidening = allowsWidening,
+            allowsPlexChange = allowsPlexChange,
         )
     }
 
@@ -1437,14 +1476,45 @@ class ProfileController(
             adminPinSet: Boolean,
             parentalEnabled: Boolean,
             parentPinVerified: Boolean,
+        ): ProfileManageAuth = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widensKidsScope,
+            changesPlexHomeUser = false,
+            deleting = deleting,
+            adminPinSet = adminPinSet,
+            parentalEnabled = parentalEnabled,
+            parentPinVerified = parentPinVerified,
+        )
+
+        /**
+         * D-18: PIN needed to edit [existing] (including rebinding or clearing `plexHomeUserUuid` on Kids or
+         * PIN-protected profiles) or to delete it.
+         */
+        fun manageAuthRequirement(
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            changesPlexHomeUser: Boolean,
+            deleting: Boolean,
+            adminPinSet: Boolean,
+            parentalEnabled: Boolean,
+            parentPinVerified: Boolean,
         ): ProfileManageAuth {
             // A Kids-settings unlock only proves the parent when a parent/admin PIN actually exists.
             if (parentPinVerified && (adminPinSet || parentalEnabled)) return ProfileManageAuth.NONE
-            // M09: Deleting a Kids profile also requires ADMIN_ONLY when an admin or parent PIN exists.
-            if ((turnsOffKids || widensKidsScope || deleting) && existing.isKidsProfile && (adminPinSet || parentalEnabled)) {
+            // M09 / VM-H-06: Deleting, turning off Kids, widening scope, or changing Plex Home binding on a Kids
+            // profile requires ADMIN_ONLY when an admin or parent PIN exists.
+            if ((turnsOffKids || widensKidsScope || changesPlexHomeUser || deleting) &&
+                existing.isKidsProfile && (adminPinSet || parentalEnabled)
+            ) {
                 return ProfileManageAuth.ADMIN_ONLY
             }
-            if ((changesPin || deleting) && existing.pinHash.isNotBlank()) return ProfileManageAuth.TARGET_OR_ADMIN
+            if ((changesPin || changesPlexHomeUser || deleting) && existing.pinHash.isNotBlank()) {
+                return ProfileManageAuth.TARGET_OR_ADMIN
+            }
             return ProfileManageAuth.NONE
         }
 
@@ -1476,10 +1546,30 @@ class ProfileController(
             widensKidsScope: Boolean,
             deleting: Boolean,
         ): ProfileManageAuth = manageAuthRequirement(
+            state = state,
             existing = existing,
             changesPin = changesPin,
             turnsOffKids = turnsOffKids,
             widensKidsScope = widensKidsScope,
+            changesPlexHomeUser = false,
+            deleting = deleting,
+        )
+
+        /** UI convenience for [manageAuthRequirement] (with Kids-scope widening and Plex binding) using [state]. */
+        fun manageAuthRequirement(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            changesPlexHomeUser: Boolean,
+            deleting: Boolean,
+        ): ProfileManageAuth = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widensKidsScope,
+            changesPlexHomeUser = changesPlexHomeUser,
             deleting = deleting,
             adminPinSet = state.profiles.any {
                 it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
@@ -1511,8 +1601,42 @@ class ProfileController(
             changesPin = changesPin,
             turnsOffKids = turnsOffKids,
             widensKidsScope = widensKidsScope,
+            changesPlexHomeUser = false,
             deleting = deleting,
         ) != ProfileManageAuth.NONE
+
+        /** Swift-friendly [manageAuthPinRequired] covering Kids widening and Plex Home user changes. */
+        fun manageAuthPinRequired(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            changesPlexHomeUser: Boolean,
+            deleting: Boolean,
+        ): Boolean = manageAuthRequirement(
+            state = state,
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widensKidsScope,
+            changesPlexHomeUser = changesPlexHomeUser,
+            deleting = deleting,
+        ) != ProfileManageAuth.NONE
+
+        fun changesPlexHomeUser(
+            existing: UserProfileEntity,
+            plexHomeUserUuid: String?,
+            clearPlexHomeUserUuid: Boolean,
+        ): Boolean {
+            val nextUuid = when {
+                clearPlexHomeUserUuid -> null
+                plexHomeUserUuid != null -> plexHomeUserUuid.trim().takeIf { it.isNotEmpty() }
+                else -> existing.plexHomeUserUuid
+            }?.trim()?.takeIf { it.isNotEmpty() }
+            val currentUuid = existing.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
+            return !nextUuid.equals(currentUuid, ignoreCase = true)
+        }
 
         /**
          * AND-6: whether an edit of the Kids profile [existing] (same arguments as [updateProfile]) lets it see
@@ -1525,6 +1649,28 @@ class ProfileController(
             countryFilterJson: String?,
             clearAllowedGroups: Boolean,
             clearCountryFilter: Boolean,
+        ): Boolean = widensKidsScope(
+            existing = existing,
+            allowedGroupsJson = allowedGroupsJson,
+            countryFilterJson = countryFilterJson,
+            clearAllowedGroups = clearAllowedGroups,
+            clearCountryFilter = clearCountryFilter,
+            plexHomeUserUuid = null,
+            clearPlexHomeUserUuid = false,
+        )
+
+        /**
+         * AND-6 / VM-H-06: whether an edit of the Kids profile [existing] widens its allowed groups, changes an
+         * active country filter, or modifies/clears its Plex Home user binding. Non-Kids profiles never widen.
+         */
+        fun widensKidsScope(
+            existing: UserProfileEntity,
+            allowedGroupsJson: String?,
+            countryFilterJson: String?,
+            clearAllowedGroups: Boolean,
+            clearCountryFilter: Boolean,
+            plexHomeUserUuid: String?,
+            clearPlexHomeUserUuid: Boolean,
         ): Boolean {
             if (!existing.isKidsProfile) return false
             val currentGroups = parseAllowedGroups(existing.allowedGroupsJson)
@@ -1541,7 +1687,8 @@ class ProfileController(
                 mergeCountryFilterJson(existing.countryFilterJson, countryFilterJson, clearCountryFilter),
             )
             val countryWidens = currentCountry != null && nextCountry != currentCountry
-            return groupsWiden || countryWidens
+            val plexChanges = changesPlexHomeUser(existing, plexHomeUserUuid, clearPlexHomeUserUuid)
+            return groupsWiden || countryWidens || plexChanges
         }
         private const val MAX_FAILED_PIN_ATTEMPTS = 5
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)

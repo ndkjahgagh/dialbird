@@ -97,8 +97,9 @@ internal class JellyfinPlaybackSessionDelegate(
             observedPosMs
         }
 
-    private fun clearTrackedSessionStart() {
+    private fun clearTrackedSessionStart(playSessionId: String? = null) {
         synchronized(sessionStartLock) {
+            if (playSessionId != null && activeSessionId != playSessionId) return
             activeSessionId = ""
             activeSessionStartPosMs = 0L
             activeSessionReachedStart = true
@@ -484,8 +485,9 @@ internal class JellyfinPlaybackSessionDelegate(
             ?: ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
             ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
         val reportPosMs = resolveSafeReportPositionMs(activePlan.playSessionId, rawPosMs)
-            ?: activeSessionStartPosMs.coerceAtLeast(0L)
-        clearTrackedSessionStart()
+            ?: currentSessionStartPositionMs(activePlan.playSessionId)
+            ?: 0L
+        clearTrackedSessionStart(activePlan.playSessionId)
         reportJellyfinProgressAsync(
             plan = activePlan,
             positionMs = reportPosMs,
@@ -517,9 +519,40 @@ internal class JellyfinPlaybackSessionDelegate(
         val sessionGen = ctx.jellyfinSessionGen.get()
         val owner = ctx.ui.value.jellyfin
         val stoppedAtMs = vmCurrentTimeMs()
-        val savedRevision = if (stopped) saveStopAsync(profileId, owner, plan, positionMs) else null
-        launchReport { cfg ->
-            if (plan.playSessionId in ctx.stoppedJellyfinSessions || ctx.isSessionRetired(plan.playSessionId)) return@launchReport
+        // For local stops (non-handoff), pre-save outside ctx.scope so app shutdown while waiting on
+        // jellyfinReportMutex does not lose the position; retire that exact revision if guards abort.
+        // For external handoffs, wait until profile/user/server identity and sessionGen guards pass.
+        val savedRevision = if (stopped && handoffStartPositionMs == null) {
+            saveStopAsync(profileId, owner, plan, positionMs)
+        } else {
+            null
+        }
+        suspend fun retireAbortedSave() {
+            val rev = savedRevision?.await() ?: return
+            val db = ctx.dbProvider ?: return
+            val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(owner.serverUrl)
+            val user = owner.userId.trim()
+            val itemId = plan.itemId.trim()
+            if (serverId.isEmpty() || user.isEmpty() || itemId.isEmpty()) return
+            runSuspendCatching {
+                db().plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches(
+                    profileId = profileId,
+                    plexUserUuid = user,
+                    serverMachineId = serverId,
+                    ratingKey = itemId,
+                    expectedUpdatedAtEpochMs = rev,
+                    syncedAtEpochMs = vmCurrentTimeMs(),
+                )
+            }
+        }
+        launchOrdered {
+            val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+            if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen ||
+                plan.playSessionId in ctx.stoppedJellyfinSessions || ctx.isSessionRetired(plan.playSessionId)
+            ) {
+                retireAbortedSave()
+                return@launchOrdered
+            }
             if (!stopped) {
                 client.reportPlaybackProgressAsync(
                     config = cfg,
@@ -532,13 +565,13 @@ internal class JellyfinPlaybackSessionDelegate(
                     audioStreamIndex = audioStreamIndex,
                     subtitleStreamIndex = subtitleStreamIndex,
                 )
-                return@launchReport
+                return@launchOrdered
             }
-            if (handoffStartPositionMs != null) {
+            val effectiveSavedRevision = if (handoffStartPositionMs != null) {
                 val current = ctx.ui.value
                 if (profileId != current.activeProfile.id || current.isProfileSelectionRequired ||
                     current.jellyfin.userId != cfg.userId || current.jellyfin.serverUrl != cfg.serverUrl
-                ) return@launchReport
+                ) return@launchOrdered
                 // The local session was stopped on background. Open this distinct handoff
                 // before closing it at the returned position, under the same identity lock.
                 client.reportPlaybackStartAsync(
@@ -549,9 +582,12 @@ internal class JellyfinPlaybackSessionDelegate(
                     deviceName = devName,
                     playMethod = effectiveMethod,
                 )
-                if (ctx.jellyfinSessionGen.get() != sessionGen) return@launchReport
+                if (ctx.jellyfinSessionGen.get() != sessionGen) return@launchOrdered
+                saveStopAsync(profileId, owner, plan, positionMs)
+            } else {
+                savedRevision
             }
-            val revision = savedRevision?.await() ?: stoppedAtMs
+            val revision = effectiveSavedRevision?.await() ?: stoppedAtMs
             ctx.markSessionStopped(plan.playSessionId)
             val sent = client.reportPlaybackStoppedAsync(
                 config = cfg,

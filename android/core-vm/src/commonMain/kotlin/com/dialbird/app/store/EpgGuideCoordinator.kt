@@ -130,7 +130,9 @@ internal class EpgGuideCoordinator(
         val channelPrefs: Map<String, ChannelPrefEntity>,
         val profile: com.dialbird.app.data.db.UserProfileEntity,
     )
+    @Volatile
     private var lastCompletedRebuildKey: EpgRebuildKey? = null
+    @Volatile
     private var lastCompletedRebuildAtMs: Long = Long.MIN_VALUE
 
     private fun guideKey(currentState: MainUiState): EpgRebuildKey {
@@ -1190,7 +1192,11 @@ internal class EpgGuideCoordinator(
                 }
             }
             val likeHits = if (directAndPrefHits.isEmpty() && ftsHits.isNullOrEmpty()) {
-                runSuspendCatching { store.db.channelDao().searchChannelsLike(trimmed, limit = 250).map { it.channelId }.toSet() }.getOrDefault(emptySet())
+                runSuspendCatching {
+                    store.db.channelDao().searchChannelsLike(trimmed, limit = 250)
+                        .mapNotNull { ch -> ch.channelId.takeIf { it in visibleIds } }
+                        .toSet()
+                }.getOrDefault(emptySet())
             } else emptySet()
             ensureActive()
             val mergedHits: Set<String> = directAndPrefHits + ftsHits.orEmpty() + likeHits

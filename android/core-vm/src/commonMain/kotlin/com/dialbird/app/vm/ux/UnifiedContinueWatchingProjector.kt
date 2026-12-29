@@ -163,6 +163,7 @@ internal class UnifiedContinueWatchingProjector(
                 val prog = state.progressByKey[key] ?: continue
                 if (prog.positionMs < 5_000L) continue
                 if (prog.durationMs > 0L && hasReachedWatchedThreshold(prog.positionMs, prog.durationMs, threshold)) continue
+                if (!ParentalGate.allowsEpgProgramRating(prog.contentRating, state.effectiveParentRules)) continue
                 seenKeys.add(key)
                 out.add(
                     UnifiedContinueWatchingItem(

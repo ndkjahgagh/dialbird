@@ -201,6 +201,8 @@ class MultiViewController(
         retriedChannels.clear()
         flippedUrlsByTile.clear()
         tileDnsCursors.clear()
+        tileUsedFormatHintChannel.clear()
+        tileFormatFlipAltUrl.clear()
     }
 
     @Volatile
@@ -286,7 +288,13 @@ class MultiViewController(
     }
 
     /** The async full-budget recompute from the catalogue projection (recomputeConnectionBudget). */
-    fun refreshConnectionBudgetAsync(enabled: List<PlaylistSourceEntity>) {
+    fun refreshConnectionBudgetAsync(enabled: List<PlaylistSourceEntity>) =
+        refreshConnectionBudgetAsync(enabled, rescheduleCount = 0)
+
+    private fun refreshConnectionBudgetAsync(
+        enabled: List<PlaylistSourceEntity>,
+        rescheduleCount: Int,
+    ) {
         pendingBudgetRefreshSources = enabled
         val bGen = budgetRefreshGen.incrementAndGet()
         budgetRefreshJob?.cancel()
@@ -298,6 +306,7 @@ class MultiViewController(
             }
             if (budgetRefreshGen.get() != bGen) return@launch
             var attempts = 0
+            var lastBudget: MultiViewBudget? = null
             while (budgetRefreshGen.get() == bGen && attempts < 3) {
                 attempts++
                 val cur = ui.value
@@ -314,6 +323,7 @@ class MultiViewController(
                         MultiViewBudgetPolicy.computeBudget(emptyList(), cur.multiViewDecoderCap)
                     }
                 }
+                lastBudget = fullBudget
                 if (budgetRefreshGen.get() != bGen) return@launch
                 val latest = ui.value
                 if (latest.multiViewDecoderCap == cur.multiViewDecoderCap &&
@@ -327,7 +337,14 @@ class MultiViewController(
                 }
             }
             if (budgetRefreshGen.get() == bGen) {
-                pendingBudgetRefreshSources = null
+                if (rescheduleCount < 3) {
+                    val retrySources = pendingBudgetRefreshSources ?: enabled
+                    refreshConnectionBudgetAsync(retrySources, rescheduleCount + 1)
+                } else {
+                    pendingBudgetRefreshSources = null
+                    lastBudget?.let(::enforceMultiViewBudgetOnActiveSlots)
+                    refreshProfileBudget()
+                }
             }
         }
     }
@@ -1189,6 +1206,8 @@ class MultiViewController(
         retriedChannels.retainAll(assigned.map { it.channelId }.toSet())
         flippedUrlsByTile.keys.retainAll(assigned.indices.toSet())
         tileDnsCursors.keys.retainAll(assigned.indices.toSet())
+        tileUsedFormatHintChannel.keys.retainAll(assigned.indices.toSet())
+        tileFormatFlipAltUrl.keys.retainAll(assigned.indices.toSet())
         playerPool.releaseUnusedBeforeAllocate(assigned.indices.toSet())
         val previous = ui.value.multiView
         // Close replaced/stopped/errored streams before opening new connections to avoid transient per-source limit spikes.
@@ -1213,6 +1232,8 @@ class MultiViewController(
             if (!sameChannel) {
                 flippedUrlsByTile.remove(idx)
                 tileDnsCursors.remove(idx)
+                tileUsedFormatHintChannel.remove(idx)
+                tileFormatFlipAltUrl.remove(idx)
                 if (existing != null) playerPool.stopStream(existing)
                 val handoffMsg = strings.str(VmStringKey.ERR_RECORDING_HANDOFF)
                 if (prevChannelCode == PlaybackErrorCode.RECORDING_HANDOFF ||
@@ -1474,6 +1495,8 @@ class MultiViewController(
                 retriedChannels.remove(ch.channelId)
                 flippedUrlsByTile.remove(tileIndex)
                 tileDnsCursors.remove(tileIndex)
+                tileUsedFormatHintChannel.remove(tileIndex)
+                tileFormatFlipAltUrl.remove(tileIndex)
                 circuitBreaker.resetChannelFailures(prevSlot?.currentStreamUrl)
                 playerPool.resetSlotRetryFlags(tileIndex)
             }
@@ -1509,12 +1532,16 @@ class MultiViewController(
                 tileDnsCursors[tileIndex] = TileDnsCursor(ch.channelId, nextDnsIndex)
                 if (rotatedHost && overrideUrl.isNullOrBlank()) {
                     flippedUrlsByTile.remove(tileIndex)
+                    tileFormatFlipAltUrl.remove(tileIndex)
                 }
             }
             val prevUrl = prevSlot?.currentStreamUrl.orEmpty()
             val prevFormat = prevSlot?.currentFormat ?: StreamFormat.AUTO
             when {
-                isTuner -> flippedUrlsByTile.remove(tileIndex)
+                isTuner -> {
+                    flippedUrlsByTile.remove(tileIndex)
+                    tileFormatFlipAltUrl.remove(tileIndex)
+                }
                 !overrideUrl.isNullOrBlank() -> {
                     flippedUrlsByTile[tileIndex] = overrideUrl
                     tileFormatFlipAltUrl[tileIndex] = true
@@ -1786,6 +1813,8 @@ class MultiViewController(
         multiViewRecoveryJobs.remove(tileIndex)?.cancel()
         flippedUrlsByTile.remove(tileIndex)
         tileDnsCursors.remove(tileIndex)
+        tileUsedFormatHintChannel.remove(tileIndex)
+        tileFormatFlipAltUrl.remove(tileIndex)
         playerPool.getSlot(tileIndex)?.let { existing ->
             playerPool.stopStream(existing)
         }
@@ -2021,6 +2050,8 @@ class MultiViewController(
         cancelHydrate()
         flippedUrlsByTile.clear()
         tileDnsCursors.clear()
+        tileUsedFormatHintChannel.clear()
+        tileFormatFlipAltUrl.clear()
         multiViewRecoveryJobs.values.forEach { it.cancel() }
         multiViewRecoveryJobs.clear()
         tileSustainedPlayJobs.values.forEach { it.cancel() }

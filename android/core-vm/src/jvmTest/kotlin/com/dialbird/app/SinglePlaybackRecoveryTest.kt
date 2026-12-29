@@ -734,12 +734,14 @@ class SinglePlaybackRecoveryTest {
         meanwhile: suspend (DialbirdStore, StoreTestPlaybackEngine) -> Unit,
         check: suspend (DialbirdStore, StoreTestPlaybackEngine, released: List<String>) -> Unit,
     ) {
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
         val answer = CountDownLatch(1)
         val released = CopyOnWriteArrayList<String>()
         val server = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder().addInterceptor { chain ->
             val url = chain.request().url
             if (url.encodedPath.endsWith("/ActiveEncodings")) released += url.queryParameter("playSessionId").orEmpty()
             val body = if (url.encodedPath.endsWith("/PlaybackInfo")) {
+                started.set(true)
                 answer.await(20, TimeUnit.SECONDS)
                 """{"PlaySessionId":"converted","MediaSources":[{"Id":"ms1","Container":"mkv","SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8?PlaySessionId=converted","MediaStreams":[]}]}"""
             } else "{}"
@@ -758,6 +760,7 @@ class SinglePlaybackRecoveryTest {
                 store.jellyfin.getOrCreateJellyfinClient()
                 openJellyfin(store, engine, durationMs = 6_000_000L, id = "film")
                 store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
+                assertTrue(awaitCondition(8_000L) { started.get() })
                 meanwhile(store, engine)
                 answer.countDown()
                 check(store, engine, released)

@@ -128,24 +128,42 @@ internal class PlexAuthAndHomeDelegate(
         }
     }
 
+    /**
+     * Resolves whole-title position for an active Plex target. `plexBackgroundResumePosMs` is already
+     * stored in whole-title time by `HostLifecycleCoordinator`, so `partSpan.titleTime(...)` must only
+     * be applied to part-relative player/Cast positions.
+     */
+    private fun currentTitlePositionMs(
+        cast: ActivePlaybackTarget.PlexItemTarget?,
+        local: ActivePlaybackTarget.PlexItemTarget?,
+    ): Long {
+        val target = cast ?: local
+        val partSpan = target?.plan?.partSpan
+        return if (cast != null) {
+            val castPos = ctx.host.castPositionMs().coerceAtLeast(0L)
+            partSpan?.titleTime(castPos) ?: castPos
+        } else {
+            val slotPos = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+            when {
+                slotPos != null && slotPos > 0L -> partSpan?.titleTime(slotPos) ?: slotPos
+                ctx.plexBackgroundResumePosMs > 0L -> ctx.plexBackgroundResumePosMs
+                slotPos != null -> partSpan?.titleTime(slotPos) ?: slotPos
+                else -> 0L
+            }
+        }.coerceAtLeast(0L)
+    }
+
     /** Main thread. Must run before the next account is saved, so no report can pair this session with it. */
     fun retireActivePlayback(config: PlexConfig): RetiredPlexPlayback {
         val cast = ctx.host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
         val local = ctx.playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
         val target = cast ?: local
-        val observedPosMs = if (cast != null) {
-            ctx.host.castPositionMs().coerceAtLeast(0L)
-        } else {
-            ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
-                ?: ctx.plexBackgroundResumePosMs.takeIf { it > 0L }
-                ?: 0L
-        }
         val sessionIds = listOfNotNull(cast?.plan?.sessionIdentifier, local?.plan?.sessionIdentifier)
         sessionIds.forEach { ctx.setSessionRetired(it, true) }
         return RetiredPlexPlayback(
             config = config,
             target = target,
-            positionMs = target?.plan?.partSpan?.titleTime(observedPosMs) ?: observedPosMs,
+            positionMs = currentTitlePositionMs(cast, local),
             sessionIds = sessionIds,
             fallbackBaseUrl = ctx.activeEndpoint?.baseUrl.orEmpty(),
         )
@@ -756,39 +774,55 @@ internal class PlexAuthAndHomeDelegate(
                     check(switchedUser.uuid.equals(cleanUuid, ignoreCase = true) && userToken.isNotBlank()) {
                         ctx.str(VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED)
                     }
-                    ctx.configMutex.withLock {
-                        if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled() || !switchAllowed()) {
-                            return@withLock null
+                    withContext(NonCancellable) {
+                        var retired: RetiredPlexPlayback? = null
+                        val saved = ctx.configMutex.withLock {
+                            if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled() || !switchAllowed()) {
+                                return@withLock null
+                            }
+                            val latest = readCredentials() ?: return@withLock null
+                            val resolvedOwner = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid
+                            val updatedTokens = latest.homeUserTokens + (switchedUser.uuid to userToken)
+                            val clearVerifiedOwner = !switchedUser.uuid.equals(resolvedOwner.trim(), ignoreCase = true) ||
+                                switchedUser.protected ||
+                                switchedUser.restricted ||
+                                !updatedTokens.keys.all { it.equals(resolvedOwner.trim(), ignoreCase = true) }
+                            val next = latest.copy(
+                                ownerUserUuid = resolvedOwner,
+                                activeHomeUserUuid = switchedUser.uuid,
+                                activeHomeUserTitle = switchedUser.title.ifBlank {
+                                    ctx.ui.value.plex.homeUsers.firstOrNull { it.uuid.equals(cleanUuid, ignoreCase = true) }?.title.orEmpty()
+                                },
+                                homeUserTokens = updatedTokens,
+                                verifiedSingleUnprotectedOwnerUuid = if (clearVerifiedOwner) "" else latest.verifiedSingleUnprotectedOwnerUuid,
+                                homeSessionLocked = false,
+                            )
+                            if (latest.isConfigured && !isSamePlexIdentity(latest, next)) {
+                                retired = withContext(ctx.mainImmediate) { retireActivePlayback(latest) }
+                            }
+                            if (!saveCredentials(next)) {
+                                retired?.let(::releaseRetiredPlayback)
+                                return@withLock null
+                            }
+                            ctx.host.refreshActiveConfiguredSecrets()
+                            ctx.plexCredentialGen.incrementAndGet()
+                            val committed = ctx.nextPlexSession()
+                            ctx.interactiveHomeSession = if (profileBindingSwitch) null else PlexControllerContext.InteractiveHomeSession(
+                                gateProfileId,
+                                committed,
+                                next.serverMachineId,
+                                next.activeHomeUserUuid,
+                                explicitSwitch = true,
+                            )
+                            next to committed
                         }
-                        val latest = readCredentials() ?: return@withLock null
-                        val resolvedOwner = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid
-                        val updatedTokens = latest.homeUserTokens + (switchedUser.uuid to userToken)
-                        val clearVerifiedOwner = !switchedUser.uuid.equals(resolvedOwner.trim(), ignoreCase = true) ||
-                            switchedUser.protected ||
-                            switchedUser.restricted ||
-                            !updatedTokens.keys.all { it.equals(resolvedOwner.trim(), ignoreCase = true) }
-                        val next = latest.copy(
-                            ownerUserUuid = resolvedOwner,
-                            activeHomeUserUuid = switchedUser.uuid,
-                            activeHomeUserTitle = switchedUser.title.ifBlank {
-                                ctx.ui.value.plex.homeUsers.firstOrNull { it.uuid.equals(cleanUuid, ignoreCase = true) }?.title.orEmpty()
-                            },
-                            homeUserTokens = updatedTokens,
-                            verifiedSingleUnprotectedOwnerUuid = if (clearVerifiedOwner) "" else latest.verifiedSingleUnprotectedOwnerUuid,
-                            homeSessionLocked = false,
-                        )
-                        if (!saveCredentials(next)) return@withLock null
-                        ctx.host.refreshActiveConfiguredSecrets()
-                        ctx.plexCredentialGen.incrementAndGet()
-                        val committed = ctx.nextPlexSession()
-                        ctx.interactiveHomeSession = if (profileBindingSwitch) null else PlexControllerContext.InteractiveHomeSession(
-                            gateProfileId,
-                            committed,
-                            next.serverMachineId,
-                            next.activeHomeUserUuid,
-                            explicitSwitch = true,
-                        )
-                        next to committed
+                        val replaced = retired
+                        if (saved != null && replaced != null) {
+                            withContext(ctx.mainImmediate) {
+                                closeRetiredPlayback(replaced)
+                            }
+                        }
+                        saved
                     }
                 }
             }
@@ -1367,7 +1401,7 @@ internal class PlexAuthAndHomeDelegate(
                     return@withLock null
                 }
                 ctx.host.refreshActiveConfiguredSecrets()
-                ctx.plexCredentialGen.incrementAndGet()
+                val committedCredGen = ctx.plexCredentialGen.incrementAndGet()
                 // P1-22: preserve interactiveHomeSession generation when identity/routes did not reset; clear on reset.
                 val preservedSession = if (resetIdentityAndRoutes) {
                     null
@@ -1376,7 +1410,7 @@ internal class PlexAuthAndHomeDelegate(
                 }
                 val newGen = ctx.nextPlexSession()
                 ctx.interactiveHomeSession = preservedSession?.copy(generation = newGen)
-                updated to resetIdentityAndRoutes
+                Triple(updated, resetIdentityAndRoutes, committedCredGen)
             }
             val replaced = retired
             if (saved != null && replaced != null) {
@@ -1387,15 +1421,16 @@ internal class PlexAuthAndHomeDelegate(
             }
             saved
         } ?: return false
-        val (savedCfg, resetIdentityAndRoutes) = saveResult
-        plexClient.clearCache()
-        if (resetIdentityAndRoutes) {
-            ctx.clearTrackedPartAndStreamSelections()
-            ctx.homeRevision.incrementAndGet()
-        }
-        ctx.activeEndpoint = probe
-        withContext(ctx.mainImmediate) {
-            if (resetIdentityAndRoutes) onCancelLibraryJobs()
+        val (savedCfg, resetIdentityAndRoutes, committedCredGen) = saveResult
+        val published = withContext(ctx.mainImmediate) {
+            if (ctx.plexCredentialGen.get() != committedCredGen) return@withContext false
+            plexClient.clearCache()
+            if (resetIdentityAndRoutes) {
+                ctx.clearTrackedPartAndStreamSelections()
+                ctx.homeRevision.incrementAndGet()
+                onCancelLibraryJobs()
+            }
+            ctx.activeEndpoint = probe
             ctx.syncPlexArtworkAuth(savedCfg, probe?.baseUrl ?: normalizedUrl)
             ctx.ui.update { cur ->
                 val previous = if (resetIdentityAndRoutes) PlexUiState(smartRules = cur.plex.smartRules) else cur.plex
@@ -1424,7 +1459,9 @@ internal class PlexAuthAndHomeDelegate(
             }
             if (resetIdentityAndRoutes) ctx.onAccountReplaced?.invoke()
             ctx.showToast(ctx.str(VmStringKey.PLEX_CONNECTED_TOAST, savedCfg.serverName))
+            true
         }
+        if (!published || ctx.plexCredentialGen.get() != committedCredGen) return false
         router.raceEndpointsAsync(forceRefresh = true)
         onLoadHomeHubs(true)
         return true
@@ -1653,14 +1690,7 @@ internal class PlexAuthAndHomeDelegate(
         val prevCastPlex = ctx.host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
         val prevLocalPlex = ctx.playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
         val activeTarget = prevCastPlex ?: prevLocalPlex
-        val localPosMs = if (prevCastPlex != null) {
-            ctx.host.castPositionMs().coerceAtLeast(0L)
-        } else {
-            ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
-                ?: ctx.plexBackgroundResumePosMs.takeIf { it > 0L }
-                ?: 0L
-        }
-        val activePosMs = activeTarget?.plan?.partSpan?.titleTime(localPosMs) ?: localPosMs
+        val activePosMs = currentTitlePositionMs(prevCastPlex, prevLocalPlex)
         val disconnectCredGen = ctx.plexCredentialGen.get()
         ctx.scope.launch(ctx.ioDispatcher) {
             val clearOutcome = withContext(NonCancellable) {
@@ -1670,7 +1700,11 @@ internal class PlexAuthAndHomeDelegate(
                     ) {
                         return@withLock Result.success(null)
                     }
-                    val cur = readCredentials() ?: return@withLock Result.success(null)
+                    // Allow explicit disconnect to clear corrupt/unreadable credentials too (VM-H-14).
+                    val cur = runSuspendCatching {
+                        val store = ctx.secretStore
+                        if (store is CheckedPlexSecretStore) store.readPlexConfigOrNull() else store.getPlexConfig()
+                    }.getOrNull() ?: PlexConfig()
                     runSuspendCatching { ctx.secretStore.clearPlexConfig() }
                         .map { cur }
                         .also { res ->
@@ -1689,10 +1723,19 @@ internal class PlexAuthAndHomeDelegate(
                 return@launch
             } ?: return@launch
 
+            var stopTarget: ActivePlaybackTarget.PlexItemTarget? = activeTarget
+            var stopPosMs: Long = activePosMs
             val teardown = withContext(NonCancellable + ctx.mainImmediate) {
                 val clientToClear = ctx.plexClientInstance
                 val prevEndpoint = ctx.activeEndpoint
                 val prevTranscode = ctx.takeActiveTranscodeSession(null)
+                val liveCastPlex = ctx.host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
+                val liveLocalPlex = ctx.playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
+                val liveTarget = liveCastPlex ?: liveLocalPlex
+                if (liveTarget != null) {
+                    stopTarget = liveTarget
+                    stopPosMs = currentTitlePositionMs(liveCastPlex, liveLocalPlex)
+                }
                 ctx.plexClientInstance = null
                 ctx.activeEndpoint = null
                 ctx.clearTrackedPartAndStreamSelections()
@@ -1705,8 +1748,8 @@ internal class PlexAuthAndHomeDelegate(
                 if (ctx.host.pendingCastTarget is ActivePlaybackTarget.PlexItemTarget) {
                     ctx.host.cancelCastCredentialWarning()
                 }
-                if (prevCastPlex != null) ctx.host.disconnectCast()
-                if (prevLocalPlex != null) ctx.playback.closeSinglePlayer()
+                if (liveCastPlex != null) ctx.host.disconnectCast()
+                if (liveLocalPlex != null) ctx.playback.closeSinglePlayer()
 
                 ctx.ui.update { cur ->
                     val updated = cur.copy(
@@ -1729,13 +1772,14 @@ internal class PlexAuthAndHomeDelegate(
                 Triple(clientToClear, prevEndpoint, prevTranscode)
             }
             val (clientToClear, prevEndpoint, prevTranscode) = teardown
-            if (prevCfg.isConfigured && activeTarget != null && clientToClear != null) {
+            val finalTarget = stopTarget
+            if (prevCfg.isConfigured && finalTarget != null && clientToClear != null) {
                 onReportStoppedSafely(
                     clientToClear,
                     prevCfg,
-                    activeTarget.item,
-                    activeTarget.plan,
-                    activePosMs,
+                    finalTarget.item,
+                    finalTarget.plan,
+                    stopPosMs,
                     prevEndpoint?.baseUrl.orEmpty(),
                 )
             }

@@ -455,9 +455,28 @@ internal class NetworkAndChannelDiagnosticsDelegate(
         if (cleanId.isEmpty()) return null
         val boundedDuration = durationSec.coerceIn(1, 30)
         val intervalMs = sampleIntervalMs.coerceIn(1L, 5_000L)
-        val channel = ctx.host.enabledChannel(cleanId, ctx.ui.value)
-        val displayTitle = channel?.let { ctx.host.resolveDisplayChannelTitle(it, ctx.ui.value) }
-            ?: ctx.ui.value.singlePlayer.title.ifBlank { cleanId }
+        val st = ctx.ui.value
+        val channel = ctx.host.enabledChannel(cleanId, st)
+        if (channel == null || !ctx.host.allowsChannelWithPrefs(channel, st.effectiveParentRules, st.channelPrefs)) {
+            val failedState = ChannelDiagnostics30sState(
+                isRunning = false,
+                channelId = cleanId,
+                channelTitle = cleanId,
+                elapsedSec = 0,
+                totalDurationSec = boundedDuration,
+                samples = emptyList(),
+                report = null,
+                error = ctx.str(VmStringKey.ERR_CHANNEL_DIAGNOSTICS_NO_SAMPLES),
+            )
+            withContext(ctx.mainImmediate) {
+                if (diagnosticsGeneration.get() == generation) {
+                    _channelDiagnostics30sFlow.value = failedState
+                    ctx.ui.update { cur -> cur.copy(channelDiagnostics30s = failedState) }
+                }
+            }
+            return null
+        }
+        val displayTitle = ctx.host.resolveDisplayChannelTitle(channel, st)
 
         val startState = ChannelDiagnostics30sState(
             isRunning = true,
@@ -479,18 +498,16 @@ internal class NetworkAndChannelDiagnosticsDelegate(
             // M240: If 30 s diagnostics is started while the channel is not playing (e.g. from Settings),
             // open the channel in single player first so slot 0 actually produces playback samples.
             var openedForDiagnostics = false
-            var baselineChannelId = ""
             withContext(ctx.mainImmediate) {
                 if (diagnosticsGeneration.get() == generation) {
                     _channelDiagnostics30sFlow.value = startState
                     ctx.ui.update { cur -> cur.copy(channelDiagnostics30s = startState) }
                     val curSp = ctx.ui.value.singlePlayer
-                    if (channel != null && (!curSp.isSinglePlayerOpen || curSp.activeChannelId != cleanId)) {
+                    if (!curSp.isSinglePlayerOpen || curSp.activeChannelId != cleanId) {
                         ctx.host.openChannelForDiagnostics(channel)
                         openedForDiagnostics = ctx.ui.value.singlePlayer.isSinglePlayerOpen &&
                             ctx.ui.value.singlePlayer.activeChannelId == cleanId
                     }
-                    baselineChannelId = ctx.ui.value.singlePlayer.activeChannelId
                 }
             }
             if (openedForDiagnostics && intervalMs >= 50L) {
@@ -516,8 +533,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                 val liveSp = ctx.ui.value.singlePlayer
                 if (liveSp.isSinglePlayerOpen &&
                     liveSp.activeChannelId.isNotBlank() &&
-                    liveSp.activeChannelId != cleanId &&
-                    liveSp.activeChannelId != baselineChannelId
+                    liveSp.activeChannelId != cleanId
                 ) {
                     break
                 }

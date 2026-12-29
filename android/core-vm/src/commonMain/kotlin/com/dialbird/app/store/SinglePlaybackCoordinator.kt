@@ -2148,6 +2148,16 @@ internal class SinglePlaybackCoordinator(
         ) {
             return store.selectSection(NavSection.SETTINGS)
         }
+        if (st.isProfileSelectionRequired) return
+        val validatedReq = replayRequestAtDnsIndex(replay, backupDnsIndex = 0, preparingSinglePlayer = false)
+        if (validatedReq == null) {
+            if (st.sources.none { it.id == replay.sourceId && it.enabled && it.includeSportsReplayVod } ||
+                !SportsReplayFilter.isReplayItem(replay.categoryName, replay.title)
+            ) {
+                store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
+            }
+            return
+        }
         val progressKey = PlaybackProgressEntity.buildKey("replay", replay.replayId)
         val resumePosMs = when {
             startOver -> PlaybackConstants.TIME_UNSET
@@ -3796,6 +3806,8 @@ internal class SinglePlaybackCoordinator(
         val overrideReq = baseReq.copy(
             url = candidateUrl,
             headers = if (sameOrigin) baseReq.headers else emptyMap(),
+            resolvePortalLink = null,
+            resolvePortalLinkSuspend = null,
         )
         val chosenVariantId = matched?.variantId ?: candidateUrl
         val updatedVariants = if (matched != null) {

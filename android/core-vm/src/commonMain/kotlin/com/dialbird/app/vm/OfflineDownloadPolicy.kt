@@ -112,12 +112,35 @@ object OfflineDownloadPolicy {
         categoryName: String,
         contentRating: String,
         state: MainUiState,
+    ): Boolean = allowsEnqueue(
+        categoryName = categoryName,
+        contentRating = contentRating,
+        state = state,
+        isAdult = false,
+    )
+
+    fun allowsEnqueue(
+        categoryName: String,
+        contentRating: String,
+        state: MainUiState,
+        isAdult: Boolean,
     ): Boolean {
         if (ControllerAccessPolicy.isMutationBlocked(state)) return false
+        val effRules = state.effectiveParentRules
+        if (!ParentalGate.allowsVodItem(
+                categoryName = categoryName,
+                rules = effRules,
+                contentRating = contentRating.trim().ifEmpty { null },
+                isAdult = isAdult,
+            )
+        ) {
+            return false
+        }
         return ControllerAccessPolicy.allowsVodCategoryAndRating(
             categoryName = categoryName,
             contentRating = contentRating,
             state = state,
+            effRules = effRules,
             requireKnownRatingWhenCeilingSet = true,
         )
     }
@@ -151,15 +174,21 @@ object OfflineDownloadPolicy {
             }
             "jellyfin" -> {
                 val jfItems = sequenceOf(
+                    state.jellyfin.selectedDetailItem?.let(::listOf).orEmpty().asSequence(),
+                    state.jellyfin.detailEpisodes.asSequence(),
                     state.jellyfin.resumeItems.asSequence(),
                     state.jellyfin.nextUpItems.asSequence(),
                     state.jellyfin.latestItems.asSequence(),
                     state.jellyfin.browseItems.asSequence(),
                     state.unifiedContinueWatching.asSequence().mapNotNull { it.jellyfinItem },
                 ).flatten()
-                val match = jfItems.firstOrNull { it.id == itemId }
-                    ?: jfItems.firstOrNull { seriesId.isNotEmpty() && it.id == seriesId }
-                match?.officialRating
+                val itemRating = jfItems.firstOrNull { it.id == itemId && it.officialRating.isNotBlank() }?.officialRating
+                val seriesRating = if (itemRating.isNullOrBlank() && seriesId.isNotEmpty()) {
+                    jfItems.firstOrNull { it.id == seriesId && it.officialRating.isNotBlank() }?.officialRating
+                } else {
+                    null
+                }
+                itemRating ?: seriesRating
             }
             else -> loadedIptvItem(entry, state.iptvVod.items)?.rating
         }

@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
@@ -50,6 +51,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal fun PlexConfig.hasConfiguredBaseUrl(url: String): Boolean {
     val base = url.trim().trimEnd('/')
@@ -672,13 +674,13 @@ class PlexController(
         }
         val nowMs = clock()
         // 1. Flush any waiting offline progress first so older offline events cannot overwrite this mark later.
-        runCatching { timelineDelegate.flushOfflineProgressOutbox() }
+        runSuspendCatching { timelineDelegate.flushOfflineProgressOutbox() }
         if (!isCurrent()) return false
         val cfg = kotlinx.coroutines.withContext(ioDispatcher) {
-            runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+            runSuspendCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
         }
         if (!isCurrent() || !cfg.isConfigured || ctx.isPlexSessionLocked(cfg, ui.value)) return false
-        val token = cfg.effectiveTokenForUser(cfg.activeHomeUserUuid)
+        val token = cfg.effectiveTokenForUser(cfg.activeHomeUserUuid, strict = cfg.hasTrackedHomeUsers)
         if (token.isBlank()) return false
         val ep = endpointRouter.currentRoute() ?: return false
         if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return false
@@ -686,61 +688,68 @@ class PlexController(
         var usedEp: PlexEndpointProbeResult = ep
         val ok = try {
             kotlinx.coroutines.withContext(ioDispatcher) {
-                if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@withContext false
-                val (resolvedEp, sent) = endpointRouter.executeWithRouteRetry(ep) { activeEp ->
-                    if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@executeWithRouteRetry false
-                    if (watched) {
-                        client.scrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
-                    } else {
-                        client.unscrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
+                ctx.plexReportMutex.withLock {
+                    if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@withLock false
+                    val (resolvedEp, sent) = endpointRouter.executeWithRouteRetry(ep) { activeEp ->
+                        if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@executeWithRouteRetry false
+                        if (watched) {
+                            client.scrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
+                        } else {
+                            client.unscrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
+                        }
+                        true
+                    }
+                    if (!sent || !isCurrent()) return@withLock false
+                    usedEp = resolvedEp
+                    val serverId = cfg.serverMachineId.trim().ifBlank { resolvedEp.machineIdentifier.trim() }
+                    val userUuid = cfg.activeHomeUserUuid.trim()
+                    val isOwnerOrUnbound = userUuid.isEmpty() ||
+                        !cfg.hasTrackedHomeUsers ||
+                        (cfg.ownerUserUuid.isNotBlank() && userUuid.equals(cfg.ownerUserUuid.trim(), ignoreCase = true))
+                    val retireCutoffMs = maxOf(clock(), nowMs)
+                    val db = dbProvider()
+                    val matchingDls = db.vodDownloadDao().getForProfile(entryProfileId).filter { dl ->
+                        if (dl.sourceId != "plex") return@filter false
+                        val matchesUser = when {
+                            userUuid.isBlank() -> true
+                            dl.plexUserUuid.isBlank() -> isOwnerOrUnbound
+                            else -> dl.plexUserUuid.trim().equals(userUuid, ignoreCase = true)
+                        }
+                        val matchesScope = (dl.plexServerMachineId.isBlank() || serverId.isBlank() ||
+                            dl.plexServerMachineId.trim().equals(serverId, ignoreCase = true)) && matchesUser
+                        if (!matchesScope) return@filter false
+                        when {
+                            dl.itemId == key -> true
+                            item.type.equals("show", true) && dl.seriesId == key -> true
+                            item.type.equals("season", true) &&
+                                item.parentRatingKey.isNotBlank() &&
+                                item.index != null &&
+                                dl.seriesId == item.parentRatingKey &&
+                                dl.seasonNumber == item.index -> true
+                            else -> false
+                        }
+                    }
+                    val keysToClean = buildSet {
+                        add(key)
+                        addAll(loadedChildKeys)
+                        matchingDls.forEach { if (it.itemId.isNotBlank()) add(it.itemId) }
+                    }
+                    for (rk in keysToClean) {
+                        db.plexOfflineProgressOutboxDao().retireAllForItem(
+                            plexUserUuid = userUuid,
+                            serverMachineId = serverId,
+                            ratingKey = rk,
+                            upToEpochMs = retireCutoffMs,
+                            syncedAtEpochMs = retireCutoffMs,
+                            includeLegacyBlankOwner = isOwnerOrUnbound,
+                        )
+                        db.playbackProgressDao().deleteByKey("plex:$rk", entryProfileId)
+                    }
+                    for (dl in matchingDls) {
+                        db.playbackProgressDao().deleteByKey(PlaybackProgressEntity.buildKey("offline_vod", dl.downloadId), entryProfileId)
                     }
                     true
                 }
-                if (!sent || !isCurrent()) return@withContext false
-                usedEp = resolvedEp
-                val serverId = cfg.serverMachineId.trim().ifBlank { resolvedEp.machineIdentifier.trim() }
-                val userUuid = cfg.activeHomeUserUuid.trim()
-                val retireCutoffMs = maxOf(clock(), nowMs)
-                val db = dbProvider()
-                val matchingDls = db.vodDownloadDao().getForProfile(entryProfileId).filter { dl ->
-                    if (dl.sourceId != "plex") return@filter false
-                    val matchesScope = (dl.plexServerMachineId.isBlank() || serverId.isBlank() || dl.plexServerMachineId == serverId) &&
-                        (dl.plexUserUuid.isBlank() || userUuid.isBlank() || dl.plexUserUuid == userUuid)
-                    if (!matchesScope) return@filter false
-                    when {
-                        dl.itemId == key -> true
-                        item.type.equals("show", true) && dl.seriesId == key -> true
-                        item.type.equals("season", true) &&
-                            item.parentRatingKey.isNotBlank() &&
-                            item.index != null &&
-                            dl.seriesId == item.parentRatingKey &&
-                            dl.seasonNumber == item.index -> true
-                        else -> false
-                    }
-                }
-                val keysToClean = buildSet {
-                    add(key)
-                    addAll(loadedChildKeys)
-                    matchingDls.forEach { if (it.itemId.isNotBlank()) add(it.itemId) }
-                }
-                val isOwnerOrUnbound = userUuid.isEmpty() ||
-                    !cfg.hasTrackedHomeUsers ||
-                    (cfg.ownerUserUuid.isNotBlank() && userUuid.equals(cfg.ownerUserUuid.trim(), ignoreCase = true))
-                for (rk in keysToClean) {
-                    db.plexOfflineProgressOutboxDao().retireAllForItem(
-                        plexUserUuid = userUuid,
-                        serverMachineId = serverId,
-                        ratingKey = rk,
-                        upToEpochMs = retireCutoffMs,
-                        syncedAtEpochMs = retireCutoffMs,
-                        includeLegacyBlankOwner = isOwnerOrUnbound,
-                    )
-                    db.playbackProgressDao().deleteByKey("plex:$rk", entryProfileId)
-                }
-                for (dl in matchingDls) {
-                    db.playbackProgressDao().deleteByKey(PlaybackProgressEntity.buildKey("offline_vod", dl.downloadId), entryProfileId)
-                }
-                true
             }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
