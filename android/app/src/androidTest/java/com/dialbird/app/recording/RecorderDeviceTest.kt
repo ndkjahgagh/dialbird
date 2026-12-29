@@ -34,6 +34,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.Closeable
+import java.io.FileInputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -140,7 +141,9 @@ class RecorderDeviceTest {
                     runCatching {
                         instrument.uiAutomation.executeShellCommand(
                             "appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow",
-                        ).close()
+                        ).use { pfd ->
+                            FileInputStream(pfd.fileDescriptor).use { it.readBytes() }
+                        }
                     }
                 }
                 assertTrue("Exact alarms must be enabled on the test device", RecordingScheduler.hasExactAccess(context))
@@ -231,7 +234,11 @@ class RecorderDeviceTest {
                 for (item in listOf(live) + scheduled) {
                     cleanup {
                         if (RecordingService.isRunning(item.id)) {
-                            context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
+                            if (!RecordingService.requestStop(item.id)) {
+                                // Ensure the activity is foregrounded before falling back to startService on API 26+.
+                                runCatching { scenario.moveToState(Lifecycle.State.RESUMED) }
+                                context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
+                            }
                             withTimeout(15_000) { while (RecordingService.isRunning(item.id)) delay(100) }
                         }
                     }
@@ -246,13 +253,9 @@ class RecorderDeviceTest {
                 cleanup { db.channelDao().deleteBySource(alternate) }
                 cleanup { db.playlistSourceDao().deleteById(alternate) }
                 cleanup { CredentialStore.getInstance(context).deleteSecrets(alternate) }
-                if (!hadExactAccessBefore) {
-                    cleanup {
-                        instrument.uiAutomation.executeShellCommand(
-                            "appops set ${context.packageName} SCHEDULE_EXACT_ALARM default",
-                        ).close()
-                    }
-                }
+                // Do not revoke SCHEDULE_EXACT_ALARM back to `default` inside the instrumented process:
+                // on API 31–36 AppOpsService immediately terminates the app/instrumentation process,
+                // aborting scenario.close() and subsequent tests (see FutureAlarmRetentionTest.kt).
                 cleanup { scenario.close() }
             }
             if (cleanupErrors.isNotEmpty()) {

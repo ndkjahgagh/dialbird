@@ -291,7 +291,7 @@ class V343ParentalStoreSealingTest {
 
     @Test
     fun realDpapiProtectsTheStoreOnWindows() {
-        if (!Platform.isWindows()) return
+        org.junit.Assume.assumeTrue("Windows-only DPAPI test", Platform.isWindows())
         withPaths { paths ->
             val shared = WindowsPreferencesStore(paths)
             ParentalControls(shared.openParentalStore(paths)).setPin("97531")

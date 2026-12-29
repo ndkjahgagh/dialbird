@@ -78,16 +78,16 @@ class DialbirdStoreJvmTest {
         val releasedSlots = CopyOnWriteArrayList<Int>()
         val focusedAudioCalls = CopyOnWriteArrayList<Pair<Int, String>>()
         val speedCalls = CopyOnWriteArrayList<Pair<Int, Float>>()
-        val openGates = HashMap<String, CompletableDeferred<Unit>>()
-        val openGateStarted = HashMap<String, CompletableDeferred<Unit>>()
+        val openGates = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+        val openGateStarted = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = java.util.concurrent.ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        private var nextPrepGen = 1L
+        private val nextPrepGen = java.util.concurrent.atomic.AtomicLong(1L)
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle =
-            handles.getOrPut(slotId) { FakeSlotHandle(slotId) }
+            handles.computeIfAbsent(slotId) { FakeSlotHandle(slotId) }
 
         override fun releaseSlot(slotId: Int) {
             handles.remove(slotId)
@@ -112,7 +112,7 @@ class DialbirdStoreJvmTest {
             listeners.remove(listener)
         }
 
-        var bytes: Long? = null
+        @Volatile var bytes: Long? = null
         override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
             bytes.takeIf { _slots.value[slotId]?.prepGen == prepGen }
 
@@ -153,7 +153,7 @@ class DialbirdStoreJvmTest {
                     gate.await()
                 }
                 openedCalls.add(OpenedSlotCall(slotId, request, config))
-                val gen = nextPrepGen++
+                val gen = nextPrepGen.getAndIncrement()
                 _slots.update { cur ->
                     val prev = cur[slotId]
                     cur + (
@@ -254,12 +254,15 @@ class DialbirdStoreJvmTest {
 
     @Test
     fun initializesUpdatesStateAndOpensSlotOnPureJvm() = runBlocking {
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-store-jvm-main") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dialbird-store-jvm-main").apply { isDaemon = true }
+        }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         var tempDir: java.io.File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
         var store: DialbirdStore? = null
+        var primaryFailure: Throwable? = null
         try {
             Dispatchers.setMain(mainDispatcher)
             val dir = Files.createTempDirectory("dialbird-store-jvm-").toFile().also { tempDir = it }
@@ -337,11 +340,7 @@ class DialbirdStoreJvmTest {
             withTimeout(10_000) {
                 createdStore.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-1" }
             }
-            withTimeout(10_000) {
-                while (fakeEngine.openedCalls.isEmpty()) {
-                    kotlinx.coroutines.yield()
-                }
-            }
+            assertTrue(awaitCondition(10_000L) { fakeEngine.openedCalls.isNotEmpty() })
 
             val call = fakeEngine.openedCalls.first()
             assertEquals(0, call.slotId)
@@ -351,17 +350,40 @@ class DialbirdStoreJvmTest {
             assertEquals("DialbirdDesktop/1.0", call.request.userAgent)
             assertTrue(createdStore.uiState.value.singlePlayer.isSinglePlayerOpen)
             assertEquals("ch-1", createdStore.uiState.value.singlePlayer.activeChannelId)
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
-            runCatching {
-                withContext(NonCancellable) {
-                    store?.onCleared()
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            var teardownFailure: Throwable? = null
+            try {
+                val curDb = db
+                val curScope = parentScope
+                if (curDb != null && curScope != null) {
+                    closeDatabaseAfterWork(
+                        scope = curScope,
+                        db = curDb,
+                        store = store,
+                        onBeforeJoin = { withContext(mainDispatcher) { store?.onCleared() } },
+                    )
+                } else {
+                    withContext(NonCancellable) {
+                        withContext(mainDispatcher) { store?.onCleared() }
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                        store?.awaitDetachedShutdownWork()
+                    }
+                    db?.close()
                 }
+            } catch (t: Throwable) {
+                teardownFailure = t
+            } finally {
+                Dispatchers.resetMain()
+                mainExecutor.shutdownNow()
+                runCatching { tempDir?.deleteRecursively() }
             }
-            runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            runCatching { tempDir?.deleteRecursively() }
+            if (teardownFailure != null) {
+                val primary = primaryFailure
+                if (primary != null) primary.addSuppressed(teardownFailure) else throw teardownFailure
+            }
         }
     }
 
@@ -388,12 +410,15 @@ class DialbirdStoreJvmTest {
             parentScope: CoroutineScope,
         ) -> Unit,
     ) = runBlocking {
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-store-jvm-main") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dialbird-store-jvm-main").apply { isDaemon = true }
+        }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         var tempDir: java.io.File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
         var store: DialbirdStore? = null
+        var primaryFailure: Throwable? = null
         try {
             Dispatchers.setMain(mainDispatcher)
             val dir = Files.createTempDirectory("dialbird-store-jvm-").toFile().also { tempDir = it }
@@ -448,17 +473,40 @@ class DialbirdStoreJvmTest {
             }
             createdStore.onForegroundStart()
             block(createdStore, fakeEngine, openedDb, prefs, activeScope)
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
-            runCatching {
-                withContext(NonCancellable) {
-                    store?.onCleared()
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            var teardownFailure: Throwable? = null
+            try {
+                val curDb = db
+                val curScope = parentScope
+                if (curDb != null && curScope != null) {
+                    closeDatabaseAfterWork(
+                        scope = curScope,
+                        db = curDb,
+                        store = store,
+                        onBeforeJoin = { withContext(mainDispatcher) { store?.onCleared() } },
+                    )
+                } else {
+                    withContext(NonCancellable) {
+                        withContext(mainDispatcher) { store?.onCleared() }
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                        store?.awaitDetachedShutdownWork()
+                    }
+                    db?.close()
                 }
+            } catch (t: Throwable) {
+                teardownFailure = t
+            } finally {
+                Dispatchers.resetMain()
+                mainExecutor.shutdownNow()
+                runCatching { tempDir?.deleteRecursively() }
             }
-            runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            runCatching { tempDir?.deleteRecursively() }
+            if (teardownFailure != null) {
+                val primary = primaryFailure
+                if (primary != null) primary.addSuppressed(teardownFailure) else throw teardownFailure
+            }
         }
     }
 
@@ -624,13 +672,12 @@ class DialbirdStoreJvmTest {
                         httpStatusCode = 456,
                     ),
                 )
-                withTimeout(5_000) {
-                    while (engine.openedCalls.size == opensBefore &&
-                        store.uiState.value.singlePlayer.errorMessage == null
-                    ) {
-                        kotlinx.coroutines.yield()
-                    }
-                }
+                assertTrue(
+                    awaitCondition(5_000L) {
+                        engine.openedCalls.size != opensBefore ||
+                            store.uiState.value.singlePlayer.errorMessage != null
+                    },
+                )
             }
 
             withTimeout(10_000) {
@@ -660,7 +707,9 @@ class DialbirdStoreJvmTest {
             }
             engine.focusedAudioCalls.clear()
 
-            val bgExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "bg-player-callback") }
+            val bgExecutor = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "bg-player-callback").apply { isDaemon = true }
+            }
             try {
                 bgExecutor.submit {
                     engine.emitStreamUnavailable(0, PlaybackErrorCode.UNAVAILABLE, "Stream failed")
@@ -834,9 +883,7 @@ class DialbirdStoreJvmTest {
             withTimeout(10_000) { gate1Started.await() }
             store.openChannelInSinglePlayer(ch2)
 
-            withTimeout(10_000) {
-                while (engine.openedCalls.none { it.config.channelId == "ch-2" }) kotlinx.coroutines.yield()
-            }
+            assertTrue(awaitCondition(10_000L) { engine.openedCalls.any { it.config.channelId == "ch-2" } })
             gate1.complete(Unit)
             // Resume after the stale continuation on the store’s own single-thread executor.
             withContext(Dispatchers.Main) {}

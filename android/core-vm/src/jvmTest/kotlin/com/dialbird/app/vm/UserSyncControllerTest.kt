@@ -2,6 +2,8 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UserSyncStatus
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -103,8 +105,8 @@ class UserSyncControllerTest {
 
     @Test
     fun concurrentTestConnectionGenGuardPreventsStaleFinallyFromClearingIsTesting(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-gen-main") }
-        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "usersync-gen-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-gen-main").apply { isDaemon = true } }
+        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "usersync-gen-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -184,8 +186,8 @@ class UserSyncControllerTest {
 
     @Test
     fun clearUserSyncConfigResetsLastSyncTimestampSummaryAndError(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-clear-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-clear-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-clear-main").apply { isDaemon = true } }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-clear-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -267,11 +269,13 @@ class UserSyncControllerTest {
     private fun runClearRace(blocked: Boolean, failTimestamp: Boolean = false): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-usersync-clear-race-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-race-main") }
-        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "usersync-race-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-race-main").apply { isDaemon = true } }
+        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "usersync-race-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)
+        var okClient: OkHttpClient? = null
+        var controller: UserSyncController? = null
         try {
             val remoteStorage = ConcurrentHashMap<String, String>()
             val putEntered = CountDownLatch(1)
@@ -296,12 +300,13 @@ class UserSyncControllerTest {
                     else -> emptyResponse(req, 405)
                 }
             }
-            val httpClient = IptvHttpClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val rawOkClient = OkHttpClient.Builder().addInterceptor(interceptor).build().also { okClient = it }
+            val httpClient = IptvHttpClient(rawOkClient)
             val secrets = InMemorySecretStore()
             val ui = FakeUi()
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)
             val applications = AtomicInteger()
-            val controller = UserSyncController(
+            val created = UserSyncController(
                 parent = parent,
                 ui = ui,
                 dbProvider = { db },
@@ -317,9 +322,10 @@ class UserSyncControllerTest {
                 mainImmediate = mainDispatcher,
                 strings = KeyTokenStrings,
             )
+            controller = created
 
             assertTrue(
-                controller.saveUserSyncConfig(
+                created.saveUserSyncConfig(
                     config = UserSyncConfig(
                         enabled = true,
                         backend = UserSyncBackend.WEBDAV,
@@ -335,13 +341,13 @@ class UserSyncControllerTest {
                 val current = checkNotNull(parent.coroutineContext[Job])
                 val owners = current.children.toList()
                 val before = owners.flatMap { it.children.toList() }.toSet()
-                controller.syncNowWithUserRemote()
+                created.syncNowWithUserRemote()
                 try {
                     assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
                     val sync = (owners.flatMap { it.children.toList() } - before).filter { it.isActive }
                     assertTrue(sync.isNotEmpty())
                     ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false)) }
-                    withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+                    withContext(mainDispatcher) { created.clearUserSyncConfig() }
                     assertTrue("blocked clear must leave the sync active", sync.all { it.isActive })
                     assertTrue(ui.value.userSyncStatus.isConfigured)
                 } finally {
@@ -349,7 +355,7 @@ class UserSyncControllerTest {
                 }
                 return@runBlocking
             }
-            val syncDeferred = async(ioDispatcher) { controller.syncNowWithUserRemoteAsync() }
+            val syncDeferred = async(ioDispatcher) { created.syncNowWithUserRemoteAsync() }
             assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
 
             if (failTimestamp) {
@@ -364,7 +370,7 @@ class UserSyncControllerTest {
             }
 
             // User clears sync config while the upload is mid-flight.
-            withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+            withContext(mainDispatcher) { created.clearUserSyncConfig() }
             withTimeout(5_000) { ui.flow.first { !it.userSyncStatus.isConfigured } }
             putRelease.countDown()
 
@@ -377,20 +383,27 @@ class UserSyncControllerTest {
             assertEquals("cleared config must not retain sync summary", "", status.lastSyncSummary)
             assertNull(status.lastSyncError)
         } finally {
-            withContext(NonCancellable) {
-                parent.coroutineContext[Job]?.cancelAndJoin()
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDispatcher) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDispatcher.close()
+                ioDispatcher.close()
+                mainExec.shutdownNow()
+                ioExec.shutdownNow()
+                dir.deleteRecursively()
             }
-            mainExec.shutdownNow()
-            ioExec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
         }
     }
 
     @Test
     fun saveAndClearUserSyncConfigPerformKeystoreIoStrictlyOffMainThread(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-strict-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-strict-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-strict-main").apply { isDaemon = true } }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-strict-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -460,8 +473,8 @@ class UserSyncControllerTest {
 
     @Test
     fun parentalLockedAndLockedProfilePickerBlockSaveAndClear(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-guard-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-guard-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-guard-main").apply { isDaemon = true } }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-guard-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)

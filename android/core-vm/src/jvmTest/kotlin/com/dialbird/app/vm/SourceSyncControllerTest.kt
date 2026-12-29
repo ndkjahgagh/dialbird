@@ -2,6 +2,9 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.data.config.BackgroundSyncScope
@@ -995,9 +998,14 @@ class SourceSyncControllerTest {
     private fun withExtraGuide(blockFirstGuide: Boolean, block: suspend (ExtraGuideEnv) -> Unit) = runBlocking {
         val dir = Files.createTempDirectory("dialbird-extra-guide-resume-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val exec = Executors.newFixedThreadPool(3)
-        val pool = exec.asCoroutineDispatcher()
-        val parent = CoroutineScope(SupervisorJob() + pool)
+        val threadNum = java.util.concurrent.atomic.AtomicInteger(0)
+        val mainExec = Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "src-sync-extraguide-main-${threadNum.incrementAndGet()}").apply { isDaemon = true }
+        }
+        val mainDisp = mainExec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        var okClient: okhttp3.OkHttpClient? = null
+        var controller: SourceSyncController? = null
         try {
             db.playlistSourceDao().upsert(source("s1"))
             db.playlistSourceDao().upsert(source("s2", enabled = false))
@@ -1006,23 +1014,22 @@ class SourceSyncControllerTest {
             val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
             val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
             val now = java.time.Instant.now()
-            val http = com.dialbird.app.data.ingest.IptvHttpClient(
-                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                    val path = chain.request().url.encodedPath
-                    requests += path
-                    if (blockFirstGuide && path == "/guide.xml" && requests.count { it == path } == 1) {
-                        while (!chain.call().isCanceled()) Thread.sleep(5)
-                        throw java.io.IOException("Canceled")
-                    }
-                    val body = if (path == "/guide.xml") {
-                        """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
-                    } else {
-                        "#EXTM3U\n#EXTINF:-1 tvg-id=\"tv1\" group-title=\"News\",Title tv1\nhttps://list.example.com/tv1.ts\n"
-                    }
-                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                        .code(200).message("OK").body(body.toResponseBody()).build()
-                }.build(),
-            )
+            val rawClient = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                val path = chain.request().url.encodedPath
+                requests += path
+                if (blockFirstGuide && path == "/guide.xml" && requests.count { it == path } == 1) {
+                    while (!chain.call().isCanceled()) Thread.sleep(5)
+                    throw java.io.IOException("Canceled")
+                }
+                val body = if (path == "/guide.xml") {
+                    """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
+                } else {
+                    "#EXTM3U\n#EXTINF:-1 tvg-id=\"tv1\" group-title=\"News\",Title tv1\nhttps://list.example.com/tv1.ts\n"
+                }
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }.build().also { okClient = it }
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(rawClient)
             val secrets = InMemorySecretStore().apply {
                 setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/list.m3u"))
             }
@@ -1039,17 +1046,26 @@ class SourceSyncControllerTest {
                 dbProvider = { db },
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = pool),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
-                ioDispatcher = pool,
-                mainImmediate = pool,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
+            controller = c
             block(ExtraGuideEnv(c, host, ui, requests, db, secrets))
         } finally {
-            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
-            exec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -1256,9 +1272,9 @@ class SourceSyncControllerTest {
     fun syncSingleSourcePrefixesReturnedErrorWithSourceName() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-src-sync-prefix-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "src-sync-prefix-test") }
-        val localDispatcher = exec.asCoroutineDispatcher()
+        val (exec, localDispatcher) = com.dialbird.app.newDaemonSingleThreadDispatcher("src-sync-prefix-test")
         val parent = CoroutineScope(SupervisorJob() + localDispatcher)
+        var controller: SourceSyncController? = null
         try {
             val failingSource = PlaylistSourceEntity(
                 id = "src_dream",
@@ -1284,10 +1300,11 @@ class SourceSyncControllerTest {
                 configMutex = Mutex(),
                 toasts = toasts,
                 strings = FakeStrings,
-                ioDispatcher = localDispatcher,
+                ioDispatcher = Dispatchers.IO,
                 mainImmediate = localDispatcher,
                 nowMs = { 1_700_000_000_000L },
             )
+            controller = c
             c.syncSingleSource("src_dream")
             val statusText = withTimeout(10_000) {
                 c.syncStatusText.first { it.startsWith("Dream4k: ") }
@@ -1299,12 +1316,17 @@ class SourceSyncControllerTest {
             }
             assertTrue("Expected Dream4k prefix in toast: $toastMsg", toastMsg.contains("Dream4k: "))
         } finally {
-            withContext(NonCancellable) {
-                parent.coroutineContext[Job]?.cancelAndJoin()
+            try {
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(localDispatcher) { controller?.onCleared() } },
+                )
+            } finally {
+                localDispatcher.close()
+                exec.shutdownNow()
+                dir.deleteRecursively()
             }
-            exec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
         }
     }
 
@@ -1339,9 +1361,10 @@ class SourceSyncControllerTest {
     fun a5_metadataOnlyEditTriggersNoDownloadAndPriorityRerunsDedupe() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-a5-meta-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val exec = Executors.newFixedThreadPool(2)
-        val pool = exec.asCoroutineDispatcher()
-        val parent = CoroutineScope(SupervisorJob() + pool)
+        val (mainExec, mainDisp) = com.dialbird.app.newDaemonSingleThreadDispatcher("src-sync-a5-meta-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        var okClient: okhttp3.OkHttpClient? = null
+        var controller: SourceSyncController? = null
         try {
             val s1 = source("s1").copy(priority = 10, playlistEtag = "et-1", epgEtag = "eg-1", lineupDigest = "dig-1", epgOffsetMinutes = 0)
             val s2 = source("s2").copy(priority = 20, playlistEtag = "et-2", epgEtag = "eg-2", lineupDigest = "dig-2")
@@ -1354,12 +1377,11 @@ class SourceSyncControllerTest {
                 ),
             )
             val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
-            val http = com.dialbird.app.data.ingest.IptvHttpClient(
-                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                    requests += chain.request().url.encodedPath
-                    error("metadata-only edit must not hit network")
-                }.build(),
-            )
+            val rawClient = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                requests += chain.request().url.encodedPath
+                error("metadata-only edit must not hit network")
+            }.build().also { okClient = it }
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(rawClient)
             val secrets = InMemorySecretStore().apply {
                 setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
                 setSecrets("s2", SourceSecrets(playlistUrl = "https://list.example.com/s2.m3u"))
@@ -1376,11 +1398,12 @@ class SourceSyncControllerTest {
                 dbProvider = { db },
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = pool),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
-                ioDispatcher = pool,
-                mainImmediate = pool,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
+            controller = c
             val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
             c.saveSourceWithFilterAndSync(
                 s1.copy(name = "Primary Renamed", priority = 30, epgOffsetMinutes = 60),
@@ -1403,10 +1426,18 @@ class SourceSyncControllerTest {
             assertEquals("Lower-priority s1 should now be standby", "standby", c1.visibility)
             assertEquals("Higher-priority s2 should now win", "visible", c2.visibility)
         } finally {
-            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
-            exec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -1414,33 +1445,33 @@ class SourceSyncControllerTest {
     fun a5_addingNewSourceDuringActiveSyncQueuesWithoutCancelling() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-a5-queue-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val exec = Executors.newFixedThreadPool(3)
-        val pool = exec.asCoroutineDispatcher()
-        val parent = CoroutineScope(SupervisorJob() + pool)
+        val (mainExec, mainDisp) = com.dialbird.app.newDaemonSingleThreadDispatcher("src-sync-a5-queue-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val releaseS1 = java.util.concurrent.CountDownLatch(1)
         val s1Started = java.util.concurrent.CountDownLatch(1)
         val s1Cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        var okClient: okhttp3.OkHttpClient? = null
+        var controller: SourceSyncController? = null
         try {
             db.playlistSourceDao().upsert(source("s1"))
             val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
-            val http = com.dialbird.app.data.ingest.IptvHttpClient(
-                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                    val path = chain.request().url.encodedPath
-                    requests += path
-                    if (path == "/s1.m3u") {
-                        s1Started.countDown()
-                        while (!releaseS1.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                            if (chain.call().isCanceled()) {
-                                s1Cancelled.set(true)
-                                throw java.io.IOException("Canceled")
-                            }
+            val rawClient = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                val path = chain.request().url.encodedPath
+                requests += path
+                if (path == "/s1.m3u") {
+                    s1Started.countDown()
+                    while (!releaseS1.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        if (chain.call().isCanceled()) {
+                            s1Cancelled.set(true)
+                            throw java.io.IOException("Canceled")
                         }
                     }
-                    val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
-                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                        .code(200).message("OK").body(body.toResponseBody()).build()
-                }.build(),
-            )
+                }
+                val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }.build().also { okClient = it }
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(rawClient)
             val secrets = InMemorySecretStore().apply {
                 setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
             }
@@ -1455,11 +1486,12 @@ class SourceSyncControllerTest {
                 dbProvider = { db },
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = pool),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
-                ioDispatcher = pool,
-                mainImmediate = pool,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
+            controller = c
             c.syncAllSources()
             assertTrue(s1Started.await(10, java.util.concurrent.TimeUnit.SECONDS))
 
@@ -1485,10 +1517,18 @@ class SourceSyncControllerTest {
             assertTrue(c.queuedSyncSourceIds.value.isEmpty())
         } finally {
             releaseS1.countDown()
-            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
-            exec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -1496,28 +1536,28 @@ class SourceSyncControllerTest {
     fun a5_resumeAfterEditSkipsAlreadyFinishedPlaylists() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-a5-resume-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val exec = Executors.newFixedThreadPool(3)
-        val pool = exec.asCoroutineDispatcher()
-        val parent = CoroutineScope(SupervisorJob() + pool)
+        val (mainExec, mainDisp) = com.dialbird.app.newDaemonSingleThreadDispatcher("src-sync-a5-resume-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val s2Blocked = java.util.concurrent.CountDownLatch(1)
+        var okClient: okhttp3.OkHttpClient? = null
+        var controller: SourceSyncController? = null
         try {
             db.playlistSourceDao().upsert(source("s1").copy(priority = 1))
             db.playlistSourceDao().upsert(source("s2").copy(priority = 2))
             val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
-            val http = com.dialbird.app.data.ingest.IptvHttpClient(
-                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                    val path = chain.request().url.encodedPath
-                    requests += path
-                    if (path == "/s2.m3u" && requests.count { it == "/s2.m3u" } == 1) {
-                        s2Blocked.countDown()
-                        while (!chain.call().isCanceled()) Thread.sleep(5)
-                        throw java.io.IOException("Canceled")
-                    }
-                    val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
-                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                        .code(200).message("OK").body(body.toResponseBody()).build()
-                }.build(),
-            )
+            val rawClient = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                val path = chain.request().url.encodedPath
+                requests += path
+                if (path == "/s2.m3u" && requests.count { it == "/s2.m3u" } == 1) {
+                    s2Blocked.countDown()
+                    while (!chain.call().isCanceled()) Thread.sleep(5)
+                    throw java.io.IOException("Canceled")
+                }
+                val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }.build().also { okClient = it }
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(rawClient)
             val secrets = InMemorySecretStore().apply {
                 setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
                 setSecrets("s2", SourceSecrets(playlistUrl = "https://list.example.com/s2.m3u"))
@@ -1533,11 +1573,12 @@ class SourceSyncControllerTest {
                 dbProvider = { db },
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = pool),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
-                ioDispatcher = pool,
-                mainImmediate = pool,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
+            controller = c
             c.syncAllSources()
             assertTrue(s2Blocked.await(10, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(1, requests.count { it == "/s1.m3u" })
@@ -1557,10 +1598,18 @@ class SourceSyncControllerTest {
             assertEquals("Finished s1 playlist must not be re-downloaded on resume", 1, requests.count { it == "/s1.m3u" })
             assertEquals(1, requests.count { it == "/s2-new.m3u" })
         } finally {
-            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
-            exec.shutdownNow()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -1571,31 +1620,32 @@ class SourceSyncControllerTest {
         val finished = java.util.concurrent.CountDownLatch(1)
         val customDir = Files.createTempDirectory("dialbird-p1103-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(customDir.resolve("dialbird.db"))
-        val exec = Executors.newFixedThreadPool(3)
-        val pool = exec.asCoroutineDispatcher()
-        val parent = CoroutineScope(SupervisorJob() + pool)
+        val (mainExec, mainDisp) = com.dialbird.app.newDaemonSingleThreadDispatcher("src-sync-p1103-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        val callerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        var okClient: okhttp3.OkHttpClient? = null
+        var controller: SourceSyncController? = null
         try {
             db.playlistSourceDao().upsert(source("s1"))
             db.channelDao().insertBatch(listOf(channel("tv1", "s1")))
             db.extraEpgSourceDao().upsert(extra("x", 0L).copy(epgUrl = "https://guide.example.com/guide.xml"))
             val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
             val now = java.time.Instant.now()
-            val http = com.dialbird.app.data.ingest.IptvHttpClient(
-                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                    started.countDown()
-                    while (!gate.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                        if (chain.call().isCanceled()) {
-                            cancelled.set(true)
-                            throw java.io.IOException("Canceled")
-                        }
+            val rawClient = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                started.countDown()
+                while (!gate.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (chain.call().isCanceled()) {
+                        cancelled.set(true)
+                        throw java.io.IOException("Canceled")
                     }
-                    val body = """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
-                    finished.countDown()
-                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                        .code(200).message("OK").body(body.toResponseBody()).build()
-                }.build(),
-            )
+                }
+                val body = """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
+                finished.countDown()
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }.build().also { okClient = it }
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(rawClient)
             val secrets = InMemorySecretStore()
             val c = SourceSyncController(
                 parent = parent,
@@ -1608,12 +1658,13 @@ class SourceSyncControllerTest {
                 dbProvider = { db },
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = pool),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
-                ioDispatcher = pool,
-                mainImmediate = pool,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
-            val callerJob = kotlinx.coroutines.CoroutineScope(pool).launch {
+            controller = c
+            val callerJob = callerScope.launch {
                 c.syncEpgForEditor()
             }
             assertTrue(started.await(10, java.util.concurrent.TimeUnit.SECONDS))
@@ -1628,10 +1679,19 @@ class SourceSyncControllerTest {
             withTimeout(10_000) { while (c.isSyncRunning) kotlinx.coroutines.delay(10) }
         } finally {
             gate.countDown()
-            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
-            exec.shutdownNow()
-            db.close()
-            customDir.deleteRecursively()
+            try {
+                withContext(NonCancellable) { callerScope.coroutineContext[Job]?.cancelAndJoin() }
+                com.dialbird.app.closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                customDir.deleteRecursively()
+            }
         }
     }
 

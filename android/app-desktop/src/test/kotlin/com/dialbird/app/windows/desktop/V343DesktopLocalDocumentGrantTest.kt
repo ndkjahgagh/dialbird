@@ -90,8 +90,8 @@ class V343DesktopLocalDocumentGrantTest {
                 assertFalse(DesktopLocalDocumentGrants(prefs).isGranted("https://example.invalid/list.m3u"))
             } finally {
                 bridge.close()
-                // VP3-DSK-06: close the playback engine so threads/proxy do not leak across the test JVM.
-                engine.releaseAll()
+                // VP3-DSK-06 / DSK-38: shut down the playback engine so threads/proxy/monitors do not leak across the test JVM.
+                engine.shutdown()
             }
         } finally {
             tempDir.deleteRecursively()

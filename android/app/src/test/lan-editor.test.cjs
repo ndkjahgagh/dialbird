@@ -58,10 +58,36 @@ test('normalized group movement updates only the two swapped rows', async () => 
   assert.equal(env.CAT.groups[101].groupKey,'100');
 });
 
+function extractJsFunction(source, signature) {
+  const start = source.indexOf(signature);
+  assert.notEqual(start, -1, `Could not find ${signature}`);
+  const openBrace = source.indexOf('{', start);
+  assert.notEqual(openBrace, -1, `Could not find opening brace for ${signature}`);
+  let depth = 0;
+  let quote = null;
+  for (let i = openBrace; i < source.length; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  assert.fail(`Unclosed function body for ${signature}`);
+}
+
 test('phone setup normalizes translated PIN digits before submitting', () => {
   const code = fs.readFileSync(path.join(__dirname,
     '../../../core-data/src/jvmAndAndroidMain/kotlin/com/dialbird/app/data/config/LanSetupPageRenderer.kt'), 'utf8');
-  const helper = code.slice(code.indexOf('function setupPin()'),code.indexOf('async function saveSmb()'))
+  const helper = extractJsFunction(code, 'function setupPin()')
     .replace(/\$\{jsonEscape\(.*\)\}/, '"Invalid PIN"');
   const input = {setCustomValidity(){}, reportValidity(){}, focus(){}};
   const env = {document: {getElementById: () => input}};
@@ -305,4 +331,73 @@ test('Enter submits only a completed keystroke, excluding composition and repeat
     env.submitOnEnter({...ev,...extra}, () => calls++);
   }
   assert.equal(calls, 1);
+});
+
+test('D37: multi-chunk group reorder records per-key previous sortOrders and restores on partial failure', async () => {
+  const env = editor();
+  // Create 2600 groups with reversed initial sortOrders so moving index 0 -> 1 produces 2600 patches (> 2500 chunk size).
+  env.CAT.groups = Array.from({length: 2600}, (_, i) => ({
+    groupKey: 'g' + i,
+    sortOrder: 3000 - i,
+    channelCount: 1,
+    hidden: false,
+  }));
+  const committedBatches = [];
+  env.api = async (p, method, body) => {
+    if (p.endsWith('/catalog')) return env.CAT;
+    if (p.endsWith('/groups')) {
+      committedBatches.push(body.patches);
+      if (committedBatches.length === 2) throw new Error('Chunk 2 failed');
+      return {ok: true};
+    }
+    return {ok: true};
+  };
+  await env.moveGrp({closest: () => ({dataset: {gk: 'g0'}})}, 1);
+  assert.equal(committedBatches.length, 2);
+  assert.equal(committedBatches[0].length, 2500);
+  assert.equal(env.UNDO.length, 1);
+  assert.equal(env.UNDO[0].groupPatches.length, 2500);
+  // First patch is g1 (new index 0, old sortOrder 2999), second is g0 (new index 1, old sortOrder 3000).
+  const byKey = Object.fromEntries(env.UNDO[0].groupPatches.map(p => [p.groupKey, p.sortOrder]));
+  assert.equal(byKey.g1, 2999);
+  assert.equal(byKey.g0, 3000);
+});
+
+test('D37: applyI18n consumes one-shot session PIN and api clears stored PIN on 401/403', async () => {
+  const page = fs.readFileSync(path.join(__dirname, '../main/assets/lan_editor.html'), 'utf8');
+  const els = Object.create(null);
+  const store = new Map([['dialbird_editor_pin', '654321']]);
+  const sessionStorage = {
+    getItem: k => store.has(k) ? store.get(k) : null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k),
+  };
+  const document = {
+    documentElement: {},
+    getElementById: id => els[id] ||= { value: '', dataset: {}, checked: false },
+    querySelectorAll: () => [],
+    createDocumentFragment: () => ({ options: [], appendChild(o) { this.options.push(o); } }),
+    createElement: () => ({}),
+  };
+  const env = {document, window: {}, sessionStorage};
+  vm.runInNewContext(page.split('<script>')[1].split('</script>')[0], env);
+  assert.equal(document.getElementById('pin').value, '654321');
+  assert.equal(sessionStorage.getItem('dialbird_editor_pin'), null);
+
+  sessionStorage.setItem('dialbird_editor_pin', '999999');
+  env.fetch = async () => ({ok: false, status: 401, text: async () => '{"error":"Unauthorized"}'});
+  await assert.rejects(() => env.api('/api/editor/catalog'), /Unauthorized/);
+  assert.equal(sessionStorage.getItem('dialbird_editor_pin'), null);
+});
+
+test('D37: undoLast drains only the active entry and preserves remaining stacked undo entries', async () => {
+  const env = editor();
+  env.api = async () => ({ok: true});
+  env.pushUndo('Older edit', [{channelId: '1', hidden: false}], []);
+  env.pushUndo('Newer edit', [{channelId: '0', hidden: false}], []);
+  assert.equal(env.UNDO.length, 2);
+  await env.undoLast();
+  assert.equal(env.UNDO.length, 1);
+  assert.equal(env.UNDO[0].label, 'Older edit');
+  assert.equal(env.CAT.channels[0].hidden, false);
 });

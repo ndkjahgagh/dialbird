@@ -685,25 +685,64 @@ class DialbirdV340AuditRemediationAndroidTest {
     // D37: lan_editor.html records per-chunk undo incrementally and drains in-place
     // -------------------------------------------------------------------------
 
+    private fun extractJsFunctionBody(js: String, signature: String): String {
+        val start = js.indexOf(signature)
+        assertTrue("Expected JS function $signature in lan_editor.html", start >= 0)
+        val openBrace = js.indexOf('{', start)
+        assertTrue("Expected opening brace for $signature", openBrace >= 0)
+        var depth = 0
+        var quote: Char? = null
+        var i = openBrace
+        while (i < js.length) {
+            val ch = js[i]
+            if (quote != null) {
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+            } else {
+                when (ch) {
+                    '\'', '"', '`' -> quote = ch
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return js.substring(start, i + 1)
+                    }
+                }
+            }
+            i++
+        }
+        error("Unclosed JS function body for $signature")
+    }
+
     @Test
     fun d37_lanEditorHtmlCommitsChunkUndoByKeyAndClearsSessionPin() {
         val appDir = com.dialbird.app.testing.DialbirdGlobalStateRule.resolveAppDir()
         val htmlFile = File(appDir, "src/main/assets/lan_editor.html")
         assertTrue("Could not locate lan_editor.html at ${htmlFile.path}", htmlFile.isFile)
+        val jsTestFile = File(appDir, "src/test/lan-editor.test.cjs")
+        assertTrue("Expected behavioral Node VM test suite at ${jsTestFile.path}", jsTestFile.isFile)
+        val jsTests = jsTestFile.readText(Charsets.UTF_8)
+        assertTrue(
+            "Expected behavioral D37 multi-chunk undo & PIN-clearing tests in lan-editor.test.cjs",
+            jsTests.contains("D37: multi-chunk group reorder") &&
+                jsTests.contains("D37: applyI18n consumes one-shot session PIN"),
+        )
 
         val js = htmlFile.readText(Charsets.UTF_8)
-        // Verify chunked commit callback and key-indexed group reorder undo (APP-P2-4, >250 groups)
-        val moveGrpBody = js.substringAfter("async function moveGrp(").substringBefore("async function saveGroupRow(")
+        // Extract function bodies via balanced braces rather than assuming neighbor function order.
+        val moveGrpBody = extractJsFunctionBody(js, "async function moveGrp(")
         assertTrue("moveGrp must index previous sortOrders by groupKey", moveGrpBody.contains("prevByKey["))
         assertTrue("moveGrp must record chunkPrev matching patches[k].groupKey", moveGrpBody.contains("chunkPrev.push(prevByKey["))
         assertFalse("moveGrp must not slice old-order prev[] by new-order chunk indices", moveGrpBody.contains("prev.slice(s,e)"))
-        // Verify one-shot sessionStorage PIN consumption & clearing on auth failure (APP-P2-4)
-        val applyI18nBody = js.substringAfter("function applyI18n()").substringBefore("function switchLanguage(")
+
+        val applyI18nBody = extractJsFunctionBody(js, "function applyI18n()")
         assertTrue("applyI18n must immediately remove one-shot dialbird_editor_pin", applyI18nBody.contains("sessionStorage.removeItem('dialbird_editor_pin')"))
-        val apiBody = js.substringAfter("async function api(").substringBefore("async function postChunks(")
+        val apiBody = extractJsFunctionBody(js, "async function api(")
         assertTrue("api() must clear stored pin on 401/403", apiBody.contains("401") && apiBody.contains("sessionStorage.removeItem('dialbird_editor_pin')"))
-        // Verify in-place undo drainage without wiping newly stacked user entries
-        val undoBody = js.substringAfter("async function undoLast()").substringBefore("applyI18n();")
+
+        val undoBody = extractJsFunctionBody(js, "async function undoLast()")
         assertTrue(undoBody.contains("while(u.channelPatches.length)"))
         assertTrue(undoBody.contains("UNDO.splice(index,1)"))
         assertFalse(js.contains("UNDO.length=0"))

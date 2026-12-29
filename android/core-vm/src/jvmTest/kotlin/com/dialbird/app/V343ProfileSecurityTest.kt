@@ -56,6 +56,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.vm.core.UiStateAccess
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -106,10 +107,11 @@ class V343ProfileSecurityTest {
     }
 
 
-    private val offlineHttp = IptvHttpClient(
-        okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
-    )
-    private val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v343-profile-main") }
+    private val offlineOkClient = okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build()
+    private val offlineHttp = IptvHttpClient(offlineOkClient)
+    private val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-v343-profile-main").apply { isDaemon = true }
+    }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
 
     @BeforeTest
@@ -120,7 +122,9 @@ class V343ProfileSecurityTest {
     @AfterTest
     fun tearDown() {
         StreamUrlResolver.resetConfiguredSecretsForTest()
+        offlineOkClient.shutdownForTest()
         Dispatchers.resetMain()
+        runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
     }
 
@@ -234,7 +238,7 @@ class V343ProfileSecurityTest {
             block(first, ::build)
         } finally {
             withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            if (db == null) runCatching { openedDb.close() }
+            if (db == null) openedDb.close()
             tempDir.deleteRecursively()
         }
     }
@@ -402,7 +406,7 @@ class V343ProfileSecurityTest {
                 assertTrue(steps.targetPin)
             }
         } finally {
-            runCatching { db.close() }
+            db.close()
             tempDir.deleteRecursively()
         }
     }
@@ -542,9 +546,12 @@ class V343ProfileSecurityTest {
             assertTrue(created.switchProfile("prof_mom", pinInput = "2222"))
             withTimeout(10_000) { created.uiState.first { it.activeProfile.id == "prof_mom" && it.lastChannelId == "ch-a" } }
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) { parentScope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -705,9 +712,12 @@ class V343ProfileSecurityTest {
             withContext(testDispatcher) { created.onForegroundStart() }
             block(StoreFixture(created, engine, platform, syncClears, prefs, tvHome))
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) { parentScope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -859,7 +869,7 @@ class V343ProfileSecurityTest {
                 assertTrue(h.controller.switchProfile(momId, pinInput = "2222"))
             }
         } finally {
-            runCatching { db.close() }
+            db.close()
             tempDir.deleteRecursively()
         }
     }
@@ -939,9 +949,9 @@ class V343ProfileSecurityTest {
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
         try {
-            var now = 1_750_000_000_000L
-            var uptime = 2L * 3_600_000L // 2 hours of Android/Apple device uptime (> 30 min max lockout)
-            val parental = ParentalControls(prefs, elapsed = { uptime }, wall = { now })
+            val now = AtomicLong(1_750_000_000_000L)
+            val uptime = AtomicLong(2L * 3_600_000L) // 2 hours of Android/Apple device uptime (> 30 min max lockout)
+            val parental = ParentalControls(prefs, elapsed = { uptime.get() }, wall = { now.get() })
             fun buildProcess(): Pair<ProfileController, MutableStateFlow<MainUiState>> {
                 val flow = MutableStateFlow(MainUiState())
                 val ui = object : UiStateAccess {
@@ -962,9 +972,9 @@ class V343ProfileSecurityTest {
                     toasts = ToastController(scope, mainImmediate = testDispatcher),
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = testDispatcher,
-                    nowMs = { now },
+                    nowMs = { now.get() },
                     defaultDispatcher = Dispatchers.Default,
-                    elapsedMs = { uptime },
+                    elapsedMs = { uptime.get() },
                 )
                 return controller to flow
             }
@@ -978,16 +988,15 @@ class V343ProfileSecurityTest {
             assertTrue((lockBeforeRestart ?: 0) > 30, "expected active 60s lockout, got $lockBeforeRestart")
 
             // Simulate process kill & immediate reopen 2s later on same device boot (high uptime).
-            now += 2_000L
-            uptime += 2_000L
+            now.addAndGet(2_000L)
+            uptime.addAndGet(2_000L)
             val (proc2, _) = buildProcess()
             proc2.initialize()
             val lockAfterRestart = proc2.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE)
             assertTrue((lockAfterRestart ?: 0) > 30, "process restart must preserve lockout, got $lockAfterRestart")
             assertFalse(proc2.switchProfile(mom.id, pinInput = "2222"), "correct PIN must still be blocked during lockout")
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tempDir.deleteRecursively()
         }
     }
@@ -1110,8 +1119,7 @@ class V343ProfileSecurityTest {
             assertTrue(UxPreferencesStore.readVodWatchlist(prefs, profileId = kid.id, includeDeleted = true).isEmpty())
             assertTrue(UxPreferencesStore.readFollowedProgrammes(prefs, profileId = kid.id, includeDeleted = true).isEmpty())
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tempDir.deleteRecursively()
         }
     }

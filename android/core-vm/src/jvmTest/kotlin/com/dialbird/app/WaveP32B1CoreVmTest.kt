@@ -40,6 +40,7 @@ import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.TvHomeHook
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +50,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,7 +58,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class WaveP32B1CoreVmTest {
 
@@ -75,17 +79,17 @@ class WaveP32B1CoreVmTest {
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots
 
-        var simulatedPositionMs: Long = 0L
-        var simulatedDurationMs: Long = 0L
-        var zeroPositionOnStop: Boolean = true
-        var ownsLease: Boolean = true
-        var prepGenCounter: Long = 0L
+        @Volatile var simulatedPositionMs: Long = 0L
+        @Volatile var simulatedDurationMs: Long = 0L
+        @Volatile var zeroPositionOnStop: Boolean = true
+        @Volatile var ownsLease: Boolean = true
+        private val prepGenCounter = AtomicLong(0L)
 
         override fun hasSlot(slotId: Int): Boolean = _slots.value.containsKey(slotId)
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                prepGenCounter += 1L
+                val gen = prepGenCounter.incrementAndGet()
                 opens += OpenCall(request.url, config.startPositionMs ?: PlaybackConstants.TIME_UNSET, config.isLive, config.channelId)
                 _slots.update { cur ->
                     cur + (slotId to PlayerSlotState(
@@ -99,7 +103,7 @@ class WaveP32B1CoreVmTest {
                         hasMediaItem = true,
                         status = SlotPlaybackStatus.READY,
                         isPlaying = config.playWhenReady,
-                        prepGen = prepGenCounter,
+                        prepGen = gen,
                         isSeekable = !config.isLive,
                         preferExtensionAudio = config.preferExtensionAudio,
                         backupDnsAttempted = config.backupDnsAttempted,
@@ -171,6 +175,7 @@ class WaveP32B1CoreVmTest {
     private fun createStore(
         db: DialbirdDatabase,
         scope: CoroutineScope,
+        mainImmediate: CoroutineDispatcher,
         engine: RecordingEngine = RecordingEngine(),
         prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
         secrets: InMemorySecretStore = InMemorySecretStore(),
@@ -209,8 +214,9 @@ class WaveP32B1CoreVmTest {
             ) = Unit
         },
         sourceSyncPlatform = sourceSyncPlatform,
-        ioDispatcher = Dispatchers.Default,
-        mainImmediate = Dispatchers.Unconfined,
+        ioDispatcher = Dispatchers.IO,
+        defaultDispatcher = Dispatchers.Default,
+        mainImmediate = mainImmediate,
         autoStartStartupLoads = false,
     )
 
@@ -268,7 +274,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m32_m46_rememberedNonLivePosition_preservedAcrossErrorStopAndRetry() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m32")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val now = System.currentTimeMillis() / 1000L
             val engine = RecordingEngine().apply { zeroPositionOnStop = true }
@@ -306,35 +314,38 @@ class WaveP32B1CoreVmTest {
             db.channelDao().insertBatch(listOf(ch))
             db.epgProgramDao().insertBatch(listOf(prog))
 
-            val store = createStore(db, scope, engine = engine, secrets = secrets)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            val created = createStore(db, scope, mainDisp, engine = engine, secrets = secrets).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
 
-            store.openCatchupProgram(ch, prog, startOver = true)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+                created.openCatchupProgram(ch, prog, startOver = true)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
 
-            // Advance to 50:00 (3,000,000 ms), render first frame, then simulate error stop that zeroes engine pos
-            engine.simulatedPositionMs = 3_000_000L
-            engine.simulatedDurationMs = 7_200_000L
-            engine.emitFirstVideoFrame(0)
-            store.singlePlayback.captureSlot0NonLivePositionBeforeStop()
-            engine.acquireSlot(0).stop(clearItems = false)
-            assertEquals(0L, engine.simulatedPositionMs)
+                // Advance to 50:00 (3,000,000 ms), render first frame, then simulate error stop that zeroes engine pos
+                engine.simulatedPositionMs = 3_000_000L
+                engine.simulatedDurationMs = 7_200_000L
+                engine.emitFirstVideoFrame(0)
+                created.singlePlayback.captureSlot0NonLivePositionBeforeStop()
+                engine.acquireSlot(0).stop(clearItems = false)
+                assertEquals(0L, engine.simulatedPositionMs)
 
-            // Retry must reopen at 3,000,000 ms instead of 0:00 (M32/M46)
-            store.retryCurrentStream()
-            withTimeout(3_000L) { while (engine.opens.size < 2) delay(10L) }
-            assertEquals(3_000_000L, engine.opens.last().startPositionMs)
+                // Retry must reopen at 3,000,000 ms instead of 0:00 (M32/M46)
+                created.retryCurrentStream()
+                withTimeout(3_000L) { while (engine.opens.size < 2) delay(10L) }
+                assertEquals(3_000_000L, engine.opens.last().startPositionMs)
 
-            // Decoder switch after zeroed position must also preserve 3,000,000 ms (M46)
-            engine.acquireSlot(0).stop(clearItems = false)
-            assertEquals(0L, engine.simulatedPositionMs)
-            store.switchSinglePlayerDecoder(VideoDecoderMode.SOFTWARE)
-            withTimeout(3_000L) { while (engine.opens.size < 3) delay(10L) }
-            assertEquals(3_000_000L, engine.opens.last().startPositionMs)
+                // Decoder switch after zeroed position must also preserve 3,000,000 ms (M46)
+                engine.acquireSlot(0).stop(clearItems = false)
+                assertEquals(0L, engine.simulatedPositionMs)
+                created.switchSinglePlayerDecoder(VideoDecoderMode.SOFTWARE)
+                withTimeout(3_000L) { while (engine.opens.size < 3) delay(10L) }
+                assertEquals(3_000_000L, engine.opens.last().startPositionMs)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -345,7 +356,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m33_m34_m103_truncatedUnknownDurationCatchup_preservesProgressAndPlayReopensAtInterruptedPos() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m33")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val now = System.currentTimeMillis() / 1000L
             val engine = RecordingEngine()
@@ -383,34 +396,37 @@ class WaveP32B1CoreVmTest {
             db.channelDao().insertBatch(listOf(ch))
             db.epgProgramDao().insertBatch(listOf(prog))
 
-            val store = createStore(db, scope, engine = engine, secrets = secrets)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            val created = createStore(db, scope, mainDisp, engine = engine, secrets = secrets).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
 
-            store.openCatchupProgram(ch, prog, startOver = true)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+                created.openCatchupProgram(ch, prog, startOver = true)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
 
-            // Simulate libmpv unknown duration (0) ending early at 20:00 (1,200,000 ms < 90% of 3,600,000 ms)
-            engine.simulatedDurationMs = 0L
-            engine.simulatedPositionMs = 1_200_000L
-            engine.emitFirstVideoFrame(0)
-            engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = true, isPlaying = false) }
+                // Simulate libmpv unknown duration (0) ending early at 20:00 (1,200,000 ms < 90% of 3,600,000 ms)
+                engine.simulatedDurationMs = 0L
+                engine.simulatedPositionMs = 1_200_000L
+                engine.emitFirstVideoFrame(0)
+                engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = true, isPlaying = false) }
 
-            store.singlePlayback.handleSlotStreamEnded(0)
-            assertNotNull("Interrupted position must be recorded for non-Plex catch-up (M33)", store.singlePlayback.interruptedPosition)
-            assertEquals(1_200_000L, store.singlePlayback.interruptedPosition!!.second)
-            assertEquals("Up Next countdown must NOT start on truncated catch-up (M34)", 0, store.uiState.value.singlePlayer.upNextCountdownSec)
+                created.singlePlayback.handleSlotStreamEnded(0)
+                assertNotNull("Interrupted position must be recorded for non-Plex catch-up (M33)", created.singlePlayback.interruptedPosition)
+                assertEquals(1_200_000L, created.singlePlayback.interruptedPosition!!.second)
+                assertEquals("Up Next countdown must NOT start on truncated catch-up (M34)", 0, created.uiState.value.singlePlayer.upNextCountdownSec)
 
-            // Now simulate pressing Play from ENDED (M103): must reopen target at 1,200,000 ms instead of seekTo(0)
-            engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = false) }
-            val opensBefore = engine.opens.size
-            store.resumeSinglePlayerIfPaused()
-            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(10L) }
-            assertEquals(1_200_000L, engine.opens.last().startPositionMs)
-            assertTrue("Should reopen via starter instead of seeking unloaded libmpv handle to 0", engine.seeks.isEmpty())
+                // Now simulate pressing Play from ENDED (M103): must reopen target at 1,200,000 ms instead of seekTo(0)
+                engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = false) }
+                val opensBefore = engine.opens.size
+                created.resumeSinglePlayerIfPaused()
+                withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(10L) }
+                assertEquals(1_200_000L, engine.opens.last().startPositionMs)
+                assertTrue("Should reopen via starter instead of seeking unloaded libmpv handle to 0", engine.seeks.isEmpty())
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -421,7 +437,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m81_resumeIndexCoversBeyond30ItemsWhileContinueWatchingStaysCappedAt30() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m81")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val nowMs = System.currentTimeMillis()
             val rows = (1..35).map { idx ->
@@ -438,23 +456,26 @@ class WaveP32B1CoreVmTest {
             }
             db.playbackProgressDao().upsertAll(rows)
 
-            val store = createStore(db, scope)
-            store.catalogProjection.reloadProfileScopedState("default")
-            assertEquals(30, store.catalogProjection.rawContinueWatching.size)
-            assertEquals(35, store.catalogProjection.allProgressByKey.size)
-            val projected = store.catalogProjection.projectWatchProgress(store.uiState.value, store.catalogProjection.allProgressRows)
-            assertEquals(30, projected.continueWatching.size)
-            assertEquals(35, projected.progressByKey.size)
+            val created = createStore(db, scope, mainDisp).also { store = it }
+            withContext(mainDisp) {
+                created.catalogProjection.reloadProfileScopedState("default")
+                assertEquals(30, created.catalogProjection.rawContinueWatching.size)
+                assertEquals(35, created.catalogProjection.allProgressByKey.size)
+                val projected = created.catalogProjection.projectWatchProgress(created.uiState.value, created.catalogProjection.allProgressRows)
+                assertEquals(30, projected.continueWatching.size)
+                assertEquals(35, projected.progressByKey.size)
 
-            // Item #35 is outside the 30 most recent, yet resolveResumablePositionMs & getSavedWatchProgress find it!
-            val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
-            val pos = store.singlePlayback.resolveResumablePositionMs(oldestKey)
-            assertTrue("Expected positive resume position for 35th item, got $pos", pos > 0L)
-            val saved = store.getSavedWatchProgress("iptv_vod", "vod-35")
-            assertNotNull(saved)
-            assertEquals("vod-35", saved!!.itemId)
+                // Item #35 is outside the 30 most recent, yet resolveResumablePositionMs & getSavedWatchProgress find it!
+                val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
+                val pos = created.singlePlayback.resolveResumablePositionMs(oldestKey)
+                assertTrue("Expected positive resume position for 35th item, got $pos", pos > 0L)
+                val saved = created.getSavedWatchProgress("iptv_vod", "vod-35")
+                assertNotNull(saved)
+                assertEquals("vod-35", saved!!.itemId)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -465,41 +486,46 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m83_playAndSeekCancelActiveUpNextCountdown() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m83")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val engine = RecordingEngine()
-            val store = createStore(db, scope, engine = engine)
-            store.hostLifecycle.isHostForeground = true
-            engine.acquireSlot(0).open(
-                ResolvedPlaybackRequest(url = "https://example.com/ep1.mp4", userAgent = ""),
-                SlotPlaybackConfig(channelId = "ep-1", isLive = false, playWhenReady = false),
-            )
-            engine.simulatedDurationMs = 1_800_000L
-            engine.simulatedPositionMs = 1_790_000L
-
-            store.mutableUiState.update { cur ->
-                cur.copy(
-                    singlePlayer = cur.singlePlayer.copy(
-                        isSinglePlayerOpen = true,
-                        isLiveStream = false,
-                        activeChannelId = "ep-1",
-                        isPaused = true,
-                        upNextCountdownSec = 8,
-                        nextEpisodeTitle = "Episode 2",
-                    ),
+            val created = createStore(db, scope, mainDisp, engine = engine).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                engine.acquireSlot(0).open(
+                    ResolvedPlaybackRequest(url = "https://example.com/ep1.mp4", userAgent = ""),
+                    SlotPlaybackConfig(channelId = "ep-1", isLive = false, playWhenReady = false),
                 )
-            }
-            store.seekRelativeSinglePlayer(-15_000L)
-            assertEquals(0, store.uiState.value.singlePlayer.upNextCountdownSec)
+                engine.simulatedDurationMs = 1_800_000L
+                engine.simulatedPositionMs = 1_790_000L
 
-            // Restore countdown and verify seekToSinglePlayer cancels it too
-            store.mutableUiState.update { cur ->
-                cur.copy(singlePlayer = cur.singlePlayer.copy(upNextCountdownSec = 7))
+                created.mutableUiState.update { cur ->
+                    cur.copy(
+                        singlePlayer = cur.singlePlayer.copy(
+                            isSinglePlayerOpen = true,
+                            isLiveStream = false,
+                            activeChannelId = "ep-1",
+                            isPaused = true,
+                            upNextCountdownSec = 8,
+                            nextEpisodeTitle = "Episode 2",
+                        ),
+                    )
+                }
+                created.seekRelativeSinglePlayer(-15_000L)
+                assertEquals(0, created.uiState.value.singlePlayer.upNextCountdownSec)
+
+                // Restore countdown and verify seekToSinglePlayer cancels it too
+                created.mutableUiState.update { cur ->
+                    cur.copy(singlePlayer = cur.singlePlayer.copy(upNextCountdownSec = 7))
+                }
+                created.seekToSinglePlayer(1_500_000L)
+                assertEquals(0, created.uiState.value.singlePlayer.upNextCountdownSec)
             }
-            store.seekToSinglePlayer(1_500_000L)
-            assertEquals(0, store.uiState.value.singlePlayer.upNextCountdownSec)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -510,7 +536,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m157_backgroundLiveAudio_reloadsOnCleanEofAndStopsAfterBudgetExhausted() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m157")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val engine = RecordingEngine()
             val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
@@ -524,31 +552,34 @@ class WaveP32B1CoreVmTest {
             db.playlistSourceDao().upsert(src)
             db.channelDao().insertBatch(listOf(ch))
 
-            val store = createStore(db, scope, engine = engine)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            val created = createStore(db, scope, mainDisp, engine = engine).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
 
-            store.openChannelInSinglePlayer(ch)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+                created.openChannelInSinglePlayer(ch)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
 
-            // Move to background with live audio active
-            store.hostLifecycle.isHostForeground = false
-            store.hostLifecycle.backgroundLiveAudioActive = true
+                // Move to background with live audio active
+                created.hostLifecycle.isHostForeground = false
+                created.hostLifecycle.backgroundLiveAudioActive = true
 
-            // First clean EOF -> must stay active and schedule a reload (not stop background audio)
-            val opensBefore = engine.opens.size
-            store.singlePlayback.handleSlotStreamEnded(0)
-            assertTrue("Background live audio should stay active after first clean EOF", store.hostLifecycle.backgroundLiveAudioActive)
-            assertEquals(1, store.singlePlayback.backgroundLiveAudioReloadCount)
-            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+                // First clean EOF -> must stay active and schedule a reload (not stop background audio)
+                val opensBefore = engine.opens.size
+                created.singlePlayback.handleSlotStreamEnded(0)
+                assertTrue("Background live audio should stay active after first clean EOF", created.hostLifecycle.backgroundLiveAudioActive)
+                assertEquals(1, created.singlePlayback.backgroundLiveAudioReloadCount)
+                withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
 
-            // Once reload budget is exhausted, clean EOF stops background live audio cleanly
-            store.singlePlayback.backgroundLiveAudioReloadCount = com.dialbird.app.store.SinglePlaybackRecoveryDelegate.MAX_BG_LIVE_RELOADS
-            store.singlePlayback.handleSlotStreamEnded(0)
-            assertFalse("Background live audio should stop once reload budget is exhausted", store.hostLifecycle.backgroundLiveAudioActive)
+                // Once reload budget is exhausted, clean EOF stops background live audio cleanly
+                created.singlePlayback.backgroundLiveAudioReloadCount = com.dialbird.app.store.SinglePlaybackRecoveryDelegate.MAX_BG_LIVE_RELOADS
+                created.singlePlayback.handleSlotStreamEnded(0)
+                assertFalse("Background live audio should stop once reload budget is exhausted", created.hostLifecycle.backgroundLiveAudioActive)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -559,11 +590,13 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m186_offlineNetworkError_waitsWithoutPoisoningFeedHealthAndReopensOnConnectivityRestore() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m186")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
-            var online = true
+            val online = AtomicBoolean(true)
             val syncPlatform = object : SourceSyncPlatform by JvmSourceSyncPlatform() {
-                override fun hasInternetCapability(): Boolean = online
+                override fun hasInternetCapability(): Boolean = online.get()
             }
             val engine = RecordingEngine()
             val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
@@ -577,40 +610,45 @@ class WaveP32B1CoreVmTest {
             db.playlistSourceDao().upsert(src)
             db.channelDao().insertBatch(listOf(ch))
 
-            val store = createStore(db, scope, engine = engine, sourceSyncPlatform = syncPlatform)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            val created = createStore(db, scope, mainDisp, engine = engine, sourceSyncPlatform = syncPlatform).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
 
-            store.openChannelInSinglePlayer(ch)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+                created.openChannelInSinglePlayer(ch)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
 
-            // Device goes offline and slot 0 reports a NETWORK error
-            online = false
-            store.singlePlayback.handleSlotPlayerError(
-                0,
-                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE),
-            )
-            assertTrue("Should enter waitingForConnectivitySlot0 while offline", store.singlePlayback.waitingForConnectivitySlot0)
-            assertTrue("Feed health must NOT be poisoned while device is offline", store.uiState.value.unhealthyChannelIds.isEmpty())
-            assertTrue(store.uiState.value.singlePlayer.isBuffering)
+                // Device goes offline and slot 0 reports a NETWORK error
+                online.set(false)
+                created.singlePlayback.handleSlotPlayerError(
+                    0,
+                    SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE),
+                )
+                assertTrue("Should enter waitingForConnectivitySlot0 while offline", created.singlePlayback.waitingForConnectivitySlot0)
+                assertTrue("Feed health must NOT be poisoned while device is offline", created.uiState.value.unhealthyChannelIds.isEmpty())
+                assertTrue(created.uiState.value.singlePlayer.isBuffering)
 
-            // Connectivity returns -> reopens exact same channel automatically
-            online = true
-            val opensBefore = engine.opens.size
-            store.onConnectivityRestored()
-            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
-            assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
-            assertEquals("ch-net", engine.opens.last().channelId)
+                // Connectivity returns -> reopens exact same channel automatically
+                online.set(true)
+                val opensBefore = engine.opens.size
+                created.onConnectivityRestored()
+                withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+                assertFalse(created.singlePlayback.waitingForConnectivitySlot0)
+                assertEquals("ch-net", engine.opens.last().channelId)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
     @Test
     fun offlineProxyFailure_waitsAndReopensWhenTheHostReportsThePathIsBack() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-proxy")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val gate = HostConnectivityGate()
             val syncPlatform = object : SourceSyncPlatform by JvmSourceSyncPlatform() {
@@ -627,28 +665,31 @@ class WaveP32B1CoreVmTest {
             )
             db.playlistSourceDao().upsert(src)
             db.channelDao().insertBatch(listOf(ch))
-            val store = createStore(db, scope, engine = engine, sourceSyncPlatform = syncPlatform)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
-            store.openChannelInSinglePlayer(ch)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+            val created = createStore(db, scope, mainDisp, engine = engine, sourceSyncPlatform = syncPlatform).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+                created.openChannelInSinglePlayer(ch)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
 
-            gate.update(false)
-            store.singlePlayback.handleSlotPlayerError(
-                0,
-                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = gate.providerHttpStatus(502)),
-            )
-            assertTrue(store.singlePlayback.waitingForConnectivitySlot0)
-            assertTrue(store.uiState.value.unhealthyChannelIds.isEmpty())
+                gate.update(false)
+                created.singlePlayback.handleSlotPlayerError(
+                    0,
+                    SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = gate.providerHttpStatus(502)),
+                )
+                assertTrue(created.singlePlayback.waitingForConnectivitySlot0)
+                assertTrue(created.uiState.value.unhealthyChannelIds.isEmpty())
 
-            val opensBefore = engine.opens.size
-            if (gate.update(true)) store.onConnectivityRestored()
-            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
-            assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
-            assertEquals("ch-proxied", engine.opens.last().channelId)
+                val opensBefore = engine.opens.size
+                if (gate.update(true)) created.onConnectivityRestored()
+                withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+                assertFalse(created.singlePlayback.waitingForConnectivitySlot0)
+                assertEquals("ch-proxied", engine.opens.last().channelId)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -659,12 +700,14 @@ class WaveP32B1CoreVmTest {
     @Test
     fun p14_watchNextSync_throttledDuringActiveNonLivePlaybackAndFlushedOnPause() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-p14")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val publishCalls = AtomicInteger(0)
-            var fakeElapsedMs = 10_000L
+            val fakeElapsedMs = AtomicLong(10_000L)
             val platform = object : StorePlatformHost by JvmStorePlatformHost() {
-                override fun elapsedRealtimeMs(): Long = fakeElapsedMs
+                override fun elapsedRealtimeMs(): Long = fakeElapsedMs.get()
             }
             val tvHook = object : TvHomeHook {
                 override val isSupported: Boolean = true
@@ -689,57 +732,61 @@ class WaveP32B1CoreVmTest {
                 }
             }
             val engine = RecordingEngine()
-            val store = createStore(db, scope, engine = engine, storePlatform = platform, tvHomeHook = tvHook)
-            store.catalogProjection.hasLoadedRecordings = true
-            store.catalogProjection.hasLoadedReplays = true
-            store.mutableUiState.update { it.copy(hasLoadedCatalog = true) }
+            val created = createStore(db, scope, mainDisp, engine = engine, storePlatform = platform, tvHomeHook = tvHook).also { store = it }
+            withContext(mainDisp) {
+                created.catalogProjection.hasLoadedRecordings = true
+                created.catalogProjection.hasLoadedReplays = true
+                created.mutableUiState.update { it.copy(hasLoadedCatalog = true) }
 
-            val item = PlaybackProgressEntity(
-                profileId = "default",
-                itemKey = "replay:r1",
-                itemType = "replay",
-                itemId = "r1",
-                title = "Replay 1",
-                positionMs = 60_000L,
-                durationMs = 3_600_000L,
-                updatedAtEpochMs = 1_700_000_000_000L,
-            )
-            store.catalogProjection.rawContinueWatching = listOf(item)
-
-            // Initial publish succeeds
-            store.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item))
-            withTimeout(2_000L) { while (publishCalls.get() < 1) delay(20L) }
-            assertEquals(1, publishCalls.get())
-
-            // Simulate active non-live playback on slot 0
-            engine.acquireSlot(0).open(
-                ResolvedPlaybackRequest(url = "https://example.com/replay.mp4", userAgent = ""),
-                SlotPlaybackConfig(channelId = "r1", isLive = false, playWhenReady = true),
-            )
-            store.mutableUiState.update { cur ->
-                cur.copy(
-                    singlePlayer = cur.singlePlayer.copy(
-                        isSinglePlayerOpen = true,
-                        isLiveStream = false,
-                        isPaused = false,
-                    ),
+                val item = PlaybackProgressEntity(
+                    profileId = "default",
+                    itemKey = "replay:r1",
+                    itemType = "replay",
+                    itemId = "r1",
+                    title = "Replay 1",
+                    positionMs = 60_000L,
+                    durationMs = 3_600_000L,
+                    updatedAtEpochMs = 1_700_000_000_000L,
                 )
+                created.catalogProjection.rawContinueWatching = listOf(item)
+
+                // Initial publish succeeds
+                created.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item))
+                withTimeout(2_000L) { while (publishCalls.get() < 1) delay(20L) }
+                assertEquals(1, publishCalls.get())
+
+                // Simulate active non-live playback on slot 0
+                engine.acquireSlot(0).open(
+                    ResolvedPlaybackRequest(url = "https://example.com/replay.mp4", userAgent = ""),
+                    SlotPlaybackConfig(channelId = "r1", isLive = false, playWhenReady = true),
+                )
+                created.mutableUiState.update { cur ->
+                    cur.copy(
+                        singlePlayer = cur.singlePlayer.copy(
+                            isSinglePlayerOpen = true,
+                            isLiveStream = false,
+                            isPaused = false,
+                        ),
+                    )
+                }
+
+                // 10 s later: throttled!
+                fakeElapsedMs.addAndGet(10_000L)
+                val priorJobs = created.jobs.activeTrackedSnapshot().toSet()
+                created.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item.copy(positionMs = 70_000L)))
+                assertTrue(created.catalogProjection.pendingWatchNextDeferred)
+                withTimeout(5_000L) { (created.jobs.activeTrackedSnapshot() - priorJobs).forEach { it.join() } }
+                assertEquals("Watch Next should NOT publish every 10 s during active non-live playback", 1, publishCalls.get())
+
+                // Flushing on pause publishes immediately
+                created.catalogProjection.flushDeferredTvHomeWatchNextSync()
+                withTimeout(2_000L) { while (publishCalls.get() < 2) delay(20L) }
+                assertEquals(2, publishCalls.get())
+                assertFalse(created.catalogProjection.pendingWatchNextDeferred)
             }
-
-            // 10 s later: throttled!
-            fakeElapsedMs += 10_000L
-            store.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item.copy(positionMs = 70_000L)))
-            assertTrue(store.catalogProjection.pendingWatchNextDeferred)
-            delay(500L)
-            assertEquals("Watch Next should NOT publish every 10 s during active non-live playback", 1, publishCalls.get())
-
-            // Flushing on pause publishes immediately
-            store.catalogProjection.flushDeferredTvHomeWatchNextSync()
-            withTimeout(2_000L) { while (publishCalls.get() < 2) delay(20L) }
-            assertEquals(2, publishCalls.get())
-            assertFalse(store.catalogProjection.pendingWatchNextDeferred)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -750,7 +797,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m092_progressByKeyPreservesAll35RowsAcrossRecordingsDownloadsCatalogAndParentRules() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m092")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val nowMs = System.currentTimeMillis()
             val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
@@ -778,65 +827,68 @@ class WaveP32B1CoreVmTest {
             }
             db.playbackProgressDao().upsertAll(rows)
 
-            val store = createStore(db, scope)
-            store.catalogProjection.observeDatabase()
-            store.catalogProjection.reloadProfileScopedState("default")
-            val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
-            withTimeout(5_000L) {
-                while (store.uiState.value.progressByKey.size < 35) delay(15L)
+            val created = createStore(db, scope, mainDisp).also { store = it }
+            withContext(mainDisp) {
+                created.catalogProjection.observeDatabase()
+                created.catalogProjection.reloadProfileScopedState("default")
+                val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
+                withTimeout(5_000L) {
+                    while (created.uiState.value.progressByKey.size < 35) delay(15L)
+                }
+                assertEquals(30, created.uiState.value.continueWatching.size)
+                assertTrue(oldestKey in created.uiState.value.progressByKey)
+
+                // Trigger recording observer projection
+                db.recordingDao().insert(
+                    Recording(
+                        id = "rec-m092",
+                        channelId = ch.channelId,
+                        sourceId = src.id,
+                        channelTitle = ch.title,
+                        groupKey = "News",
+                        feedKey = ch.canonicalKey,
+                        title = "Recorded Show",
+                        startMs = nowMs - 3_600_000L,
+                        endMs = nowMs - 1_800_000L,
+                        status = Recording.COMPLETE,
+                    ),
+                )
+                withTimeout(5_000L) { while (created.uiState.value.recordings.isEmpty()) delay(15L) }
+                assertEquals(30, created.uiState.value.continueWatching.size)
+                assertEquals(35, created.uiState.value.progressByKey.size)
+                assertTrue(oldestKey in created.uiState.value.progressByKey)
+
+                // Trigger download observer projection
+                db.vodDownloadDao().upsert(
+                    VodDownloadEntity(
+                        downloadId = "dl-m092",
+                        profileId = "default",
+                        sourceId = src.id,
+                        itemKind = "iptv_movie",
+                        itemId = "vod-1",
+                        title = "Movie 1",
+                        streamRef = "https://example.invalid/m1.mp4",
+                        localPath = "/tmp/m1.mp4",
+                        status = VodDownloadEntity.STATUS_COMPLETED,
+                    ),
+                )
+                withTimeout(5_000L) { while (created.uiState.value.vodDownloads.isEmpty()) delay(15L) }
+                assertEquals(30, created.uiState.value.continueWatching.size)
+                assertEquals(35, created.uiState.value.progressByKey.size)
+
+                // Trigger catalog projection & applyParentRules
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                assertEquals(30, created.uiState.value.continueWatching.size)
+                assertEquals(35, created.uiState.value.progressByKey.size)
+
+                created.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true))
+                assertEquals(30, created.uiState.value.continueWatching.size)
+                assertEquals(35, created.uiState.value.progressByKey.size)
+                assertTrue(created.singlePlayback.resolveResumablePositionMs(oldestKey) > 0L)
             }
-            assertEquals(30, store.uiState.value.continueWatching.size)
-            assertTrue(oldestKey in store.uiState.value.progressByKey)
-
-            // Trigger recording observer projection
-            db.recordingDao().insert(
-                Recording(
-                    id = "rec-m092",
-                    channelId = ch.channelId,
-                    sourceId = src.id,
-                    channelTitle = ch.title,
-                    groupKey = "News",
-                    feedKey = ch.canonicalKey,
-                    title = "Recorded Show",
-                    startMs = nowMs - 3_600_000L,
-                    endMs = nowMs - 1_800_000L,
-                    status = Recording.COMPLETE,
-                ),
-            )
-            withTimeout(5_000L) { while (store.uiState.value.recordings.isEmpty()) delay(15L) }
-            assertEquals(30, store.uiState.value.continueWatching.size)
-            assertEquals(35, store.uiState.value.progressByKey.size)
-            assertTrue(oldestKey in store.uiState.value.progressByKey)
-
-            // Trigger download observer projection
-            db.vodDownloadDao().upsert(
-                VodDownloadEntity(
-                    downloadId = "dl-m092",
-                    profileId = "default",
-                    sourceId = src.id,
-                    itemKind = "iptv_movie",
-                    itemId = "vod-1",
-                    title = "Movie 1",
-                    streamRef = "https://example.invalid/m1.mp4",
-                    localPath = "/tmp/m1.mp4",
-                    status = VodDownloadEntity.STATUS_COMPLETED,
-                ),
-            )
-            withTimeout(5_000L) { while (store.uiState.value.vodDownloads.isEmpty()) delay(15L) }
-            assertEquals(30, store.uiState.value.continueWatching.size)
-            assertEquals(35, store.uiState.value.progressByKey.size)
-
-            // Trigger catalog projection & applyParentRules
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            assertEquals(30, store.uiState.value.continueWatching.size)
-            assertEquals(35, store.uiState.value.progressByKey.size)
-
-            store.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true))
-            assertEquals(30, store.uiState.value.continueWatching.size)
-            assertEquals(35, store.uiState.value.progressByKey.size)
-            assertTrue(store.singlePlayback.resolveResumablePositionMs(oldestKey) > 0L)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -847,7 +899,9 @@ class WaveP32B1CoreVmTest {
     @Test
     fun m097_liveTuneBlocksOverRatedBroadcastExcludedFromFilteredUiEpg() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32b1-m097")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val nowSec = System.currentTimeMillis() / 1000L
             val engine = RecordingEngine()
@@ -879,30 +933,33 @@ class WaveP32B1CoreVmTest {
                 setPin("1234")
                 save(ParentRules(enabled = true, unlocked = false, maxRating = "PG"))
             }
-            val store = createStore(db, scope, engine = engine, prefs = prefs)
-            store.hostLifecycle.isHostForeground = true
-            store.parentalSession.applyParentRules(parental.rules())
-            store.catalogProjection.reloadCatalogFromDb(force = true)
-            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            val created = createStore(db, scope, mainDisp, engine = engine, prefs = prefs).also { store = it }
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
+                created.parentalSession.applyParentRules(parental.rules())
+                created.catalogProjection.reloadCatalogFromDb(force = true)
+                withTimeout(5_000L) { while (created.uiState.value.visibleChannels.isEmpty()) delay(15L) }
 
-            // Filtered UI EPG omits the TV-MA programme, yet live tune MUST still inspect unfiltered EPG and block!
-            val filteredUiPrograms = store.epgGuide.queryChannelPrograms(listOf(ch), nowSec - 1_800L, nowSec + 3_600L)[ch.channelId].orEmpty()
-            assertTrue("Filtered guide query must omit over-rated programme", filteredUiPrograms.isEmpty())
-            assertTrue("UI EPG summary must omit over-rated programme", store.uiState.value.epgByChannelId[ch.channelId].isNullOrEmpty())
+                // Filtered UI EPG omits the TV-MA programme, yet live tune MUST still inspect unfiltered EPG and block!
+                val filteredUiPrograms = created.epgGuide.queryChannelPrograms(listOf(ch), nowSec - 1_800L, nowSec + 3_600L)[ch.channelId].orEmpty()
+                assertTrue("Filtered guide query must omit over-rated programme", filteredUiPrograms.isEmpty())
+                assertTrue("UI EPG summary must omit over-rated programme", created.uiState.value.epgByChannelId[ch.channelId].isNullOrEmpty())
 
-            store.openChannelInSinglePlayer(ch)
-            delay(150L)
-            assertTrue("Over-rated live broadcast must NOT open in player", engine.opens.isEmpty())
-            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
-            assertEquals(NavSection.SETTINGS, store.uiState.value.activeSection)
+                created.openChannelInSinglePlayer(ch)
+                assertTrue(awaitCondition(5_000L) { created.uiState.value.activeSection == NavSection.SETTINGS })
+                assertTrue("Over-rated live broadcast must NOT open in player", engine.opens.isEmpty())
+                assertFalse(created.uiState.value.singlePlayer.isSinglePlayerOpen)
+                assertEquals(NavSection.SETTINGS, created.uiState.value.activeSection)
 
-            // Unlocking parental rules allows live tune to proceed.
-            store.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true, maxRating = "PG"))
-            store.openChannelInSinglePlayer(ch)
-            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
-            assertEquals(1, engine.opens.size)
+                // Unlocking parental rules allows live tune to proceed.
+                created.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true, maxRating = "PG"))
+                created.openChannelInSinglePlayer(ch)
+                withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+                assertEquals(1, engine.opens.size)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 }

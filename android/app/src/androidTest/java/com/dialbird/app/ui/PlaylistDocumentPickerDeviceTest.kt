@@ -139,16 +139,34 @@ class PlaylistDocumentPickerDeviceTest {
                         }
                     }
                 } else if (SystemClock.elapsedRealtime() - start > 1_500) {
+                    val pkg = root.packageName?.toString().orEmpty()
+                    val docPkgs = listOf(pkg, "com.google.android.documentsui", "com.android.documentsui")
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    fun findByIds(vararg ids: String): List<AccessibilityNodeInfo> =
+                        docPkgs.flatMap { p ->
+                            ids.flatMap { id -> root.findAccessibilityNodeInfosByViewId("$p:id/$id") }
+                        }
+
                     // Landscape Grid View can push .m3u filenames below the fold under tall audio thumbnails.
-                    // Switch DocumentsUI to List View first when available, and otherwise navigate to Downloads.
+                    // Prefer DocumentsUI resource IDs before falling back to localized/English labels.
                     val listToggle = if (!switchedToList) {
-                        root.findAccessibilityNodeInfosByViewId("${root.packageName}:id/sub_menu_list").firstOrNull {
+                        findByIds("sub_menu_list", "option_menu_list").firstOrNull {
                             it.isVisibleToUser && it.isEnabled
                         } ?: root.findAccessibilityNodeInfosByText("List view").firstOrNull {
                             it.isVisibleToUser && it.contentDescription?.toString().equals("List view", ignoreCase = true)
                         }
                     } else null
-                    val folder = root.findAccessibilityNodeInfosByText("Downloads").firstOrNull { node ->
+                    val rootsContainer = findByIds("roots_list", "roots_drawer").firstOrNull { it.isVisibleToUser }
+                    val folder = rootsContainer?.let { container ->
+                        container.findAccessibilityNodeInfosByViewId("android:id/title").firstOrNull { node ->
+                            val label = node.text?.toString().orEmpty()
+                            node.isVisibleToUser && (
+                                label.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
+                                    label.equals("Downloads", ignoreCase = true)
+                                )
+                        }
+                    } ?: root.findAccessibilityNodeInfosByText("Downloads").firstOrNull { node ->
                         node.isVisibleToUser && node.text?.toString() == "Downloads" &&
                             generateSequence(node.parent) { it.parent }.take(10).any {
                                 it.viewIdResourceName?.substringAfter(":id/") in setOf("roots_list", "roots_drawer")
@@ -159,7 +177,13 @@ class PlaylistDocumentPickerDeviceTest {
                     } else if (folder != null) {
                         openedDownloads = tapPickerNode(folder)
                     } else if (!openedDrawer && !openedDownloads) {
-                        val drawer = root.findAccessibilityNodeInfosByText("Show roots").firstOrNull {
+                        val toolbar = findByIds("toolbar").firstOrNull { it.isVisibleToUser }
+                        val drawer = toolbar?.let { bar ->
+                            (0 until bar.childCount).mapNotNull { bar.getChild(it) }.firstOrNull { child ->
+                                child.isVisibleToUser && child.isEnabled && child.isClickable &&
+                                    child.className?.toString()?.endsWith("ImageButton") == true
+                            }
+                        } ?: root.findAccessibilityNodeInfosByText("Show roots").firstOrNull {
                             it.isVisibleToUser && it.contentDescription?.toString() == "Show roots"
                         }
                         if (drawer != null) openedDrawer = tapPickerNode(drawer)
@@ -191,6 +215,7 @@ class PlaylistDocumentPickerDeviceTest {
         val autoRotate = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1) != 0
         val automation = instrumentation.uiAutomation
         val secrets = InMemorySecretStore()
+        var primaryFailure: Throwable? = null
         try {
             for (name in names) created += createDownload(name)
             compose.setContent {
@@ -231,12 +256,25 @@ class PlaylistDocumentPickerDeviceTest {
                 })
             }
             assertEquals(2, picked.values.toSet().size)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
             try {
-                automation.setRotation(if (autoRotate) UiAutomation.ROTATION_UNFREEZE else originalRotation)
+                runCatching {
+                    automation.setRotation(if (autoRotate) UiAutomation.ROTATION_UNFREEZE else originalRotation)
+                }.exceptionOrNull()?.let { primaryFailure?.addSuppressed(it) }
             } finally {
-                val deleted = created.map { resolver.delete(it, null, null) }
-                assertTrue("Test downloads must be cleaned up", deleted.all { it == 1 })
+                val deleted = created.map { uri -> runCatching { resolver.delete(uri, null, null) }.getOrDefault(0) }
+                if (!deleted.all { it == 1 }) {
+                    val cleanupError = AssertionError("Test downloads must be cleaned up (deleted=$deleted)")
+                    val primary = primaryFailure
+                    if (primary != null) {
+                        primary.addSuppressed(cleanupError)
+                    } else {
+                        throw cleanupError
+                    }
+                }
             }
         }
     }

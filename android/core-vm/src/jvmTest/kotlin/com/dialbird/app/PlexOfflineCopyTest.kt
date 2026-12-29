@@ -107,6 +107,7 @@ class PlexOfflineCopyTest {
                 block(Env(store, db, dir, requests))
             }
         } finally {
+            http.shutdownForTest()
             dir.deleteRecursively()
         }
     }

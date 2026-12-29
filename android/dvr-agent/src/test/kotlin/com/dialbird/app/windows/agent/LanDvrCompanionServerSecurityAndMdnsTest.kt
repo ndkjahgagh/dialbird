@@ -63,22 +63,23 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
                 ),
             )
 
-            val server = LanDvrCompanionServer(
+            LanDvrCompanionServer(
                 paths = paths,
                 bindAddress = InetAddress.getByName("127.0.0.1"),
                 requestedPort = 0,
                 allowLoopback = true,
                 scheduleWindowsTasks = false,
-            )
-            // Bound client: Bearer alone must be rejected; Cert alone must be rejected; BOTH must pass.
-            assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), null))
-            assertFalse(server.isAuthorized(emptyMap(), "AABBCCDD"))
-            assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), "11223344"))
-            assertTrue(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), "aabbccdd"))
+            ).use { server ->
+                // Bound client: Bearer alone must be rejected; Cert alone must be rejected; BOTH must pass.
+                assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), null))
+                assertFalse(server.isAuthorized(emptyMap(), "AABBCCDD"))
+                assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), "11223344"))
+                assertTrue(server.isAuthorized(mapOf("authorization" to "Bearer token-bound"), "aabbccdd"))
 
-            // Apple URLSession client (no bound client cert): Bearer alone passes.
-            assertTrue(server.isAuthorized(mapOf("authorization" to "Bearer token-apple"), null))
-            assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer wrong-token"), null))
+                // Apple URLSession client (no bound client cert): Bearer alone passes.
+                assertTrue(server.isAuthorized(mapOf("authorization" to "Bearer token-apple"), null))
+                assertFalse(server.isAuthorized(mapOf("authorization" to "Bearer wrong-token"), null))
+            }
         } finally {
             tempDir.deleteRecursively()
         }

@@ -3,6 +3,9 @@ package com.dialbird.app.vm
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SmbDvrUiState
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.EnabledAppModules
@@ -203,7 +206,7 @@ class DvrAndUxRemediationTest {
             val filtered = listOf(visRec, hpRec, ifRec).filter { policy.allowsRecording(it) }
             assertEquals(listOf("r1"), filtered.map { it.id })
         } finally {
-            runCatching { db.close() }
+            db.close()
             dir.deleteRecursively()
         }
     }
@@ -212,7 +215,10 @@ class DvrAndUxRemediationTest {
     fun p0_05_p1_03_p1_25_dvrControllerEnforcesGuardsAllProfileDeleteAndTransientPreservation(): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-dvr-remed-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("test-dvr-remed-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var http: OkHttpClient? = null
+        var controller: DvrController? = null
         try {
             val ch = ChannelEntity(channelId = "ch-1", sourceId = "disp-1", streamRef = "https://example.invalid/ch1.ts", title = "News HD", bucket = "News")
             val src = PlaylistSourceEntity(
@@ -227,7 +233,7 @@ class DvrAndUxRemediationTest {
             val revokeListStatus = AtomicInteger(0)
             val revokeAuthStatus = AtomicInteger(0)
             val failOpenB = AtomicBoolean(false)
-            val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
                 val req = chain.request()
                 val path = req.url.encodedPath
                 val authStatus = revokeAuthStatus.get()
@@ -280,7 +286,7 @@ class DvrAndUxRemediationTest {
                     .message("OK")
                     .body(body.toResponseBody(null))
                     .build()
-            }.build()
+            }.build().also { http = it }
             val secrets = InMemorySecretStore().apply {
                 setSecrets("disp-1", SourceSecrets(dispatcharrUrl = "https://server.invalid", dispatcharrApiToken = "tok"))
             }
@@ -293,7 +299,7 @@ class DvrAndUxRemediationTest {
             )
             val platform = FakeDvrPlatform()
             val host = FakeDvrHost().apply { raw[ch.channelId] = ch }
-            val controller = DvrController(
+            val created = DvrController(
                 parent = scope,
                 ui = ui,
                 host = host,
@@ -301,26 +307,27 @@ class DvrAndUxRemediationTest {
                 secretStore = FakeSmbSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
-                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                toasts = ToastController(scope, mainImmediate = mainDisp),
                 strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 sourceSecretProvider = secrets,
-                dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+                dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(okHttp)),
             )
+            controller = created
 
             // P0-05: DVR disabled, locked placeholder, and Kids mode fail fast on addRecording & scheduleDispatcharrRecording.
             ui.update { it.copy(enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = false)) }
-            assertNotNull(controller.addRecording(ch, "Show", 10_000L, 20_000L))
-            assertNotNull(controller.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(created.addRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(created.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
             ui.update {
                 it.copy(
                     enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
                     activeProfile = ProfileController.lockedPlaceholderProfile(),
                 )
             }
-            assertNotNull(controller.addRecording(ch, "Show", 10_000L, 20_000L))
-            assertNotNull(controller.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(created.addRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(created.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
             assertTrue(platform.scheduled.isEmpty())
 
             // P0-05: Adult-titled Dispatcharr recording hidden in Kids mode via canAccessDispatcharrRecording.
@@ -334,7 +341,7 @@ class DvrAndUxRemediationTest {
                 sourceId = "disp-1",
             )
             ui.update { it.copy(activeProfile = UserProfileEntity(id = "kid", name = "Kid", isKidsProfile = true)) }
-            assertFalse(controller.canAccessDispatcharrRecording(adultTitledRec))
+            assertFalse(created.canAccessDispatcharrRecording(adultTitledRec))
 
             // Restore unlocked adult profile.
             ui.update { it.copy(activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default")) }
@@ -368,7 +375,7 @@ class DvrAndUxRemediationTest {
                     profileId = "prof_other",
                 ),
             )
-            controller.removeRecording(recItem)
+            created.removeRecording(recItem)
             withTimeout(5_000) {
                 while (db.playbackProgressDao().getByKey(progKey, "prof_other") != null) delay(10)
             }
@@ -376,50 +383,50 @@ class DvrAndUxRemediationTest {
             assertNull(db.playbackProgressDao().getByKey(progKey, "prof_other"))
 
             // P1-25: Transient network timeout during Dispatcharr refresh preserves prior recordings.
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
             transientAttempted.set(false)
             failRefresh.set(true)
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (!transientAttempted.get() || ui.value.isSyncingDispatcharrDvr) delay(10) }
             assertEquals(2, ui.value.dispatcharrRecordings.size, "transient error must preserve cached Dispatcharr recordings")
 
             // P1-25: 403 on listRecordings (revoked permissions) MUST purge cached recordings and downgrade privilege to NONE.
             failRefresh.set(false)
             revokeListStatus.set(403)
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (ui.value.dispatcharrRecordings.isNotEmpty() || ui.value.isSyncingDispatcharrDvr) delay(10) }
             assertTrue(ui.value.dispatcharrRecordings.isEmpty(), "403 must purge stale cached Dispatcharr recordings")
             assertEquals(DispatcharrDvrPrivilege.NONE, ui.value.dispatcharrDvrPrivilegesBySource["disp-1"])
 
             // Restore recordings, then verify 401 on authenticateAndCheckCapability also purges cached recordings and sets NONE.
             revokeListStatus.set(0)
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
             revokeAuthStatus.set(401)
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (ui.value.dispatcharrRecordings.isNotEmpty() || ui.value.isSyncingDispatcharrDvr) delay(10) }
             assertTrue(ui.value.dispatcharrRecordings.isEmpty(), "401 must purge stale cached Dispatcharr recordings")
             assertEquals(DispatcharrDvrPrivilege.NONE, ui.value.dispatcharrDvrPrivilegesBySource["disp-1"])
 
             // Restore recordings before testing openDispatcharrPlayback isolation.
             revokeAuthStatus.set(0)
-            controller.refreshDispatcharrDvr(silent = true)
+            created.refreshDispatcharrDvr(silent = true)
             withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
 
             // P1-25: Failed openDispatcharrPlayback(B) must NOT clobber active playback session A.
             val recA = ui.value.dispatcharrRecordings.first { it.id == 10L }
             val recB = ui.value.dispatcharrRecordings.first { it.id == 20L }
-            val sessionA = checkNotNull(controller.openDispatcharrPlayback(recA, UserProfileEntity.DEFAULT_ID, restart = false))
-            assertTrue(controller.isDispatcharrPlaybackCurrent(sessionA))
+            val sessionA = checkNotNull(created.openDispatcharrPlayback(recA, UserProfileEntity.DEFAULT_ID, restart = false))
+            assertTrue(created.isDispatcharrPlaybackCurrent(sessionA))
             failOpenB.set(true)
-            assertNull(controller.openDispatcharrPlayback(recB, UserProfileEntity.DEFAULT_ID, restart = false))
-            assertTrue(controller.isDispatcharrPlaybackCurrent(sessionA), "failed open of B must not invalidate active session A")
+            assertNull(created.openDispatcharrPlayback(recB, UserProfileEntity.DEFAULT_ID, restart = false))
+            assertTrue(created.isDispatcharrPlaybackCurrent(sessionA), "failed open of B must not invalidate active session A")
 
             // P1-25: shutdownForModuleDisabled clears Dispatcharr state cleanly.
-            controller.shutdownForModuleDisabled()
+            created.shutdownForModuleDisabled()
             assertTrue(ui.value.dispatcharrRecordings.isEmpty())
-            assertFalse(controller.isDispatcharrPlaybackCurrent(sessionA))
+            assertFalse(created.isDispatcharrPlaybackCurrent(sessionA))
 
             // P3-07: SmbDvrDelegate password safety helper works standalone without DialbirdStore circular import.
             val storedCfg = SmbDvrConfig(enabled = true, host = "192.168.1.5", share = "dvr", username = "u", password = "pw")
@@ -431,11 +438,19 @@ class DvrAndUxRemediationTest {
                 "",
                 SmbDvrDelegate.resolveSmbPasswordSafely(storedCfg, "192.168.1.9", "dvr", "u", "", false, ""),
             )
-            controller.onCleared()
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                http?.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -443,18 +458,17 @@ class DvrAndUxRemediationTest {
     fun p0_06_p1_26_p2_11_uxControllerEnforcesGuardsOffMainFollowEvalTtfbAndPartialCancelReport(): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-ux-remed-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-io") }
-        val defExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-default") }
-        val mainDisp = mainExec.asCoroutineDispatcher()
-        val ioDisp = ioExec.asCoroutineDispatcher()
-        val defDisp = defExec.asCoroutineDispatcher()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("test-ux-main")
+        val (ioExec, ioDisp) = newDaemonSingleThreadDispatcher("test-ux-io")
+        val (defExec, defDisp) = newDaemonSingleThreadDispatcher("test-ux-default")
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var mockHttp: OkHttpClient? = null
+        var controller: UxPersonalizationAndDiagnosticsController? = null
         try {
             val fakeClockMs = AtomicLong(1_000L)
             val httpCalls = CopyOnWriteArrayList<String>()
             val capturedPolicies = CopyOnWriteArrayList<Pair<String, IptvHttpClient.OriginZonePolicy?>>()
-            val mockHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val rawMockHttp = OkHttpClient.Builder().addInterceptor { chain ->
                 val req = chain.request()
                 httpCalls.add("${req.method} ${req.url}")
                 capturedPolicies.add("${req.method} ${req.url}" to req.tag(IptvHttpClient.OriginZonePolicy::class.java))
@@ -477,7 +491,7 @@ class DvrAndUxRemediationTest {
                         .body(ByteArray(128 * 1024).toResponseBody(null))
                         .build()
                 }
-            }.build()
+            }.build().also { mockHttp = it }
             val prefs = InMemoryPreferencesStore()
             val secrets = InMemorySecretStore()
             val ch = ChannelEntity(channelId = "ch-1", sourceId = "s1", streamRef = "https://example.invalid/live.ts", title = "Sports 1")
@@ -499,13 +513,15 @@ class DvrAndUxRemediationTest {
                 ),
             )
             val followScheduleThread = CopyOnWriteArrayList<String>()
-            var diagSnapshot = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY.copy(
-                videoBitrateKbps = 4_500,
-                bufferedDurationMs = 2_000L,
-                frameRate = 60f,
+            val diagSnapshot = java.util.concurrent.atomic.AtomicReference(
+                com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY.copy(
+                    videoBitrateKbps = 4_500,
+                    bufferedDurationMs = 2_000L,
+                    frameRate = 60f,
+                ),
             )
             val host = object : FakeUxHost() {
-                override fun captureCurrentDiagnostics(slotIndex: Int) = diagSnapshot
+                override fun captureCurrentDiagnostics(slotIndex: Int) = diagSnapshot.get()
 
                 override suspend fun scheduleFollowedProgrammeRecording(
                     channel: ChannelEntity,
@@ -517,14 +533,14 @@ class DvrAndUxRemediationTest {
                     return false
                 }
             }
-            val controller = UxPersonalizationAndDiagnosticsController(
+            val created = UxPersonalizationAndDiagnosticsController(
                 parent = scope,
                 ui = ui,
                 prefs = prefs,
                 dbProvider = { db },
                 secretStore = secrets,
                 tmdbSecretStore = FakeTmdbSecrets(),
-                httpClient = IptvHttpClient(mockHttp),
+                httpClient = IptvHttpClient(rawMockHttp),
                 host = host,
                 toasts = ToastController(scope, mainImmediate = mainDisp),
                 strings = KeyTokenStrings,
@@ -534,18 +550,19 @@ class DvrAndUxRemediationTest {
                 elapsedMs = { fakeClockMs.get() },
                 defaultDispatcher = defDisp,
             )
+            controller = created
 
             // P0-06: Restricted/Kids/locked sessions cannot mutate UX/DoH/IntroDB/follow/speed test.
             ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false)) }
-            controller.setShowFormatBadges(false)
-            controller.setSubUseMargins(true)
-            controller.setSimpleTvMode(true)
-            controller.setRewindOnResumeSec(15)
-            controller.setWatchedThresholdPercent(80)
-            controller.setDohSettings(true, DohProvider.GOOGLE)
-            controller.setIntroDbEnabled(true)
-            assertNull(controller.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true))
-            controller.runNetworkSpeedTest("https://speed.example.invalid/test").join()
+            created.setShowFormatBadges(false)
+            created.setSubUseMargins(true)
+            created.setSimpleTvMode(true)
+            created.setRewindOnResumeSec(15)
+            created.setWatchedThresholdPercent(80)
+            created.setDohSettings(true, DohProvider.GOOGLE)
+            created.setIntroDbEnabled(true)
+            assertNull(created.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true))
+            created.runNetworkSpeedTest("https://speed.example.invalid/test").join()
             assertTrue(ui.value.showFormatBadges)
             assertFalse(ui.value.subUseMargins)
             assertFalse(ui.value.simpleTvMode)
@@ -558,11 +575,11 @@ class DvrAndUxRemediationTest {
             // P0-06: Unlocking allows public speed test (with P2-11 HEAD TTFB latency != full download time)
             // while still rejecting arbitrary unconfigured private-LAN URLs!
             ui.update { it.copy(parent = ParentRules(enabled = false)) }
-            controller.runNetworkSpeedTest("http://192.168.1.1/admin", "Router").join()
+            created.runNetworkSpeedTest("http://192.168.1.1/admin", "Router").join()
             assertTrue(httpCalls.isEmpty(), "unconfigured private-LAN speed test must be rejected")
             assertNotNull(ui.value.speedTest.error)
 
-            controller.runNetworkSpeedTest("https://speed.example.invalid/1mb", "CDN").join()
+            created.runNetworkSpeedTest("https://speed.example.invalid/1mb", "CDN").join()
             val spd = ui.value.speedTest.lastResult
             assertNotNull(spd)
             assertEquals(15L, spd.latencyMs, "latencyMs must report HEAD TTFB (15ms), not full download duration (500ms)")
@@ -589,11 +606,11 @@ class DvrAndUxRemediationTest {
             }
             capturedPolicies.clear()
             httpCalls.clear()
-            controller.runNetworkSpeedTest("http://[fd00::3]:8080/speed", "Unconfigured IPv6").join()
+            created.runNetworkSpeedTest("http://[fd00::3]:8080/speed", "Unconfigured IPv6").join()
             assertTrue(httpCalls.isEmpty(), "unconfigured sibling IPv6 LAN host must be rejected")
             assertNotNull(ui.value.speedTest.error)
 
-            controller.runNetworkSpeedTest("http://[fd00::1]:8080/speed", "SMB IPv6").join()
+            created.runNetworkSpeedTest("http://[fd00::1]:8080/speed", "SMB IPv6").join()
             val smbV6Policies = capturedPolicies.filter { it.first.contains("[fd00::1]") }.map { it.second }
             assertEquals(2, smbV6Policies.size, "configured bare IPv6 SMB host must issue HEAD + GET")
             assertTrue(
@@ -601,7 +618,7 @@ class DvrAndUxRemediationTest {
                 "configured LAN speed test must pin OriginZonePolicy to rootOriginHost=fd00::1: $smbV6Policies",
             )
 
-            controller.runNetworkSpeedTest("http://[fd00::2]:8080/speed", "HDHR IPv6").join()
+            created.runNetworkSpeedTest("http://[fd00::2]:8080/speed", "HDHR IPv6").join()
             val hdhrV6Policies = capturedPolicies.filter { it.first.contains("[fd00::2]") }.map { it.second }
             assertEquals(2, hdhrV6Policies.size, "configured bracketed IPv6 HDHR host must issue HEAD + GET")
             assertTrue(
@@ -621,13 +638,13 @@ class DvrAndUxRemediationTest {
                 durationMs = 100_000L,
                 updatedAtEpochMs = 5_000L,
             )
-            val cw = controller.computeUnifiedContinueWatching(
+            val cw = created.computeUnifiedContinueWatching(
                 ui.value.copy(recordings = emptyList(), continueWatching = listOf(orphanProg)),
             )
             assertTrue(cw.isEmpty(), "orphaned recording progress must fail closed")
 
             // P1-26: evaluateFollowedProgrammesAsync must run off the Main thread.
-            val rule = controller.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true)
+            val rule = created.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true)
             assertNotNull(rule)
             withTimeout(5_000) {
                 while (ui.value.upcomingFollowedMatches.isEmpty()) delay(10)
@@ -639,31 +656,39 @@ class DvrAndUxRemediationTest {
             )
 
             // P1-26: cancelChannelDiagnostics30s preserves partial report with completed == false.
-            val diagJob = controller.runChannelDiagnostics30s("ch-1", durationSec = 20, sampleIntervalMs = 10L)
+            val diagJob = created.runChannelDiagnostics30s("ch-1", durationSec = 20, sampleIntervalMs = 10L)
             withTimeout(5_000) {
-                while (controller.channelDiagnostics30sFlow.value.samples.size < 2) delay(10)
+                while (created.channelDiagnostics30sFlow.value.samples.size < 2) delay(10)
             }
-            controller.cancelChannelDiagnostics30s()
+            created.cancelChannelDiagnostics30s()
             diagJob.join()
-            val cancelledReport = controller.channelDiagnostics30sFlow.value.report
+            val cancelledReport = created.channelDiagnostics30sFlow.value.report
             assertNotNull(cancelledReport, "cancelling after >=1 sample must publish partial diagnostics report")
             assertFalse(cancelledReport.completed, "cancelled diagnostics report must mark completed = false")
             assertTrue(cancelledReport.durationSec >= 2)
 
             // AND-03: Zero-sample idle playback must NEVER award 85/100.
-            diagSnapshot = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
-            controller.runChannelDiagnostics30s("ch-1", durationSec = 2, sampleIntervalMs = 5L).join()
-            assertEquals(null, controller.channelDiagnostics30sFlow.value.report, "idle zero-sample check must not produce a score")
-            assertNotNull(controller.channelDiagnostics30sFlow.value.error, "idle zero-sample check must explain missing samples")
-
-            controller.onCleared()
+            diagSnapshot.set(com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY)
+            created.runChannelDiagnostics30s("ch-1", durationSec = 2, sampleIntervalMs = 5L).join()
+            assertEquals(null, created.channelDiagnostics30sFlow.value.report, "idle zero-sample check must not produce a score")
+            assertNotNull(created.channelDiagnostics30sFlow.value.error, "idle zero-sample check must explain missing samples")
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
-            mainExec.shutdownNow()
-            ioExec.shutdownNow()
-            defExec.shutdownNow()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mockHttp?.shutdownForTest()
+                mainDisp.close()
+                ioDisp.close()
+                defDisp.close()
+                mainExec.shutdownNow()
+                ioExec.shutdownNow()
+                defExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -671,14 +696,12 @@ class DvrAndUxRemediationTest {
     fun l231_speedTestHandlesSingleReadUnder64KiBAndExcludesFirstReadTtfbFromMultiReadMbps(): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-ux-l231-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-io") }
-        val defExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-default") }
-        val mainDisp = mainExec.asCoroutineDispatcher()
-        val ioDisp = ioExec.asCoroutineDispatcher()
-        val defDisp = defExec.asCoroutineDispatcher()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("test-l231-main")
+        val (ioExec, ioDisp) = newDaemonSingleThreadDispatcher("test-l231-io")
+        val (defExec, defDisp) = newDaemonSingleThreadDispatcher("test-l231-default")
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
         var mockHttp: OkHttpClient? = null
+        var controller: UxPersonalizationAndDiagnosticsController? = null
         try {
             val fakeClockMs = AtomicLong(1_000L)
             val mode = AtomicInteger(0) // 0 = 32KiB single-read, 1 = 192KiB multi-read, 2 = 0B empty
@@ -753,7 +776,7 @@ class DvrAndUxRemediationTest {
                 }
             }.build().also { mockHttp = it }
             val ui = FakeUi()
-            val controller = UxPersonalizationAndDiagnosticsController(
+            val created = UxPersonalizationAndDiagnosticsController(
                 parent = scope,
                 ui = ui,
                 prefs = InMemoryPreferencesStore(),
@@ -770,10 +793,11 @@ class DvrAndUxRemediationTest {
                 elapsedMs = { fakeClockMs.get() },
                 defaultDispatcher = defDisp,
             )
+            controller = created
 
             // 1. Single-read response <= 64 KiB (32 KiB over 20ms = 13.11 Mbps) must succeed instead of throwing.
             mode.set(0)
-            controller.runNetworkSpeedTest("https://speed.example.invalid/32k", "Small").join()
+            created.runNetworkSpeedTest("https://speed.example.invalid/32k", "Small").join()
             val small = ui.value.speedTest.lastResult
             assertNull(ui.value.speedTest.error)
             assertNotNull(small)
@@ -782,7 +806,7 @@ class DvrAndUxRemediationTest {
 
             // 2. Multi-read response (192 KiB): excludes first 8 KiB segment & 200ms TTFB -> 184 KiB / 100ms = 15.07 Mbps.
             mode.set(1)
-            controller.runNetworkSpeedTest("https://speed.example.invalid/192k", "Large").join()
+            created.runNetworkSpeedTest("https://speed.example.invalid/192k", "Large").join()
             val large = ui.value.speedTest.lastResult
             assertNull(ui.value.speedTest.error)
             assertNotNull(large)
@@ -790,7 +814,7 @@ class DvrAndUxRemediationTest {
             assertTrue(kotlin.math.abs(15.07 - large.downloadMbps) < 0.02, "Expected ~15.07 Mbps, got ${large.downloadMbps}")
 
             // A failed HEAD uses the successful GET's first byte, not its 100 ms transfer time.
-            controller.runNetworkSpeedTest("https://speed.example.invalid/no-head", "Fallback").join()
+            created.runNetworkSpeedTest("https://speed.example.invalid/no-head", "Fallback").join()
             assertNull(ui.value.speedTest.error)
             val fallback = assertNotNull(ui.value.speedTest.lastResult)
             assertEquals(200L, fallback.latencyMs)
@@ -798,18 +822,25 @@ class DvrAndUxRemediationTest {
 
             // 3. Empty 0-byte body must still fail cleanly.
             mode.set(2)
-            controller.runNetworkSpeedTest("https://speed.example.invalid/empty", "Empty").join()
+            created.runNetworkSpeedTest("https://speed.example.invalid/empty", "Empty").join()
             assertNotNull(ui.value.speedTest.error)
-
-            controller.onCleared()
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            mockHttp?.dispatcher?.executorService?.shutdownNow()
-            runCatching { db.close() }
-            mainExec.shutdownNow()
-            ioExec.shutdownNow()
-            defExec.shutdownNow()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mockHttp?.shutdownForTest()
+                mainDisp.close()
+                ioDisp.close()
+                defDisp.close()
+                mainExec.shutdownNow()
+                ioExec.shutdownNow()
+                defExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 }

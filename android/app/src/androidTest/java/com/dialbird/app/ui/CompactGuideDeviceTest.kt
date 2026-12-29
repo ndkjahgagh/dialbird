@@ -440,10 +440,14 @@ class CompactGuideDeviceTest {
             if (ns > 0) metrics.add(ns)
             droppedReports.addAndGet(dropped)
         }
+        var listenerRegistered = false
         try {
             compose.onNode(marker).assertIsDisplayed()
             val failedReturns = mutableListOf<Int>()
-            compose.runOnUiThread { activity.window.addOnFrameMetricsAvailableListener(listener, handler) }
+            compose.runOnUiThread {
+                activity.window.addOnFrameMetricsAvailableListener(listener, handler)
+                listenerRegistered = true
+            }
             repeat(5) { pass ->
                 // Start each trial at the same edge, including on builds with the broken Now action.
                 compose.onNode(strip).performTouchInput { swipeRight(durationMillis = 350) }
@@ -501,7 +505,11 @@ class CompactGuideDeviceTest {
             }
             assertTrue("Now left the current slot offscreen in passes $failedReturns", failedReturns.isEmpty())
         } finally {
-            compose.runOnUiThread { activity.window.removeOnFrameMetricsAvailableListener(listener) }
+            if (listenerRegistered) {
+                runCatching {
+                    compose.runOnUiThread { activity.window.removeOnFrameMetricsAvailableListener(listener) }
+                }
+            }
             collector.quitSafely()
             collector.join(5_000)
         }

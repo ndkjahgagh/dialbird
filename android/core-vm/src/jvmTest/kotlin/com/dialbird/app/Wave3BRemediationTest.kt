@@ -36,6 +36,7 @@ import com.dialbird.app.vm.plex.CheckedPlexSecretStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -45,6 +46,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -69,6 +73,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class Wave3BRemediationTest {
@@ -108,23 +113,28 @@ class Wave3BRemediationTest {
             .body(body.toResponseBody("application/json".toMediaType()))
             .build()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun withTestStore(
         secretStore: InMemorySecretStore = InMemorySecretStore(),
         plexSecrets: PlexSecretStore = secretStore,
-        httpClient: IptvHttpClient = IptvHttpClient(OkHttpClient()),
+        httpClient: IptvHttpClient? = null,
         plexPlatform: PlexPlatform = RecordingPlexPlatform(),
         autoStartStartupLoads: Boolean = false,
         block: suspend (DialbirdStore, DialbirdDatabase) -> Unit,
     ) = runBlocking {
         val tmpDir = Files.createTempDirectory("dialbird-wave3b-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wave3b-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var ownedOkClient: OkHttpClient? = null
+        val effectiveHttp = httpClient ?: IptvHttpClient(OkHttpClient().also { ownedOkClient = it })
         val prefs = InMemoryPreferencesStore()
         prefs.edit(commit = true) {
             putBoolean("onboarding_completed", true)
             putBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, true)
             putBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, true)
         }
+        Dispatchers.setMain(mainDisp)
         val store = DialbirdStore(
             parentScope = scope,
             prefs = prefs,
@@ -134,17 +144,26 @@ class Wave3BRemediationTest {
             dbProvider = { db },
             playbackEngine = NoOpPlaybackEngine(),
             plexPlatform = plexPlatform,
-            httpClient = httpClient,
+            httpClient = effectiveHttp,
             autoStartStartupLoads = autoStartStartupLoads,
-            mainImmediate = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
             ioDispatcher = Dispatchers.IO,
             defaultDispatcher = Dispatchers.Default,
         )
         try {
-            block(store, db)
+            withContext(mainDisp) {
+                block(store, db)
+            }
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store.onCleared() } },
+            )
+            ownedOkClient?.shutdownForTest()
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }
@@ -163,6 +182,7 @@ class Wave3BRemediationTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun dec17_h09_backupRestoreStopPreservesRequestedStartPositionOverZero() = runBlocking {
         val stopBodies = CopyOnWriteArrayList<String>()
         val okClient = OkHttpClient.Builder()
@@ -197,7 +217,8 @@ class Wave3BRemediationTest {
         }
         val tmpDir = Files.createTempDirectory("dialbird-wave3b-h09-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wave3b-h09-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore().apply {
             edit(commit = true) {
                 putBoolean("onboarding_completed", true)
@@ -231,6 +252,7 @@ class Wave3BRemediationTest {
             override fun removeListener(listener: PlaybackEngineListener) = Unit
             override fun releaseAll() = Unit
         }
+        Dispatchers.setMain(mainDisp)
         val store = DialbirdStore(
             parentScope = scope,
             prefs = prefs,
@@ -241,52 +263,61 @@ class Wave3BRemediationTest {
             playbackEngine = zeroSlotEngine,
             httpClient = IptvHttpClient(okClient),
             autoStartStartupLoads = false,
-            mainImmediate = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
             ioDispatcher = Dispatchers.IO,
             defaultDispatcher = Dispatchers.Default,
         )
         try {
-            store.jellyfin.getOrCreateJellyfinClient()
-            val plan = JellyfinPlaybackPlan(
-                itemId = "m1",
-                mediaSourceId = "ms1",
-                playSessionId = "sess-h09-restore",
-                directPlayUrl = "http://192.168.1.20:8096/v",
-            )
-            store.activeTarget = ActivePlaybackTarget.JellyfinItemTarget(
-                item = JellyfinItem(id = "m1", name = "Film", type = "Movie"),
-                plan = plan,
-            )
-            store.mutableUiState.update { it.copy(singlePlayer = it.singlePlayer.copy(isSinglePlayerOpen = true)) }
-            store.jellyfin.recordSessionStartPosition("sess-h09-restore", 120_000L)
+            withContext(mainDisp) {
+                store.jellyfin.getOrCreateJellyfinClient()
+                val plan = JellyfinPlaybackPlan(
+                    itemId = "m1",
+                    mediaSourceId = "ms1",
+                    playSessionId = "sess-h09-restore",
+                    directPlayUrl = "http://192.168.1.20:8096/v",
+                )
+                store.activeTarget = ActivePlaybackTarget.JellyfinItemTarget(
+                    item = JellyfinItem(id = "m1", name = "Film", type = "Movie"),
+                    plan = plan,
+                )
+                store.mutableUiState.update { it.copy(singlePlayer = it.singlePlayer.copy(isSinglePlayerOpen = true)) }
+                store.jellyfin.recordSessionStartPosition("sess-h09-restore", 120_000L)
 
-            val backupJson = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
-                sources = emptyList(),
-                secretProvider = InMemorySecretStore(),
-                favoriteIds = emptyList(),
-                groupPrefs = emptyList(),
-                myTeams = emptyList(),
-                settings = BackupPlaybackSettings(),
-                includeCredentials = true,
-                jellyfinConfig = JellyfinConfig(
-                    enabled = true,
-                    serverUrl = "http://192.168.1.21:8096",
-                    serverName = "New Den",
-                    userId = "u2",
-                    username = "tester2",
-                    accessToken = "tok-new",
-                    deviceId = "dev-2",
-                ),
-            ), "test-only")
-            store.importBackupJson(backupJson, passphrase = "test-only")
-            withTimeout(5_000L) {
-                while (stopBodies.isEmpty()) delay(15L)
+                val backupJson = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
+                    sources = emptyList(),
+                    secretProvider = InMemorySecretStore(),
+                    favoriteIds = emptyList(),
+                    groupPrefs = emptyList(),
+                    myTeams = emptyList(),
+                    settings = BackupPlaybackSettings(),
+                    includeCredentials = true,
+                    jellyfinConfig = JellyfinConfig(
+                        enabled = true,
+                        serverUrl = "http://192.168.1.21:8096",
+                        serverName = "New Den",
+                        userId = "u2",
+                        username = "tester2",
+                        accessToken = "tok-new",
+                        deviceId = "dev-2",
+                    ),
+                ), "test-only")
+                store.importBackupJson(backupJson, passphrase = "test-only")
+                withTimeout(5_000L) {
+                    while (stopBodies.isEmpty()) delay(15L)
+                }
+                val payload = Json.parseToJsonElement(stopBodies.single()).jsonObject
+                assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
             }
-            val payload = Json.parseToJsonElement(stopBodies.single()).jsonObject
-            assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db, onBeforeJoin = { okClient.dispatcher.executorService.shutdownNow() })
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store.onCleared() } },
+            )
+            okClient.shutdownForTest()
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }
@@ -327,21 +358,25 @@ class Wave3BRemediationTest {
                 }
             }
             .build()
-        val plexClient = PlexClient(IptvHttpClient(client))
-        val racer = PlexEndpointRacer(plexClient)
-        val cfg = PlexConfig(
-            enabled = true,
-            accountToken = "secret-account-token",
-            serverAccessToken = "secret-server-token",
-            serverMachineId = "machine-1",
-            lanBaseUrls = listOf("http://192.168.1.50:32400"),
-        )
-        val winner = racer.raceBestEndpoint(cfg)
-        assertNotNull(winner)
-        assertTrue(
-            "Identity probe must not transmit X-Plex-Token, got=${observedTokenHeader.get()}",
-            observedTokenHeader.get().isNullOrEmpty(),
-        )
+        try {
+            val plexClient = PlexClient(IptvHttpClient(client))
+            val racer = PlexEndpointRacer(plexClient)
+            val cfg = PlexConfig(
+                enabled = true,
+                accountToken = "secret-account-token",
+                serverAccessToken = "secret-server-token",
+                serverMachineId = "machine-1",
+                lanBaseUrls = listOf("http://192.168.1.50:32400"),
+            )
+            val winner = racer.raceBestEndpoint(cfg)
+            assertNotNull(winner)
+            assertTrue(
+                "Identity probe must not transmit X-Plex-Token, got=${observedTokenHeader.get()}",
+                observedTokenHeader.get().isNullOrEmpty(),
+            )
+        } finally {
+            client.shutdownForTest()
+        }
     }
 
     @Test
@@ -372,11 +407,15 @@ class Wave3BRemediationTest {
                 jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1"}}""")
             }
             .build()
-        withTestStore(secretStore = secretsVerified, httpClient = IptvHttpClient(offlineClient), autoStartStartupLoads = true) { store, _ ->
-            withTimeout(5_000) {
-                store.uiState.first { it.plex.isConfigured }
+        try {
+            withTestStore(secretStore = secretsVerified, httpClient = IptvHttpClient(offlineClient), autoStartStartupLoads = true) { store, _ ->
+                withTimeout(5_000) {
+                    store.uiState.first { it.plex.isConfigured }
+                }
+                assertFalse("Verified single-owner offline cold start must remain unlocked", store.uiState.value.plex.homeSessionLocked)
             }
-            assertFalse("Verified single-owner offline cold start must remain unlocked", store.uiState.value.plex.homeSessionLocked)
+        } finally {
+            offlineClient.shutdownForTest()
         }
 
         // Case B: unverified cold start locks when plex.tv is offline, then retries on network recovery and unlocks.
@@ -407,22 +446,26 @@ class Wave3BRemediationTest {
                 }
             }
             .build()
-        withTestStore(secretStore = secretsUnverified, httpClient = IptvHttpClient(flappingClient), autoStartStartupLoads = true) { store, _ ->
-            withTimeout(5_000) {
-                // Bootstrap publishes a provisional lock before the first request.
-                // Reconnect only once the offline roster request has actually failed.
-                store.uiState.first {
-                    it.plex.isConfigured && it.plex.homeSessionLocked && !it.plex.homeUsersHydrated &&
-                        it.plex.errorMessage == store.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)
+        try {
+            withTestStore(secretStore = secretsUnverified, httpClient = IptvHttpClient(flappingClient), autoStartStartupLoads = true) { store, _ ->
+                withTimeout(5_000) {
+                    // Bootstrap publishes a provisional lock before the first request.
+                    // Reconnect only once the offline roster request has actually failed.
+                    store.uiState.first {
+                        it.plex.isConfigured && it.plex.homeSessionLocked && !it.plex.homeUsersHydrated &&
+                            it.plex.errorMessage == store.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)
+                    }
                 }
+                assertTrue(store.uiState.value.plex.homeSessionLocked)
+                plexTvOnline.set(true)
+                store.plexController.onNetworkConnectivityChanged()
+                withTimeout(5_000) {
+                    store.uiState.first { it.plex.homeUsersHydrated && !it.plex.homeSessionLocked }
+                }
+                assertEquals("owner-1", secretsUnverified.getPlexConfig().verifiedSingleUnprotectedOwnerUuid)
             }
-            assertTrue(store.uiState.value.plex.homeSessionLocked)
-            plexTvOnline.set(true)
-            store.plexController.onNetworkConnectivityChanged()
-            withTimeout(5_000) {
-                store.uiState.first { it.plex.homeUsersHydrated && !it.plex.homeSessionLocked }
-            }
-            assertEquals("owner-1", secretsUnverified.getPlexConfig().verifiedSingleUnprotectedOwnerUuid)
+        } finally {
+            flappingClient.shutdownForTest()
         }
     }
 
@@ -443,17 +486,17 @@ class Wave3BRemediationTest {
     fun f109_failedCredentialOperationsKeepTheConnectionAndReportAnError() {
         val original = PlexConfig(enabled = true, accountToken = "original", serverName = "Original", smbUsername = "saved")
         val credentials = object : CheckedPlexSecretStore {
-            var readable = false
-            var writeAttempts = 0
-            var deleteAttempts = 0
+            @Volatile var readable = false
+            val writeAttempts = AtomicInteger(0)
+            val deleteAttempts = AtomicInteger(0)
             override fun getPlexConfig() = readPlexConfigOrNull() ?: PlexConfig(homeSessionLocked = true)
             override fun readPlexConfigOrNull() = original.takeIf { readable }
             override fun setPlexConfig(config: PlexConfig) {
-                writeAttempts++
+                writeAttempts.incrementAndGet()
                 error("Write rejected")
             }
             override fun clearPlexConfig() {
-                deleteAttempts++
+                deleteAttempts.incrementAndGet()
                 error("Delete rejected")
             }
         }
@@ -470,12 +513,12 @@ class Wave3BRemediationTest {
             assertNotNull(store.uiStateAccess.value.plex.errorMessage)
             assertEquals(before, store.uiStateAccess.value.plex.copy(errorMessage = null))
             assertNull(store.updatePlexSmbCredentialsAndGet(true, smbUsername = "new"))
-            assertEquals(0, credentials.writeAttempts)
+            assertEquals(0, credentials.writeAttempts.get())
 
             credentials.readable = true
             store.uiStateAccess.update { it.copy(plex = before) }
             assertNull(store.updatePlexSmbCredentialsAndGet(true, smbUsername = "new"))
-            assertEquals(1, credentials.writeAttempts)
+            assertEquals(1, credentials.writeAttempts.get())
             assertNotNull(store.uiStateAccess.value.plex.errorMessage)
             assertEquals(before, store.uiStateAccess.value.plex.copy(errorMessage = null))
 
@@ -483,7 +526,7 @@ class Wave3BRemediationTest {
             platform.watchNextCalls.clear()
             store.disconnectPlex()
             val after = withTimeout(5_000) { store.uiState.first { it.plex.errorMessage != null } }
-            assertEquals(1, credentials.deleteAttempts)
+            assertEquals(1, credentials.deleteAttempts.get())
             assertEquals(before, after.plex.copy(errorMessage = null))
             assertTrue(platform.watchNextCalls.isEmpty())
         }
@@ -506,9 +549,49 @@ class Wave3BRemediationTest {
             )
         }
         withTestStore(secretStore = secrets, plexPlatform = platform, autoStartStartupLoads = true) { store, _ ->
+            store.onForegroundStart()
             withTimeout(5_000) {
                 store.uiState.first { it.plex.isConfigured }
             }
+
+            // 1. Locking VOD via parental controls must clear Plex Watch Next with an empty list.
+            assertNull(store.submitParentPin("2468", create = true))
+            store.uiStateAccess.update { state ->
+                state.copy(
+                    plex = state.plex.copy(
+                        hubs = listOf(
+                            com.dialbird.app.plex.PlexHub(
+                                hubIdentifier = com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID,
+                                title = "Continue Watching",
+                                items = listOf(
+                                    PlexMediaItem(
+                                        ratingKey = "cw-1",
+                                        key = "/library/metadata/cw-1",
+                                        type = "movie",
+                                        title = "Resume Movie",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            val priorJobs = store.jobs.activeTrackedSnapshot().toSet()
+            store.changeParentRules(store.uiState.value.parent.copy(lockReplays = true))
+            assertTrue(store.uiState.value.parent.lockReplays)
+            withTimeout(5_000) { (store.jobs.activeTrackedSnapshot() - priorJobs).forEach { it.join() } }
+            platform.watchNextCalls.clear()
+            val lockedCleared = CompletableDeferred<Unit>()
+            platform.clearedDeferred = lockedCleared
+            store.lockParentalControls()
+            withTimeout(5_000) { lockedCleared.await() }
+            assertTrue(
+                "Locking VOD profile/parental controls must clear Watch Next with empty list",
+                platform.watchNextCalls.any { (count, _) -> count == 0 },
+            )
+
+            // 2. Unlock and disconnect Plex -> must also clear Watch Next with an empty list.
+            assertNull(store.submitParentPin("2468", create = false))
             platform.watchNextCalls.clear()
             val cleared = CompletableDeferred<Unit>()
             platform.clearedDeferred = cleared
@@ -556,25 +639,29 @@ class Wave3BRemediationTest {
                 }
             }
             .build()
-        withTestStore(secretStore = secrets, httpClient = IptvHttpClient(client)) { store, _ ->
-            val badTokenOk = store.configurePlexServerManually(
-                baseUrl = "http://192.168.1.99:32400",
-                token = "wrong-token",
-                serverName = "Other",
-            )
-            assertFalse("Bad token must fail without overwriting existing config", badTokenOk)
-            assertEquals("good-token", secrets.getPlexConfig().serverAccessToken)
-            assertEquals("good-machine", secrets.getPlexConfig().serverMachineId)
-            assertEquals("nasuser", secrets.getPlexConfig().smbUsername)
+        try {
+            withTestStore(secretStore = secrets, httpClient = IptvHttpClient(client)) { store, _ ->
+                val badTokenOk = store.configurePlexServerManually(
+                    baseUrl = "http://192.168.1.99:32400",
+                    token = "wrong-token",
+                    serverName = "Other",
+                )
+                assertFalse("Bad token must fail without overwriting existing config", badTokenOk)
+                assertEquals("good-token", secrets.getPlexConfig().serverAccessToken)
+                assertEquals("good-machine", secrets.getPlexConfig().serverMachineId)
+                assertEquals("nasuser", secrets.getPlexConfig().smbUsername)
 
-            val unreachableOk = store.configurePlexServerManually(
-                baseUrl = "http://192.168.1.250:32400",
-                token = "other-token",
-                serverName = "Offline",
-            )
-            assertFalse("Unreachable host must fail without overwriting existing config", unreachableOk)
-            assertEquals("good-token", secrets.getPlexConfig().serverAccessToken)
-            assertEquals(1, secrets.getPlexConfig().smbPathMappings.size)
+                val unreachableOk = store.configurePlexServerManually(
+                    baseUrl = "http://192.168.1.250:32400",
+                    token = "other-token",
+                    serverName = "Offline",
+                )
+                assertFalse("Unreachable host must fail without overwriting existing config", unreachableOk)
+                assertEquals("good-token", secrets.getPlexConfig().serverAccessToken)
+                assertEquals(1, secrets.getPlexConfig().smbPathMappings.size)
+            }
+        } finally {
+            client.shutdownForTest()
         }
     }
 }

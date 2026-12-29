@@ -250,60 +250,14 @@ class V340RemediationCoreDataTest {
     fun roomMigration9To10PreservesDataAndAppliesPragmasAndScopedFtsTriggers() = runTest {
         val tempDir = Files.createTempDirectory("dialbird-mig910-").toFile()
         val dbFile = tempDir.resolve("dialbird-v9.db")
-        val driver = BundledSQLiteDriver()
-        val rawConn = driver.open(dbFile.absolutePath)
-        try {
-            // Exact v9 schema from schemas/com.dialbird.app.data.db.DialbirdDatabase/9.json
-            val v9Statements = listOf(
-                "CREATE TABLE IF NOT EXISTS `playlist_sources` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `classificationMode` TEXT NOT NULL, `priority` INTEGER NOT NULL, `maxConnections` INTEGER NOT NULL, `includeUnmatchedGroups` INTEGER NOT NULL, `includeSportsReplayVod` INTEGER NOT NULL, `userAgent` TEXT NOT NULL, `epgOffsetMinutes` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, `lastSyncEpochSec` INTEGER NOT NULL, `lastSyncChannelCount` INTEGER NOT NULL, `lastSyncEpgCount` INTEGER NOT NULL, `lastSyncError` TEXT NOT NULL, `accountExpiryEpochSec` INTEGER, `playlistEtag` TEXT NOT NULL, `playlistLastModified` TEXT NOT NULL, `epgEtag` TEXT NOT NULL, `epgLastModified` TEXT NOT NULL, `serverTimezone` TEXT NOT NULL, `lastSyncReadCount` INTEGER NOT NULL DEFAULT -1, `providerConnectionLimit` INTEGER, `includedGroupsJson` TEXT, `manualExpiryEpochSec` INTEGER, PRIMARY KEY(`id`))",
-                "CREATE TABLE IF NOT EXISTS `channels` (`channelId` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `streamRef` TEXT NOT NULL, `tvgId` TEXT NOT NULL, `tvgIdLower` TEXT NOT NULL, `tvgName` TEXT NOT NULL, `title` TEXT NOT NULL, `rawGroup` TEXT NOT NULL, `bucket` TEXT NOT NULL, `visibility` TEXT NOT NULL, `channelNumber` INTEGER, `logoUrl` TEXT NOT NULL, `callSign` TEXT NOT NULL, `network` TEXT NOT NULL, `canonicalKey` TEXT NOT NULL, `secondaryNetworkKey` TEXT NOT NULL, `fpsTier` INTEGER NOT NULL, `heightPx` INTEGER NOT NULL, `hasCatchup` INTEGER NOT NULL, `catchupType` TEXT NOT NULL, `catchupDays` INTEGER NOT NULL, `catchupSource` TEXT NOT NULL, `streamUserAgent` TEXT NOT NULL, `streamReferer` TEXT NOT NULL, `normBlob` TEXT NOT NULL, `paddedBlob` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, `drmScheme` TEXT NOT NULL DEFAULT '', `drmLicenseRef` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`channelId`))",
-                "CREATE INDEX IF NOT EXISTS `index_channels_sourceId_visibility_bucket` ON `channels` (`sourceId`, `visibility`, `bucket`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_canonicalKey` ON `channels` (`canonicalKey`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_secondaryNetworkKey` ON `channels` (`secondaryNetworkKey`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_tvgIdLower` ON `channels` (`tvgIdLower`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_callSign` ON `channels` (`callSign`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_network` ON `channels` (`network`)",
-                "CREATE INDEX IF NOT EXISTS `index_channels_visibility_sortOrder` ON `channels` (`visibility`, `sortOrder`)",
-                "CREATE VIRTUAL TABLE IF NOT EXISTS `channels_fts` USING FTS4(`title` TEXT NOT NULL, `rawGroup` TEXT NOT NULL, `bucket` TEXT NOT NULL, `callSign` TEXT NOT NULL, `network` TEXT NOT NULL, `normBlob` TEXT NOT NULL, content=`channels`)",
-                "CREATE TABLE IF NOT EXISTS `epg_programs` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sourceId` TEXT NOT NULL, `tvgIdLower` TEXT NOT NULL, `startEpochSec` INTEGER NOT NULL, `endEpochSec` INTEGER NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, `category` TEXT NOT NULL, `isLive` INTEGER NOT NULL, `isNew` INTEGER NOT NULL, `iconUrl` TEXT NOT NULL, `normBlob` TEXT NOT NULL, `isSpecificMatchup` INTEGER NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS `index_epg_programs_sourceId` ON `epg_programs` (`sourceId`)",
-                "CREATE INDEX IF NOT EXISTS `index_epg_programs_endEpochSec_startEpochSec` ON `epg_programs` (`endEpochSec`, `startEpochSec`)",
-                "CREATE INDEX IF NOT EXISTS `index_epg_programs_tvgIdLower_startEpochSec_endEpochSec` ON `epg_programs` (`tvgIdLower`, `startEpochSec`, `endEpochSec`)",
-                "CREATE VIRTUAL TABLE IF NOT EXISTS `epg_programs_fts` USING FTS4(`title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, `category` TEXT NOT NULL, tokenize=unicode61, content=`epg_programs`)",
-                "CREATE TABLE IF NOT EXISTS `sports_replays` (`replayId` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `categoryName` TEXT NOT NULL, `title` TEXT NOT NULL, `streamRef` TEXT NOT NULL, `containerExt` TEXT NOT NULL, `addedEpochSec` INTEGER NOT NULL, `iconUrl` TEXT NOT NULL, `normBlob` TEXT NOT NULL, PRIMARY KEY(`replayId`))",
-                "CREATE INDEX IF NOT EXISTS `index_sports_replays_sourceId_addedEpochSec` ON `sports_replays` (`sourceId`, `addedEpochSec`)",
-                "CREATE TABLE IF NOT EXISTS `group_prefs` (`groupKey` TEXT NOT NULL, `hidden` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, PRIMARY KEY(`groupKey`))",
-                "CREATE TABLE IF NOT EXISTS `favorite_channels` (`channelId` TEXT NOT NULL, `addedEpochSec` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, `profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `channelId`))",
-                "CREATE TABLE IF NOT EXISTS `recent_channels` (`channelId` TEXT NOT NULL, `lastWatchedEpochSec` INTEGER NOT NULL, `profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `channelId`))",
-                "CREATE TABLE IF NOT EXISTS `channel_prefs` (`channelId` TEXT NOT NULL, `hidden` INTEGER NOT NULL, `customEpgTvgId` TEXT NOT NULL, `epgOffsetMinutes` INTEGER NOT NULL, `preferredVideoDecoder` TEXT NOT NULL, `preferredAudioMode` TEXT NOT NULL, `audioOffsetMs` INTEGER NOT NULL, `customSortOrder` INTEGER NOT NULL, `customTitle` TEXT, `customGroup` TEXT, `backupChannelId` TEXT, `preferredEngine` TEXT NOT NULL DEFAULT 'AUTO', `audioGainPercent` INTEGER NOT NULL DEFAULT 100, PRIMARY KEY(`channelId`))",
-                "CREATE TABLE IF NOT EXISTS `reminders` (`reminderId` TEXT NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `channelId` TEXT NOT NULL, `gameId` TEXT NOT NULL, `triggerEpochSec` INTEGER NOT NULL, `fired` INTEGER NOT NULL, PRIMARY KEY(`reminderId`))",
-                "CREATE INDEX IF NOT EXISTS `index_reminders_triggerEpochSec_fired` ON `reminders` (`triggerEpochSec`, `fired`)",
-                "CREATE TABLE IF NOT EXISTS `my_teams` (`teamKey` TEXT NOT NULL, `displayName` TEXT NOT NULL, `shortName` TEXT NOT NULL, `badgeCode` TEXT NOT NULL, `primaryColor` TEXT NOT NULL, `accentColor` TEXT NOT NULL, `aliasesJson` TEXT NOT NULL, `homeDmaCitiesJson` TEXT NOT NULL, `homeDmaCallSignsJson` TEXT NOT NULL, `rsnKeywordsJson` TEXT NOT NULL, `leaguesJson` TEXT NOT NULL, `enabled` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, PRIMARY KEY(`teamKey`))",
-                "CREATE TABLE IF NOT EXISTS `recordings` (`id` TEXT NOT NULL, `channelId` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `channelTitle` TEXT NOT NULL, `groupKey` TEXT NOT NULL, `feedKey` TEXT NOT NULL, `title` TEXT NOT NULL, `startMs` INTEGER NOT NULL, `endMs` INTEGER NOT NULL, `status` TEXT NOT NULL, `detail` TEXT NOT NULL, `safDocumentUri` TEXT, `prePaddingMinutes` INTEGER NOT NULL DEFAULT 0, `postPaddingMinutes` INTEGER NOT NULL DEFAULT 0, `detailCode` TEXT, `smbRelativePath` TEXT, `adMarkersJson` TEXT, `failoverCount` INTEGER NOT NULL DEFAULT 0, `originDevice` TEXT, `smbTargetId` TEXT, PRIMARY KEY(`id`))",
-                "CREATE UNIQUE INDEX IF NOT EXISTS `index_recordings_channelId_startMs` ON `recordings` (`channelId`, `startMs`)",
-                "CREATE TABLE IF NOT EXISTS `playback_progress` (`itemKey` TEXT NOT NULL, `itemType` TEXT NOT NULL, `itemId` TEXT NOT NULL, `title` TEXT NOT NULL, `channelId` TEXT, `positionMs` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, `partIndex` INTEGER NOT NULL DEFAULT 0, `partPositionMs` INTEGER NOT NULL DEFAULT 0, `profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `itemKey`))",
-                "CREATE INDEX IF NOT EXISTS `index_playback_progress_profileId_updatedAtEpochMs` ON `playback_progress` (`profileId`, `updatedAtEpochMs`)",
-                "CREATE TABLE IF NOT EXISTS `multiview_presets` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `layoutMode` TEXT NOT NULL, `channelIdsJson` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
-                "CREATE TABLE IF NOT EXISTS `extra_epg_sources` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `epgUrl` TEXT NOT NULL, `enabled` INTEGER NOT NULL, `etag` TEXT, `lastSyncEpochSec` INTEGER NOT NULL, `programCount` INTEGER NOT NULL, `lastError` TEXT, PRIMARY KEY(`id`))",
-                "CREATE TABLE IF NOT EXISTS `auto_dvr_rules` (`id` TEXT NOT NULL, `label` TEXT NOT NULL, `ruleType` TEXT NOT NULL, `matchQuery` TEXT NOT NULL, `channelId` TEXT, `prePaddingMinutes` INTEGER NOT NULL, `postPaddingMinutes` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
-                "CREATE TABLE IF NOT EXISTS `user_profiles` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `avatarColor` TEXT NOT NULL DEFAULT '#38BDF8', `isKidsProfile` INTEGER NOT NULL DEFAULT 0, `pinHash` TEXT NOT NULL DEFAULT '', `allowedGroupsJson` TEXT, `countryFilterJson` TEXT, `createdAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`id`))",
-                "CREATE TABLE IF NOT EXISTS `vod_downloads` (`downloadId` TEXT NOT NULL, `profileId` TEXT NOT NULL DEFAULT 'default', `sourceId` TEXT NOT NULL, `itemKind` TEXT NOT NULL, `itemId` TEXT NOT NULL, `seriesId` TEXT, `seasonNumber` INTEGER NOT NULL, `episodeNumber` INTEGER NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `posterUrl` TEXT NOT NULL, `streamRef` TEXT NOT NULL, `localPath` TEXT NOT NULL, `bytesDownloaded` INTEGER NOT NULL DEFAULT 0, `totalBytes` INTEGER NOT NULL DEFAULT -1, `status` TEXT NOT NULL, `errorDetail` TEXT NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`downloadId`))",
-                "CREATE INDEX IF NOT EXISTS `index_vod_downloads_profileId_updatedAtEpochMs` ON `vod_downloads` (`profileId`, `updatedAtEpochMs`)",
-                "CREATE TABLE IF NOT EXISTS `vod_metadata_cache` (`cacheKey` TEXT NOT NULL, `tmdbId` INTEGER, `imdbId` TEXT, `title` TEXT NOT NULL, `year` TEXT NOT NULL, `overview` TEXT NOT NULL, `posterUrl` TEXT NOT NULL, `backdropUrl` TEXT NOT NULL, `ratingVoteAvg` REAL NOT NULL, `castJson` TEXT NOT NULL, `directorsJson` TEXT NOT NULL, `genresJson` TEXT NOT NULL, `fetchedAtEpochSec` INTEGER NOT NULL, PRIMARY KEY(`cacheKey`))",
-                "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-                "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '25717fbac680fdae860ac03a6920f906')",
-            )
-            v9Statements.forEach { rawConn.execSQL(it) }
+        com.dialbird.app.data.db.createSchemaDatabase(dbFile, 9) { rawConn ->
             rawConn.execSQL("INSERT INTO `user_profiles` (`id`, `name`, `avatarColor`, `isKidsProfile`, `pinHash`, `createdAtEpochMs`) VALUES ('prof_v9', 'V9 User', '#F59E0B', 0, '', 12345)")
             rawConn.execSQL("INSERT INTO `vod_downloads` (`downloadId`, `profileId`, `sourceId`, `itemKind`, `itemId`, `seasonNumber`, `episodeNumber`, `title`, `subtitle`, `posterUrl`, `streamRef`, `localPath`, `bytesDownloaded`, `totalBytes`, `status`, `errorDetail`, `updatedAtEpochMs`) VALUES ('dl_v9', 'prof_v9', 'plex', 'plex_movie', '999', 0, 0, 'Pre-Migration Movie', 'Movies', '', 'https://example.invalid/m.mp4', '/tmp/m.mp4', 100, 100, 'COMPLETED', '', 9999)")
             rawConn.execSQL(
                 "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, " +
                     "description, category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup) " +
-                    "VALUES ('old-guide','station',123,456,'Kept legacy show','','','',0,0,'','',0)"
+                    "VALUES ('old-guide','station',123,456,'Kept legacy show','','','',0,0,'','',0)",
             )
-            rawConn.execSQL("PRAGMA user_version = 9")
-        } finally {
-            rawConn.close()
         }
 
         // Open via the current Room builder to exercise the entire migration chain.
@@ -1657,16 +1611,16 @@ class V340RemediationCoreDataTest {
 
         // B) pause() calls cancelAndJoin() before writing STATUS_PAUSED
         val started = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
         val slowSource = object : Source {
             override fun read(sink: Buffer, byteCount: Long): Long {
                 started.complete(Unit)
-                runBlocking { release.await() }
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
                 return -1L
             }
             override fun timeout(): Timeout = Timeout.NONE
             override fun close() {
-                release.complete(Unit)
+                release.countDown()
             }
         }
         val pauseMgr = VodDownloadManager(
@@ -2072,57 +2026,4 @@ class V340RemediationCoreDataTest {
     }
 }
 
-private class V340FakeVodDownloadDao : VodDownloadDao {
-    private val lock = Any()
-    private val map = LinkedHashMap<String, VodDownloadEntity>()
-
-    override fun observeForProfile(profileId: String) =
-        kotlinx.coroutines.flow.flowOf(synchronized(lock) { map.values.filter { it.profileId == profileId } })
-
-    override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.filter { it.profileId == profileId } }
-
-    override suspend fun getAll(): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.toList() }
-
-    override suspend fun getById(downloadId: String): VodDownloadEntity? =
-        synchronized(lock) { map[downloadId] }
-
-    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
-        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
-
-    override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
-
-    override suspend fun upsert(entity: VodDownloadEntity) {
-        synchronized(lock) { map[entity.downloadId] = entity }
-    }
-
-    override suspend fun updateProgress(
-        downloadId: String,
-        bytesDownloaded: Long,
-        totalBytes: Long,
-        status: String,
-        errorDetail: String,
-        updatedAtEpochMs: Long,
-    ) {
-        synchronized(lock) {
-            val cur = map[downloadId] ?: return
-            map[downloadId] = cur.copy(
-                bytesDownloaded = bytesDownloaded,
-                totalBytes = totalBytes,
-                status = status,
-                errorDetail = errorDetail,
-                updatedAtEpochMs = updatedAtEpochMs,
-            )
-        }
-    }
-
-    override suspend fun deleteById(downloadId: String) {
-        synchronized(lock) { map.remove(downloadId) }
-    }
-
-    override suspend fun deleteForProfile(profileId: String) {
-        synchronized(lock) { map.entries.removeAll { it.value.profileId == profileId } }
-    }
-}
+private class V340FakeVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()

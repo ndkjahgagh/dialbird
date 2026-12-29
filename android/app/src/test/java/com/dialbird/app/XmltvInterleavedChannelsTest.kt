@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
  * XMLTV generators that interleave `<channel>` and `<programme>` blocks, or declare channels
@@ -25,7 +26,7 @@ class XmltvInterleavedChannelsTest {
     private val active = setOf("gamma.us", "delta.us")
 
     private fun prog(channel: String, title: String, hour: Int = 18): String =
-        """<programme start="20250615${"%02d".format(hour)}0000 +0000" stop="20250615${"%02d".format(hour + 1)}0000 +0000" channel="$channel"><title>$title</title></programme>"""
+        """<programme start="20250615${"%02d".format(Locale.ROOT, hour)}0000 +0000" stop="20250615${"%02d".format(Locale.ROOT, hour + 1)}0000 +0000" channel="$channel"><title>$title</title></programme>"""
 
     private fun chan(id: String, displayName: String): String =
         """<channel id="$id"><display-name>$displayName</display-name></channel>"""

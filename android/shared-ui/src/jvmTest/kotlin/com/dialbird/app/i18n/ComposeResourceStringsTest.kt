@@ -10,6 +10,7 @@ import com.dialbird.app.ui.DialbirdKeyCharResult
 import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.dialbirdKeyChar
 import com.dialbird.app.ui.dialbirdRepeatCount
+import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.settings.OssLicense
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
@@ -17,18 +18,26 @@ import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
 class ComposeResourceStringsTest {
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
     @Test
     fun switchingLanguageWarmsAllPluralBucketsAndParentalPrompts() = runBlocking {
         var selected = "es"
@@ -256,8 +265,15 @@ class ComposeResourceStringsTest {
 
         assertTrue(OssLicense.UNICODE_ICU in OssLicense.entries)
         assertEquals("licenses/THIRD-PARTY-NOTICES.txt", OssLicense.UNICODE_ICU.assetPath)
-        val customCacheHost = JvmPlatformArtworkHost(cacheRootDir = File(System.getProperty("java.io.tmpdir"), "dialbird_test_art"))
-        customCacheHost.shutdown()
+        val tempArtDir = Files.createTempDirectory("dialbird-test-art-").toFile()
+        var customCacheHost: JvmPlatformArtworkHost? = null
+        try {
+            customCacheHost = JvmPlatformArtworkHost(cacheRootDir = tempArtDir)
+            customCacheHost.shutdown()
+        } finally {
+            runCatching { customCacheHost?.shutdown() }
+            tempArtDir.deleteRecursively()
+        }
     }
 
     private fun locateSharedUiResourcesRoot(): File {

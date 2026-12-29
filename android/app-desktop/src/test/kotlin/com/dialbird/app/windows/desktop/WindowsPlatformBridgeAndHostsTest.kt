@@ -256,7 +256,7 @@ class WindowsPlatformBridgeAndHostsTest {
             assertTrue(engine.isSlotEffectivelyAudible(0))
         } finally {
             bridge.close()
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

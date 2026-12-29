@@ -26,7 +26,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.requestFocus
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.C
@@ -210,11 +210,12 @@ class Phase0aTvComposeTest {
         }
         compose.waitForIdle()
 
-        // Quick-pick User-Agent presets in Settings (card_bg_sync at index 3); focus inside Settings first so the overlaid TV nav rail collapses.
-        compose.onNode(
+        // Quick-pick User-Agent presets in Settings; focus inside Settings first so the overlaid TV nav rail collapses.
+        val settingsGrid = compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
-        ).performScrollToIndex(3)
+        )
+        settingsGrid.performScrollToKey("card_bg_sync")
         compose.waitForIdle()
         val dialbirdPreset = compose.onNode(hasText("Dialbird") and hasClickAction())
         dialbirdPreset.performScrollTo().requestFocus()
@@ -234,11 +235,8 @@ class Phase0aTvComposeTest {
         compose.waitForIdle()
         assertEquals(UserAgentPresets.DIALBIRD, vm.uiState.value.defaultUserAgent)
 
-        // Country Exclude mode selector in CountryFilterDialog (card_channel_filters at index 13 in Settings LazyVerticalGrid)
-        compose.onNode(
-            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
-                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
-        ).performScrollToIndex(13)
+        // Country Exclude mode selector in CountryFilterDialog
+        settingsGrid.performScrollToKey("card_channel_filters")
         compose.waitForIdle()
         val chooseCountries = compose.onNode(hasText("Choose Countries") and hasClickAction())
         chooseCountries.performScrollTo().requestFocus()
@@ -282,11 +280,11 @@ class Phase0aTvComposeTest {
     fun sourceEditorUserAgentPresetsKeepDpadChainThroughEpgOffsetToSave() {
         mountTvRoot(initialSection = NavSection.SETTINGS)
 
-        // Collapse the overlaid TV nav rail by moving focus into Settings (card_sources at index 1) before clicking Add M3U.
+        // Collapse the overlaid TV nav rail by moving focus into Settings (card_sources) before clicking Add M3U.
         compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
-        ).performScrollToIndex(1)
+        ).performScrollToKey("card_sources")
         compose.waitForIdle()
         val pasteM3u = compose.onNode(hasText("Paste or import M3U") and hasClickAction())
         pasteM3u.performScrollTo().requestFocus()
@@ -574,27 +572,27 @@ class MultiViewPlaybackSmokeTest {
                     channelNumber = idx,
                 )
             }
-            runBlocking {
-                CredentialStore.getInstance(ctx).setSecrets(
-                    srcId,
-                    SourceSecrets(playlistUrl = "${feed.base}/playlist.m3u"),
-                )
-                db.channelDao().insertBatch(channels)
-                db.playlistSourceDao().upsert(
-                    PlaylistSourceEntity(
-                        id = srcId,
-                        name = "MV Smoke Source",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
-                        maxConnections = 4,
-                        enabled = true,
-                    ),
-                )
-            }
-
             val pool = model.playerPool
 
             try {
+                runBlocking {
+                    CredentialStore.getInstance(ctx).setSecrets(
+                        srcId,
+                        SourceSecrets(playlistUrl = "${feed.base}/playlist.m3u"),
+                    )
+                    db.channelDao().insertBatch(channels)
+                    db.playlistSourceDao().upsert(
+                        PlaylistSourceEntity(
+                            id = srcId,
+                            name = "MV Smoke Source",
+                            sourceType = SourceType.M3U_PLAYLIST.name,
+                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                            maxConnections = 4,
+                            enabled = true,
+                        ),
+                    )
+                }
+
                 compose.runOnUiThread {
                     model.configureDeviceFormFactor(isTv = true, pipSupported = false)
                     model.finishOnboarding()

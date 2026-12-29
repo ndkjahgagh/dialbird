@@ -462,8 +462,12 @@ class V343DesktopPackagingTrustTest {
                 "Expected jvm+os-ca-* description on $hostOs, got ${trust.description}",
             )
             assertSame(trust.trustManager, IptvHttpClient.sharedBaseClient.x509TrustManager)
-            assertSame(trust.trustManager, IptvHttpClient.createGuardedClient().x509TrustManager)
-            assertSame(trust.trustManager, IptvHttpClient.createArtworkHttpClient().x509TrustManager)
+            IptvHttpClient.createGuardedClient().useForTest { guarded ->
+                assertSame(trust.trustManager, guarded.x509TrustManager)
+            }
+            IptvHttpClient.createArtworkHttpClient().useForTest { artwork ->
+                assertSame(trust.trustManager, artwork.x509TrustManager)
+            }
             return
         }
         // Full JDK test runtime ships jdk.crypto.mscapi; the packaged runtime does too (jlink module lists).
@@ -471,7 +475,11 @@ class V343DesktopPackagingTrustTest {
         val trust = assertNotNull(PlatformTrust.current)
         assertEquals("jvm+windows-root", trust.description)
         assertSame(trust.trustManager, IptvHttpClient.sharedBaseClient.x509TrustManager)
-        assertSame(trust.trustManager, IptvHttpClient.createGuardedClient().x509TrustManager)
-        assertSame(trust.trustManager, IptvHttpClient.createArtworkHttpClient().x509TrustManager)
+        IptvHttpClient.createGuardedClient().useForTest { guarded ->
+            assertSame(trust.trustManager, guarded.x509TrustManager)
+        }
+        IptvHttpClient.createArtworkHttpClient().useForTest { artwork ->
+            assertSame(trust.trustManager, artwork.x509TrustManager)
+        }
     }
 }

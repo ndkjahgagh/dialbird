@@ -20,32 +20,36 @@ class GuideShimmerTest {
     @Test
     fun sharedAnimationAdvancesWithoutRecomposingRowsAndStopsForReducedMotion() = runComposeUiTest {
         mainClock.autoAdvance = false
-        val motion = mutableStateOf(true)
-        var clock: State<Float>? = null
-        var compositions = 0
-        setContent {
-            CompositionLocalProvider(LocalMotionEnabled provides motion.value) {
-                val progress = rememberShimmerProgress()
-                Column {
-                    SideEffect {
-                        clock = progress
-                        compositions++
+        try {
+            val motion = mutableStateOf(true)
+            var clock: State<Float>? = null
+            var compositions = 0
+            setContent {
+                CompositionLocalProvider(LocalMotionEnabled provides motion.value) {
+                    val progress = rememberShimmerProgress()
+                    Column {
+                        SideEffect {
+                            clock = progress
+                            compositions++
+                        }
+                        GuideLoadingRows(rows = 6, includeHeader = true, progress = progress)
                     }
-                    GuideLoadingRows(rows = 6, includeHeader = true, progress = progress)
                 }
             }
+            mainClock.advanceTimeBy(96L)
+            waitForIdle()
+            val before = requireNotNull(clock).value
+            val settled = compositions
+            mainClock.advanceTimeBy(240L)
+            waitForIdle()
+            assertTrue(requireNotNull(clock).value > before)
+            assertEquals(settled, compositions)
+            motion.value = false
+            mainClock.advanceTimeBy(48L)
+            waitForIdle()
+            assertNull(clock)
+        } finally {
+            mainClock.autoAdvance = true
         }
-        mainClock.advanceTimeBy(96L)
-        waitForIdle()
-        val before = requireNotNull(clock).value
-        val settled = compositions
-        mainClock.advanceTimeBy(240L)
-        waitForIdle()
-        assertTrue(requireNotNull(clock).value > before)
-        assertEquals(settled, compositions)
-        motion.value = false
-        mainClock.advanceTimeBy(48L)
-        waitForIdle()
-        assertNull(clock)
     }
 }

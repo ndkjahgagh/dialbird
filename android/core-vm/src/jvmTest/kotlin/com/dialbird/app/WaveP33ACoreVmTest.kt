@@ -28,6 +28,7 @@ import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.vm.core.TvHomeHook
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -66,6 +68,7 @@ class WaveP33ACoreVmTest {
     private fun createStore(
         db: DialbirdDatabase,
         scope: CoroutineScope,
+        mainImmediate: CoroutineDispatcher,
         prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
         secrets: InMemorySecretStore = InMemorySecretStore(),
         localeHost: LocaleHost = LocaleHost.Default,
@@ -101,15 +104,18 @@ class WaveP33ACoreVmTest {
                 channelsByNormTitle: Map<String, List<ChannelEntity>>?,
             ) = Unit
         },
-        ioDispatcher = Dispatchers.Default,
-        mainImmediate = Dispatchers.Unconfined,
+        ioDispatcher = Dispatchers.IO,
+        defaultDispatcher = Dispatchers.Default,
+        mainImmediate = mainImmediate,
         autoStartStartupLoads = false,
     )
 
     @Test
     fun lanEditorCatalogExposesDisplayHostWithoutStreamOrGuideSecrets() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep33a-lan")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             db.playlistSourceDao().upsert(PlaylistSourceEntity(
                 id = "src", name = "Fixture", sourceType = SourceType.M3U_PLAYLIST.name,
@@ -123,7 +129,8 @@ class WaveP33ACoreVmTest {
             val secrets = InMemorySecretStore().apply {
                 setExtraEpgUrl("guide", "https://guide.example.invalid/private.xml?token=guide-token")
             }
-            val (status, catalog, _) = createStore(db, scope, secrets = secrets).lanEditor.buildHandler().loadCatalogForStreaming()
+            val created = createStore(db, scope, mainDisp, secrets = secrets).also { store = it }
+            val (status, catalog, _) = created.lanEditor.buildHandler().loadCatalogForStreaming()
             assertEquals(200, status)
             val body = Json.encodeToString(requireNotNull(catalog))
             assertTrue(body.contains("Fixture channel"))
@@ -132,7 +139,8 @@ class WaveP33ACoreVmTest {
                 assertFalse(body.contains(secret))
             }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -140,7 +148,9 @@ class WaveP33ACoreVmTest {
     @Test
     fun m100_lanEditorGroupsUseDefaultOrderMaxHalfAndPreserveTvBucketOrder() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep33a-m100")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val src = PlaylistSourceEntity(
                 id = "s1",
@@ -160,18 +170,19 @@ class WaveP33ACoreVmTest {
             // Only "Sports" has an explicit TV sortOrder = 0; "News" and "Action" have no GroupPrefEntity.
             db.groupPrefDao().upsertAll(listOf(GroupPrefEntity(groupKey = "Sports", hidden = false, sortOrder = 0)))
 
-            val store = createStore(db, scope)
+            val created = createStore(db, scope, mainDisp).also { store = it }
             // TV order has News before Action (non-alphabetical)
-            store.mutableUiState.update { it.copy(buckets = listOf("Sports", "News", "Action")) }
+            created.mutableUiState.update { it.copy(buckets = listOf("Sports", "News", "Action")) }
 
-            val handler = store.lanEditor.buildHandler()
+            val handler = created.lanEditor.buildHandler()
             val snapshot = handler.loadCatalogForStreaming().second!!
             assertEquals(listOf("Sports", "News", "Action"), snapshot.groups.map { it.groupKey })
             assertEquals(0, snapshot.groups[0].sortOrder)
             assertEquals(Int.MAX_VALUE / 2, snapshot.groups[1].sortOrder)
             assertEquals(Int.MAX_VALUE / 2, snapshot.groups[2].sortOrder)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -179,9 +190,11 @@ class WaveP33ACoreVmTest {
     @Test
     fun m106_reminderBlockedDuringOnboardingOrProfilePickerDoesNotConsumeReminder() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep33a-m106")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
-            val store = createStore(db, scope)
+            val created = createStore(db, scope, mainDisp).also { store = it }
             val rem = ReminderEntity(
                 reminderId = "rem-m106",
                 title = "Big Game",
@@ -190,32 +203,35 @@ class WaveP33ACoreVmTest {
                 triggerEpochSec = System.currentTimeMillis() / 1000L,
             )
             db.reminderDao().upsert(rem)
-            store.hostLifecycle.isHostForeground = true
+            withContext(mainDisp) {
+                created.hostLifecycle.isHostForeground = true
 
-            // 1. Foreground alarm returns false when onboarding overlay is showing.
-            store.mutableUiState.update { it.copy(showOnboardingOverlay = true, reminders = listOf(rem)) }
-            assertTrue(store.uiState.value.isReminderPresentationBlocked)
-            assertFalse(store.reminders.handleForegroundAlarmReminderSync(rem))
-            assertNull(store.uiState.value.activeReminderBanner)
+                // 1. Foreground alarm returns false when onboarding overlay is showing.
+                created.mutableUiState.update { it.copy(showOnboardingOverlay = true, reminders = listOf(rem)) }
+                assertTrue(created.uiState.value.isReminderPresentationBlocked)
+                assertFalse(created.reminders.handleForegroundAlarmReminderSync(rem))
+                assertNull(created.uiState.value.activeReminderBanner)
 
-            // 2. If a banner was already visible and user opens profile picker, tuneActiveReminderBanner must NOT acknowledge/fire it.
-            store.mutableUiState.update {
-                it.copy(
-                    showOnboardingOverlay = false,
-                    showProfilePicker = true,
-                    profiles = listOf(
-                        UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"),
-                        UserProfileEntity(id = "prof_kids", name = "Kids", isKidsProfile = true),
-                    ),
-                    activeReminderBanner = ReminderBannerState(reminder = rem, channelTitle = "ESPN", missed = false),
-                )
+                // 2. If a banner was already visible and user opens profile picker, tuneActiveReminderBanner must NOT acknowledge/fire it.
+                created.mutableUiState.update {
+                    it.copy(
+                        showOnboardingOverlay = false,
+                        showProfilePicker = true,
+                        profiles = listOf(
+                            UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"),
+                            UserProfileEntity(id = "prof_kids", name = "Kids", isKidsProfile = true),
+                        ),
+                        activeReminderBanner = ReminderBannerState(reminder = rem, channelTitle = "ESPN", missed = false),
+                    )
+                }
+                created.tuneActiveReminderBanner()
+                assertNull(created.uiState.value.activeReminderBanner)
+                assertTrue("Reminder must remain pending (not acknowledged)", created.uiState.value.reminders.any { it.reminderId == rem.reminderId })
+                assertFalse("Reminder must not be marked fired in DB", db.reminderDao().getById(rem.reminderId)?.fired == true)
             }
-            store.tuneActiveReminderBanner()
-            assertNull(store.uiState.value.activeReminderBanner)
-            assertTrue("Reminder must remain pending (not acknowledged)", store.uiState.value.reminders.any { it.reminderId == rem.reminderId })
-            assertFalse("Reminder must not be marked fired in DB", db.reminderDao().getById(rem.reminderId)?.fired == true)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -223,20 +239,22 @@ class WaveP33ACoreVmTest {
     @Test
     fun m175_backupRestoreAppliesLanguageAfterReloadProfilesAndShowsOutcomeToast() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep33a-m175")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
-            var profilesLoadedWhenLocaleApplied = false
-            var appliedLang: String? = null
+            val profilesLoadedWhenLocaleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
+            val appliedLang = java.util.concurrent.atomic.AtomicReference<String?>(null)
             lateinit var storeRef: DialbirdStore
             val trackingLocaleHost = object : LocaleHost {
                 override fun normalizeLanguageTag(tag: String): String = tag.trim()
                 override fun applyApplicationLocale(normalizedTag: String) {
-                    appliedLang = normalizedTag
-                    profilesLoadedWhenLocaleApplied = storeRef.uiState.value.profiles.any { it.id == "prof_restored" }
+                    appliedLang.set(normalizedTag)
+                    profilesLoadedWhenLocaleApplied.set(storeRef.uiState.value.profiles.any { it.id == "prof_restored" })
                 }
             }
-            val store = createStore(db, scope, localeHost = trackingLocaleHost)
-            storeRef = store
+            val created = createStore(db, scope, mainDisp, localeHost = trackingLocaleHost).also { store = it }
+            storeRef = created
 
             val payload = DialbirdBackupPayload(
                 schemaVersion = 4,
@@ -253,16 +271,17 @@ class WaveP33ACoreVmTest {
                 ),
             )
             val json = Json { encodeDefaults = true }.encodeToString(DialbirdBackupPayload.serializer(), payload)
-            val resultMsg = store.importBackupJson(json, passphrase = null)
+            val resultMsg = withContext(mainDisp) { created.importBackupJson(json, passphrase = null) }
 
-            assertEquals("es", appliedLang)
+            assertEquals("es", appliedLang.get())
             assertTrue(
                 "Profiles must already be reloaded into uiState before applyApplicationLocale triggers Activity recreation",
-                profilesLoadedWhenLocaleApplied,
+                profilesLoadedWhenLocaleApplied.get(),
             )
-            assertEquals(resultMsg, store.toastState.value?.message)
+            assertEquals(resultMsg, created.toastState.value?.message)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 }

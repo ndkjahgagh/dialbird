@@ -108,27 +108,28 @@ class GuideProgramAndSavedSearchTest {
     }
 
     @Test
-    fun savedSearchGroupsItsTimeChoicesAndAnnouncesIndependentDvrStateAndStatus() = runComposeUiTest {
-        val skip = runBlocking { getString(Res.string.guide_search_skip_dvr) }
-        val any = runBlocking { getString(Res.string.guide_search_any_time) }
-        val weekends = runBlocking { getString(Res.string.guide_search_weekends) }
-        val info = runBlocking { getString(Res.string.guide_search_info) }
+    fun savedSearchGroupsItsTimeChoicesAndAnnouncesIndependentDvrStateAndStatus() =
         withTestDialbirdStore(channels = emptyList()) { store, _ ->
+            val skip = runBlocking { getString(Res.string.guide_search_skip_dvr) }
+            val any = runBlocking { getString(Res.string.guide_search_any_time) }
+            val weekends = runBlocking { getString(Res.string.guide_search_weekends) }
+            val info = runBlocking { getString(Res.string.guide_search_info) }
             val owner = store.uiState.value.activeProfile.id
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    SavedGuideSearchDialog(store.savedGuideSearches, owner, "News", null, {}, {}, {})
+            runComposeUiTest {
+                setContent {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        SavedGuideSearchDialog(store.savedGuideSearches, owner, "News", null, {}, {}, {})
+                    }
                 }
+                val timeGroup = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
+                onNodeWithText(any).assert(hasAnyAncestor(timeGroup)).assertIsSelected()
+                onNodeWithText(weekends).assert(hasAnyAncestor(timeGroup)).performClick()
+                onNodeWithText(any).assertIsNotSelected()
+                onNodeWithText(skip).assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+                    .assertIsOff().performClick()
+                onNodeWithText(skip).assertIsOn()
+                onNodeWithText(weekends).assertIsSelected()
+                onNodeWithText(info).assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
             }
-            val timeGroup = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
-            onNodeWithText(any).assert(hasAnyAncestor(timeGroup)).assertIsSelected()
-            onNodeWithText(weekends).assert(hasAnyAncestor(timeGroup)).performClick()
-            onNodeWithText(any).assertIsNotSelected()
-            onNodeWithText(skip).assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
-                .assertIsOff().performClick()
-            onNodeWithText(skip).assertIsOn()
-            onNodeWithText(weekends).assertIsSelected()
-            onNodeWithText(info).assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         }
-    }
 }

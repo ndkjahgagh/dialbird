@@ -76,7 +76,7 @@ class DialbirdV359AndroidPerfTest {
             ViewerTransport.captureClosed("acct_multi")
 
             // Multi-connection account with usage < limit skips per-account settle sleep.
-            val skipped = withTimeoutOrNull(300L) {
+            val skipped = withTimeoutOrNull(2_000L) {
                 ViewerTransport.awaitHandoff(
                     account = "acct_multi",
                     accountLimit = 2,
@@ -87,7 +87,7 @@ class DialbirdV359AndroidPerfTest {
             assertEquals(true, skipped)
 
             // Usage == limit must still wait for the per-account settle window.
-            val blockedAtLimit = withTimeoutOrNull(120L) {
+            val blockedAtLimit = withTimeoutOrNull(50L) {
                 ViewerTransport.awaitHandoff(
                     account = "acct_multi",
                     accountLimit = 2,
@@ -98,14 +98,14 @@ class DialbirdV359AndroidPerfTest {
             assertNull(blockedAtLimit)
 
             // Default single-connection call remains strictly fail-closed.
-            val blockedDefault = withTimeoutOrNull(120L) {
+            val blockedDefault = withTimeoutOrNull(50L) {
                 ViewerTransport.awaitHandoff("acct_multi")
             }
             assertNull(blockedDefault)
 
             // Explicit global settle window must still block even with account & device headroom.
             ViewerTransport.captureClosed(null)
-            val blockedGlobal = withTimeoutOrNull(120L) {
+            val blockedGlobal = withTimeoutOrNull(50L) {
                 ViewerTransport.awaitHandoff(
                     account = "acct_multi",
                     accountLimit = 2,
@@ -124,45 +124,48 @@ class DialbirdV359AndroidPerfTest {
         ViewerTransport.resetForTests()
         try {
             val otherDrain = ViewerTransport.beginExternalDrain("acct_other")
+            try {
+                // Total usage below DEVICE_LIMIT (5) skips waiting on unrelated cross-account drain.
+                val skipped = withTimeoutOrNull(2_000L) {
+                    ViewerTransport.awaitHandoff(
+                        account = "acct_primary",
+                        accountLimit = 1,
+                        accountUsage = 1,
+                        totalUsage = 2,
+                    )
+                }
+                assertEquals(true, skipped)
 
-            // Total usage below DEVICE_LIMIT (5) skips waiting on unrelated cross-account drain.
-            val skipped = withTimeoutOrNull(300L) {
-                ViewerTransport.awaitHandoff(
-                    account = "acct_primary",
-                    accountLimit = 1,
-                    accountUsage = 1,
-                    totalUsage = 2,
-                )
+                // Total usage == DEVICE_LIMIT must block until unrelated drain completes.
+                val waiterAtCap = async {
+                    ViewerTransport.awaitHandoff(
+                        account = "acct_primary",
+                        accountLimit = 1,
+                        accountUsage = 1,
+                        totalUsage = 5,
+                    )
+                }
+                delay(50L)
+                assertFalse("Must wait on cross-account drain at DEVICE_LIMIT", waiterAtCap.isCompleted)
+
+                // Unknown totalUsage (null) stays fail-closed and waits.
+                val waiterFailClosed = async {
+                    ViewerTransport.awaitHandoff(
+                        account = "acct_primary",
+                        accountLimit = 1,
+                        accountUsage = 1,
+                        totalUsage = null,
+                    )
+                }
+                delay(50L)
+                assertFalse("Must wait on cross-account drain when totalUsage is unknown", waiterFailClosed.isCompleted)
+
+                otherDrain.complete()
+                assertTrue(waiterAtCap.await())
+                assertTrue(waiterFailClosed.await())
+            } finally {
+                otherDrain.complete()
             }
-            assertEquals(true, skipped)
-
-            // Total usage == DEVICE_LIMIT must block until unrelated drain completes.
-            val waiterAtCap = async {
-                ViewerTransport.awaitHandoff(
-                    account = "acct_primary",
-                    accountLimit = 1,
-                    accountUsage = 1,
-                    totalUsage = 5,
-                )
-            }
-            delay(50L)
-            assertFalse("Must wait on cross-account drain at DEVICE_LIMIT", waiterAtCap.isCompleted)
-
-            // Unknown totalUsage (null) stays fail-closed and waits.
-            val waiterFailClosed = async {
-                ViewerTransport.awaitHandoff(
-                    account = "acct_primary",
-                    accountLimit = 1,
-                    accountUsage = 1,
-                    totalUsage = null,
-                )
-            }
-            delay(50L)
-            assertFalse("Must wait on cross-account drain when totalUsage is unknown", waiterFailClosed.isCompleted)
-
-            otherDrain.complete()
-            assertTrue(waiterAtCap.await())
-            assertTrue(waiterFailClosed.await())
 
             // Pure predicate edge cases.
             assertFalse(ViewerTransport.shouldWaitForSameAccountDrain(accountLimit = 2, accountUsage = 1, sameAccountDrainCount = 1))
@@ -199,12 +202,16 @@ class DialbirdV359AndroidPerfTest {
             userAgent = "DialbirdTest/3.5.9",
             headers = mapOf("Authorization" to "Bearer token-redacted"),
         )
-        val timeoutResult = MpvStreamSecurity.resolveAuthenticatedRedirects(
-            request = authReq,
-            httpClient = timeoutClient,
-            isLive = false,
-            allowGetFallbackWithoutAuth = true,
-        )
+        val timeoutResult = try {
+            MpvStreamSecurity.resolveAuthenticatedRedirects(
+                request = authReq,
+                httpClient = timeoutClient,
+                isLive = false,
+                allowGetFallbackWithoutAuth = true,
+            )
+        } finally {
+            timeoutClient.connectionPool.evictAll()
+        }
         assertTrue(
             "HEAD timeout must return NetworkFailure instead of issuing GET, got $timeoutResult",
             timeoutResult is MpvStreamSecurity.RedirectResolutionResult.NetworkFailure,
@@ -249,32 +256,36 @@ class DialbirdV359AndroidPerfTest {
                 }
                 .build()
 
-            val res = MpvStreamSecurity.resolveAuthenticatedRedirects(
-                request = authReq,
-                httpClient = fallbackClient,
-                isLive = false,
-                allowGetFallbackWithoutAuth = true,
-            )
-            val success = res as MpvStreamSecurity.RedirectResolutionResult.Success
-            assertEquals("https://cdn.example.invalid/stream.ts", success.request.url)
-            assertTrue(success.strippedCrossOriginHeaders)
-            assertFalse(success.request.headers.containsKey("Authorization"))
-            assertEquals(1, success.redirectCount)
-            assertEquals(
-                listOf("HEAD" to null, "GET" to "bytes=0-0"),
-                seenMethods.take(2),
-            )
-            // Repeat call on the same host must skip HEAD via HeadUnsupportedCache.
-            seenMethods.clear()
-            val cachedRes = MpvStreamSecurity.resolveAuthenticatedRedirects(
-                request = authReq,
-                httpClient = fallbackClient,
-                isLive = false,
-                allowGetFallbackWithoutAuth = true,
-            )
-            assertTrue(cachedRes is MpvStreamSecurity.RedirectResolutionResult.Success)
-            assertEquals("GET" to "bytes=0-0", seenMethods.first())
-            com.dialbird.app.data.config.HeadUnsupportedCache.shared.clear()
+            try {
+                val res = MpvStreamSecurity.resolveAuthenticatedRedirects(
+                    request = authReq,
+                    httpClient = fallbackClient,
+                    isLive = false,
+                    allowGetFallbackWithoutAuth = true,
+                )
+                val success = res as MpvStreamSecurity.RedirectResolutionResult.Success
+                assertEquals("https://cdn.example.invalid/stream.ts", success.request.url)
+                assertTrue(success.strippedCrossOriginHeaders)
+                assertFalse(success.request.headers.containsKey("Authorization"))
+                assertEquals(1, success.redirectCount)
+                assertEquals(
+                    listOf("HEAD" to null, "GET" to "bytes=0-0"),
+                    seenMethods.take(2),
+                )
+                // Repeat call on the same host must skip HEAD via HeadUnsupportedCache.
+                seenMethods.clear()
+                val cachedRes = MpvStreamSecurity.resolveAuthenticatedRedirects(
+                    request = authReq,
+                    httpClient = fallbackClient,
+                    isLive = false,
+                    allowGetFallbackWithoutAuth = true,
+                )
+                assertTrue(cachedRes is MpvStreamSecurity.RedirectResolutionResult.Success)
+                assertEquals("GET" to "bytes=0-0", seenMethods.first())
+            } finally {
+                com.dialbird.app.data.config.HeadUnsupportedCache.shared.clear()
+                fallbackClient.connectionPool.evictAll()
+            }
         }
     }
 

@@ -134,8 +134,8 @@ class SourceFilterAndRelayUiTest {
     }
 
     @Test
-    fun displayModePauseOfZeroIsShownAsAutomatic() = runComposeUiTest {
-        withTestDialbirdStore(channels = emptyList()) { store, _ ->
+    fun displayModePauseOfZeroIsShownAsAutomatic() = withTestDialbirdStore(channels = emptyList()) { store, _ ->
+        runComposeUiTest {
             show {
                 PlaybackSettingsCard(
                     state = store.uiState.value,
@@ -153,8 +153,8 @@ class SourceFilterAndRelayUiTest {
     }
 
     @Test
-    fun autoFrameRateControlsAreHiddenWhenUnsupported() = runComposeUiTest {
-        withTestDialbirdStore(channels = emptyList()) { store, _ ->
+    fun autoFrameRateControlsAreHiddenWhenUnsupported() = withTestDialbirdStore(channels = emptyList()) { store, _ ->
+        runComposeUiTest {
             show {
                 PlaybackSettingsCard(
                     state = store.uiState.value,

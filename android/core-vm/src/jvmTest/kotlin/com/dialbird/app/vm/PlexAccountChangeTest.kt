@@ -3,6 +3,9 @@ package com.dialbird.app.vm
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.PlexUiState
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.config.BackupPlaybackSettings
 import com.dialbird.app.data.config.DialbirdBackupPayload
 import com.dialbird.app.data.config.EnabledAppModules
@@ -251,15 +254,16 @@ class PlexAccountChangeTest {
         timelineCode: Int = 200,
         block: suspend Fixture.() -> Unit,
     ) = runBlocking {
-        val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "plex-account-main") }
-        val main = executor.asCoroutineDispatcher()
+        val (executor, main) = newDaemonSingleThreadDispatcher("plex-account-main")
         Dispatchers.setMain(main)
         val dir = Files.createTempDirectory("dialbird-plex-account-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         val scope = CoroutineScope(SupervisorJob() + main)
+        var okClient: OkHttpClient? = null
+        var controller: PlexController? = null
         try {
             val timelines = CopyOnWriteArrayList<Timeline>()
-            val okClient = httpClient(timelines, accountUser, timelineCode)
+            val client = httpClient(timelines, accountUser, timelineCode).also { okClient = it }
             val secrets = InMemorySecretStore().apply { setPlexConfig(config) }
             val ui = FakeUi(
                 MainUiState(
@@ -277,7 +281,7 @@ class PlexAccountChangeTest {
             val host = FakeHost()
             val playback = FakePlayback()
             val platform = RecordingPlatform()
-            val controller = PlexController(
+            val created = PlexController(
                 parent = scope,
                 ui = ui,
                 host = host,
@@ -288,20 +292,29 @@ class PlexAccountChangeTest {
                 configMutex = Mutex(),
                 toasts = ToastController(scope, mainImmediate = main),
                 strings = KeyTokenStrings,
-                clientFactory = { PlexClient(IptvHttpClient(okClient)) },
+                clientFactory = { PlexClient(IptvHttpClient(client)) },
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = main,
                 pinPollIntervalMs = 10L,
             )
+            controller = created
             withContext(main) {
-                Fixture(controller, ui, host, playback, platform, secrets, db, timelines).block()
+                Fixture(created, ui, host, playback, platform, secrets, db, timelines).block()
             }
         } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
-            runCatching { db.close() }
-            dir.deleteRecursively()
-            Dispatchers.resetMain()
-            executor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(main) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                main.close()
+                executor.shutdownNow()
+            }
         }
     }
 

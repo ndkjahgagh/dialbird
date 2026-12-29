@@ -1,5 +1,6 @@
 package com.dialbird.app.plex
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -39,7 +40,7 @@ class PlexOfflineOwnershipTest {
     private val dir = Files.createTempDirectory("plex-offline-").toFile()
     private val outbox = db.plexOfflineProgressOutboxDao()
     private var rewatchOffset = 0L
-    private val client = PlexClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+    private val okClient = OkHttpClient.Builder().addInterceptor { chain ->
         val req = chain.request()
         requests.add(req)
         val status = if (req.header("X-Plex-Token") == "expired") 401 else 200
@@ -58,11 +59,13 @@ class PlexOfflineOwnershipTest {
         }
         Response.Builder().request(req).code(status).message("Fixture").protocol(Protocol.HTTP_1_1)
             .body(body.toResponseBody()).build()
-    }.build()))
+    }.build()
+    private val client = PlexClient(IptvHttpClient(okClient))
     private val manager = PlexSmartDownloadManager(db, client, dir.absolutePath.toPath())
 
     @After
     fun close() {
+        okClient.closeForTest()
         db.close()
         dir.deleteRecursively()
     }

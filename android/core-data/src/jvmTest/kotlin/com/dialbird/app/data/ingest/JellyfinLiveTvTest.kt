@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.SourceSecrets
@@ -26,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -60,27 +62,26 @@ class JellyfinLiveTvTest {
     private var status = 200
     private var offline = false
 
-    private val http = IptvHttpClient(
-        OkHttpClient.Builder()
-            .dns(object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.42"))
-            })
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val body = Buffer().also { req.body?.writeTo(it) }.readUtf8()
-                calls += Call(req.method, req.url.encodedPath, req.url.query.orEmpty(), req.header("Authorization").orEmpty(), body)
-                if (offline) throw IOException("offline")
-                val reply = when {
-                    req.url.encodedPath == "/LiveTv/Channels" -> page(channels, req.url.queryParameter("startIndex")!!.toInt())
-                    req.url.encodedPath == "/LiveTv/Programs" -> programs
-                    req.url.encodedPath.endsWith("/PlaybackInfo") -> playbackInfo
-                    else -> ""
-                }
-                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(status).message("Reply")
-                    .body(reply.toResponseBody("application/json".toMediaType())).build()
+    private val okClient = OkHttpClient.Builder()
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.42"))
+        })
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val body = Buffer().also { req.body?.writeTo(it) }.readUtf8()
+            calls += Call(req.method, req.url.encodedPath, req.url.query.orEmpty(), req.header("Authorization").orEmpty(), body)
+            if (offline) throw IOException("offline")
+            val reply = when {
+                req.url.encodedPath == "/LiveTv/Channels" -> page(channels, req.url.queryParameter("startIndex")!!.toInt())
+                req.url.encodedPath == "/LiveTv/Programs" -> programs
+                req.url.encodedPath.endsWith("/PlaybackInfo") -> playbackInfo
+                else -> ""
             }
-            .build(),
-    )
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(status).message("Reply")
+                .body(reply.toResponseBody("application/json".toMediaType())).build()
+        }
+        .build()
+    private val http = IptvHttpClient(okClient)
     private val client = JellyfinClient(http)
     private var pageSize = Int.MAX_VALUE
 
@@ -115,7 +116,10 @@ class JellyfinLiveTvTest {
     }
 
     @AfterTest
-    fun cleanup() = StreamUrlResolver.resetConfiguredSecretsForTest()
+    fun cleanup() {
+        StreamUrlResolver.resetConfiguredSecretsForTest()
+        okClient.closeForTest()
+    }
 
     @Test
     fun channelsAndGuideAreImportedAndNoTunerIsOpened() = withDb { db ->
@@ -211,7 +215,8 @@ class JellyfinLiveTvTest {
         assertNull(repo(db).syncSingleSource(source.id))
         for (reply in listOf(rows(), "{}", "<html>")) {
             channels = reply
-            repo(db).syncSingleSource(source.id)
+            val err = repo(db).syncSingleSource(source.id)
+            assertNotNull(err, "Expected non-null error for invalid/empty Jellyfin reply: $reply")
             assertEquals(1, db.channelDao().getBySource(source.id).size, reply)
         }
         val signIn = "Sign in to Jellyfin with a user who can watch live TV."

@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import kotlinx.coroutines.awaitCancellation
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -55,6 +57,14 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class FamilyEntryDeviceTest {
     @get:Rule val compose = createComposeRule()
+
+    @Before
+    @After
+    fun clearFamilyEntryTestPrefs() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        context.getSharedPreferences(TEST_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        context.deleteSharedPreferences(TEST_PREFS_NAME)
+    }
 
     private fun mount(
         tv: Boolean = false,
@@ -70,7 +80,7 @@ class FamilyEntryDeviceTest {
                     override fun getApplicationContext(): Context = this
                     override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
                         if (name == "family_access") {
-                            isolatedPreferences ?: baseContext.getSharedPreferences("family_entry_ui_test", mode)
+                            isolatedPreferences ?: baseContext.getSharedPreferences(TEST_PREFS_NAME, mode)
                         } else baseContext.getSharedPreferences(name, mode)
 
                     override fun getNoBackupFilesDir() =
@@ -260,5 +270,9 @@ class FamilyEntryDeviceTest {
         compose.onNodeWithText("Try demo").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
         compose.onNodeWithText("Close").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
         compose.onNodeWithText("Try demo").assertIsFocused()
+    }
+
+    private companion object {
+        const val TEST_PREFS_NAME = "family_entry_ui_test"
     }
 }

@@ -41,6 +41,8 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.i18n.ComposeResourceStrings
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.onboarding.ModulesStep
 import com.dialbird.app.ui.settings.cards.AppearanceSettingsCard
@@ -233,24 +235,28 @@ class HomeNavSettingsRemediationTest {
 
     @Test
     fun modulesStepValidationBannerAnnouncesAssertivelyInLightMode() = runComposeUiTest {
-        val errorText = runBlocking { getString(Res.string.modules_at_least_one_required) }
+        val errorText = runBlocking {
+            getString(ComposeResourceStrings.environmentForTag("en"), Res.string.modules_at_least_one_required)
+        }
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                Box(Modifier.size(480.dp, 640.dp)) {
-                    ModulesStep(
-                        firstFocus = remember { FocusRequester() },
-                        modules = EnabledAppModules(
-                            iptvLive = false,
-                            sportsHub = false,
-                            dvrRecordings = false,
-                            iptvVod = false,
-                            plex = false,
-                            jellyfin = false,
-                        ),
-                        showValidationError = true,
-                        validationErrorSeq = 1,
-                        onUpdateModules = {},
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                    Box(Modifier.size(480.dp, 640.dp)) {
+                        ModulesStep(
+                            firstFocus = remember { FocusRequester() },
+                            modules = EnabledAppModules(
+                                iptvLive = false,
+                                sportsHub = false,
+                                dvrRecordings = false,
+                                iptvVod = false,
+                                plex = false,
+                                jellyfin = false,
+                            ),
+                            showValidationError = true,
+                            validationErrorSeq = 1,
+                            onUpdateModules = {},
+                        )
+                    }
                 }
             }
         }
@@ -261,67 +267,70 @@ class HomeNavSettingsRemediationTest {
     }
 
     @Test
-    fun simpleTvFavoritesSelectHomeAndRepeatedSettingsEntersContent() = runComposeUiTest {
+    fun simpleTvFavoritesSelectHomeAndRepeatedSettingsEntersContent() =
         withTestDialbirdStore(channels = emptyList(), isTvDevice = true, startForeground = true) { store, _ ->
-            val selected = mutableStateOf(NavSection.FAVORITES)
-            val entry = FocusRequester()
-            val tabs = NavSection.entries.associateWith { FocusRequester() }
-            val state = store.uiState.value.copy(
-                isTvDevice = true, simpleTvMode = true, activeSection = NavSection.FAVORITES,
-                pendingContentFocusRestore = false, pendingDirectoryFocusRestore = false,
-                enabledModules = EnabledAppModules(iptvLive = true),
-            )
-            val home = runBlocking {
-                getString(DialbirdNavPolicy.navLabelRes(NavSection.HOME, state.enabledModules, compact = false))
-            }
-            val settings = runBlocking { getString(Res.string.nav_settings) }
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                    // A D-pad starts in keyboard mode. Touch-mode selectable tabs reject focus.
-                    val remote = remember {
-                        object : InputModeManager {
-                            override val inputMode = InputMode.Keyboard
-                            override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
-                        }
-                    }
-                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalInputModeManager provides remote) {
-                        Column(Modifier.size(960.dp, 540.dp)) {
-                            ReimaginedHeader(
-                                state = state, store = store, sections = listOf(NavSection.HOME, NavSection.SETTINGS),
-                                selected = selected.value, requesters = tabs, entry = entry,
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                hasSyncError = false, hasSources = false, compact = false,
-                            )
-                            Box(Modifier.size(60.dp).testTag("settings-entry").focusRequester(entry).focusable())
+            runComposeUiTest {
+                val selected = mutableStateOf(NavSection.FAVORITES)
+                val entry = FocusRequester()
+                val tabs = NavSection.entries.associateWith { FocusRequester() }
+                val state = store.uiState.value.copy(
+                    isTvDevice = true, simpleTvMode = true, activeSection = NavSection.FAVORITES,
+                    pendingContentFocusRestore = false, pendingDirectoryFocusRestore = false,
+                    enabledModules = EnabledAppModules(iptvLive = true),
+                )
+                val home = runBlocking {
+                    getString(DialbirdNavPolicy.navLabelRes(NavSection.HOME, state.enabledModules, compact = false))
+                }
+                val settings = runBlocking { getString(Res.string.nav_settings) }
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                            // A D-pad starts in keyboard mode. Touch-mode selectable tabs reject focus.
+                            val remote = remember {
+                                object : InputModeManager {
+                                    override val inputMode = InputMode.Keyboard
+                                    override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
+                                }
+                            }
+                            CompositionLocalProvider(LocalIsTvDevice provides true, LocalInputModeManager provides remote) {
+                                Column(Modifier.size(960.dp, 540.dp)) {
+                                    ReimaginedHeader(
+                                        state = state, store = store, sections = listOf(NavSection.HOME, NavSection.SETTINGS),
+                                        selected = selected.value, requesters = tabs, entry = entry,
+                                        activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                        hasSyncError = false, hasSources = false, compact = false,
+                                    )
+                                    Box(Modifier.size(60.dp).testTag("settings-entry").focusRequester(entry).focusable())
+                                }
+                            }
                         }
                     }
                 }
+                // The entry request is deliberately deferred until after first layout.
+                mainClock.advanceTimeByFrame()
+                waitForIdle()
+                onNodeWithText(home).assertIsSelected().assertIsFocused()
+                val gear = onNodeWithContentDescription(settings)
+                gear.assertIsNotSelected()
+                runOnIdle { selected.value = NavSection.SETTINGS }
+                gear.assertIsSelected().requestFocus()
+                gear.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+                onNodeWithTag("settings-entry").assertIsFocused()
             }
-            // The entry request is deliberately deferred until after first layout.
-            mainClock.advanceTimeByFrame()
-            waitForIdle()
-            onNodeWithText(home).assertIsSelected().assertIsFocused()
-            val gear = onNodeWithContentDescription(settings)
-            gear.assertIsNotSelected()
-            runOnIdle { selected.value = NavSection.SETTINGS }
-            gear.assertIsSelected().requestFocus()
-            gear.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
-            waitForIdle()
-            onNodeWithTag("settings-entry").assertIsFocused()
         }
-    }
 
     @Test
-    fun reimaginedHeaderSuppressesSearchOnGuideAndOpensAppearanceChooserWithoutOverridingAuto() = runComposeUiTest {
-        val searchLabel = runBlocking { getString(Res.string.common_search) }
-        val themeLabel = runBlocking { getString(Res.string.settings_theme_mode) }
-        val lightLabel = runBlocking { getString(Res.string.settings_theme_oled_light) }
-        val darkLabel = runBlocking { getString(Res.string.settings_theme_oled_dark) }
-        val autoLabel = runBlocking { getString(Res.string.common_auto) }
-        val followSystemLabel = runBlocking { getString(Res.string.theme_follow_system) }
-        val scheduledLabel = runBlocking { getString(Res.string.theme_scheduled) }
-
+    fun reimaginedHeaderSuppressesSearchOnGuideAndOpensAppearanceChooserWithoutOverridingAuto() =
         withTestDialbirdStore(channels = emptyList(), startForeground = true) { store, _ ->
+            val searchLabel = runBlocking { getString(Res.string.common_search) }
+            val themeLabel = runBlocking { getString(Res.string.settings_theme_mode) }
+            val lightLabel = runBlocking { getString(Res.string.settings_theme_oled_light) }
+            val darkLabel = runBlocking { getString(Res.string.settings_theme_oled_dark) }
+            val autoLabel = runBlocking { getString(Res.string.common_auto) }
+            val followSystemLabel = runBlocking { getString(Res.string.theme_follow_system) }
+            val scheduledLabel = runBlocking { getString(Res.string.theme_scheduled) }
+
             store.setThemeMode(AppThemeMode.SYSTEM)
             val sections = listOf(
                 NavSection.HOME,
@@ -335,54 +344,57 @@ class HomeNavSettingsRemediationTest {
                 themeMode = AppThemeMode.SYSTEM,
                 enabledModules = EnabledAppModules(iptvLive = true, plex = true),
             )
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides false) {
-                        Box(Modifier.size(1440.dp, 720.dp)) {
-                            ReimaginedHeader(
-                                state = guideState,
-                                store = store,
-                                sections = sections,
-                                selected = NavSection.TV_GUIDE,
-                                requesters = requesters,
-                                entry = remember { FocusRequester() },
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                hasSyncError = false,
-                                hasSources = false,
-                                compact = false,
-                            )
+            runComposeUiTest {
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                            CompositionLocalProvider(LocalIsTvDevice provides false) {
+                                Box(Modifier.size(1440.dp, 720.dp)) {
+                                    ReimaginedHeader(
+                                        state = guideState,
+                                        store = store,
+                                        sections = sections,
+                                        selected = NavSection.TV_GUIDE,
+                                        requesters = requesters,
+                                        entry = remember { FocusRequester() },
+                                        activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                        hasSyncError = false,
+                                        hasSources = false,
+                                        compact = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+                waitForIdle()
+                assertEquals(
+                    "Duplicate header Search button must be hidden on TV Guide",
+                    0,
+                    onNodeWithContentDescription(searchLabel).runCatching { fetchSemanticsNode() }.let { if (it.isSuccess) 1 else 0 },
+                )
+                onNodeWithContentDescription(themeLabel).assertIsDisplayed().performClick()
+                waitForIdle()
+                // Opening the chooser must not override AppThemeMode.SYSTEM.
+                assertEquals(AppThemeMode.SYSTEM, store.uiState.value.themeMode)
+                onNodeWithText(lightLabel).assertIsDisplayed()
+                onNodeWithText(darkLabel).assertIsDisplayed()
+                onNode(hasText(autoLabel) and hasClickAction()).assertIsDisplayed()
+                onNodeWithText(followSystemLabel).assertIsDisplayed()
+                onNodeWithText(scheduledLabel).assertIsDisplayed()
             }
-            waitForIdle()
-            assertEquals(
-                "Duplicate header Search button must be hidden on TV Guide",
-                0,
-                onNodeWithContentDescription(searchLabel).runCatching { fetchSemanticsNode() }.let { if (it.isSuccess) 1 else 0 },
-            )
-            onNodeWithContentDescription(themeLabel).assertIsDisplayed().performClick()
-            waitForIdle()
-            // Opening the chooser must not override AppThemeMode.SYSTEM.
-            assertEquals(AppThemeMode.SYSTEM, store.uiState.value.themeMode)
-            onNodeWithText(lightLabel).assertIsDisplayed()
-            onNodeWithText(darkLabel).assertIsDisplayed()
-            onNode(hasText(autoLabel) and hasClickAction()).assertIsDisplayed()
-            onNodeWithText(followSystemLabel).assertIsDisplayed()
-            onNodeWithText(scheduledLabel).assertIsDisplayed()
         }
-    }
 
     @Test
-    fun appearanceSettingsCardUsesSingleAutoChoiceAndTwoCompactScheduleRows() = runComposeUiTest {
-        val equalHint = runBlocking { getString(Res.string.settings_schedule_equal_time_hint) }
-        val lightLabel = runBlocking { getString(Res.string.settings_theme_oled_light) }
-        val darkLabel = runBlocking { getString(Res.string.settings_theme_oled_dark) }
-        val autoLabel = runBlocking { getString(Res.string.common_auto) }
-        val followSystemLabel = runBlocking { getString(Res.string.theme_follow_system) }
-        val scheduledLabel = runBlocking { getString(Res.string.theme_scheduled) }
-
+    fun appearanceSettingsCardUsesSingleAutoChoiceAndTwoCompactScheduleRows() =
         withTestDialbirdStore(channels = emptyList()) { store, _ ->
+            val equalHint = runBlocking { getString(Res.string.settings_schedule_equal_time_hint) }
+            val lightLabel = runBlocking { getString(Res.string.settings_theme_oled_light) }
+            val darkLabel = runBlocking { getString(Res.string.settings_theme_oled_dark) }
+            val autoLabel = runBlocking { getString(Res.string.common_auto) }
+            val followSystemLabel = runBlocking { getString(Res.string.theme_follow_system) }
+            val scheduledLabel = runBlocking { getString(Res.string.theme_scheduled) }
+
             store.setThemeMode(AppThemeMode.SCHEDULED)
             store.setThemeLightStartMin(7 * 60)
             store.setThemeDarkStartMin(7 * 60 + 30)
@@ -391,32 +403,35 @@ class HomeNavSettingsRemediationTest {
                 themeLightStartMin = 7 * 60,
                 themeDarkStartMin = 7 * 60 + 30,
             )
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(800.dp, 900.dp)) {
-                        AppearanceSettingsCard(
-                            state = cardState,
-                            viewModel = store,
-                            activeLocale = Locale.ENGLISH,
-                        )
+            runComposeUiTest {
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                            Box(Modifier.size(800.dp, 900.dp)) {
+                                AppearanceSettingsCard(
+                                    state = cardState,
+                                    viewModel = store,
+                                    activeLocale = Locale.ENGLISH,
+                                )
+                            }
+                        }
                     }
                 }
-            }
-            waitForIdle()
-            onNodeWithText(lightLabel).assertIsDisplayed()
-            onNodeWithText(darkLabel).assertIsDisplayed()
-            onNode(hasText(autoLabel) and hasClickAction()).assertIsDisplayed()
-            onNodeWithText(followSystemLabel).assertIsDisplayed()
-            onNodeWithText(scheduledLabel).assertIsDisplayed()
-            assertEquals(0, onAllNodesWithText("Off").fetchSemanticsNodes().size)
-            assertEquals(0, onAllNodesWithText("-1h").fetchSemanticsNodes().size)
-            assertEquals(0, onAllNodesWithText("+1h").fetchSemanticsNodes().size)
+                waitForIdle()
+                onNodeWithText(lightLabel).assertIsDisplayed()
+                onNodeWithText(darkLabel).assertIsDisplayed()
+                onNode(hasText(autoLabel) and hasClickAction()).assertIsDisplayed()
+                onNodeWithText(followSystemLabel).assertIsDisplayed()
+                onNodeWithText(scheduledLabel).assertIsDisplayed()
+                assertEquals(0, onAllNodesWithText("Off").fetchSemanticsNodes().size)
+                assertEquals(0, onAllNodesWithText("-1h").fetchSemanticsNodes().size)
+                assertEquals(0, onAllNodesWithText("+1h").fetchSemanticsNodes().size)
 
-            // Stepping start time +30m collides with 07:30 end time -> rejected with visible hint.
-            onNodeWithContentDescription("Increase Start time · OLED Light").performClick()
-            waitForIdle()
-            assertEquals(7 * 60, store.uiState.value.themeLightStartMin)
-            onNodeWithText(equalHint).assertIsDisplayed()
+                // Stepping start time +30m collides with 07:30 end time -> rejected with visible hint.
+                onNodeWithContentDescription("Increase Start time · OLED Light").performClick()
+                waitForIdle()
+                assertEquals(7 * 60, store.uiState.value.themeLightStartMin)
+                onNodeWithText(equalHint).assertIsDisplayed()
+            }
         }
-    }
 }

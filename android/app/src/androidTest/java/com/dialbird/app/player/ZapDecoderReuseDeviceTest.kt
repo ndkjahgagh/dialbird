@@ -27,6 +27,9 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -73,29 +76,52 @@ class ZapDecoderReuseDeviceTest {
         }
 
         private fun serve(peer: Socket) = peer.use {
+            val countedOpen = AtomicBoolean(true)
             val now = open.incrementAndGet()
             mostOpen.accumulateAndGet(now) { a, b -> maxOf(a, b) }
             served.incrementAndGet()
+            val clientClosed = CountDownLatch(1)
+            fun releaseOpen() {
+                if (countedOpen.compareAndSet(true, false)) {
+                    open.decrementAndGet()
+                }
+                clientClosed.countDown()
+            }
             try {
                 runCatching {
                     val input = peer.getInputStream().bufferedReader()
                     val small = SMALL_PATH in input.readLine().orEmpty()
                     while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
-                    val out = peer.getOutputStream()
-                    out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.write(if (small) smallClip else clip)
-                    val filler = ByteArray(188) { -1 }
-                    filler[0] = 0x47
-                    filler[1] = 0x1F
-                    filler[3] = 0x10
-                    while (!socket.isClosed) {
-                        out.write(filler)
-                        out.flush()
-                        Thread.sleep(20)
+                    // Detect client TCP FIN immediately rather than waiting for a write failure
+                    // after a Thread.sleep(20) and kernel send-buffer fill.
+                    val eofWatcher = thread(isDaemon = true, name = "zap-feed-eof") {
+                        runCatching {
+                            while (input.read() != -1) { /* wait for client FIN */ }
+                        }
+                        releaseOpen()
+                        runCatching { peer.close() }
+                    }
+                    try {
+                        val out = peer.getOutputStream()
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write(if (small) smallClip else clip)
+                        val filler = ByteArray(188) { -1 }
+                        filler[0] = 0x47
+                        filler[1] = 0x1F
+                        filler[3] = 0x10
+                        while (!socket.isClosed && clientClosed.count > 0L) {
+                            out.write(filler)
+                            out.flush()
+                            clientClosed.await(5L, TimeUnit.MILLISECONDS)
+                        }
+                    } finally {
+                        releaseOpen()
+                        runCatching { peer.close() }
+                        eofWatcher.join(500L)
                     }
                 }
             } finally {
-                open.decrementAndGet()
+                releaseOpen()
             }
         }
 
@@ -108,10 +134,15 @@ class ZapDecoderReuseDeviceTest {
         feed = LiveFeed(clip("multiview-av.ts"), smallClip = clip("one-second.ts"))
         rule.runOnUiThread {
             pool = IptvPlayerPool(instrumentation.targetContext)
-            openSlot()
+            slot = openSlot()
         }
-        // The first audio-route callback may change the slot signature. Let it settle before measuring.
-        SystemClock.sleep(600)
+        // Let initial audio-route registration and any debounced hotplug callback settle deterministically.
+        instrumentation.waitForIdleSync()
+        await("audio route capabilities settled") {
+            pool.audioReceiverRegistered &&
+                pool.pendingAudioReceiverRunnable == null &&
+                pool.pendingAudioHotplugRunnable == null
+        }
         rule.runOnUiThread {
             val view = SurfaceView(rule.activity)
             rule.activity.setContentView(view)
@@ -240,8 +271,13 @@ class ZapDecoderReuseDeviceTest {
     fun aChannelWithAnotherPictureSizeGetsItsOwnDecoder() {
         zapToPicture()
         val fullWidth = onMain { slot.videoWidth }
-        val channel = zap(base = "${feed.base}/$SMALL_PATH")
-        assertTrue("The decoder is kept until the new size is known", onMain { slot.zapDecoders.active })
+        var keptActive = false
+        val channel = onMain {
+            zap(base = "${feed.base}/$SMALL_PATH").also {
+                keptActive = slot.zapDecoders.active
+            }
+        }
+        assertTrue("The decoder is kept until the new size is known", keptActive)
         await("a frame of $channel") { slot.firstFrameRendered && slot.renderedChannel.value == channel }
         assertTrue("The clips must differ in size", onMain { slot.videoWidth } in 1 until fullWidth)
         assertEquals(2, videoInits.get())

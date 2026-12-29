@@ -1,5 +1,6 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.ingest.GuardedHttpExecutor
 import com.dialbird.app.data.ingest.HttpMethodRewriteException
@@ -16,6 +17,7 @@ import okio.Buffer
 import java.io.IOException
 import java.net.InetAddress
 import java.util.Collections
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -34,27 +36,35 @@ class WebDavRedirectTest {
         syncPassphrase = "fixture-passphrase",
     )
 
+    private val createdOkClients = mutableListOf<OkHttpClient>()
+
+    @AfterTest
+    fun tearDownClients() {
+        createdOkClients.forEach { it.closeForTest() }
+        createdOkClients.clear()
+    }
+
     /** Everything under /old/ redirects to the same path under /new/ with [redirectCode]. */
-    private class MovedServer(private val redirectCode: Int, private val propfindCode: Int = 207) : Interceptor {
+    private inner class MovedServer(private val redirectCode: Int, private val propfindCode: Int = 207) : Interceptor {
         val files: MutableMap<String, String> = Collections.synchronizedMap(mutableMapOf())
         val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
-        val client = IptvHttpClient(
-            OkHttpClient.Builder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .addInterceptor(
-                    IptvHttpClient.SafeRedirectAndSsrfInterceptor(
-                        IptvHttpClient.CachedIpv4FirstDns(
-                            upstreamDns = object : Dns {
-                                override fun lookup(hostname: String): List<InetAddress> =
-                                    listOf(InetAddress.getByName("93.184.216.34"))
-                            },
-                        ),
+        private val okClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(
+                IptvHttpClient.SafeRedirectAndSsrfInterceptor(
+                    IptvHttpClient.CachedIpv4FirstDns(
+                        upstreamDns = object : Dns {
+                            override fun lookup(hostname: String): List<InetAddress> =
+                                listOf(InetAddress.getByName("93.184.216.34"))
+                        },
                     ),
-                )
-                .addInterceptor(this)
-                .build(),
-        )
+                ),
+            )
+            .addInterceptor(this)
+            .build()
+            .also { createdOkClients += it }
+        val client = IptvHttpClient(okClient)
 
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()

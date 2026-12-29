@@ -439,7 +439,7 @@ class Wave6ADesktopEngineAndWasapiTest {
             if (handlerInstalled) {
                 Thread.setDefaultUncaughtExceptionHandler(prevHandler)
             }
-            runCatching { engine?.releaseAll() }
+            runCatching { engine?.shutdown() }
             tempDir.deleteRecursively()
         }
     }

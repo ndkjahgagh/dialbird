@@ -801,10 +801,21 @@ class PlexJellyfinRemediationTest {
                 fetchedPaths.add(path)
                 when {
                     path == "/library/metadata/show-1/allLeaves" -> jsonResponse(req, 200, episodesPayload)
+                    path == "/library/metadata/show-quota-2/allLeaves" -> jsonResponse(
+                        req,
+                        200,
+                        """{"MediaContainer":{"Metadata":[{"ratingKey":"ep-small","key":"/library/metadata/ep-small","type":"episode","title":"Small Ep","grandparentRatingKey":"show-quota-2","grandparentTitle":"Show Quota 2","parentIndex":1,"index":1,"duration":60000,"viewCount":0,"Media":[{"id":2,"container":"mkv","Part":[{"id":202,"key":"/library/parts/202/file.mkv","size":128,"container":"mkv","Stream":[{"id":2,"streamType":1,"codec":"h264"}]}]}]}]}}""",
+                    )
                     path == "/library/metadata/show-2/allLeaves" ->
                         jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[{"ratingKey":"ep-nopart","key":"/library/metadata/ep-nopart","type":"episode","title":"No Part","grandparentRatingKey":"show-2","parentIndex":1,"index":1,"viewCount":0}]}}""")
                     path == "/library/metadata/ep-nopart" ->
                         jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[{"ratingKey":"ep-nopart","key":"/library/metadata/ep-nopart","type":"episode","title":"No Part","grandparentRatingKey":"show-2","parentIndex":1,"index":1,"viewCount":0,"Media":[]}]}}""")
+                    path == "/library/parts/202/file.mkv" -> {
+                        val bytes = "SMALL-OK".encodeToByteArray()
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .header("Content-Length", bytes.size.toString())
+                            .body(bytes.toResponseBody("video/x-matroska".toMediaType())).build()
+                    }
                     path == "/library/parts/101/file.mkv" -> {
                         if (blockFirstPartDownload.compareAndSet(true, false)) {
                             downloadEntered.complete(Unit)
@@ -928,7 +939,8 @@ class PlexJellyfinRemediationTest {
             val ownedFile = File(downloadsDir, ".plex_smart_owned.json")
             assertTrue(!ownedFile.exists() || "ep-nopart" !in ownedFile.readText())
 
-            // 5. Transcoded quota pre-check skips over-quota episode AND breaks outer rule loop
+            // 5. When usedBytes < maxStorageBytes, transcoded quota pre-check skips the over-quota episode
+            //    in show-1 without stopping all rules, allowing a subsequent rule's smaller episode to download.
             db.plexDownloadRuleDao().deleteByKey("default", "mach-smart", "show-2")
             db.plexDownloadRuleDao().upsert(
                 PlexDownloadRuleEntity(
@@ -953,7 +965,7 @@ class PlexJellyfinRemediationTest {
                     keepNextUnwatchedCount = 1,
                     autoDeleteWatchedAndSynced = false,
                     wifiOnly = false,
-                    downloadMode = PlexDownloadMode.TRANSCODED_1080P_8M.name,
+                    downloadMode = PlexDownloadMode.ORIGINAL.name,
                     enabled = true,
                     updatedAtEpochMs = 1_000L,
                 ),
@@ -964,13 +976,19 @@ class PlexJellyfinRemediationTest {
                 plexClient = plexClient,
                 downloadsDir = downloadsDir.absolutePath.toPath(),
                 isWifiConnected = { true },
-                maxStorageBytes = 10_000L, // 1-hour 8 Mbps transcode needs ~3.6 GB >> 10 KB
+                maxStorageBytes = 10_000L, // 1-hour 8 Mbps transcode needs ~3.6 GB >> 10 KB, while 128 B original fits
             )
             val quotaRes = tinyQuotaMgr.evaluateAndSync(cfg, baseUrl)
-            assertEquals(0, quotaRes.enqueuedCount)
             assertEquals(1, quotaRes.skippedQuota)
+            assertEquals(1, quotaRes.enqueuedCount)
             assertTrue(fetchedPaths.any { "/library/metadata/show-quota-2/allLeaves" in it })
+            assertTrue(
+                db.vodDownloadDao().getForProfile("default").any {
+                    it.itemId == "ep-small" && it.status == VodDownloadEntity.STATUS_COMPLETED
+                },
+            )
         } finally {
+            okClient.closeForTest()
             db.close()
             dir.deleteRecursively()
         }

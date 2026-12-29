@@ -55,11 +55,13 @@ import com.dialbird.shared.ui.generated.resources.settings_picker_increase_a11y
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -71,6 +73,12 @@ import java.util.Locale
  */
 @OptIn(ExperimentalTestApi::class, ExperimentalCoilApi::class)
 class PlatformShellRemediationTest {
+
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
 
     @Test
     fun ignoreCacheHeadersStrategyRejectsNon2xxOnReadAndWrite() = runBlocking {

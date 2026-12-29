@@ -5,6 +5,8 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -31,8 +33,9 @@ class ProviderDiagnosticsTest {
 
     @Test
     fun probesUseOnlyTheAccountEndpointOrPlaylistHeader() = runBlocking {
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("provider-diag-main")
         val requests = CopyOnWriteArrayList<String>()
-        val http = IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val path = request.url.encodedPath
             requests.add(path)
@@ -49,31 +52,38 @@ class ProviderDiagnosticsTest {
             }
             Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
                 .code(200).message("OK").body(body.toResponseBody()).build()
-        }.build())
-        val secrets = InMemorySecretStore()
-        val tracker = ProviderReliability { 1L }
-        val diagnostics = ProviderDiagnostics(this, Dispatchers.Unconfined, Dispatchers.IO, secrets, http, tracker) { 1L }
-        suspend fun check(id: String, type: SourceType, url: String, expected: ProviderCheckStatus) {
-            val source = PlaylistSourceEntity(id, "Test", type.name, "auto")
-            secrets.setSecrets(id, SourceSecrets(
-                playlistUrl = url, xtreamBaseUrl = "https://example.invalid",
-                xtreamUsername = "user+1", xtreamPassword = "fixture",
-            ))
-            diagnostics.check(source, "test-client")
-            val result = withTimeout(5_000L) {
-                tracker.snapshots.first { it[id]?.check?.elapsedMs != null }.getValue(id)
+        }.build()
+        try {
+            val http = IptvHttpClient(okClient)
+            val secrets = InMemorySecretStore()
+            val tracker = ProviderReliability { 1L }
+            val diagnostics = ProviderDiagnostics(this, mainDisp, Dispatchers.IO, secrets, http, tracker) { 1L }
+            suspend fun check(id: String, type: SourceType, url: String, expected: ProviderCheckStatus) {
+                val source = PlaylistSourceEntity(id, "Test", type.name, "auto")
+                secrets.setSecrets(id, SourceSecrets(
+                    playlistUrl = url, xtreamBaseUrl = "https://example.invalid",
+                    xtreamUsername = "user+1", xtreamPassword = "fixture",
+                ))
+                diagnostics.check(source, "test-client")
+                val result = withTimeout(5_000L) {
+                    tracker.snapshots.first { it[id]?.check?.elapsedMs != null }.getValue(id)
+                }
+                assertEquals(expected, result.check?.status)
+                assertNull(result.reliability)
             }
-            assertEquals(expected, result.check?.status)
-            assertNull(result.reliability)
+            check("a", SourceType.XTREAM, "", ProviderCheckStatus.ACTIVE)
+            check("b", SourceType.M3U_PLAYLIST, "https://example.invalid/guide.m3u", ProviderCheckStatus.PLAYLIST)
+            check("c", SourceType.M3U_PLAYLIST, "https://example.invalid/bad.m3u", ProviderCheckStatus.FAILED)
+            check("d", SourceType.M3U_PLAYLIST, "https://example.invalid/offline", ProviderCheckStatus.FAILED)
+            check("e", SourceType.M3U_PLAYLIST, "content://private/list", ProviderCheckStatus.UNSUPPORTED)
+            check("tab", SourceType.M3U_PLAYLIST, "https://example.invalid/tab.m3u", ProviderCheckStatus.PLAYLIST)
+            assertEquals(listOf("/player_api.php", "/guide.m3u", "/bad.m3u", "/offline", "/tab.m3u"), requests.toList())
+            diagnostics.clear()
+            assertTrue(tracker.snapshots.value.isEmpty())
+        } finally {
+            okClient.shutdownForTest()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
-        check("a", SourceType.XTREAM, "", ProviderCheckStatus.ACTIVE)
-        check("b", SourceType.M3U_PLAYLIST, "https://example.invalid/guide.m3u", ProviderCheckStatus.PLAYLIST)
-        check("c", SourceType.M3U_PLAYLIST, "https://example.invalid/bad.m3u", ProviderCheckStatus.FAILED)
-        check("d", SourceType.M3U_PLAYLIST, "https://example.invalid/offline", ProviderCheckStatus.FAILED)
-        check("e", SourceType.M3U_PLAYLIST, "content://private/list", ProviderCheckStatus.UNSUPPORTED)
-        check("tab", SourceType.M3U_PLAYLIST, "https://example.invalid/tab.m3u", ProviderCheckStatus.PLAYLIST)
-        assertEquals(listOf("/player_api.php", "/guide.m3u", "/bad.m3u", "/offline", "/tab.m3u"), requests.toList())
-        diagnostics.clear()
-        assertTrue(tracker.snapshots.value.isEmpty())
     }
 }

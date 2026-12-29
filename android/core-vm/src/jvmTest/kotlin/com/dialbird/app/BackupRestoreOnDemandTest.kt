@@ -14,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,6 +31,11 @@ class BackupRestoreOnDemandTest {
         Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .body(body.toResponseBody("application/json".toMediaType())).build()
     }.build()
+
+    @AfterTest
+    fun tearDown() {
+        http.shutdownForTest()
+    }
 
     private val source = PlaylistSourceEntity(
         id = "s1", name = "Provider", sourceType = SourceType.XTREAM.name, enabled = true,

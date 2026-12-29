@@ -78,7 +78,7 @@ class V340GoGreenDesktopTest {
                 slotErrors.any { it.localizedMessage?.contains("Blocked playback URL scheme") == true },
             )
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

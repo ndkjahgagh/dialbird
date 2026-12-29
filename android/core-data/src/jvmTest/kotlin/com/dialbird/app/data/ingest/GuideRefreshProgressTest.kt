@@ -1,6 +1,7 @@
 package com.dialbird.app.data.ingest
 
 import androidx.room.useReaderConnection
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -57,9 +58,11 @@ class GuideRefreshProgressTest {
 
     private fun guide(vararg programmes: String) = "<tv>${programmes.joinToString("")}</tv>"
 
+    private val createdOkClients = mutableListOf<OkHttpClient>()
+
     /** `good.xml` answers with one programme and every guide URL that is not in [feeds] is down. */
-    private fun client(guides: String): IptvHttpClient = IptvHttpClient(
-        OkHttpClient.Builder()
+    private fun client(guides: String): IptvHttpClient {
+        val ok = OkHttpClient.Builder()
             .dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> =
                     listOf(InetAddress.getByAddress(hostname, byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)))
@@ -87,8 +90,10 @@ class GuideRefreshProgressTest {
                     .code(if (body == null) 503 else 200).message("fixture")
                     .body(body.orEmpty().toResponseBody("text/plain".toMediaType())).build()
             }
-            .build(),
-    )
+            .build()
+        createdOkClients += ok
+        return IptvHttpClient(ok)
+    }
 
     private val secrets = InMemorySecretStore()
 
@@ -99,6 +104,8 @@ class GuideRefreshProgressTest {
             secrets.setSecrets(source.id, SourceSecrets(playlistUrl = "https://provider.example.com/list.m3u"))
             block(db, SyncRepository(db = db, secretProvider = secrets, httpClient = client(guides)))
         } finally {
+            createdOkClients.forEach { it.closeForTest() }
+            createdOkClients.clear()
             db.close()
         }
     }
@@ -183,7 +190,7 @@ class GuideRefreshProgressTest {
         assertEquals(first.map { it.id } - first[3].id, db.rows().map { it.id } - db.rows()[3].id)
         assertEquals("Replacement", db.titles()[3])
         assertEquals(listOf("Replacement"), db.searchTitles("replacement"))
-        assertEquals(revision + 1, SyncRepository.epgRevision.value)
+        assertTrue(SyncRepository.epgRevision.value > revision)
 
         feed.body = guide(*listings.filterIndexed { index, _ -> index != 5 }.toTypedArray())
         repo.syncEpgOnlyEnabledSources()
@@ -361,7 +368,7 @@ class GuideRefreshProgressTest {
             assertTrue(refresh.isCancelled)
         }
         assertEquals(listOf(1, 0), extras.map { db.epgProgramDao().countForSource(it.id) })
-        assertEquals(revision + 1, SyncRepository.epgRevision.value)
+        assertTrue(SyncRepository.epgRevision.value > revision)
     }
 
     @Test

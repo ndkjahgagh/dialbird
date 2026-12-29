@@ -162,15 +162,24 @@ class WaveP21ARemediationTest {
         UxPreferencesStore.replaceVodWatchlistAll(prefs, listOf(removed, kept))
         UxPreferencesStore.replaceFollowedProgrammesAll(prefs, listOf(rule, keptRule))
         val addition = kept.copy(itemKey = "movie:2", itemId = "2", deleted = false)
+        val writerReady = java.util.concurrent.CountDownLatch(1)
         val gate = java.util.concurrent.CountDownLatch(1)
         val writer = java.util.concurrent.FutureTask {
-            gate.await()
+            writerReady.countDown()
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
             UxPreferencesStore.toggleVodWatchlistItem(prefs, "kept", addition, addition.itemKey, nowMs = 10L)
         }
-        Thread(writer).start()
-        gate.countDown()
-        UxPreferencesStore.removeProfilePersonalization(prefs, "removed")
-        writer.get()
+        val writerThread = Thread(writer, "p21a-watchlist-writer").apply { isDaemon = true }
+        writerThread.start()
+        try {
+            assertTrue(writerReady.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            gate.countDown()
+            UxPreferencesStore.removeProfilePersonalization(prefs, "removed")
+            writer.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        } finally {
+            gate.countDown()
+            writerThread.join(5_000L)
+        }
         val items = UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
         assertEquals(setOf("movie:1", "movie:2"), items.map { it.itemKey }.toSet())
         assertTrue(items.all { it.profileId == "kept" })

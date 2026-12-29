@@ -103,7 +103,7 @@ class DispatcharrPoliciesTest {
     )
 
     @Test
-    fun failoverNeverHopsBetweenDispatcharrChannels() {
+    fun failoverBlocksSameServerDispatcharrHopAndAllowsDistinctServerOrM3u() {
         val sources = listOf(
             source("dsp1", "DISPATCHARR"),
             source("dsp2", "DISPATCHARR"),

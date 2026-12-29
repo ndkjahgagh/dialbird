@@ -94,7 +94,7 @@ class BuildHygieneTest {
                 }
             }
         }
-        for (required in listOf("espn.com", "espncdn.com", "plex.tv", "themoviedb.org", "introdb.app", "github.com", "api.github.com")) {
+        for (required in listOf("espn.com", "espncdn.com", "plex.tv", "themoviedb.org", "introdb.app", "github.com", "api.github.com", "dialbird.pages.dev")) {
             assertTrue("Expected cleartextTrafficPermitted=\"false\" pin for $required", required in httpsOnlyDomains)
         }
     }

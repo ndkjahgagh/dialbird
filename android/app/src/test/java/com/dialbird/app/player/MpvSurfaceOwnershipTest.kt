@@ -43,6 +43,7 @@ class MpvSurfaceOwnershipTest {
     fun queuedResizeAndAttachCannotFollowAReplacementIntoItsSurface() {
         val executor = MpvSerialExecutor(0, 1L)
         val gate = CountDownLatch(1)
+        var primaryFailure: Throwable? = null
         try {
             val old = state.acquire {}
             assertTrue(executor.submit {
@@ -61,10 +62,21 @@ class MpvSurfaceOwnershipTest {
             assertEquals(true, executor.querySync(timeoutMs = 5_000L) { state.attached })
             assertEquals(listOf("attach", "resize", "vo"), calls)
             assertFalse(replacement.awaitRelease(0))
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
             gate.countDown()
             executor.dispose(quiesce = { state.finishDisposal() }, destroy = {})
-            assertTrue(executor.awaitDestroy(5_000L))
+            val destroyed = executor.awaitDestroy(5_000L)
+            if (!destroyed) {
+                val teardownError = AssertionError("MpvSerialExecutor did not destroy within 5s")
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(teardownError)
+                } else {
+                    throw teardownError
+                }
+            }
         }
     }
 

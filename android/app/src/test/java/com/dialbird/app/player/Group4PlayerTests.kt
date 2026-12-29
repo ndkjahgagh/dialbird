@@ -1,5 +1,6 @@
 package com.dialbird.app.player
 
+import android.net.TestJvmUri
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
@@ -36,15 +37,11 @@ import kotlin.random.Random
 @UnstableApi
 class Group4PlayerTests {
 
-    private fun testDataSpec(position: Long = 0L): DataSpec {
-        // Plain JVM tests use returnDefaultValues stubs where Uri.EMPTY is null and Uri() is package-private.
-        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeField.get(null)
-        val alloc = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
-        val spec = alloc.invoke(unsafe, DataSpec::class.java) as DataSpec
-        DataSpec::class.java.getDeclaredField("position").apply { isAccessible = true }.setLong(spec, position)
-        return spec
-    }
+    private fun testDataSpec(position: Long = 0L): DataSpec =
+        DataSpec.Builder()
+            .setUri(TestJvmUri("content://test/stream.ts"))
+            .setPosition(position)
+            .build()
 
     private class FakeDataSource(
         private val bytes: ByteArray,

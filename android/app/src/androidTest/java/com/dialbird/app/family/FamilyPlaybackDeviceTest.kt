@@ -19,7 +19,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dialbird.app.R
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import java.io.File
-import java.util.zip.ZipFile
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -65,9 +64,8 @@ class FamilyPlaybackDeviceTest {
         val clip = File.createTempFile("offline-test-", ".mp4", activity.cacheDir)
         val show = mutableStateOf(true)
         try {
-            ZipFile(activity.applicationInfo.sourceDir).use { apk ->
-                val entry = apk.entries().asSequence().single { it.name.endsWith("/files/dialbird-demo.mp4") }
-                apk.getInputStream(entry).use { source -> clip.outputStream().use { source.copyTo(it) } }
+            activity.assets.open(DEMO_CLIP_ASSET_PATH).use { source ->
+                clip.outputStream().use { source.copyTo(it) }
             }
             val pause = activity.getString(R.string.family_lib_pause)
             val play = activity.getString(R.string.family_lib_play)
@@ -114,5 +112,10 @@ class FamilyPlaybackDeviceTest {
             rule.waitForIdle()
             clip.delete()
         }
+    }
+
+    private companion object {
+        const val DEMO_CLIP_ASSET_PATH =
+            "composeResources/com.dialbird.shared.ui.generated.resources/files/dialbird-demo.mp4"
     }
 }

@@ -72,7 +72,7 @@ class V340RemediationDesktopTest {
             engine.releaseAll() // idempotent
             assertTrue(engine.slots.value.isEmpty())
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -158,7 +158,7 @@ class V340RemediationDesktopTest {
             serverClosedLatch.countDown()
             runCatching { server?.close() }
             runCatching { acceptThread?.join(1_000L) }
-            runCatching { engine?.releaseAll() }
+            runCatching { engine?.shutdown() }
             if (handlerInstalled) {
                 Thread.setDefaultUncaughtExceptionHandler(prevHandler)
             }
@@ -208,7 +208,7 @@ class V340RemediationDesktopTest {
             assertEquals(SlotPlaybackStatus.ERROR, state?.status)
             assertEquals("Blocked playback URL scheme.", state?.errorMessage)
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -331,7 +331,7 @@ class V340RemediationDesktopTest {
             closed.set(true)
             runCatching { server.close() }
             runCatching { acceptThread.join(1_000L) }
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -395,7 +395,7 @@ class V340RemediationDesktopTest {
             assertEquals(SlotPlaybackStatus.ERROR, portalSt?.status)
             assertEquals("Blocked playback URL scheme.", portalSt?.errorMessage)
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -583,7 +583,7 @@ class V340RemediationDesktopTest {
                 tray.finishPreferenceWrites()
                 uiBridge.close()
             } finally {
-                engine.releaseAll()
+                engine.shutdown()
             }
         } finally {
             tempDir.deleteRecursively()
@@ -657,7 +657,7 @@ class V340RemediationDesktopTest {
             assertFalse(st?.hasMediaItem ?: true)
             assertFalse(engine.isNativeWidActive(0))
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -736,7 +736,7 @@ class V340RemediationDesktopTest {
             serverClosedLatch.countDown()
             runCatching { server?.close() }
             runCatching { acceptThread?.join(1_000L) }
-            runCatching { engine?.releaseAll() }
+            runCatching { engine?.shutdown() }
             tempDir.deleteRecursively()
         }
     }

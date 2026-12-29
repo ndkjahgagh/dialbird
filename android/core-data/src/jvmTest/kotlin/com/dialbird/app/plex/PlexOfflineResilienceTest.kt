@@ -1,5 +1,6 @@
 package com.dialbird.app.plex
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexRouteTier
@@ -49,16 +50,24 @@ class PlexOfflineResilienceTest {
     private val fs = FakeFileSystem()
     private val paths = CopyOnWriteArrayList<String>()
 
-    @After
-    fun close() = db.close()
+    private val createdOkClients = CopyOnWriteArrayList<OkHttpClient>()
 
-    private fun client(body: (String) -> String): PlexClient =
-        PlexClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+    @After
+    fun close() {
+        createdOkClients.forEach { it.closeForTest() }
+        createdOkClients.clear()
+        db.close()
+    }
+
+    private fun client(body: (String) -> String): PlexClient {
+        val ok = OkHttpClient.Builder().addInterceptor { chain ->
             val path = chain.request().url.encodedPath
             paths += path
             Response.Builder().request(chain.request()).code(200).message("Fixture").protocol(Protocol.HTTP_1_1)
                 .body(body(path).toResponseBody()).build()
-        }.build()))
+        }.build().also { createdOkClients += it }
+        return PlexClient(IptvHttpClient(ok))
+    }
 
     private fun media(url: String, text: String) =
         HttpBufferedResponse(source = Buffer().writeUtf8(text), code = 200, finalUrl = url, contentLength = text.length.toLong())

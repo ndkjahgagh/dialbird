@@ -28,6 +28,8 @@ import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -58,8 +60,11 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class Wave4BPlexControllerTest {
 
-    private val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-wave4b-vm-main") }
+    private val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-wave4b-vm-main").apply { isDaemon = true }
+    }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
+    private val trackedOkClients = CopyOnWriteArrayList<okhttp3.OkHttpClient>()
 
     @Before
     fun setUp() {
@@ -69,7 +74,10 @@ class Wave4BPlexControllerTest {
     @After
     fun tearDown() {
         StreamUrlResolver.resetConfiguredSecretsForTest()
+        trackedOkClients.forEach { it.shutdownForTest() }
+        trackedOkClients.clear()
         Dispatchers.resetMain()
+        runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
     }
 
@@ -114,6 +122,7 @@ class Wave4BPlexControllerTest {
                     .body(body.toResponseBody("application/json".toMediaType())).build()
             }
             .build()
+            .also { trackedOkClients.add(it) }
 
         val uiFlow = MutableStateFlow(
             MainUiState(
@@ -181,7 +190,7 @@ class Wave4BPlexControllerTest {
     fun multiVersionPartAndStreamPersistenceAcrossAndroidAndDesktopRetries() = runBlocking {
         val (db, dir) = createTempDb()
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
-        var platformLabel = "Android"
+        val platformLabel = AtomicReference("Android")
         val secrets = InMemorySecretStore()
         secrets.setPlexConfig(
             PlexConfig(
@@ -201,7 +210,7 @@ class Wave4BPlexControllerTest {
             db = db,
             scope = scope,
             secrets = secrets,
-            platformNameProvider = { platformLabel },
+            platformNameProvider = { platformLabel.get() },
         )
 
         val part101 = PlexMediaPart(
@@ -238,7 +247,7 @@ class Wave4BPlexControllerTest {
             controller.initializeFromStore()
 
             // 1. Android: select non-primary multi-version Part 202 + audio 22 + sub 23
-            platformLabel = "Android"
+            platformLabel.set("Android")
             assertTrue(controller.selectPlaybackPart(multiItem, 202L))
             assertTrue(
                 controller.persistSelectedPartStreams(
@@ -264,7 +273,7 @@ class Wave4BPlexControllerTest {
             assertEquals(202L, plan1.activePartId)
 
             // 2. Desktop ("Windows"): subtitles are updated on the tracked multi-version part 202
-            platformLabel = "Windows"
+            platformLabel.set("Windows")
             recorded.clear()
             val trackedPart = checkNotNull(controller.selectedPartIdFor("888"))
             assertTrue(controller.persistSelectedPartStreams(partId = trackedPart, subtitleStreamId = 0L))
@@ -320,7 +329,7 @@ class Wave4BPlexControllerTest {
     fun controllerOutboxMonotonicRevisionsAndStrictServerMachineIdFilter() = runBlocking {
         val (db, dir) = createTempDb()
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
-        var clockNow = 5_000_000L
+        val clockNow = AtomicLong(5_000_000L)
         val secrets = InMemorySecretStore()
         secrets.setPlexConfig(
             PlexConfig(
@@ -341,14 +350,14 @@ class Wave4BPlexControllerTest {
             secrets = secrets,
             platformNameProvider = { "Linux" },
             identityMachineIdProvider = { "srv-B" },
-            clockProvider = { clockNow },
+            clockProvider = { clockNow.get() },
         )
 
         try {
             controller.initializeFromStore()
 
             // Two rapid offline mutations in the same millisecond -> monotonic revision preserves newer (450s)
-            clockNow = 6_000_000L
+            clockNow.set(6_000_000L)
             controller.queueOfflineProgress("333", positionMs = 100_000L, durationMs = 1_000_000L, markedWatched = false)
             controller.queueOfflineProgress("333", positionMs = 450_000L, durationMs = 1_000_000L, markedWatched = false)
             val dao = db.plexOfflineProgressOutboxDao()
@@ -356,7 +365,7 @@ class Wave4BPlexControllerTest {
             assertEquals(450_000L, afterRapid?.positionMs)
 
             // A later seek after a wall-clock rollback still gets a newer revision.
-            clockNow = 5_500_000L
+            clockNow.set(5_500_000L)
             controller.queueOfflineProgress("333", positionMs = 20_000L, durationMs = 1_000_000L, markedWatched = false)
             val rewound = checkNotNull(dao.getByKey("default", "u-admin", "srv-B", "333"))
             assertEquals(20_000L, rewound.positionMs)
@@ -376,7 +385,7 @@ class Wave4BPlexControllerTest {
                 ),
             )
 
-            clockNow = 7_000_000L
+            clockNow.set(7_000_000L)
             recorded.clear()
             val flushed = controller.flushOfflineProgressOutbox()
             assertEquals(1, flushed)

@@ -6,6 +6,7 @@ import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
@@ -36,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -73,9 +75,16 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class JellyfinControllerTest {
     private val dispatcher = StandardTestDispatcher()
+    private val trackedOkHttpClients = CopyOnWriteArrayList<OkHttpClient>()
+
+    private fun trackOkClient(client: OkHttpClient): OkHttpClient = client.also { trackedOkHttpClients.add(it) }
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @After fun tearDown() {
+        trackedOkHttpClients.forEach { it.shutdownForTest() }
+        trackedOkHttpClients.clear()
+        Dispatchers.resetMain()
+    }
 
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
         val flow = MutableStateFlow(initial)
@@ -142,7 +151,7 @@ class JellyfinControllerTest {
         override fun isOnLocalLanNetwork(): Boolean? = localLanNetwork
     }
 
-    private class FakeSecrets(var cfg: JellyfinConfig = JellyfinConfig()) : JellyfinSecretStore {
+    private class FakeSecrets(@Volatile var cfg: JellyfinConfig = JellyfinConfig()) : JellyfinSecretStore {
         var cleared = 0
         var writes = 0
         override fun getJellyfinConfig() = cfg
@@ -187,7 +196,7 @@ class JellyfinControllerTest {
             toasts = toasts,
             strings = FakeStrings,
             // A client with a plain OkHttp base; none of these tests reach the network.
-            clientFactory = { created++; JellyfinClient(OkHttpClient()) },
+            clientFactory = { created++; JellyfinClient(trackOkClient(OkHttpClient())) },
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
             prefs = prefs,
@@ -684,15 +693,17 @@ class JellyfinControllerTest {
         val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         var created = 0
-        val okClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true)
-            .newBuilder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val buf = Buffer()
-                req.body?.writeTo(buf)
-                handler(req, buf.readUtf8())
-            }
-            .build()
+        val okClient = trackOkClient(
+            IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true)
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    handler(req, buf.readUtf8())
+                }
+                .build(),
+        )
         val c = JellyfinController(
             parent = parent,
             ui = ui,
@@ -711,12 +722,16 @@ class JellyfinControllerTest {
         return Env(c, ui, host, playback, platform, secrets, toasts) { created }
     }
 
-    private suspend fun TestScope.awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
+    private suspend fun TestScope.awaitCondition(timeoutMs: Long = 3_000L, predicate: suspend () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (!predicate()) {
             runCurrent()
             if (predicate()) return
-            if (System.nanoTime() >= deadline) break
+            if (System.nanoTime() >= deadline) {
+                throw AssertionError("Condition not met within ${timeoutMs}ms")
+            }
+            // Wait in wall-clock time without suspending onto another dispatcher, which would let
+            // runTest's TestCoroutineScheduler auto-advance virtual time (firing 15s heartbeats/poll timeouts).
             Thread.sleep(15L)
         }
         runCurrent()
@@ -1006,20 +1021,22 @@ class JellyfinControllerTest {
     }
 
     /** Closing the native database under a running statement would crash the test process. */
-    private suspend fun TestScope.closeAfterWork(db: DialbirdDatabase) {
+    private suspend fun TestScope.closeAfterWork(db: DialbirdDatabase, controller: JellyfinController? = null) {
         val children = backgroundScope.coroutineContext[kotlinx.coroutines.Job]!!.children.toList()
         children.forEach { it.cancel() }
         children.forEach { it.join() }
+        controller?.awaitShutdownStop()
         db.close()
     }
 
     @Test fun explicitUnwatchRetiresOnlyTheMatchingOfflineOwner() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var controller: JellyfinController? = null
         try {
             val e = mockEnv(
                 initial = configuredUi { it.copy(userId = "u1") }.let { it.copy(enabledModules = it.enabledModules.copy(jellyfin = true)) },
                 dbProvider = { db },
-            ) { req, _ -> json(req, "{}", 200) }
+            ) { req, _ -> json(req, "{}", 200) }.also { controller = it.c }
             val profile = e.ui.value.activeProfile.id
             for (user in listOf("u1", "u2")) {
                 e.c.queueOfflineProgress(profile, configured.serverUrl, user, "m1", 60_000L, 60_000L, true)
@@ -1027,80 +1044,74 @@ class JellyfinControllerTest {
             assertTrue(e.c.setItemWatched(item(), false))
             assertEquals(listOf("u2"), db.plexOfflineProgressOutboxDao().getPending().map { it.plexUserUuid })
         } finally {
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
     @Test fun stopThatCannotBeDeliveredIsQueuedAndSentLater() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var controller: JellyfinController? = null
         try {
             val stops = CopyOnWriteArrayList<String>()
-            var online = false
+            val online = java.util.concurrent.atomic.AtomicBoolean(false)
             val e = mockEnv(
                 initial = configuredUi { it.copy(userId = "u1") }.let { it.copy(enabledModules = it.enabledModules.copy(jellyfin = true)) },
                 dbProvider = { db },
             ) { req, body ->
-                if (!online) throw java.io.IOException("unreachable")
+                if (!online.get()) throw java.io.IOException("unreachable")
                 if (req.method == "POST") stops += body
                 json(req, """{"Id":"m1","Name":"Film","Type":"Movie","UserData":{}}""")
-            }
+            }.also { controller = it.c }
             e.c.getOrCreateJellyfinClient()
             val dao = db.plexOfflineProgressOutboxDao()
             val server = PlexOfflineOutboxSyncer.jellyfinServerId(configured.serverUrl)
             suspend fun pending() = dao.getPendingOwnerBatch(server, "u1", 10)
             e.c.stopActiveJellyfinSessionIfNeeded(target(), posMs = 61_000L)
-            var queued = pending()
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (queued.isEmpty() && System.nanoTime() < deadline) {
-                runCurrent()
-                Thread.sleep(15L)
-                queued = pending()
-            }
+            awaitCondition(timeoutMs = 5_000L) { pending().isNotEmpty() }
+            val queued = pending()
             assertEquals(listOf("m1" to 61_000L), queued.map { it.ratingKey to it.positionMs })
             assertFalse(queued.single().markedWatched)
 
-            online = true
+            online.set(true)
             e.c.flushOfflineProgress()
             awaitCondition { stops.isNotEmpty() }
             assertTrue(stops.single().contains("610000000"))
         } finally {
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
     @Test fun stopThatFailsDuringShutdownIsQueued() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var controller: JellyfinController? = null
         try {
             val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO, dbProvider = { db }) { _, _ ->
                 throw java.io.IOException("unreachable")
-            }
+            }.also { controller = it.c }
             e.c.getOrCreateJellyfinClient()
             e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 42_000L)
             assertEquals(listOf("m1" to 42_000L), db.plexOfflineProgressOutboxDao().getPending().map { it.ratingKey to it.positionMs })
         } finally {
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
     @Test fun aDeliveredRewatchStopRetiresTheOlderCompletion() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var controller: JellyfinController? = null
         try {
             val stops = CopyOnWriteArrayList<String>()
             val e = mockEnv(initial = configuredUi { it.copy(userId = "u1") }, dbProvider = { db }) { req, body ->
                 if (req.url.encodedPath.endsWith("/Stopped")) stops += body
                 json(req, "", 204)
-            }
+            }.also { controller = it.c }
             e.c.getOrCreateJellyfinClient()
             val dao = db.plexOfflineProgressOutboxDao()
             suspend fun queue(profile: String, watched: Boolean = false) = e.c.queueOfflineProgress(
                 profile, configured.serverUrl, "u1", "m1", 3_600_000L, durationMs = 0L, markedWatched = watched,
             )
             suspend fun awaitPending(vararg profiles: String) {
-                val deadline = System.nanoTime() + 5_000_000_000L
-                while (dao.getPending().map { it.profileId } != profiles.toList() && System.nanoTime() < deadline) {
-                    runCurrent()
-                    Thread.sleep(15L)
-                }
+                awaitCondition(timeoutMs = 5_000L) { dao.getPending().map { it.profileId } == profiles.toList() }
                 assertEquals(profiles.toList(), dao.getPending().map { it.profileId })
             }
             val own = e.ui.value.activeProfile.id
@@ -1120,7 +1131,7 @@ class JellyfinControllerTest {
             assertEquals(60_000L, saved?.positionMs)
             assertEquals(false, saved?.markedWatched)
         } finally {
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
@@ -1128,6 +1139,7 @@ class JellyfinControllerTest {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         val sending = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
+        var controller: JellyfinController? = null
         try {
             val e = mockEnv(
                 initial = configuredUi { it.copy(userId = "u1") }, ioDispatcher = Dispatchers.IO, dbProvider = { db },
@@ -1135,7 +1147,7 @@ class JellyfinControllerTest {
                 sending.countDown()
                 release.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 throw java.io.IOException("unreachable")
-            }
+            }.also { controller = it.c }
             e.c.getOrCreateJellyfinClient()
             e.playback.activeTarget = target("waiting")
             e.c.onPlaybackPauseChanged(isPaused = true, positionMs = 60_000L)
@@ -1145,25 +1157,26 @@ class JellyfinControllerTest {
             e.c.stopActiveJellyfinSessionIfNeeded(target("waiting"), posMs = 9_000L)
             e.c.onCleared(isCasting = false, activeTarget = null, slot0PositionMs = null)
             val dao = db.plexOfflineProgressOutboxDao()
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (dao.getPending().isEmpty() && System.nanoTime() < deadline) Thread.sleep(15L)
+            awaitCondition(timeoutMs = 5_000L) { dao.getPending().isNotEmpty() }
             assertEquals(listOf("m1" to 61_000L), dao.getPending().map { it.ratingKey to it.positionMs })
         } finally {
             release.countDown()
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
     @Test fun aStopDeliveredDuringShutdownReplacesTheQueuedPosition() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var controller: JellyfinController? = null
         try {
             val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO, dbProvider = { db }) { req, _ -> json(req, "", 204) }
+                .also { controller = it.c }
             e.c.getOrCreateJellyfinClient()
             e.c.queueOfflineProgress("p", configured.serverUrl, "u1", "m1", 3_600_000L, durationMs = 0L, markedWatched = false)
             e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 5_400_000L)
             assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
         } finally {
-            closeAfterWork(db)
+            closeAfterWork(db, controller)
         }
     }
 
@@ -1387,7 +1400,7 @@ class JellyfinControllerTest {
 
         // A report that arrives after the change must not reach the server as the new user.
         e.c.stopActiveJellyfinSessionIfNeeded(target = playing, posMs = 43_000L)
-        awaitCondition(timeoutMs = 200L) { reports.size > 1 }
+        advanceUntilIdle()
         assertEquals(listOf("/Sessions/Playing/Stopped"), reports.map { it.first })
         assertTrue(reports.single().second.contains("\"tok\""))
         assertFalse(reports.single().second.contains("next-token"))

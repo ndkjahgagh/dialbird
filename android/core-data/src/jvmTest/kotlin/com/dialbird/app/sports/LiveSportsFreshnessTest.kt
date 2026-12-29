@@ -3,7 +3,9 @@ package com.dialbird.app.sports
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -54,7 +56,7 @@ class LiveSportsFreshnessTest {
 
     @Test fun liveFreshnessTracksTheActualScoreNotCachedInactiveDaysOrAFailedPoll() = runBlocking {
         val today = LocalDate.of(2026, 12, 14)
-        var now = today.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        var now = today.atTime(12, 0).atZone(ZoneId.of("UTC")).toInstant().toEpochMilli()
         var available = true
         val fetches = AtomicInteger()
         val client = EspnClient(nowMillis = { now }, textFetcher = { url ->
@@ -117,11 +119,13 @@ class LiveSportsFreshnessTest {
     @Test fun scoreboardAndScheduleResponsesShareABoundedPipeline() = runBlocking {
         val active = AtomicInteger()
         val peak = AtomicInteger()
+        val bothInFlight = CompletableDeferred<Unit>()
         val client = EspnClient(textFetcher = {
             val current = active.incrementAndGet()
             peak.updateAndGet { prior -> maxOf(prior, current) }
             try {
-                kotlinx.coroutines.delay(10L)
+                if (current >= 2) bothInFlight.complete(Unit)
+                withTimeout(2_000L) { bothInFlight.await() }
                 """{"events":[]}"""
             } finally { active.decrementAndGet() }
         })

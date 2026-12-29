@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SourceSecrets
@@ -18,9 +19,12 @@ import java.net.InetAddress
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -54,8 +58,7 @@ class StalkerChannelImportTest {
     private var refusal = "Authorization failed."
     private var guideDown = false
 
-    private val client = IptvHttpClient(
-        OkHttpClient.Builder()
+    private val okClient = OkHttpClient.Builder()
             .dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> =
                     listOf(InetAddress.getByAddress(hostname, byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)))
@@ -79,7 +82,7 @@ class StalkerChannelImportTest {
                         }
                         "get_profile" -> """{"id":"1","blocked":"0"}"""
                         "get_genres" -> genres
-                "get_categories" -> """[{"id":"9","title":"Films","censored":"0"}]"""
+                        "get_categories" -> """[{"id":"9","title":"Films","censored":"0"}]"""
                         "get_all_channels" -> """{"data":$channels}"""
                         "get_epg_info" -> guideTitle?.let {
                             """{"data":{"5":[{"name":"$it","start_timestamp":"$now","stop_timestamp":"${now + 3_600}"}]}}"""
@@ -94,8 +97,20 @@ class StalkerChannelImportTest {
                 Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                     .body(body.toResponseBody("text/plain".toMediaType())).build()
             }
-            .build(),
-    )
+            .build()
+
+    private val client = IptvHttpClient(okClient)
+
+    @BeforeTest
+    fun clearSharedSessionsBefore() {
+        StalkerPortal.clearSharedSessions()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        StalkerPortal.clearSharedSessions()
+        okClient.closeForTest()
+    }
 
     private fun time(epochSec: Long): String =
         DateTimeFormatter.ofPattern("uuuuMMddHHmmss Z").withZone(ZoneOffset.UTC).format(Instant.ofEpochSecond(epochSec))
@@ -140,13 +155,15 @@ class StalkerChannelImportTest {
             assertNull(repo.syncSingleSource(portal.id))
             assertEquals(mapOf(alpha.channelId to listOf("Portal show")), titles(db))
             val stored = db.epgProgramDao().guideStamp(portal.id)
-            val revision = SyncRepository.epgRevision.value
+            val revisionBeforeUnchanged = SyncRepository.epgRevision.value
             repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id))
             assertEquals(stored, db.epgProgramDao().guideStamp(portal.id))
-            assertEquals(revision, SyncRepository.epgRevision.value)
+            assertEquals(0L, SyncRepository.epgRevision.value - revisionBeforeUnchanged)
 
             guideTitle = "Portal update"
+            val revisionBeforeUpdate = SyncRepository.epgRevision.value
             assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id)).syncedSources)
+            assertTrue(SyncRepository.epgRevision.value > revisionBeforeUpdate)
             assertEquals(mapOf(alpha.channelId to listOf("Portal update")), titles(db))
 
             // An XMLTV feed configured for this portal may still be keyed by its channel numbers.

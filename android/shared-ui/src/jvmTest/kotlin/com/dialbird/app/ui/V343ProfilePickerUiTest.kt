@@ -256,34 +256,38 @@ class V343ProfilePickerUiTest {
     @Test
     fun lockoutCountdownIsShownInlineAndBlocksUnlock() = runComposeUiTest {
         mainClock.autoAdvance = false
-        var calls = 0
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePinPromptDialog(
-                            title = "PIN",
-                            subtitle = "Enter PIN",
-                            onSubmitPin = { calls++; false },
-                            onSuccess = {},
-                            onDismiss = {},
-                            lockoutSeconds = { 42 },
-                        )
+        try {
+            var calls = 0
+            setContent {
+                CompositionLocalProvider(LocalIsTvDevice provides false) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            ProfilePinPromptDialog(
+                                title = "PIN",
+                                subtitle = "Enter PIN",
+                                onSubmitPin = { calls++; false },
+                                onSuccess = {},
+                                onDismiss = {},
+                                lockoutSeconds = { 42 },
+                            )
+                        }
                     }
                 }
             }
+            val unlock = runBlocking { getString(Res.string.parental_unlock) }
+            val countdown42 = runBlocking { getPluralString(Res.plurals.parental_try_again_seconds, 42, 42) }
+            val countdown41 = runBlocking { getPluralString(Res.plurals.parental_try_again_seconds, 41, 41) }
+            repeat(5) { mainClock.advanceTimeByFrame() }
+            onNodeWithText(countdown42).assertIsDisplayed()
+            onNode(hasSetTextAction()).performTextInput("1234")
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            onNodeWithText(unlock).assertIsNotEnabled()
+            mainClock.advanceTimeBy(1_000L)
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            onNodeWithText(countdown41).assertIsDisplayed()
+            assertEquals(0, calls)
+        } finally {
+            mainClock.autoAdvance = true
         }
-        val unlock = runBlocking { getString(Res.string.parental_unlock) }
-        val countdown42 = runBlocking { getPluralString(Res.plurals.parental_try_again_seconds, 42, 42) }
-        val countdown41 = runBlocking { getPluralString(Res.plurals.parental_try_again_seconds, 41, 41) }
-        repeat(5) { mainClock.advanceTimeByFrame() }
-        onNodeWithText(countdown42).assertIsDisplayed()
-        onNode(hasSetTextAction()).performTextInput("1234")
-        repeat(2) { mainClock.advanceTimeByFrame() }
-        onNodeWithText(unlock).assertIsNotEnabled()
-        mainClock.advanceTimeBy(1_000L)
-        repeat(2) { mainClock.advanceTimeByFrame() }
-        onNodeWithText(countdown41).assertIsDisplayed()
-        assertEquals(0, calls)
     }
 }

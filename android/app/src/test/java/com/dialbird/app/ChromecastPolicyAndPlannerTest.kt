@@ -341,13 +341,13 @@ class ChromecastPolicyAndPlannerTest {
     fun remoteCastClosedEstablishesPerAccountAndGlobalHandoffSettleWindows() = runBlocking {
         // Account-scoped settle does not stall unrelated accounts
         ViewerTransport.remoteCastClosed("acct_a")
-        val unrelatedCompleted = withTimeoutOrNull(1_200L) {
+        val unrelatedCompleted = withTimeoutOrNull(2_000L) {
             ViewerTransport.awaitHandoff("acct_b")
         }
         assertEquals(true, unrelatedCompleted)
 
         // Matching account awaits settle window (still pending immediately after close)
-        val sameImmediate = withTimeoutOrNull(100L) {
+        val sameImmediate = withTimeoutOrNull(50L) {
             ViewerTransport.awaitHandoff("acct_a")
         }
         assertEquals(null, sameImmediate)
@@ -355,7 +355,7 @@ class ChromecastPolicyAndPlannerTest {
 
         // Default global remoteCastClosed() gates any account
         ViewerTransport.remoteCastClosed()
-        val globalImmediate = withTimeoutOrNull(100L) {
+        val globalImmediate = withTimeoutOrNull(50L) {
             ViewerTransport.awaitHandoff("cast_test_account")
         }
         assertEquals(null, globalImmediate)

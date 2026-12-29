@@ -29,15 +29,18 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.store.CompositeJobRegistry
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.ProfileController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.TimeZone
@@ -202,6 +205,7 @@ class V355CoreVmRemediationCommonTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun compositeJobRegistryCancelsReplacedAndAllTrackedJobs() = runTest {
         val registry = CompositeJobRegistry()
         val firstStarted = CompletableDeferred<Unit>()
@@ -215,17 +219,40 @@ class V355CoreVmRemediationCommonTest {
             }
         }
         firstStarted.await()
+        val secondStarted = CompletableDeferred<Unit>()
+        val secondCancelled = CompletableDeferred<Unit>()
         val second = registry.launchKeyed(this, "k1") {
-            delay(60_000L)
+            secondStarted.complete(Unit)
+            try {
+                delay(60_000L)
+            } finally {
+                secondCancelled.complete(Unit)
+            }
         }
         firstCancelled.await()
+        secondStarted.await()
         assertTrue(first.isCancelled)
         assertTrue(second.isActive)
 
-        val tracked = registry.launchTracked(this) { delay(60_000L) }
+        val trackedStarted = CompletableDeferred<Unit>()
+        val trackedCancelled = CompletableDeferred<Unit>()
+        val tracked = registry.launchTracked(this) {
+            trackedStarted.complete(Unit)
+            try {
+                delay(60_000L)
+            } finally {
+                trackedCancelled.complete(Unit)
+            }
+        }
+        trackedStarted.await()
+        assertTrue(tracked.isActive)
+
         registry.cancelAll()
+        runCurrent()
         assertTrue(second.isCancelled)
+        assertTrue(secondCancelled.isCompleted)
         assertTrue(tracked.isCancelled)
+        assertTrue(trackedCancelled.isCompleted)
         assertTrue(registry.isCleared())
 
         val postClear = registry.launchTracked(this) { delay(60_000L) }
@@ -259,8 +286,11 @@ class V355CoreVmRemediationCommonTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun playbackEngineTilePlaybackReplacesPendingOpenAtomicallyAndForwardsCaps() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
         val firstOpenStarted = CompletableDeferred<Unit>()
+        val firstOpenCancelled = CompletableDeferred<Unit>()
         val firstOpenGate = CompletableDeferred<Unit>()
         val appliedCaps = mutableListOf<Int>()
         val videoCaps = mutableListOf<List<Int>>()
@@ -272,7 +302,12 @@ class V355CoreVmRemediationCommonTest {
                 override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                     if (request.url.endsWith("slow")) {
                         firstOpenStarted.complete(Unit)
-                        firstOpenGate.await()
+                        try {
+                            firstOpenGate.await()
+                        } catch (c: CancellationException) {
+                            firstOpenCancelled.complete(Unit)
+                            throw c
+                        }
                     }
                     _slots.value = _slots.value + (slotId to PlayerSlotState(slotId = slotId, channelId = config.channelId, currentStreamUrl = request.url))
                 }
@@ -317,14 +352,20 @@ class V355CoreVmRemediationCommonTest {
             }
         }
 
-        val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val tileScope = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
         try {
-            val tiles = PlaybackEngineTilePlayback(engine, tileScope, Dispatchers.Unconfined)
+            val tiles = PlaybackEngineTilePlayback(engine, tileScope, dispatcher)
             val slot = tiles.getOrCreateSlot(slotIndex = 1, isMultiView = true)
             tiles.playStream(slot, "ch1", ResolvedPlaybackRequest(url = "https://example.com/slow", userAgent = "DialbirdTest/1.0"))
-            firstOpenStarted.await()
+            runCurrent()
+            assertTrue(firstOpenStarted.isCompleted)
+            assertTrue(engine.slots.value.isEmpty())
+
             tiles.playStream(slot, "ch2", ResolvedPlaybackRequest(url = "https://example.com/fast", userAgent = "DialbirdTest/1.0"))
+            runCurrent()
+            assertTrue(firstOpenCancelled.isCompleted)
             firstOpenGate.complete(Unit)
+            runCurrent()
 
             assertEquals("https://example.com/fast", engine.slots.value[1]?.currentStreamUrl)
             assertEquals("ch2", engine.slots.value[1]?.channelId)

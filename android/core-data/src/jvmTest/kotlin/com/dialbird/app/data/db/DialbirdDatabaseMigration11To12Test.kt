@@ -18,32 +18,8 @@ import kotlin.test.assertTrue
 
 class DialbirdDatabaseMigration11To12Test {
 
-    private fun seedSchemaDatabase(dbFile: File, schemaVersion: Int, populate: (androidx.sqlite.SQLiteConnection) -> Unit) {
-        val schema = Json.parseToJsonElement(
-            File("schemas/com.dialbird.app.data.db.DialbirdDatabase/$schemaVersion.json").readText(),
-        ).jsonObject["database"]!!.jsonObject
-        val conn = BundledSQLiteDriver().open(dbFile.absolutePath)
-        try {
-            for (entity in schema["entities"]!!.jsonArray) {
-                val obj = entity.jsonObject
-                val table = obj["tableName"]!!.jsonPrimitive.content
-                conn.execSQL(obj["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
-                obj["indices"]?.jsonArray?.forEach { idx ->
-                    conn.execSQL(idx.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
-                }
-                obj["contentSyncTriggers"]?.jsonArray?.forEach { trig ->
-                    conn.execSQL(trig.jsonPrimitive.content)
-                }
-            }
-            for (q in schema["setupQueries"]!!.jsonArray) {
-                conn.execSQL(q.jsonPrimitive.content)
-            }
-            populate(conn)
-            conn.execSQL("PRAGMA user_version = $schemaVersion")
-        } finally {
-            conn.close()
-        }
-    }
+    private fun seedSchemaDatabase(dbFile: File, schemaVersion: Int, populate: (androidx.sqlite.SQLiteConnection) -> Unit) =
+        createSchemaDatabase(dbFile, schemaVersion, populate)
 
     @Test
     fun migration11To12LoadsV11SchemaBackfillsFeedKeyClearsEpgValidatorsAndPreservesFts() = runBlocking {

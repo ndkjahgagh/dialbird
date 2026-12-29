@@ -1,6 +1,9 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.MainUiState
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.ParentalControls
@@ -25,6 +28,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +37,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -42,7 +47,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 
 /** All WebDAV requests terminate in the interceptor. Every test gets a fresh Room database. */
 class ProfileSyncApprovalTest {
-    private class Fixture(val db: DialbirdDatabase, scope: CoroutineScope) : UiStateAccess {
+    private class Fixture(val db: DialbirdDatabase, scope: CoroutineScope, mainImmediate: CoroutineDispatcher) : UiStateAccess {
         private val state = MutableStateFlow(MainUiState())
         override val value: MainUiState get() = state.value
         override fun update(transform: (MainUiState) -> MainUiState) = state.update(transform)
@@ -53,7 +58,7 @@ class ProfileSyncApprovalTest {
         val uploads = AtomicInteger()
         @Volatile var onPut: () -> Unit = {}
         @Volatile private var remote = ""
-        private val http = IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val code = when (request.method) {
                 "GET" -> 200
@@ -68,19 +73,20 @@ class ProfileSyncApprovalTest {
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("test")
                 .header("ETag", "\"test\"")
                 .body((if (request.method == "GET") remote else "").toResponseBody(null)).build()
-        }.build())
-        private val toasts = ToastController(scope, mainImmediate = Dispatchers.Unconfined)
+        }.build()
+        private val http = IptvHttpClient(okClient)
+        private val toasts = ToastController(scope, mainImmediate = mainImmediate)
         val profiles = ProfileController(
             parent = scope, ui = this, prefs = prefs, parental = parentControls, dbProvider = { db },
             host = object : ProfileHost {
                 override suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity) = Unit
             },
-            toasts = toasts, ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Unconfined,
+            toasts = toasts, ioDispatcher = Dispatchers.IO, mainImmediate = mainImmediate,
         )
         val sync = UserSyncController(
             parent = scope, ui = this, dbProvider = { db }, prefs = prefs, secretProvider = secrets,
             userSyncSecretStore = secrets, smbSecretStore = secrets, toasts = toasts, httpClient = http,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainImmediate,
             syncApprovalError = profiles::syncApprovalError,
             profileSessionGeneration = { profiles.profileSessionGeneration },
         )
@@ -124,13 +130,29 @@ class ProfileSyncApprovalTest {
     private fun fixture(block: suspend Fixture.() -> Unit) = runBlocking {
         val dir = Files.createTempDirectory("dialbird-profile-review-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("review.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("profile-sync-approval-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val created = Fixture(db, scope, mainDisp)
         try {
-            Fixture(db, scope).block()
+            created.block()
         } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = {
+                        withContext(mainDisp) {
+                            created.sync.onCleared()
+                            created.profiles.onCleared()
+                        }
+                    },
+                )
+            } finally {
+                created.okClient.shutdownForTest()
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 

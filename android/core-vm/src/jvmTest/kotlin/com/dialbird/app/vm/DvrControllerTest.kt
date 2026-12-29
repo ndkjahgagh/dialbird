@@ -1,5 +1,8 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.MainUiState
 import com.dialbird.app.PendingForceRemoveRecording
@@ -77,9 +80,17 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class DvrControllerTest {
     private val dispatcher = StandardTestDispatcher()
+    private val trackedOkClients = java.util.concurrent.CopyOnWriteArrayList<okhttp3.OkHttpClient>()
+
+    private fun trackOkClient(client: okhttp3.OkHttpClient): okhttp3.OkHttpClient =
+        client.also { trackedOkClients.add(it) }
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @After fun tearDown() {
+        trackedOkClients.forEach { it.shutdownForTest() }
+        trackedOkClients.clear()
+        Dispatchers.resetMain()
+    }
 
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
         val flow = MutableStateFlow(initial)
@@ -230,7 +241,8 @@ class DvrControllerTest {
     fun trashIsScopedReversibleAndIndependentOfTheRecordingAndScheduler() = runBlocking {
         val dir = java.nio.file.Files.createTempDirectory("local-trash").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("recordings.db"))
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-trash-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val saved = recording().copy(status = Recording.COMPLETE)
         val initial = MainUiState(recordings = listOf(saved))
         val ui = FakeUi(initial)
@@ -239,8 +251,8 @@ class DvrControllerTest {
         val platform = FakePlatform()
         val controller = DvrController(
             parent, ui, FakeHost(), platform, FakeSecrets(), { db }, Mutex(),
-            ToastController(parent, mainImmediate = Dispatchers.Default), FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default,
+            ToastController(parent, mainImmediate = mainDisp), FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp,
         )
         suspend fun trash(hide: Boolean) = controller.setLocalTrashed(prefs, owner, saved, hide)
         suspend fun hidden() = withTimeout(10_000) { controller.observeLocalTrash(prefs, ui.value.activeProfile.id).first() }
@@ -273,10 +285,17 @@ class DvrControllerTest {
             assertTrue(hidden().isEmpty())
             assertFalse(trash(false)) // Stale UI snapshot cannot resurrect a permanently removed row.
         } finally {
-            controller.onCleared()
-            parent.coroutineContext[Job]?.cancelAndJoin()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -810,7 +829,8 @@ class DvrControllerTest {
         val dir = java.nio.file.Files.createTempDirectory("dispatcharr-progress").toFile()
         val file = dir.resolve("bookmarks.db")
         var db = DialbirdDatabase.buildJvmDatabase(file)
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-resume-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val source = PlaylistSourceEntity(
             id = "disp", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
             classificationMode = "CURATED_PASSTHROUGH", enabled = true,
@@ -824,7 +844,7 @@ class DvrControllerTest {
         val details = java.util.concurrent.atomic.AtomicInteger()
         fun recording(path: String) = """{"id":17,"channel":5,"title":"News","status":"completed",
             "start_time":"2026-01-01T00:00:00Z","file_url":"https://server.invalid/$path.ts"}"""
-        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+        val http = trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val body = when (request.url.encodedPath) {
                 "/api/accounts/users/me/" -> if (revoked.get()) """{"user_level":0}""" else """{"user_level":10}"""
@@ -834,11 +854,11 @@ class DvrControllerTest {
             }
             okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
                 .code(200).message("OK").body(body.toResponseBody(null)).build()
-        }.build()
+        }.build())
         val controller = DvrController(
             parent, ui, FakeHost(), FakePlatform(), FakeSecrets(), { db }, Mutex(),
-            ToastController(parent, mainImmediate = Dispatchers.Default), FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default,
+            ToastController(parent, mainImmediate = mainDisp), FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp,
             sourceSecretProvider = secrets, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
         try {
@@ -889,10 +909,17 @@ class DvrControllerTest {
             withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, "other") != null) delay(10) }
             assertEquals(8_000L, db.playbackProgressDao().getByKey("dispatcharr_dvr:$secondSource", profile)?.positionMs)
         } finally {
-            controller.onCleared()
-            parent.coroutineContext[Job]?.cancelAndJoin()
-            db.close()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -909,38 +936,41 @@ class DvrControllerTest {
         }
         val rotateBeforeList = java.util.concurrent.atomic.AtomicBoolean(false)
         val requestedPaths = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val mockOkHttp = okhttp3.OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val path = req.url.encodedPath
-                requestedPaths += "${req.method} $path"
-                if (path.endsWith("/api/accounts/users/me/") && rotateBeforeList.getAndSet(false)) {
-                    secretsProvider.setSecrets(
-                        "disp-1",
-                        secretsProvider.getSecrets("disp-1").copy(dispatcharrUrl = "https://replacement.invalid"),
-                    )
+        val mockOkHttp = trackOkClient(
+            okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    requestedPaths += "${req.method} $path"
+                    if (path.endsWith("/api/accounts/users/me/") && rotateBeforeList.getAndSet(false)) {
+                        secretsProvider.setSecrets(
+                            "disp-1",
+                            secretsProvider.getSecrets("disp-1").copy(dispatcharrUrl = "https://replacement.invalid"),
+                        )
+                    }
+                    val jsonBody = when {
+                        path.endsWith("/api/accounts/users/me/") ->
+                            """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
+                        path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
+                            """[
+                              {"id":10,"channel":1,"channel_name":"Blocked Sports","title":"Adult Show","start_time":1700000000,"end_time":1700003600,"status":"COMPLETED","file_url":"https://example.invalid/rec/10.ts"},
+                              {"id":11,"channel":2,"channel_name":"Allowed News","title":"Evening News","start_time":1700000100,"end_time":1700003700,"status":"COMPLETED","file_url":"https://example.invalid/rec/11.ts"}
+                            ]"""
+                        else -> "{}"
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(jsonBody.toResponseBody(null))
+                        .build()
                 }
-                val jsonBody = when {
-                    path.endsWith("/api/accounts/users/me/") ->
-                        """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
-                    path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
-                        """[
-                          {"id":10,"channel":1,"channel_name":"Blocked Sports","title":"Adult Show","start_time":1700000000,"end_time":1700003600,"status":"COMPLETED","file_url":"https://example.invalid/rec/10.ts"},
-                          {"id":11,"channel":2,"channel_name":"Allowed News","title":"Evening News","start_time":1700000100,"end_time":1700003700,"status":"COMPLETED","file_url":"https://example.invalid/rec/11.ts"}
-                        ]"""
-                    else -> "{}"
-                }
-                okhttp3.Response.Builder()
-                    .request(req)
-                    .protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(jsonBody.toResponseBody(null))
-                    .build()
-            }
-            .build()
+                .build(),
+        )
 
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-parental-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         var controller: DvrController? = null
         try {
             val blockedCh = channel("c-blocked").copy(sourceId = "disp-1", title = "Blocked Sports", bucket = "Adult")
@@ -979,10 +1009,10 @@ class DvrControllerTest {
                 secretStore = FakeSecrets(),
                 dbProvider = { error("no Room needed") },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = Dispatchers.Default),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
                 sourceSecretProvider = secretsProvider,
                 dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(mockOkHttp)),
@@ -1024,7 +1054,7 @@ class DvrControllerTest {
             requestedPaths.clear()
             c.stopDispatcharrRecording(allowedRec)
             c.deleteDispatcharrRecording(allowedRec)
-            withContext(Dispatchers.Default) { kotlinx.coroutines.yield() }
+            withContext(mainDisp) { kotlinx.coroutines.yield() }
             assertTrue("stop/delete must be blocked while parent.restricted is true", requestedPaths.isEmpty())
             assertEquals(2, host.settingsOpened)
 
@@ -1038,10 +1068,11 @@ class DvrControllerTest {
             assertTrue(ui.value.dispatcharrDvrPrivilegesBySource.isEmpty())
         } finally {
             withContext(NonCancellable) {
-                controller?.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { controller?.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -1055,7 +1086,7 @@ class DvrControllerTest {
         val stops = java.util.concurrent.CopyOnWriteArrayList<String>()
         val lists = java.util.concurrent.atomic.AtomicInteger()
         val refusedByB = java.util.concurrent.atomic.AtomicInteger()
-        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+        val http = trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             val path = req.url.encodedPath
             if (req.method == "POST" && path.endsWith("/stop/")) {
@@ -1075,8 +1106,9 @@ class DvrControllerTest {
             }
             okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
                 .body(body.toResponseBody(null)).build()
-        }.build()
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        }.build())
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-stop-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val ui = FakeUi(
             MainUiState(
                 sources = listOf(
@@ -1087,11 +1119,11 @@ class DvrControllerTest {
                 ),
             ),
         )
-        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
         suspend fun until(condition: () -> Boolean) = withTimeout(10_000) { while (!condition()) delay(10) }
@@ -1136,10 +1168,11 @@ class DvrControllerTest {
             assertEquals(2, stops.size)
         } finally {
             withContext(NonCancellable) {
-                c.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { c.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -1150,7 +1183,7 @@ class DvrControllerTest {
             dispatcharrApiPassword = "pw", dispatcharrApiToken = "tok-1",
         )
         val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", old) }
-        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+        val http = trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             val path = req.url.encodedPath
             val signIn = path.endsWith("/api/accounts/token/")
@@ -1163,8 +1196,9 @@ class DvrControllerTest {
             val accepted = signIn || req.header("Authorization") == "Bearer tok-2"
             okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(if (accepted) 200 else 401)
                 .message("fixture").body(body.toResponseBody(null)).build()
-        }.build()
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        }.build())
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-signin-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val source = PlaylistSourceEntity(
             id = "disp-1", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
             classificationMode = "CURATED_PASSTHROUGH", enabled = true,
@@ -1173,8 +1207,8 @@ class DvrControllerTest {
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(),
-            toasts = ToastController(parent, mainImmediate = Dispatchers.Default), strings = FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            toasts = ToastController(parent, mainImmediate = mainDisp), strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
         try {
@@ -1183,10 +1217,11 @@ class DvrControllerTest {
             assertEquals(listOf(12L), ui.value.dispatcharrRecordings.map { it.id })
         } finally {
             withContext(NonCancellable) {
-                c.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { c.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -1197,44 +1232,46 @@ class DvrControllerTest {
     fun retryOfAiringGuideProgramReconcilesTheFirstPostEvenAfterClockAdvances() = exercisePaddedRecording(retry = true)
 
     private fun exercisePaddedRecording(retry: Boolean) = runTest(dispatcher) {
-        var postedBody = ""
-        var now = NOW_MS
+        val postedBody = java.util.concurrent.atomic.AtomicReference("")
+        val now = java.util.concurrent.atomic.AtomicLong(NOW_MS)
         val posts = java.util.concurrent.atomic.AtomicInteger()
         val retrying = java.util.concurrent.atomic.AtomicBoolean()
-        val mockOkHttp = okhttp3.OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val path = req.url.encodedPath
-                if (req.method == "POST" && path.endsWith("/api/channels/recordings/")) {
-                    val buf = okio.Buffer()
-                    req.body?.writeTo(buf)
-                    postedBody = buf.readUtf8()
-                    posts.incrementAndGet()
+        val mockOkHttp = trackOkClient(
+            okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    if (req.method == "POST" && path.endsWith("/api/channels/recordings/")) {
+                        val buf = okio.Buffer()
+                        req.body?.writeTo(buf)
+                        postedBody.set(buf.readUtf8())
+                        posts.incrementAndGet()
+                    }
+                    if (retry && posts.get() > 0 && !retrying.get() && path.endsWith("/api/channels/recordings/")) {
+                        // The server started recording, but both the response and the immediate check failed.
+                        return@addInterceptor okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                            .code(503).message("Busy").body("{}".toResponseBody(null)).build()
+                    }
+                    val jsonBody = when {
+                        retrying.get() && path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
+                            """[{"id":99,"channel":42,"channel_name":"Sports HD","title":"Live Game","start_time":1699999990,"end_time":1700003600,"status":"recording"}]"""
+                        path.endsWith("/api/accounts/users/me/") ->
+                            """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
+                        path.endsWith("/api/channels/channels/") ->
+                            """[{"id":42,"channel_number":"42","name":"Sports HD","tvg_id":"sports.hd"}]"""
+                        path.endsWith("/api/channels/recordings/") && req.method == "GET" -> "[]"
+                        else -> """{"id":99,"channel":42,"channel_name":"Sports HD","title":"Live Game","start_time":1700000000,"end_time":1700000100,"status":"SCHEDULED","file_url":""}"""
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(jsonBody.toResponseBody(null))
+                        .build()
                 }
-                if (retry && posts.get() > 0 && !retrying.get() && path.endsWith("/api/channels/recordings/")) {
-                    // The server started recording, but both the response and the immediate check failed.
-                    return@addInterceptor okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
-                        .code(503).message("Busy").body("{}".toResponseBody(null)).build()
-                }
-                val jsonBody = when {
-                    retrying.get() && path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
-                        """[{"id":99,"channel":42,"channel_name":"Sports HD","title":"Live Game","start_time":1699999990,"end_time":1700003600,"status":"recording"}]"""
-                    path.endsWith("/api/accounts/users/me/") ->
-                        """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
-                    path.endsWith("/api/channels/channels/") ->
-                        """[{"id":42,"channel_number":"42","name":"Sports HD","tvg_id":"sports.hd"}]"""
-                    path.endsWith("/api/channels/recordings/") && req.method == "GET" -> "[]"
-                    else -> """{"id":99,"channel":42,"channel_name":"Sports HD","title":"Live Game","start_time":1700000000,"end_time":1700000100,"status":"SCHEDULED","file_url":""}"""
-                }
-                okhttp3.Response.Builder()
-                    .request(req)
-                    .protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(jsonBody.toResponseBody(null))
-                    .build()
-            }
-            .build()
+                .build(),
+        )
 
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ch = channel("c-live").copy(sourceId = "disp-1", title = "Sports HD", tvgId = "sports.hd", tvgIdLower = "sports.hd")
@@ -1272,52 +1309,54 @@ class DvrControllerTest {
             strings = FakeStrings,
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
-            nowMs = { now },
+            nowMs = { now.get() },
             sourceSecretProvider = secretsProvider,
             dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(mockOkHttp)),
         )
 
-        if (retry) {
-            try {
+        try {
+            if (retry) {
                 suspend fun book() = c.scheduleDispatcharrRecording(ch, "Live Game", NOW_MS - 600_000L, NOW_MS + 3_600_000L, 0, 0)
                 assertNotNull(book())
                 assertEquals(1, posts.get())
-                now += 45_000L
+                now.addAndGet(45_000L)
                 retrying.set(true)
                 assertNull(book())
                 assertEquals("the existing recording must satisfy the retry", 1, posts.get())
-            } finally {
-                parent.cancel()
+                return@runTest
             }
-            return@runTest
+            // Program started 10 min ago and ended 5 min ago; paddedStartMs clamps to NOW_MS - 10s,
+            // so paddedEndSec MUST be >= (paddedStartMs + 60_000L) / 1000L (not startMs + 60_000L!).
+            val err = c.scheduleDispatcharrRecording(
+                channel = ch,
+                title = "Live Game",
+                startMs = NOW_MS - 600_000L,
+                endMs = NOW_MS - 300_000L,
+                prePaddingMin = 0,
+                postPaddingMin = 0,
+            )
+            assertNull(err)
+            val expectedStartSec = (NOW_MS - 10_000L) / 1000L
+            val expectedEndSec = ((NOW_MS - 10_000L) + 60_000L) / 1000L
+            val expectedStartIso = DispatcharrDvrClient.formatIsoUtc(expectedStartSec)
+            val expectedEndIso = DispatcharrDvrClient.formatIsoUtc(expectedEndSec)
+            val bodyStr = postedBody.get()
+            assertTrue(
+                "expected $expectedStartIso and $expectedEndIso in payload: $bodyStr",
+                bodyStr.contains(expectedStartIso) && bodyStr.contains(expectedEndIso),
+            )
+        } finally {
+            c.onCleared()
+            parent.cancel()
         }
-        // Program started 10 min ago and ended 5 min ago; paddedStartMs clamps to NOW_MS - 10s,
-        // so paddedEndSec MUST be >= (paddedStartMs + 60_000L) / 1000L (not startMs + 60_000L!).
-        val err = c.scheduleDispatcharrRecording(
-            channel = ch,
-            title = "Live Game",
-            startMs = NOW_MS - 600_000L,
-            endMs = NOW_MS - 300_000L,
-            prePaddingMin = 0,
-            postPaddingMin = 0,
-        )
-        assertNull(err)
-        val expectedStartSec = (NOW_MS - 10_000L) / 1000L
-        val expectedEndSec = ((NOW_MS - 10_000L) + 60_000L) / 1000L
-        val expectedStartIso = DispatcharrDvrClient.formatIsoUtc(expectedStartSec)
-        val expectedEndIso = DispatcharrDvrClient.formatIsoUtc(expectedEndSec)
-        assertTrue(
-            "expected $expectedStartIso and $expectedEndIso in payload: $postedBody",
-            postedBody.contains(expectedStartIso) && postedBody.contains(expectedEndIso),
-        )
-        parent.cancel()
     }
 
     @Test
     fun evaluateAutoDvrRulesRefreshesParentStateDuringEvaluation() = runBlocking {
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-autodvr-test-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-autodvr-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         var controller: DvrController? = null
         try {
             val ch = ChannelEntity(
@@ -1372,7 +1411,7 @@ class DvrControllerTest {
                     parent = ParentRules(enabled = false),
                 ),
             )
-            var scheduledAuto = 0
+            val scheduledAuto = java.util.concurrent.atomic.AtomicInteger(0)
             val platform = object : DvrPlatform by FakePlatform() {
                 override suspend fun scheduleAutoDvrRecording(
                     item: Recording,
@@ -1380,10 +1419,10 @@ class DvrControllerTest {
                     postPaddingMinutes: Int,
                     trims: List<com.dialbird.app.recording.ScheduledWindowTrim>,
                 ) {
-                    scheduledAuto++
+                    scheduledAuto.incrementAndGet()
                 }
             }
-            var nowCalls = 0
+            val nowCalls = java.util.concurrent.atomic.AtomicInteger(0)
             val c = DvrController(
                 parent = parent,
                 ui = ui,
@@ -1392,13 +1431,13 @@ class DvrControllerTest {
                 secretStore = FakeSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = Dispatchers.Default),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = {
                     // Simulate parental lock engaging immediately after `val state = ui.value` was captured.
-                    if (nowCalls++ == 0) {
+                    if (nowCalls.getAndIncrement() == 0) {
                         ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false, groups = setOf("Adult"))) }
                     }
                     NOW_MS
@@ -1412,15 +1451,19 @@ class DvrControllerTest {
                 launchedJobs.forEach { it.join() }
             }
             assertTrue(ui.value.parent.restricted)
-            assertEquals(0, scheduledAuto)
+            assertEquals(0, scheduledAuto.get())
         } finally {
-            withContext(NonCancellable) {
-                controller?.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                tempDir.deleteRecursively()
             }
-            parent.cancel()
-            db.close()
-            tempDir.deleteRecursively()
         }
     }
 
@@ -1429,9 +1472,11 @@ class DvrControllerTest {
         // D-48: with no followed teams (or no team list at all) the action used to return silently.
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-myteams-dvr-test-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-myteams-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        var controller: DvrController? = null
         try {
-            val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+            val toasts = ToastController(parent, mainImmediate = mainDisp)
             val c = DvrController(
                 parent = parent,
                 ui = FakeUi(MainUiState()),
@@ -1443,22 +1488,27 @@ class DvrControllerTest {
                 toasts = toasts,
                 strings = FakeStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
             )
+            controller = c
             c.addMyTeamsAutoDvrRules()
             withTimeout(10_000) {
                 while (toasts.state.value?.message != "${VmStringKey.DVR_MY_TEAMS_NONE_ENABLED}") delay(10)
             }
             assertTrue(db.autoDvrRuleDao().getAll().isEmpty())
-            c.onCleared()
         } finally {
-            withContext(NonCancellable) {
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                tempDir.deleteRecursively()
             }
-            parent.cancel()
-            db.close()
-            tempDir.deleteRecursively()
         }
     }
 
@@ -1466,7 +1516,9 @@ class DvrControllerTest {
     fun updateAutoDvrRulePreservesEnabledAndCreatedAt() = runBlocking {
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-update-autodvr-test-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-update-rule-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        var controller: DvrController? = null
         try {
             val original = AutoDvrRuleEntity(
                 id = "r_edit",
@@ -1488,12 +1540,13 @@ class DvrControllerTest {
                 secretStore = FakeSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
-                toasts = ToastController(parent, mainImmediate = Dispatchers.Default),
+                toasts = ToastController(parent, mainImmediate = mainDisp),
                 strings = FakeStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
             )
+            controller = c
             c.updateAutoDvrRule(
                 id = "r_edit",
                 label = "New Name",
@@ -1516,14 +1569,18 @@ class DvrControllerTest {
             assertEquals(120, updated.postPaddingMinutes)
             assertFalse(updated.enabled)
             assertEquals(123_456L, updated.createdAtEpochMs)
-            c.onCleared()
         } finally {
-            withContext(NonCancellable) {
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                tempDir.deleteRecursively()
             }
-            parent.cancel()
-            db.close()
-            tempDir.deleteRecursively()
         }
     }
 
@@ -1535,7 +1592,8 @@ class DvrControllerTest {
     ) = runBlocking {
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-recurring-test-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-recurring-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         var controller: DvrController? = null
         try {
             val ch = ChannelEntity(
@@ -1569,7 +1627,7 @@ class DvrControllerTest {
                     return RecordingRemoveResult.Removed
                 }
             }
-            val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+            val toasts = ToastController(parent, mainImmediate = mainDisp)
             onToasts(toasts)
             val c = DvrController(
                 parent = parent,
@@ -1582,19 +1640,23 @@ class DvrControllerTest {
                 toasts = toasts,
                 strings = FakeStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
             )
             controller = c
             block(c, db, booked, removed)
         } finally {
-            withContext(NonCancellable) {
-                controller?.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            try {
+                closeDatabaseAfterWork(
+                    scope = parent,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                mainDisp.close()
+                mainExec.shutdownNow()
+                tempDir.deleteRecursively()
             }
-            parent.cancel()
-            db.close()
-            tempDir.deleteRecursively()
         }
     }
 
@@ -1845,7 +1907,7 @@ class DvrControllerTest {
             dispatcharrApiToken = "tok-1",
         )
         val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", creds) }
-        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+        val http = trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             val path = req.url.encodedPath
             val body = when {
@@ -1857,8 +1919,9 @@ class DvrControllerTest {
             }
             okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
                 .body(body.toResponseBody(null)).build()
-        }.build()
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        }.build())
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-inv-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val src = PlaylistSourceEntity(
             id = "disp-1",
             name = "Dispatcharr",
@@ -1867,11 +1930,11 @@ class DvrControllerTest {
             enabled = true,
         )
         val ui = FakeUi(MainUiState(sources = listOf(src)))
-        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
         try {
@@ -1897,10 +1960,11 @@ class DvrControllerTest {
             assertFalse("disp-1" in ui.value.dispatcharrDvrPrivilegesBySource)
         } finally {
             withContext(NonCancellable) {
-                c.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { c.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -1914,7 +1978,7 @@ class DvrControllerTest {
         )
         val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", creds) }
         val issued = java.util.concurrent.atomic.AtomicInteger(0)
-        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+        val http = trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             val path = req.url.encodedPath
             val auth = req.header("Authorization")
@@ -1940,7 +2004,7 @@ class DvrControllerTest {
                     }
                 else -> resp(404, "{}")
             }
-        }.build()
+        }.build())
         val channel = ChannelEntity(
             channelId = com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId("disp-1", "dsp:xc:42"),
             sourceId = "disp-1",
@@ -1956,13 +2020,14 @@ class DvrControllerTest {
             enabled = true,
         )
         val host = FakeHost().apply { raw[channel.channelId] = channel }
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-jwt-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(channel)))
-        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
         try {
@@ -1972,10 +2037,11 @@ class DvrControllerTest {
             assertEquals("tok-3", secretsProvider.getSecrets("disp-1").dispatcharrApiToken)
         } finally {
             withContext(NonCancellable) {
-                c.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { c.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -2000,18 +2066,19 @@ class DvrControllerTest {
             raw[blockedCh.channelId] = blockedCh
             blockedIds = setOf(blockedCh.channelId)
         }
-        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-fallback-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val ui = FakeUi(
             MainUiState(
                 activeProfile = UserProfileEntity(id = "kids", name = "Kids", isKidsProfile = true, allowedGroupsJson = """["Kids"]"""),
                 allEnabledChannels = listOf(allowedCh, blockedCh),
             ),
         )
-        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
-            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
         )
         try {
             assertTrue(c.canAccessDispatcharrRecording(DispatcharrServerRecording(id = 1, sourceId = "disp-1", channelId = 42, channelName = "", title = "Cartoons")))
@@ -2019,10 +2086,11 @@ class DvrControllerTest {
             assertFalse(c.canAccessDispatcharrRecording(DispatcharrServerRecording(id = 3, sourceId = "disp-1", channelId = 999, channelName = "", title = "Unknown")))
         } finally {
             withContext(NonCancellable) {
-                c.onCleared()
-                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+                withContext(mainDisp) { c.onCleared() }
+                parent.coroutineContext[Job]?.cancelAndJoin()
             }
-            parent.cancel()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 

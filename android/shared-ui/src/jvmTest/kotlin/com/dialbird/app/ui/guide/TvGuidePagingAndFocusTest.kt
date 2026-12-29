@@ -81,6 +81,7 @@ import com.dialbird.shared.ui.generated.resources.common_tomorrow
 import com.dialbird.shared.ui.generated.resources.guide_date_time
 import com.dialbird.shared.ui.generated.resources.guide_column_channel
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -90,7 +91,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -309,10 +309,11 @@ class TvGuidePagingAndFocusTest {
     }
 
     @Test
-    fun tvGuideScreenPagesToYesterdayAndTomorrowWhenSummaryEpgIsNonEmpty() = runComposeUiTest {
+    fun tvGuideScreenPagesToYesterdayAndTomorrowWhenSummaryEpgIsNonEmpty() {
         val originalLocale = Locale.getDefault()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-guide-paging-main") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: java.io.File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
@@ -320,6 +321,7 @@ class TvGuidePagingAndFocusTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-guide-paging-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -404,61 +406,67 @@ class TvGuidePagingAndFocusTest {
             val yesterdayLabel = runBlocking { getString(Res.string.common_yesterday) }
             val tomorrowLabel = runBlocking { getString(Res.string.common_tomorrow) }
 
-            setContent {
-                val st by createdStore.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                val health = SourceGuideHealthEntry(sourceId = "src-guide", maxProgramEndEpochSec = dayFiveSlot + 5400L)
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            TvGuideScreen(
-                                state = st.copy(guideHealthBySource = mapOf(health.sourceId to health)),
-                                viewModel = createdStore,
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                isPhoneCompact = false,
-                            )
+            runComposeUiTest {
+                setContent {
+                    val st by createdStore.uiState.collectAsStateMultiplatform()
+                    val bridge = remember { object : PlatformUiBridge {} }
+                    val health = SourceGuideHealthEntry(sourceId = "src-guide", maxProgramEndEpochSec = dayFiveSlot + 5400L)
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides false,
+                        LocalDialbirdPlatformUi provides bridge,
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                TvGuideScreen(
+                                    state = st.copy(guideHealthBySource = mapOf(health.sourceId to health)),
+                                    viewModel = createdStore,
+                                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                    isPhoneCompact = false,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Today Headline News", substring = true).fetchSemanticsNodes().isNotEmpty()
-            }
-            onAllNodesWithText("Today Headline News", substring = true).onFirst().assertIsDisplayed()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Today Headline News", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onAllNodesWithText("Today Headline News", substring = true).onFirst().assertIsDisplayed()
 
-            onNodeWithText(yesterdayLabel).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Yesterday Prime Special", substring = true).fetchSemanticsNodes().isNotEmpty()
-            }
-            onAllNodesWithText("Yesterday Prime Special", substring = true).onFirst().assertIsDisplayed()
+                onNodeWithText(yesterdayLabel).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Yesterday Prime Special", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onAllNodesWithText("Yesterday Prime Special", substring = true).onFirst().assertIsDisplayed()
 
-            onNodeWithText(tomorrowLabel).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Tomorrow Morning Briefing", substring = true).fetchSemanticsNodes().isNotEmpty()
-            }
-            onAllNodesWithText("Tomorrow Morning Briefing", substring = true).onFirst().assertIsDisplayed()
+                onNodeWithText(tomorrowLabel).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Tomorrow Morning Briefing", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onAllNodesWithText("Tomorrow Morning Briefing", substring = true).onFirst().assertIsDisplayed()
 
-            assertTrue(onAllNodesWithText(dayLabel(dayFiveSlot + 86_400L)).fetchSemanticsNodes().isEmpty())
-            onNodeWithText(dayLabel(dayFiveSlot)).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Day Five Special", substring = true).fetchSemanticsNodes().isNotEmpty()
+                assertTrue(onAllNodesWithText(dayLabel(dayFiveSlot + 86_400L)).fetchSemanticsNodes().isEmpty())
+                onNodeWithText(dayLabel(dayFiveSlot)).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Day Five Special", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onAllNodesWithText("Day Five Special", substring = true).onFirst().assertIsDisplayed()
             }
-            onAllNodesWithText("Day Five Special", substring = true).onFirst().assertIsDisplayed()
         } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
             runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(originalLocale)
         }
     }
@@ -539,14 +547,17 @@ class TvGuidePagingAndFocusTest {
             // Hold the clock so Down arrives while the paged row is still waiting to restore focus.
             // pressKey would hold each key for 50 ms, which is longer than that wait.
             mainClock.autoAdvance = false
-            onNode(isFocused()).performKeyInput { keyDown(Key.MediaFastForward) }
-            mainClock.advanceTimeByFrame()
-            onNode(isFocused()).performKeyInput {
-                keyDown(Key.DirectionDown)
-                keyUp(Key.DirectionDown)
-                keyUp(Key.MediaFastForward)
+            try {
+                onNode(isFocused()).performKeyInput { keyDown(Key.MediaFastForward) }
+                mainClock.advanceTimeByFrame()
+                onNode(isFocused()).performKeyInput {
+                    keyDown(Key.DirectionDown)
+                    keyUp(Key.DirectionDown)
+                    keyUp(Key.MediaFastForward)
+                }
+            } finally {
+                mainClock.autoAdvance = true
             }
-            mainClock.autoAdvance = true
             mainClock.advanceTimeBy(1_500L)
             waitForIdle()
             onNode(isFocused()).assertContentDescriptionContains("Bravo Marathon", substring = true)
@@ -658,15 +669,19 @@ class TvGuidePagingAndFocusTest {
 
         // P1-9: Page to next window 4600..8200 where Room ALSO returns emptyList().
         // Waiting snapshotFlow must wake immediately instead of hanging on unchanged list equality.
+        val subscribed = CompletableDeferred<Unit>()
         val waiter = async(Dispatchers.Default) {
             withTimeout(1_000L) {
                 snapshotFlow {
                     val slice = slot.value
                     slice != null && slice.covers(4_600L, 8_200L)
-                }.first { it }
+                }.first { covered ->
+                    if (!covered) subscribed.complete(Unit)
+                    covered
+                }
             }
         }
-        delay(25L)
+        withTimeout(1_000L) { subscribed.await() }
         val secondSlice = Snapshot.withMutableSnapshot {
             cache.putFetched("ch-empty", 2_800L..10_000L, emptyList())
         }

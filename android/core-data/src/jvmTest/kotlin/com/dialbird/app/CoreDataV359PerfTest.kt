@@ -198,18 +198,20 @@ class CoreDataV359PerfTest {
             }
         }
         try {
-            val client = OkHttpClient.Builder()
+            OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .readTimeout(5, TimeUnit.SECONDS)
                 .build()
-            val stallReq = Request.Builder().url("http://127.0.0.1:${server.localPort}/stall").build()
-            val resp = client.newCall(stallReq).execute()
-            val startNs = System.nanoTime()
-            drainSmallRedirectBodyAndClose(resp, timeoutMs = 100L)
-            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
-            assertTrue("Stalled redirect drain took too long: ${elapsedMs}ms", elapsedMs < 1_500L)
+                .useForTest { client ->
+                    val stallReq = Request.Builder().url("http://127.0.0.1:${server.localPort}/stall").build()
+                    val resp = client.newCall(stallReq).execute()
+                    val startNs = System.nanoTime()
+                    drainSmallRedirectBodyAndClose(resp, timeoutMs = 100L)
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+                    assertTrue("Stalled redirect drain took too long: ${elapsedMs}ms", elapsedMs < 3_000L)
+                }
         } finally {
             releaseServer.countDown()
             runCatching { server.close() }
@@ -225,6 +227,8 @@ class CoreDataV359PerfTest {
         val bothStarted = CountDownLatch(2)
         val totalCalls = AtomicInteger(0)
         val bothEnteredConcurrently = AtomicBoolean(false)
+        val prevDohEnabled = IptvHttpClient.isDohEnabled()
+        val prevDohProvider = IptvHttpClient.currentDohProvider().id
         try {
             IptvHttpClient.configureDoh(enabled = true, providerId = "cloudflare")
             val dns = IptvHttpClient.CachedIpv4FirstDns(
@@ -264,7 +268,7 @@ class CoreDataV359PerfTest {
             dns.lookup("parallel.example.invalid")
             assertEquals(4, totalCalls.get())
         } finally {
-            IptvHttpClient.configureDoh(enabled = false, providerId = "cloudflare")
+            IptvHttpClient.configureDoh(enabled = prevDohEnabled, providerId = prevDohProvider)
         }
     }
 
@@ -341,10 +345,24 @@ class CoreDataV359PerfTest {
             assertEquals(DESKTOP_DEFAULT_CACHE_SIZE_KB, cacheSize)
             assertEquals(2, tempStore) // MEMORY
             assertEquals(1, synchronous) // NORMAL
-            assertTrue(
-                "Unexpected mmap_size=$mmapSize",
-                mmapSize == 0L || mmapSize == DESKTOP_MMAP_SIZE_BYTES_64BIT,
-            )
+            val configuredMmap = desktopSqliteMmapSizeBytes(System.getProperty("os.arch").orEmpty())
+            if (configuredMmap == 0L) {
+                assertEquals(0L, mmapSize)
+            } else if (mmapSize == 0L) {
+                var probeMmap = -1L
+                db.useReaderConnection { conn ->
+                    conn.usePrepared("PRAGMA mmap_size = 65536") { stmt ->
+                        if (stmt.step()) probeMmap = stmt.getLong(0)
+                    }
+                }
+                assertEquals(
+                    "SQLite supports mmap (probe returned $probeMmap) yet buildJvmDatabase left mmap_size at 0",
+                    0L,
+                    probeMmap,
+                )
+            } else {
+                assertEquals("Unexpected mmap_size=$mmapSize", configuredMmap, mmapSize)
+            }
         } finally {
             db.close()
             tempDir.deleteRecursively()

@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import androidx.fragment.app.FragmentActivity
 import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastLease
 import com.dialbird.app.cast.CastMediaPayload
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastSessionUiState
@@ -27,6 +28,7 @@ import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.recording.PlexSmbMedia3DataSource
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.dialbird.app.vm.CastHost
 import com.dialbird.app.vm.CastSessionController
@@ -246,55 +248,60 @@ class V340GoGreenAndroidRegressionTest {
             prefs = prefs,
             toasts = ToastController(parent, mainImmediate = dispatcher),
             strings = strings,
+            castLease = CastLease(StreamCapacity()),
         )
-        controller.wireCastControllerIfNeeded()
-        runCurrent()
+        try {
+            controller.wireCastControllerIfNeeded()
+            runCurrent()
 
-        // Warning ack is isolated by (profileId, deviceId) — never friendlyName alone.
-        assertFalse(controller.hasAcknowledgedCastWarning())
-        controller.acknowledgeCastWarning()
-        assertTrue(controller.hasAcknowledgedCastWarning())
-        ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_b", name = "Profile B")) }
-        assertFalse("Ack from Profile A must NOT bleed into Profile B", controller.hasAcknowledgedCastWarning())
-        ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_a", name = "Profile A")) }
-        device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Living Room TV", deviceId = "cast-dev-rogue")
-        assertFalse("Ack from deviceId A must NOT bleed into different deviceId with same friendlyName", controller.hasAcknowledgedCastWarning())
-        device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Bedroom TV", deviceId = "cast-dev-bedroom")
-        assertFalse("Ack from Living Room TV must NOT bleed into Bedroom TV", controller.hasAcknowledgedCastWarning())
+            // Warning ack is isolated by (profileId, deviceId) — never friendlyName alone.
+            assertFalse(controller.hasAcknowledgedCastWarning())
+            controller.acknowledgeCastWarning()
+            assertTrue(controller.hasAcknowledgedCastWarning())
+            ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_b", name = "Profile B")) }
+            assertFalse("Ack from Profile A must NOT bleed into Profile B", controller.hasAcknowledgedCastWarning())
+            ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_a", name = "Profile A")) }
+            device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Living Room TV", deviceId = "cast-dev-rogue")
+            assertFalse("Ack from deviceId A must NOT bleed into different deviceId with same friendlyName", controller.hasAcknowledgedCastWarning())
+            device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Bedroom TV", deviceId = "cast-dev-bedroom")
+            assertFalse("Ack from Living Room TV must NOT bleed into Bedroom TV", controller.hasAcknowledgedCastWarning())
 
-        // B106: Empty or mismatched contentHash must NOT adopt when remoteHash is non-empty; exact match adopts
-        device.stateFlow.value = device.stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED)
-        device.remoteHash = "hash-remote-nonempty"
-        device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "ch-1", sourceId = "src-1", contentHash = ""))
-        assertNull("Empty local contentHash must not match non-empty remoteHash", controller.activeCastTarget)
-        device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "ch-1", sourceId = "src-1", contentHash = "hash-remote-nonempty"))
-        assertNotNull("Matching non-empty contentHash must adopt active target", controller.activeCastTarget)
+            // B106: Empty or mismatched contentHash must NOT adopt when remoteHash is non-empty; exact match adopts
+            device.stateFlow.value = device.stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED)
+            device.remoteHash = "hash-remote-nonempty"
+            device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "ch-1", sourceId = "src-1", contentHash = ""))
+            assertNull("Empty local contentHash must not match non-empty remoteHash", controller.activeCastTarget)
+            device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "ch-1", sourceId = "src-1", contentHash = "hash-remote-nonempty"))
+            assertNotNull("Matching non-empty contentHash must adopt active target", controller.activeCastTarget)
 
-        // B107: Activate parental lock -> restricted cache-miss VOD fails closed (disconnects, no synthesis)
-        controller.disconnectCast()
-        ui.update {
-            it.copy(
-                parent = ParentRules(enabled = true, unlocked = false, lockReplays = false, maxRating = "PG"),
-                hasLoadedCatalog = true,
-                iptvVodEnabled = true,
-                sources = listOf(
-                    PlaylistSourceEntity(
-                        id = "src-1",
-                        name = "LAN",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
-                        enabled = true,
+            // B107: Activate parental lock -> restricted cache-miss VOD fails closed (disconnects, no synthesis)
+            controller.disconnectCast()
+            ui.update {
+                it.copy(
+                    parent = ParentRules(enabled = true, unlocked = false, lockReplays = false, maxRating = "PG"),
+                    hasLoadedCatalog = true,
+                    iptvVodEnabled = true,
+                    sources = listOf(
+                        PlaylistSourceEntity(
+                            id = "src-1",
+                            name = "LAN",
+                            sourceType = SourceType.M3U_PLAYLIST.name,
+                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                            enabled = true,
+                        ),
                     ),
-                ),
-            )
+                )
+            }
+            device.disconnects.clear()
+            device.remoteHash = "hash-vod"
+            device.stateFlow.value = device.stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED)
+            device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "vod", sourceId = "src-1", vodItemId = "missing-999", contentHash = "hash-vod"))
+            assertTrue("Restricted cache-miss VOD must fail closed via disconnect", device.disconnects.isNotEmpty())
+            assertNull(controller.activeCastTarget)
+        } finally {
+            controller.onCleared()
+            parent.coroutineContext[Job]?.cancel()
         }
-        device.disconnects.clear()
-        device.remoteHash = "hash-vod"
-        device.stateFlow.value = device.stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED)
-        device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "vod", sourceId = "src-1", vodItemId = "missing-999", contentHash = "hash-vod"))
-        assertTrue("Restricted cache-miss VOD must fail closed via disconnect", device.disconnects.isNotEmpty())
-        assertNull(controller.activeCastTarget)
-        parent.coroutineContext[Job]?.cancel()
     }
 
     // -------------------------------------------------------------------------

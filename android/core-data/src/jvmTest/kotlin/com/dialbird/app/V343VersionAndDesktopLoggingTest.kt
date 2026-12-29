@@ -151,38 +151,41 @@ class V343VersionAndDesktopLoggingTest {
         val logsDir = newLogsDir()
         val installation = DesktopDiagnosticsLogging.install(logsDir, "deadlock", installCrashHandler = false)
         assertNotNull(installation)
-        val failingThread = "log-failure-thread"
-        val failingEntered = CountDownLatch(1)
-        val writerStarting = CountDownLatch(1)
-        installation.fileHandler.formatter = object : Formatter() {
-            override fun format(record: LogRecord): String {
-                if (Thread.currentThread().name == failingThread) {
-                    // Hold the FileHandler monitor until the other thread is inside System.err.println.
-                    failingEntered.countDown()
-                    writerStarting.await(5, TimeUnit.SECONDS)
-                    Thread.sleep(300)
+        try {
+            val failingThread = "log-failure-thread"
+            val failingEntered = CountDownLatch(1)
+            val writerStarting = CountDownLatch(1)
+            installation.fileHandler.formatter = object : Formatter() {
+                override fun format(record: LogRecord): String {
+                    if (Thread.currentThread().name == failingThread) {
+                        // Hold the FileHandler monitor until the other thread starts writing to System.err.
+                        failingEntered.countDown()
+                        writerStarting.await(5, TimeUnit.SECONDS)
+                        Thread.yield()
+                    }
+                    throw IllegalStateException("simulated log write failure")
                 }
-                throw IllegalStateException("simulated log write failure")
             }
+            val failing = Thread { Logger.getLogger("com.dialbird.deadlock").warning("trigger") }.apply {
+                name = failingThread
+                isDaemon = true
+            }
+            val writer = Thread {
+                failingEntered.await(5, TimeUnit.SECONDS)
+                writerStarting.countDown()
+                System.err.println("stderr-while-handler-fails")
+            }.apply {
+                name = "stderr-writer-thread"
+                isDaemon = true
+            }
+            failing.start()
+            writer.start()
+            failing.join(10_000)
+            writer.join(10_000)
+            val stuck = listOf(failing, writer).filter { it.isAlive }.map { it.name }
+            assertTrue(stuck.isEmpty(), "logging deadlocked: $stuck still blocked")
+        } finally {
+            installation.close()
         }
-        val failing = Thread { Logger.getLogger("com.dialbird.deadlock").warning("trigger") }.apply {
-            name = failingThread
-            isDaemon = true
-        }
-        val writer = Thread {
-            failingEntered.await(5, TimeUnit.SECONDS)
-            writerStarting.countDown()
-            System.err.println("stderr-while-handler-fails")
-        }.apply {
-            name = "stderr-writer-thread"
-            isDaemon = true
-        }
-        failing.start()
-        writer.start()
-        failing.join(10_000)
-        writer.join(10_000)
-        val stuck = listOf(failing, writer).filter { it.isAlive }.map { it.name }
-        assertTrue(stuck.isEmpty(), "logging deadlocked: $stuck still blocked")
-        installation.close()
     }
 }

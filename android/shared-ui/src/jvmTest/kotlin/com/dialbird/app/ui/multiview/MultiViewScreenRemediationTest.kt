@@ -40,6 +40,7 @@ import com.dialbird.app.MultiViewLayoutPreset
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
@@ -91,18 +92,20 @@ class MultiViewScreenRemediationTest {
         var retryCount = 0
         var swapCount = 0
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                error = stringResource(Res.string.multiview_tile_error, 2, "offline")
-                retry = stringResource(Res.string.common_retry)
-                swap = stringResource(Res.string.multiview_swap)
-                MultiViewGridTile(
-                    playbackEngine = engine, tileIndex = 1, channel = channel,
-                    isFocusedTile = false, isAudioPlaying = false,
-                    pipPair = true, isPipSecondary = true, errorMessage = "offline",
-                    tileFocusRequester = focus, onFocusTile = {}, onPromoteFullscreen = {},
-                    onRetry = { retryCount++ }, onSwap = { swapCount++ },
-                    modifier = Modifier.size(108.dp, 61.dp),
-                )
+            ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                    error = stringResource(Res.string.multiview_tile_error, 2, "offline")
+                    retry = stringResource(Res.string.common_retry)
+                    swap = stringResource(Res.string.multiview_swap)
+                    MultiViewGridTile(
+                        playbackEngine = engine, tileIndex = 1, channel = channel,
+                        isFocusedTile = false, isAudioPlaying = false,
+                        pipPair = true, isPipSecondary = true, errorMessage = "offline",
+                        tileFocusRequester = focus, onFocusTile = {}, onPromoteFullscreen = {},
+                        onRetry = { retryCount++ }, onSwap = { swapCount++ },
+                        modifier = Modifier.size(108.dp, 61.dp),
+                    )
+                }
             }
         }
         waitForIdle()
@@ -132,23 +135,25 @@ class MultiViewScreenRemediationTest {
         var retry = ""
         var swap = ""
         setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides tv.value,
-                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, font.value),
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                    label = stringResource(Res.string.multiview_tile_error, 2, "offline")
-                    retry = stringResource(Res.string.common_retry)
-                    swap = stringResource(Res.string.multiview_swap)
-                    val inset = computeMultiViewTileRegions("PIP", width.value, 680, 2, 4).last()
-                    MultiViewGridTile(
-                        playbackEngine = engine, tileIndex = 1, channel = channel,
-                        isFocusedTile = true, isAudioPlaying = false,
-                        pipPair = true, isPipSecondary = true, errorMessage = "offline",
-                        tileFocusRequester = tileFocus, onFocusTile = {}, onPromoteFullscreen = { error("promoted") },
-                        onRetry = { events += "retry" }, onSwap = { events += "swap" },
-                        modifier = Modifier.size(inset.width.dp, inset.height.dp),
-                    )
+            ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides tv.value,
+                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, font.value),
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                        label = stringResource(Res.string.multiview_tile_error, 2, "offline")
+                        retry = stringResource(Res.string.common_retry)
+                        swap = stringResource(Res.string.multiview_swap)
+                        val inset = computeMultiViewTileRegions("PIP", width.value, 680, 2, 4).last()
+                        MultiViewGridTile(
+                            playbackEngine = engine, tileIndex = 1, channel = channel,
+                            isFocusedTile = true, isAudioPlaying = false,
+                            pipPair = true, isPipSecondary = true, errorMessage = "offline",
+                            tileFocusRequester = tileFocus, onFocusTile = {}, onPromoteFullscreen = { error("promoted") },
+                            onRetry = { events += "retry" }, onSwap = { events += "swap" },
+                            modifier = Modifier.size(inset.width.dp, inset.height.dp),
+                        )
+                    }
                 }
             }
         }
@@ -231,9 +236,11 @@ class MultiViewScreenRemediationTest {
         var games by mutableStateOf(listOf(com.dialbird.app.sports.GameEventItem(gameId = "one", title = "Final game")))
         var closed = false
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    LiveMatchPickerDialog(0, games, onSelectGame = { error("Unexpected game selection") }, onDismiss = { closed = true })
+            ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true) {
+                        LiveMatchPickerDialog(0, games, onSelectGame = { error("Unexpected game selection") }, onDismiss = { closed = true })
+                    }
                 }
             }
         }
@@ -250,16 +257,18 @@ class MultiViewScreenRemediationTest {
         var swapping by mutableStateOf(false)
         var launched: List<ChannelEntity>? = null
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    MultiViewPickerOverlay(
-                        channels = channels,
-                        initialChannels = channels.take(2),
-                        maxSelectable = 2,
-                        swapTileIndex = if (swapping) 0 else null,
-                        onLaunch = { launched = it },
-                        onDismiss = {},
-                    )
+            ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true) {
+                        MultiViewPickerOverlay(
+                            channels = channels,
+                            initialChannels = channels.take(2),
+                            maxSelectable = 2,
+                            swapTileIndex = if (swapping) 0 else null,
+                            onLaunch = { launched = it },
+                            onDismiss = {},
+                        )
+                    }
                 }
             }
         }
@@ -273,7 +282,7 @@ class MultiViewScreenRemediationTest {
     }
 
     @Test
-    fun desktopEscapeReturnsFocusFromZoomToolbarThenRestoresFourTileRail() = runComposeUiTest {
+    fun desktopEscapeReturnsFocusFromZoomToolbarThenRestoresFourTileRail() {
         val channels = (1..4).map { testChannel("ch-$it", "Station $it").copy(visibility = "visible") }
         withTestDialbirdStore(
             channels = channels,
@@ -293,30 +302,34 @@ class MultiViewScreenRemediationTest {
                     store.uiState.first { it.multiView.tileChannels.size == channels.size }
                 }
             }
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                    CompositionLocalProvider(LocalIsTvDevice provides false) {
-                        Box(Modifier.size(1280.dp, 720.dp)) { DialbirdRootApp(viewModel = store) }
+            runComposeUiTest {
+                setContent {
+                    ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
+                            CompositionLocalProvider(LocalIsTvDevice provides false) {
+                                Box(Modifier.size(1280.dp, 720.dp)) { DialbirdRootApp(viewModel = store) }
+                            }
+                        }
                     }
                 }
+                val third = onNodeWithContentDescription("Tile 3, Station 3")
+                third.performClick()
+                waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.focusedTileIndex == 2 }
+                val zoom = onNodeWithText("Zoom Tile")
+                zoom.requestFocus()
+                zoom.performClick()
+                waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == 2 }
+                zoom.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                zoom.assertDoesNotExist()
+                assertEquals(2, store.uiState.value.multiView.zoomedTileIndex)
+                // No click or explicit focus request between Escape presses.
+                third.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+                waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == null }
+                assertEquals(MultiViewLayoutPreset.FOCUS_1_PLUS_3, store.uiState.value.multiView.layoutPreset)
+                assertEquals(2, store.uiState.value.multiView.audioPlayingTileIndex)
+                onNodeWithContentDescription("Tile 4, Station 4").assertIsDisplayed()
             }
-            val third = onNodeWithContentDescription("Tile 3, Station 3")
-            third.performClick()
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.focusedTileIndex == 2 }
-            val zoom = onNodeWithText("Zoom Tile")
-            zoom.requestFocus()
-            zoom.performClick()
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == 2 }
-            zoom.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
-            waitForIdle()
-            zoom.assertDoesNotExist()
-            assertEquals(2, store.uiState.value.multiView.zoomedTileIndex)
-            // No click or explicit focus request between Escape presses.
-            third.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == null }
-            assertEquals(MultiViewLayoutPreset.FOCUS_1_PLUS_3, store.uiState.value.multiView.layoutPreset)
-            assertEquals(2, store.uiState.value.multiView.audioPlayingTileIndex)
-            onNodeWithContentDescription("Tile 4, Station 4").assertIsDisplayed()
         }
     }
 

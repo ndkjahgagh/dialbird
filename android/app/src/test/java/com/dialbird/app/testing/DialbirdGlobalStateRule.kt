@@ -3,13 +3,17 @@ package com.dialbird.app.testing
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.CustomSeedApplier
+import com.dialbird.app.cast.CastLease
+import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.ingest.CalmWorkGate
 import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.ViewerTransport
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vod.VodDownloadService
 import org.junit.rules.ExternalResource
 import java.io.File
@@ -51,6 +55,35 @@ class DialbirdGlobalStateRule : ExternalResource() {
         DeviceMediaCapabilities.resetDynamicCacheForTest()
         IptvPlayerPool.resetDynamicCachesForTest()
         AppLocaleContext.invalidateCache()
+        HeadUnsupportedCache.shared.clear()
+        CalmWorkGate.resetForTest()
+        resetDeviceLeases()
+    }
+
+    private fun resetDeviceLeases() {
+        runCatching {
+            val castLease = CastLease.device
+            val lockField = CastLease::class.java.getDeclaredField("lock").apply { isAccessible = true }
+            val attachedField = CastLease::class.java.getDeclaredField("attached").apply { isAccessible = true }
+            val holderField = CastLease::class.java.getDeclaredField("holder").apply { isAccessible = true }
+            val holderQuotaField = CastLease::class.java.getDeclaredField("holderQuota").apply { isAccessible = true }
+            val unattendedField = CastLease::class.java.getDeclaredField("unattended").apply { isAccessible = true }
+            synchronized(checkNotNull(lockField.get(castLease))) {
+                attachedField.set(castLease, null)
+                holderField.set(castLease, null)
+                holderQuotaField.set(castLease, null)
+                unattendedField.set(castLease, null)
+            }
+        }
+        StreamCapacity.device.release(CastLease.device.owner)
+        runCatching {
+            val capacity = StreamCapacity.device
+            val lockField = StreamCapacity::class.java.getDeclaredField("lock").apply { isAccessible = true }
+            val leasesField = StreamCapacity::class.java.getDeclaredField("leases").apply { isAccessible = true }
+            synchronized(checkNotNull(lockField.get(capacity))) {
+                (leasesField.get(capacity) as? MutableMap<*, *>)?.clear()
+            }
+        }
     }
 
     companion object {

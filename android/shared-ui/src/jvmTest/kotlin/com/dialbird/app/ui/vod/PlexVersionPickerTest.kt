@@ -32,6 +32,7 @@ import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,6 +41,11 @@ import java.util.Locale
 @OptIn(ExperimentalTestApi::class)
 class PlexVersionPickerTest {
     private val loader = ImageLoader.Builder(PlatformContext.INSTANCE).build()
+
+    @After
+    fun tearDownImageLoader() {
+        loader.shutdown()
+    }
     private val artwork = object : PlatformArtworkHost {
         override fun defaultImageLoader(): ImageLoader = loader
         override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader = loader

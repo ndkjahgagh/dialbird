@@ -43,6 +43,7 @@ import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.TvHomeHook
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,6 +54,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -101,6 +103,7 @@ class WaveP32A1CoreVmTest {
     private fun createStore(
         db: DialbirdDatabase,
         scope: CoroutineScope,
+        mainImmediate: CoroutineDispatcher,
         prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
         engine: PlaybackEngine = RecordingStubEngine(),
         storePlatform: StorePlatformHost = JvmStorePlatformHost(),
@@ -140,9 +143,9 @@ class WaveP32A1CoreVmTest {
                 ) = Unit
             },
             dvrPlatform = dvrPlatform,
-            ioDispatcher = Dispatchers.Unconfined,
-            defaultDispatcher = Dispatchers.Unconfined,
-            mainImmediate = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
+            mainImmediate = mainImmediate,
             autoStartStartupLoads = false,
         )
     }
@@ -191,27 +194,30 @@ class WaveP32A1CoreVmTest {
     @Test
     fun m78_applySyncedModulesUpdatesLiveUiStateEvenWhenAlreadyConfigured() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-m78")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore()
         val initialModules = EnabledAppModules(iptvLive = true, jellyfin = false, plex = false)
         ModuleGatingPolicy.persistModules(prefs, initialModules)
         prefs.edit(commit = true) { putBoolean("modules_configured", true) }
-        val store = createStore(db, scope, prefs)
+        val store = createStore(db, scope, mainDisp, prefs)
         try {
-            assertTrue(store.uiState.value.modulesConfigured)
-            assertFalse(store.uiState.value.enabledModules.jellyfin)
+            withContext(mainDisp) {
+                assertTrue(store.uiState.value.modulesConfigured)
+                assertFalse(store.uiState.value.enabledModules.jellyfin)
 
-            // Simulate UserSyncRepository.applyMergedPayload persisting incoming synced modules.
-            val synced = EnabledAppModules(iptvLive = true, jellyfin = true, plex = true)
-            ModuleGatingPolicy.persistModules(prefs, synced)
+                // Simulate UserSyncRepository.applyMergedPayload persisting incoming synced modules.
+                val synced = EnabledAppModules(iptvLive = true, jellyfin = true, plex = true)
+                ModuleGatingPolicy.persistModules(prefs, synced)
 
-            store.bootstrap.applySyncedModules()
-            assertEquals(synced, store.uiState.value.enabledModules)
-            assertTrue(store.uiState.value.enabledModules.jellyfin)
-            assertTrue(store.uiState.value.enabledModules.plex)
+                store.bootstrap.applySyncedModules()
+                assertEquals(synced, store.uiState.value.enabledModules)
+                assertTrue(store.uiState.value.enabledModules.jellyfin)
+                assertTrue(store.uiState.value.enabledModules.plex)
+            }
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -221,11 +227,13 @@ class WaveP32A1CoreVmTest {
     fun m28_m155_backupExportAndImportRoundTripsNewPrefsAndSurvivesCallerCancellation() = runBlocking {
         val dbExport = newInMemoryDb()
         val dbImport = newInMemoryDb()
-        val scopeExport = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val scopeImport = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (execExport, dispExport) = newDaemonSingleThreadDispatcher("wavep32a1-export")
+        val (execImport, dispImport) = newDaemonSingleThreadDispatcher("wavep32a1-import")
+        val scopeExport = CoroutineScope(SupervisorJob() + dispExport)
+        val scopeImport = CoroutineScope(SupervisorJob() + dispImport)
         val prefsExport = InMemoryPreferencesStore()
         val prefsImport = InMemoryPreferencesStore()
-        val storeExport = createStore(dbExport, scopeExport, prefsExport)
+        val storeExport = createStore(dbExport, scopeExport, dispExport, prefsExport)
         val commitStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val releaseCommit = java.util.concurrent.CountDownLatch(1)
         val host = object : StorePlatformHost by JvmStorePlatformHost() {
@@ -235,7 +243,7 @@ class WaveP32A1CoreVmTest {
                 check(releaseCommit.await(10, java.util.concurrent.TimeUnit.SECONDS))
             }
         }
-        val storeImport = createStore(dbImport, scopeImport, prefsImport, storePlatform = host)
+        val storeImport = createStore(dbImport, scopeImport, dispImport, prefsImport, storePlatform = host)
         try {
             dbExport.userProfileDao().upsert(UserProfileEntity(id = "default", name = "Default"))
             ChannelGrouping.fromLinksOrNull(mapOf("ch2" to "ch1"))!!.save(prefsExport, "default")
@@ -245,8 +253,10 @@ class WaveP32A1CoreVmTest {
                     SavedGuideSearch(name = "NFL", query = "Texans", category = "Sports", time = GuideSearchTime.WEEKENDS, excludeRecorded = true),
                 ),
             )
-            storeExport.setScoreAlertsEnabled(true)
-            storeExport.setScoreAlertsSpoilerSafe(true)
+            withContext(dispExport) {
+                storeExport.setScoreAlertsEnabled(true)
+                storeExport.setScoreAlertsSpoilerSafe(true)
+            }
 
             val json = storeExport.exportBackupJson(includeCredentials = false)
 
@@ -278,12 +288,10 @@ class WaveP32A1CoreVmTest {
             assertTrue(storeImport.uiState.value.scoreAlertsEnabled)
             assertTrue(storeImport.uiState.value.scoreAlertsSpoilerSafe)
         } finally {
-            storeExport.onCleared()
-            storeImport.onCleared()
-            scopeExport.cancel()
-            scopeImport.cancel()
-            dbExport.close()
-            dbImport.close()
+            closeDatabaseAfterWork(scopeExport, dbExport, store = storeExport, onBeforeJoin = { withContext(dispExport) { storeExport.onCleared() } })
+            closeDatabaseAfterWork(scopeImport, dbImport, store = storeImport, onBeforeJoin = { withContext(dispImport) { storeImport.onCleared() } })
+            execExport.shutdownNow()
+            execImport.shutdownNow()
         }
     }
 
@@ -292,38 +300,41 @@ class WaveP32A1CoreVmTest {
     @Test
     fun m102_toggleGroupHiddenPreservesDefaultSortOrder() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val store = createStore(db, scope)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-m102")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val store = createStore(db, scope, mainDisp)
         try {
-            store.toggleGroupHidden("News")
-            val hiddenPref = withTimeout(5_000) {
-                while (true) {
-                    val found = db.groupPrefDao().getAll().firstOrNull { it.groupKey == "News" && it.hidden }
-                    if (found != null) return@withTimeout found
-                    delay(10L)
+            withContext(mainDisp) {
+                store.toggleGroupHidden("News")
+                val hiddenPref = withTimeout(5_000) {
+                    while (true) {
+                        val found = db.groupPrefDao().getAll().firstOrNull { it.groupKey == "News" && it.hidden }
+                        if (found != null) return@withTimeout found
+                        delay(10L)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    error("unreachable")
                 }
-                @Suppress("UNREACHABLE_CODE")
-                error("unreachable")
-            }
-            assertTrue(hiddenPref.hidden)
-            assertEquals(Int.MAX_VALUE / 2, hiddenPref.sortOrder)
+                assertTrue(hiddenPref.hidden)
+                assertEquals(Int.MAX_VALUE / 2, hiddenPref.sortOrder)
 
-            // Un-hiding keeps Int.MAX_VALUE / 2 instead of promoting to 0.
-            store.toggleGroupHidden("News")
-            val shownPref = withTimeout(5_000) {
-                while (true) {
-                    val found = db.groupPrefDao().getAll().firstOrNull { it.groupKey == "News" && !it.hidden }
-                    if (found != null) return@withTimeout found
-                    delay(10L)
+                // Un-hiding keeps Int.MAX_VALUE / 2 instead of promoting to 0.
+                store.toggleGroupHidden("News")
+                val shownPref = withTimeout(5_000) {
+                    while (true) {
+                        val found = db.groupPrefDao().getAll().firstOrNull { it.groupKey == "News" && !it.hidden }
+                        if (found != null) return@withTimeout found
+                        delay(10L)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    error("unreachable")
                 }
-                @Suppress("UNREACHABLE_CODE")
-                error("unreachable")
+                assertFalse(shownPref.hidden)
+                assertEquals(Int.MAX_VALUE / 2, shownPref.sortOrder)
             }
-            assertFalse(shownPref.hidden)
-            assertEquals(Int.MAX_VALUE / 2, shownPref.sortOrder)
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -332,7 +343,8 @@ class WaveP32A1CoreVmTest {
     @Test
     fun m18_m90_trashedRecordingsExcludedAndPlexJellyfinSortedByLastPlayed() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-m18")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore()
         val publishedWatchNextRecIds = CopyOnWriteArrayList<List<String>>()
         val tvHook = object : TvHomeHook {
@@ -361,81 +373,83 @@ class WaveP32A1CoreVmTest {
         val dvrPlatform = object : DvrPlatform by baseDvr {
             override fun hasLocalMediaParts(recording: Recording): Boolean = true
         }
-        val store = createStore(db, scope, prefs, tvHomeHook = tvHook, dvrPlatform = dvrPlatform)
+        val store = createStore(db, scope, mainDisp, prefs, tvHomeHook = tvHook, dvrPlatform = dvrPlatform)
         try {
-            val rec = Recording(
-                id = "rec_trash_1",
-                sourceId = "src1",
-                channelId = "ch1",
-                channelTitle = "ESPN",
-                groupKey = "Sports",
-                feedKey = "espn",
-                title = "Big Game",
-                startMs = 1_000L,
-                endMs = 2_000L,
-                status = Recording.COMPLETE,
-            )
-            db.recordingDao().upsert(rec)
-            val recProgress = PlaybackProgressEntity(
-                itemKey = PlaybackProgressEntity.buildKey("recording", rec.id),
-                itemType = "recording",
-                itemId = rec.id,
-                title = rec.title,
-                positionMs = 60_000L,
-                durationMs = 600_000L,
-                updatedAtEpochMs = 1_000_000L,
-                profileId = "default",
-            )
-            val plexItem = PlexMediaItem(
-                ratingKey = "px1",
-                key = "/library/metadata/px1",
-                title = "Plex Movie",
-                type = "movie",
-                viewOffsetMs = 120_000L,
-                durationMs = 3_600_000L,
-                lastViewedAt = 3_000L, // 3_000_000 ms (newest)
-            )
-            val jfItem = JellyfinItem(
-                id = "jf1",
-                name = "Jellyfin Movie",
-                type = "Movie",
-                runTimeTicks = 36_000_000_000L,
-                playbackPositionTicks = 1_200_000_000L,
-                lastPlayedEpochMs = 2_000_000L, // middle
-            )
-            store.mutableUiState.update {
-                it.copy(
-                    enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true, plex = true, jellyfin = true),
-                    hasLoadedCatalog = true,
-                    recordings = listOf(rec),
-                    continueWatching = listOf(recProgress),
-                    progressByKey = mapOf(recProgress.itemKey to recProgress),
-                    plex = it.plex.copy(
-                        hubs = listOf(PlexHub(hubIdentifier = "home.continue", title = "Continue Watching", items = listOf(plexItem))),
-                    ),
-                    jellyfin = it.jellyfin.copy(resumeItems = listOf(jfItem)),
+            withContext(mainDisp) {
+                val rec = Recording(
+                    id = "rec_trash_1",
+                    sourceId = "src1",
+                    channelId = "ch1",
+                    channelTitle = "ESPN",
+                    groupKey = "Sports",
+                    feedKey = "espn",
+                    title = "Big Game",
+                    startMs = 1_000L,
+                    endMs = 2_000L,
+                    status = Recording.COMPLETE,
                 )
+                db.recordingDao().upsert(rec)
+                val recProgress = PlaybackProgressEntity(
+                    itemKey = PlaybackProgressEntity.buildKey("recording", rec.id),
+                    itemType = "recording",
+                    itemId = rec.id,
+                    title = rec.title,
+                    positionMs = 60_000L,
+                    durationMs = 600_000L,
+                    updatedAtEpochMs = 1_000_000L,
+                    profileId = "default",
+                )
+                val plexItem = PlexMediaItem(
+                    ratingKey = "px1",
+                    key = "/library/metadata/px1",
+                    title = "Plex Movie",
+                    type = "movie",
+                    viewOffsetMs = 120_000L,
+                    durationMs = 3_600_000L,
+                    lastViewedAt = 3_000L, // 3_000_000 ms (newest)
+                )
+                val jfItem = JellyfinItem(
+                    id = "jf1",
+                    name = "Jellyfin Movie",
+                    type = "Movie",
+                    runTimeTicks = 36_000_000_000L,
+                    playbackPositionTicks = 1_200_000_000L,
+                    lastPlayedEpochMs = 2_000_000L, // middle
+                )
+                store.mutableUiState.update {
+                    it.copy(
+                        enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true, plex = true, jellyfin = true),
+                        hasLoadedCatalog = true,
+                        recordings = listOf(rec),
+                        continueWatching = listOf(recProgress),
+                        progressByKey = mapOf(recProgress.itemKey to recProgress),
+                        plex = it.plex.copy(
+                            hubs = listOf(PlexHub(hubIdentifier = "home.continue", title = "Continue Watching", items = listOf(plexItem))),
+                        ),
+                        jellyfin = it.jellyfin.copy(resumeItems = listOf(jfItem)),
+                    )
+                }
+
+                // M90: Order must be Plex (3M) -> Jellyfin (2M) -> Local Recording (1M).
+                val beforeTrash = store.uxPersonalization.refreshUnifiedContinueWatching()
+                assertEquals(listOf("plex:px1", "jellyfin:jf1", recProgress.itemKey), beforeTrash.map { it.key })
+
+                // M18: Trash the recording -> excluded from Unified Continue Watching & deep links.
+                assertTrue(store.dvr.setLocalTrashed(prefs, "default", rec, trashed = true))
+                assertTrue(rec.id in store.uiState.value.trashedRecordingIds)
+                val afterTrash = store.uiState.value.unifiedContinueWatching
+                assertFalse(afterTrash.any { it.key == recProgress.itemKey })
+
+                // Deep link to trashed recording must be rejected after every startup gate is open.
+                store.hostLifecycle.isHostForeground = true
+                store.catalogProjection.hasLoadedRecordings = true
+                store.mutableUiState.update { it.copy(onboardingCompleted = true) }
+                store.handleDeepLinkRecording(rec.id)
+                assertNull(store.uiState.value.pendingOpenRecordingId)
             }
-
-            // M90: Order must be Plex (3M) -> Jellyfin (2M) -> Local Recording (1M).
-            val beforeTrash = store.uxPersonalization.refreshUnifiedContinueWatching()
-            assertEquals(listOf("plex:px1", "jellyfin:jf1", recProgress.itemKey), beforeTrash.map { it.key })
-
-            // M18: Trash the recording -> excluded from Unified Continue Watching & deep links.
-            assertTrue(store.dvr.setLocalTrashed(prefs, "default", rec, trashed = true))
-            assertTrue(rec.id in store.uiState.value.trashedRecordingIds)
-            val afterTrash = store.uiState.value.unifiedContinueWatching
-            assertFalse(afterTrash.any { it.key == recProgress.itemKey })
-
-            // Deep link to trashed recording must be rejected after every startup gate is open.
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.hasLoadedRecordings = true
-            store.mutableUiState.update { it.copy(onboardingCompleted = true) }
-            store.handleDeepLinkRecording(rec.id)
-            assertNull(store.uiState.value.pendingOpenRecordingId)
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -444,18 +458,21 @@ class WaveP32A1CoreVmTest {
     @Test
     fun m250_savedRecordingPlayingTracksStateAndResetsOnClose() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val store = createStore(db, scope)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-m250")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val store = createStore(db, scope, mainDisp)
         try {
-            assertFalse(store.savedRecordingPlaying.value)
-            store.setSavedRecordingOpen(true)
-            store.setSavedRecordingPlaying(true)
-            assertTrue(store.savedRecordingPlaying.value)
-            store.setSavedRecordingOpen(false)
-            assertFalse(store.savedRecordingPlaying.value)
+            withContext(mainDisp) {
+                assertFalse(store.savedRecordingPlaying.value)
+                store.setSavedRecordingOpen(true)
+                store.setSavedRecordingPlaying(true)
+                assertTrue(store.savedRecordingPlaying.value)
+                store.setSavedRecordingOpen(false)
+                assertFalse(store.savedRecordingPlaying.value)
+            }
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -464,7 +481,8 @@ class WaveP32A1CoreVmTest {
     @Test
     fun p38_startupCacheAutoResumesLastChannelImmediately() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-p38")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore()
         prefs.edit(commit = true) {
             putBoolean("auto_resume_last_channel", true)
@@ -513,31 +531,33 @@ class WaveP32A1CoreVmTest {
                     channelCount = 1,
                 )
         }
-        val store = createStore(db, scope, prefs, engine = engine, storePlatform = platformHost)
+        val store = createStore(db, scope, mainDisp, prefs, engine = engine, storePlatform = platformHost)
         try {
-            store.hostLifecycle.isHostForeground = true
-            store.mutableUiState.update {
-                it.copy(
-                    onboardingCompleted = true,
-                    showOnboardingOverlay = false,
-                    autoResumeLastChannel = true,
-                    lastChannelId = "ch_cached",
-                )
-            }
-            store.catalogProjection.loadStartupCatalogCacheNow()
-            withTimeout(5_000) {
-                while (engine.openedUrls.isEmpty() && store.uiState.value.singlePlayer.activeChannelId != "ch_cached") {
-                    delay(10L)
+            withContext(mainDisp) {
+                store.hostLifecycle.isHostForeground = true
+                store.mutableUiState.update {
+                    it.copy(
+                        onboardingCompleted = true,
+                        showOnboardingOverlay = false,
+                        autoResumeLastChannel = true,
+                        lastChannelId = "ch_cached",
+                    )
                 }
+                store.catalogProjection.loadStartupCatalogCacheNow()
+                withTimeout(5_000) {
+                    while (engine.openedUrls.isEmpty() && store.uiState.value.singlePlayer.activeChannelId != "ch_cached") {
+                        delay(10L)
+                    }
+                }
+                assertTrue(
+                    "Expected startup cache to auto-resume ch_cached",
+                    engine.openedUrls.isNotEmpty() || store.uiState.value.singlePlayer.activeChannelId == "ch_cached",
+                )
+                assertTrue(store.hostLifecycle.autoResumedOnce)
             }
-            assertTrue(
-                "Expected startup cache to auto-resume ch_cached",
-                engine.openedUrls.isNotEmpty() || store.uiState.value.singlePlayer.activeChannelId == "ch_cached",
-            )
-            assertTrue(store.hostLifecycle.autoResumedOnce)
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 
@@ -546,36 +566,39 @@ class WaveP32A1CoreVmTest {
     @Test
     fun p48_reloadCatalogFromDbSkipsRedundantProjectionForSameSnapshot() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val store = createStore(db, scope)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep32a1-p48")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val store = createStore(db, scope, mainDisp)
         try {
-            db.playlistSourceDao().upsert(
-                PlaylistSourceEntity(
-                    id = "s1",
-                    name = "S1",
-                    sourceType = SourceType.M3U_PLAYLIST.name,
-                    classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                    enabled = true,
-                ),
-            )
-            db.channelDao().insertBatch(
-                listOf(ChannelEntity(channelId = "c1", sourceId = "s1", title = "News 1", bucket = "News", streamRef = "http://a")),
-            )
-            store.catalogProjection.reloadCatalogFromDb()
-            val genAfterFirst = store.catalogProjection.catalogProjectionGen.get()
-            assertTrue(genAfterFirst > 0L)
+            withContext(mainDisp) {
+                db.playlistSourceDao().upsert(
+                    PlaylistSourceEntity(
+                        id = "s1",
+                        name = "S1",
+                        sourceType = SourceType.M3U_PLAYLIST.name,
+                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                        enabled = true,
+                    ),
+                )
+                db.channelDao().insertBatch(
+                    listOf(ChannelEntity(channelId = "c1", sourceId = "s1", title = "News 1", bucket = "News", streamRef = "http://a")),
+                )
+                store.catalogProjection.reloadCatalogFromDb()
+                val genAfterFirst = store.catalogProjection.catalogProjectionGen.get()
+                assertTrue(genAfterFirst > 0L)
 
-            // Identical DB snapshot -> P48 skips redundant load & projection.
-            store.catalogProjection.reloadCatalogFromDb()
-            assertEquals(genAfterFirst, store.catalogProjection.catalogProjectionGen.get())
+                // Identical DB snapshot -> P48 skips redundant load & projection.
+                store.catalogProjection.reloadCatalogFromDb()
+                assertEquals(genAfterFirst, store.catalogProjection.catalogProjectionGen.get())
 
-            // Changing parent rules invalidates the fingerprint and runs a fresh projection.
-            store.mutableUiState.update { it.copy(parent = ParentRules(enabled = true, unlocked = false, channels = setOf("c1"))) }
-            store.catalogProjection.reloadCatalogFromDb()
-            assertTrue(store.catalogProjection.catalogProjectionGen.get() > genAfterFirst)
+                // Changing parent rules invalidates the fingerprint and runs a fresh projection.
+                store.mutableUiState.update { it.copy(parent = ParentRules(enabled = true, unlocked = false, channels = setOf("c1"))) }
+                store.catalogProjection.reloadCatalogFromDb()
+                assertTrue(store.catalogProjection.catalogProjectionGen.get() > genAfterFirst)
+            }
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
         }
     }
 

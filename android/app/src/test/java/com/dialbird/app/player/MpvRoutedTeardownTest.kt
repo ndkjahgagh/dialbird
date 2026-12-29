@@ -35,7 +35,7 @@ class MpvRoutedTeardownTest {
 
     /** Notes [event], and whether the account was already handed over when it happened. */
     private fun record(event: String) {
-        events += if (awaitAccount(50L)) "$event after the drain" else event
+        events += if (awaitAccount(30L)) "$event after the drain" else event
     }
 
     @Test

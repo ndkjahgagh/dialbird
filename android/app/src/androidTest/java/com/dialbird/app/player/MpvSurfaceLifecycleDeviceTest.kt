@@ -162,6 +162,7 @@ class MpvSurfaceLifecycleDeviceTest {
         val coordinator = MpvSurfaceCoordinator(Any()) { false }
         val root = rule.runOnUiThread { FrameLayout(rule.activity).also { rule.activity.setContentView(it) } }
         var instance: MPVLib? = null
+        var primaryFailure: Throwable? = null
         try {
             instrumentation.context.assets.open("multiview-av.ts").use { source ->
                 clip.outputStream().use { out -> source.copyTo(out) }
@@ -225,29 +226,33 @@ class MpvSurfaceLifecycleDeviceTest {
                 // Verify the new consumer receives different frames, independent of the audio clock.
                 val handler = Handler(Looper.getMainLooper())
                 val bitmap = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888)
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                var first: IntArray? = null
-                var result = PixelCopy.ERROR_SOURCE_NO_DATA
-                val end = SystemClock.elapsedRealtime() + 8_000L
-                while (SystemClock.elapsedRealtime() < end) {
-                    if (executor.querySync(500L) { mpv.getPropertyBoolean("vo-configured") } == true) {
-                        val done = CountDownLatch(1)
-                        PixelCopy.request(view, bitmap, { status ->
-                            result = status
-                            done.countDown()
-                        }, handler)
-                        check(done.await(2, TimeUnit.SECONDS)) { "PixelCopy callback timed out" }
-                        if (result == PixelCopy.SUCCESS) {
-                            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                            if (pixels.any { it != pixels[0] }) {
-                                if (first == null) first = pixels.copyOf()
-                                else if (!first.contentEquals(pixels)) return
+                try {
+                    val pixels = IntArray(bitmap.width * bitmap.height)
+                    var first: IntArray? = null
+                    var result = PixelCopy.ERROR_SOURCE_NO_DATA
+                    val end = SystemClock.elapsedRealtime() + 8_000L
+                    while (SystemClock.elapsedRealtime() < end) {
+                        if (executor.querySync(500L) { mpv.getPropertyBoolean("vo-configured") } == true) {
+                            val done = CountDownLatch(1)
+                            PixelCopy.request(view, bitmap, { status ->
+                                result = status
+                                done.countDown()
+                            }, handler)
+                            check(done.await(2, TimeUnit.SECONDS)) { "PixelCopy callback timed out" }
+                            if (result == PixelCopy.SUCCESS) {
+                                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                                if (pixels.any { it != pixels[0] }) {
+                                    if (first == null) first = pixels.copyOf()
+                                    else if (!first.contentEquals(pixels)) return
+                                }
                             }
                         }
+                        SystemClock.sleep(25L)
                     }
-                    SystemClock.sleep(25L)
+                    error("No moving video on the attached SurfaceView (PixelCopy=$result, firstFrame=${first != null})")
+                } finally {
+                    bitmap.recycle()
                 }
-                error("No moving video on the attached SurfaceView (PixelCopy=$result, firstFrame=${first != null})")
             }
             var current = replace(null)
             awaitAttached(current)
@@ -280,15 +285,28 @@ class MpvSurfaceLifecycleDeviceTest {
                 assertFalse(target.nativeSurfaceAttached)
             }
             assertEquals(false, executor.querySync(1_000L) { target.nativeSurfaceAttached })
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            rule.runOnUiThread {
-                coordinator.detachSurfaceView(0)
-                root.removeAllViews()
-            }
+            runCatching {
+                rule.runOnUiThread {
+                    coordinator.detachSurfaceView(0)
+                    root.removeAllViews()
+                }
+            }.exceptionOrNull()?.let { primaryFailure?.addSuppressed(it) }
             executor.dispose(quiesce = {}, destroy = { instance?.destroy() })
             val destroyed = executor.awaitDestroy(5_000L)
             clip.delete()
-            assertTrue("Native executor did not drain", destroyed)
+            if (!destroyed) {
+                val teardownError = AssertionError("Native executor did not drain")
+                val primary = primaryFailure
+                if (primary != null) {
+                    primary.addSuppressed(teardownError)
+                } else {
+                    throw teardownError
+                }
+            }
         }
     }
 }

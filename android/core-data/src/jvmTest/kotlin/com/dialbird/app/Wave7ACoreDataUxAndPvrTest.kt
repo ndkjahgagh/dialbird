@@ -68,57 +68,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private class TestVodDownloadDao : VodDownloadDao {
-    private val rows = MutableStateFlow<Map<String, VodDownloadEntity>>(emptyMap())
-
-    override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
-        rows.map { it.values.filter { e -> e.profileId == profileId } }
-
-    override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        rows.value.values.filter { it.profileId == profileId }
-
-    override suspend fun getAll(): List<VodDownloadEntity> = rows.value.values.toList()
-
-    override suspend fun getById(downloadId: String): VodDownloadEntity? = rows.value[downloadId]
-
-    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
-        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
-
-    override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        rows.value.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
-
-    override suspend fun upsert(entity: VodDownloadEntity) {
-        rows.value = rows.value + (entity.downloadId to entity)
-    }
-
-    override suspend fun updateProgress(
-        downloadId: String,
-        bytesDownloaded: Long,
-        totalBytes: Long,
-        status: String,
-        errorDetail: String,
-        updatedAtEpochMs: Long,
-    ) {
-        val cur = rows.value[downloadId] ?: return
-        rows.value = rows.value + (
-            downloadId to cur.copy(
-                bytesDownloaded = bytesDownloaded,
-                totalBytes = totalBytes,
-                status = status,
-                errorDetail = errorDetail,
-                updatedAtEpochMs = updatedAtEpochMs,
-            )
-            )
-    }
-
-    override suspend fun deleteById(downloadId: String) {
-        rows.value = rows.value - downloadId
-    }
-
-    override suspend fun deleteForProfile(profileId: String) {
-        rows.value = rows.value.filterValues { it.profileId != profileId }
-    }
-}
+private class TestVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()
 
 private class TestVodMetadataCacheDao : VodMetadataCacheDao {
     private val map = LinkedHashMap<String, VodMetadataCacheEntity>()

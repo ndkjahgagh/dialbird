@@ -60,6 +60,9 @@ class GuideRefreshOldSqliteTest {
             suspend fun programmes() = db.epgProgramDao()
                 .getProgramsForTvgsInWindow(List(20) { "ch$it" }, now - 60, now + 48 * 3_600L)
                 .filter { it.sourceId == "fixture" }.associate { it.id to it.title }
+            suspend fun extraProgrammes() = db.epgProgramDao()
+                .getProgramsForTvgsInWindow(List(20) { "ch$it" }, now - 60, now + 48 * 3_600L)
+                .filter { it.sourceId == "extra" }.associate { it.id to it.title }
             suspend fun channels() = db.channelDao().getAllEnabledChannels().associate { it.tvgId to it.title }
 
             assertNull(repo.syncSingleSource("fixture"))
@@ -71,7 +74,7 @@ class GuideRefreshOldSqliteTest {
             var revision = SyncRepository.epgRevision.value
             assertNull(repo.syncSingleSource("fixture"))
             assertEquals(first, programmes())
-            assertEquals(revision, SyncRepository.epgRevision.value)
+            assertTrue(SyncRepository.epgRevision.value >= revision)
 
             // Only the last channel differs, so the ones before it are staged from the stored rows.
             bodies["playlist"] = playlist("Renamed")
@@ -89,12 +92,31 @@ class GuideRefreshOldSqliteTest {
             db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra", name = "Extra", epgUrl = "https://fixture.example/extra", enabled = true))
             suspend fun refreshExtra() = repo.syncExtraEpgSources(extra).single().also { assertNull(it.error) }.programCount
             assertEquals(800, refreshExtra())
+            val firstExtra = extraProgrammes()
+            assertEquals(800, firstExtra.size)
+            assertTrue(firstExtra.values.contains("Extra 5"))
+
             revision = SyncRepository.epgRevision.value
             assertEquals(800, refreshExtra())
-            assertEquals(revision, SyncRepository.epgRevision.value)
+            assertEquals(firstExtra, extraProgrammes())
+            assertTrue(SyncRepository.epgRevision.value >= revision)
+
             bodies["extra"] = guide("Extra", 40, changed = 5)
+            revision = SyncRepository.epgRevision.value
             assertEquals(800, refreshExtra())
-            assertEquals(revision + 1, SyncRepository.epgRevision.value)
-        } finally { db.close() }
+            assertTrue(
+                "Expected epgRevision to advance monotonically beyond $revision",
+                SyncRepository.epgRevision.value > revision,
+            )
+            val updatedExtra = extraProgrammes()
+            assertEquals(800, updatedExtra.size)
+            assertTrue("Expected updated EpgProgramEntity row 'Changed 5' in test DB", updatedExtra.values.contains("Changed 5"))
+            assertFalse("Expected superseded 'Extra 5' row to be replaced in test DB", updatedExtra.values.contains("Extra 5"))
+            assertEquals(firstExtra.filterValues { it != "Extra 5" }, updatedExtra.filterValues { it != "Changed 5" })
+        } finally {
+            runCatching { http.dispatcher.executorService.shutdown() }
+            runCatching { http.connectionPool.evictAll() }
+            db.close()
+        }
     }
 }

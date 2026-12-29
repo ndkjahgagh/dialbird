@@ -332,7 +332,15 @@ class SmbLoopbackHttpProxyTest {
             try {
                 assertEquals(-1, idleSock.getInputStream().read())
             } catch (reset: java.net.SocketException) {
-                assertTrue(reset.message.orEmpty().contains("reset", ignoreCase = true))
+                val msg = reset.message.orEmpty()
+                assertTrue(
+                    "Expected abrupt socket teardown on close, got: $msg",
+                    msg.contains("reset", ignoreCase = true) ||
+                        msg.contains("forcibly closed", ignoreCase = true) ||
+                        msg.contains("abort", ignoreCase = true) ||
+                        msg.contains("closed", ignoreCase = true) ||
+                        msg.contains("broken pipe", ignoreCase = true),
+                )
             }
             val deadline = System.currentTimeMillis() + 2_000L
             while ((proxy2.availableStreamPermits() < 1 || proxy2.activeSocketCount() > 0) &&

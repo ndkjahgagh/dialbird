@@ -154,6 +154,7 @@ class V343BackupLocalPlaylistTest {
         val dir = Files.createTempDirectory("dialbird-v343-backup-local-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         val parentScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val offlineClient = okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build()
         var store: DialbirdStore? = null
         try {
             val prefs = InMemoryPreferencesStore().apply {
@@ -164,9 +165,7 @@ class V343BackupLocalPlaylistTest {
             }
             val host = ProbeRecordingHost(chosen)
             val created = DialbirdStore(
-                httpClient = IptvHttpClient(
-                    okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
-                ),
+                httpClient = IptvHttpClient(offlineClient),
                 parentScope = parentScope,
                 prefs = prefs,
                 parental = ParentalControls(prefs),
@@ -189,10 +188,17 @@ class V343BackupLocalPlaylistTest {
             store = created
             block(created, host)
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) { parentScope.coroutineContext[Job]?.cancelAndJoin() }
-            db.close()
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = parentScope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+                )
+            } finally {
+                offlineClient.shutdownForTest()
+                dir.deleteRecursively()
+            }
         }
     }
 

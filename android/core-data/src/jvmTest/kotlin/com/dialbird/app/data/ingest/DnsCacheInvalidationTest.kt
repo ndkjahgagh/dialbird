@@ -2,6 +2,7 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import okhttp3.Dns
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -26,8 +27,21 @@ class DnsCacheInvalidationTest {
     // A label over 63 characters fails in the local resolver without a query.
     private val unresolvableHost = "x".repeat(64) + ".invalid"
 
+    private var prevDohEnabled: Boolean = false
+    private var prevDohProviderId: String = "cloudflare"
+
     @Before
-    fun useSystemDns() = IptvHttpClient.configureDoh(enabled = false)
+    fun useSystemDns() {
+        prevDohEnabled = IptvHttpClient.isDohEnabled()
+        prevDohProviderId = IptvHttpClient.currentDohProvider().id
+        IptvHttpClient.configureDoh(enabled = false, providerId = prevDohProviderId)
+    }
+
+    @After
+    fun restoreDnsState() {
+        IptvHttpClient.configureDoh(enabled = prevDohEnabled, providerId = prevDohProviderId)
+        IptvHttpClient.clearDnsCaches()
+    }
 
     @Test
     fun networkChangeDropsResolvedAddressesFromEveryClient() {

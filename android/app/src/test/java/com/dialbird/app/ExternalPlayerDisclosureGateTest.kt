@@ -142,6 +142,18 @@ class ExternalPlayerDisclosureGateTest {
         assertFalse(completedByThreshold!!.completed)
         assertEquals(96_000L, completedByThreshold.positionMs)
 
+        // Explicit playback_completion signal marks the item completed and clamps positionMs to durationMs.
+        val completedExplicitly = ExternalPlayerLauncher.parseResultExtras(
+            resultCode = Activity.RESULT_OK,
+            endBy = "playback_completion",
+            positionRaw = 98_000L,
+            durationRaw = 100_000L,
+        )
+        assertNotNull(completedExplicitly)
+        assertTrue(completedExplicitly!!.completed)
+        assertEquals(100_000L, completedExplicitly.positionMs)
+        assertEquals(100_000L, completedExplicitly.durationMs)
+
         // VLC returns RESULT_CANCELED with genuine positive progress; zero/missing position must be rejected.
         val vlcCanceled = ExternalPlayerLauncher.parseResultExtras(
             resultCode = Activity.RESULT_CANCELED,

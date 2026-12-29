@@ -45,7 +45,7 @@ class DesktopV33FeaturesTest {
             )
             assertEquals(200, engine.slots.value[0]?.audioGainPercent)
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

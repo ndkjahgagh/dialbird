@@ -14,6 +14,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
@@ -71,6 +72,7 @@ class RecordingFaultTest {
         var attempts = 0
         var capture: LiveCapture? = null
         var worker: Thread? = null
+        val workerError = AtomicReference<Throwable?>()
         try {
             dir.mkdirs()
             dir.resolve("stream.ts").writeBytes(ts)
@@ -85,7 +87,13 @@ class RecordingFaultTest {
                 }
             }
             val writer = capture
-            worker = thread { writer.run() }
+            worker = thread(name = "recording-fault-reconnect") {
+                try {
+                    writer.run()
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }
             assertTrue(fourth.await(15, TimeUnit.SECONDS))
             val until = System.currentTimeMillis() + 3000
             val last = dir.resolve("session-1/stream-1.ts")
@@ -93,6 +101,7 @@ class RecordingFaultTest {
             writer.stop()
             worker.join(3000)
             assertFalse(worker.isAlive)
+            workerError.get()?.let { throw it }
             val parts = item.mediaParts(context)
             assertEquals(listOf("stream.ts", "session-1/stream.ts", "session-1/stream-1.ts"),
                 parts.map { it.relativeTo(dir).invariantSeparatorsPath })
@@ -109,12 +118,20 @@ class RecordingFaultTest {
             assertEquals(1, calls)
             val started = CountDownLatch(1)
             val unavailable = capture(dir, "fault.ts", 30000) { started.countDown(); 503 to byteArrayOf() }
-            val worker = thread { unavailable.run() }
+            val workerError = AtomicReference<Throwable?>()
+            val worker = thread(name = "recording-fault-backoff") {
+                try {
+                    unavailable.run()
+                } catch (t: Throwable) {
+                    workerError.set(t)
+                }
+            }
             try {
                 assertTrue(started.await(3, TimeUnit.SECONDS))
                 unavailable.stop()
                 worker.join(2000)
                 assertFalse(worker.isAlive)
+                workerError.get()?.let { throw it }
                 assertTrue(dir.listFiles().isNullOrEmpty())
             } finally {
                 unavailable.stop()

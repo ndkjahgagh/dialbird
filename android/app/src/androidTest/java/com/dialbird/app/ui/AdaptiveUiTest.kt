@@ -51,16 +51,55 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
+import android.view.KeyEvent
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithText
-import com.dialbird.app.ActivePlaybackState
+import androidx.fragment.app.FragmentActivity
+import androidx.room.Room
+import com.dialbird.app.DialbirdStore
 import com.dialbird.app.cast.CastConnectionState
-import com.dialbird.app.cast.CastMiniControllerBar
+import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastMediaPayload
+import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastSessionUiState
-import com.dialbird.app.ui.player.PlayerScreen
+import com.dialbird.app.cast.CastTargetRef
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.i18n.AndroidStrings
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.vm.core.AndroidCastBridge
+import com.dialbird.app.vm.core.CastDevice
+import com.dialbird.app.vm.core.CastPrefs
+import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.StorePlatformHost
+import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -194,85 +233,207 @@ class AdaptiveUiTest {
     }
 
     @Test fun compactPhonePipHidesChromeAndCastMiniBarCoexistsWithBottomNav() {
-        val showPlayerOverlay = mutableStateOf(false)
-        val inPip = mutableStateOf(false)
-        var capturedStore: com.dialbird.app.DialbirdStore? = null
-        compose.setContent {
-            val model = viewModel<MainViewModel>()
-            capturedStore = model.store
-            LaunchedEffect(model) {
-                model.configureDeviceFormFactor(isTv = false, pipSupported = true)
-                model.finishOnboarding()
-                model.selectSection(NavSection.TV_GUIDE)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, DialbirdDatabase::class.java).build()
+        val source = PlaylistSourceEntity(
+            id = "adaptive-cast-pip",
+            name = "Offline fixture",
+            sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+        )
+        val liveChannel = ChannelEntity(
+            channelId = "adaptive-live-news",
+            sourceId = source.id,
+            title = "Live News",
+            rawGroup = "News",
+            bucket = "News",
+            visibility = "visible",
+            streamRef = "https://example.invalid/live.ts",
+        )
+        runBlocking {
+            db.playlistSourceDao().upsert(source)
+            db.channelDao().insertBatch(listOf(liveChannel))
+        }
+        val castState = MutableStateFlow(
+            CastSessionUiState(
+                isSupported = true,
+                connectionState = CastConnectionState.CONNECTED,
+                deviceName = "Living Room TV",
+                activeTitle = "Night Game",
+            ),
+        )
+        val fakeCastDevice = object : CastDevice {
+            override val state: StateFlow<CastSessionUiState> = castState
+            override val progress: StateFlow<CastPlaybackProgress> = MutableStateFlow(CastPlaybackProgress())
+            override var onSessionConnected: ((String, Boolean) -> Unit)? = null
+            override var onSessionDisconnected: ((Long, Long) -> Unit)? = null
+            override var onMediaError: ((CastErrorReason) -> Unit)? = null
+            override var onMediaEnded: (() -> Unit)? = null
+            override var onMediaCanceled: ((Long, Long) -> Unit)? = null
+            override var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)? = null
+            override fun currentRemoteTargetRef(): CastTargetRef? = null
+            override fun currentRemoteContentHash(): String? = null
+            override fun isRemoteMediaIdle(): Boolean = false
+            override fun isAwaitingResumeHydration(): Boolean = false
+            override fun currentSessionId(): String? = if (castState.value.isConnected) "test-cast-session" else null
+            override fun checkSupportWithoutInit(isTvDevice: Boolean): Boolean = !isTvDevice
+            override fun initializeIfAllowed(isTvDevice: Boolean) = Unit
+            override fun hasActiveRemoteMedia(): Boolean = castState.value.isConnected
+            override fun load(payload: CastMediaPayload): Boolean = false
+            override fun togglePlayPause() = Unit
+            override fun seekRelative(deltaMs: Long) = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun setVolume(volume: Double) = Unit
+            override fun adjustVolume(delta: Double) = Unit
+            override fun toggleMute() = Unit
+            override fun stopRemoteMedia() = Unit
+            override fun disconnect(stopCasting: Boolean, notifyDisconnected: Boolean) {
+                castState.value = CastSessionUiState(
+                    isSupported = true,
+                    connectionState = CastConnectionState.DISCONNECTED,
+                )
             }
-            CompositionLocalProvider(LocalDensity provides Density(1f)) {
-                Box(Modifier.requiredSize(390.dp, 844.dp)) {
-                    if (!showPlayerOverlay.value) {
-                        Column(Modifier.fillMaxSize()) {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                DialbirdRootApp(model)
-                            }
-                            ProvideAndroidPlatformUi(model) {
-                                CastMiniControllerBar(
-                                    castState = CastSessionUiState(
-                                        isSupported = true,
-                                        connectionState = CastConnectionState.CONNECTED,
-                                        deviceName = "Living Room TV",
-                                        activeTitle = "Night Game",
-                                    ),
-                                    onOpenRemote = {},
-                                    onTogglePlayPause = {},
-                                    onDisconnect = {},
-                                )
-                            }
-                        }
-                    } else {
+            override fun handleVolumeKeyEvent(event: KeyEvent): Boolean = false
+            override fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) = Unit
+            override fun release() = Unit
+        }
+        val fakeCastPrefs = object : CastPrefs {
+            override fun lastCastSessionId(): String? = null
+            override fun lastCastRefJson(): String? = null
+            override fun clearLastCastRef() = Unit
+            override fun putLastCastRef(json: String, sessionId: String) = Unit
+            override fun isCastWarningAcknowledged(scopeKey: String): Boolean = true
+            override fun acknowledgeCastWarning(scopeKey: String) = Unit
+        }
+        val fakeSlot = object : PlayerSlotHandle {
+            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
+            override fun play() = Unit
+            override fun pause() = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun stop() = Unit
+            override fun setVolume(volume: Float) = Unit
+            override fun setPlaybackSpeed(speed: Float) = Unit
+            override fun setAudioDelayMs(delayMs: Long) = Unit
+            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+            override fun selectTrack(type: TrackType, trackId: String?) = Unit
+            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+        }
+        val fakePlayback = object : PlaybackEngine {
+            override val slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+            override fun acquireSlot(slotId: Int): PlayerSlotHandle = fakeSlot
+            override fun releaseSlot(slotId: Int) = Unit
+            override fun supportsSoftwareVideoDecoder(): Boolean = false
+            override fun recommendedMaxMultiViewSlots(): Int = 2
+        }
+        val prefs = InMemoryPreferencesStore().apply {
+            edit(commit = true) { putBoolean("onboarding_completed", true) }
+        }
+        ModuleGatingPolicy.persistModules(
+            prefs,
+            EnabledAppModules(iptvLive = true, dvrRecordings = true, sportsHub = false),
+            configured = true,
+        )
+        val offlineClient = IptvHttpClient(
+            OkHttpClient.Builder().addInterceptor { throw IOException("Offline UI test") }.build(),
+        )
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        var store: DialbirdStore? = null
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                store = DialbirdStore(
+                    parentScope = storeScope,
+                    prefs = prefs,
+                    dbProvider = { db },
+                    playbackEngine = fakePlayback,
+                    storePlatform = object : StorePlatformHost { override fun isTvDevice() = false },
+                    strings = AndroidStrings(context.applicationContext as android.app.Application),
+                    httpClient = offlineClient,
+                    castBridgeFactory = { ops ->
+                        AndroidCastBridge(ops = ops, castDevice = fakeCastDevice, castPrefs = fakeCastPrefs)
+                    },
+                    espnFetcher = EspnFetcher { _, _, _, _, _ ->
+                        EspnFetchSnapshot(
+                            scoreboardEventsByLeague = emptyMap(),
+                            teamSchedules = emptyMap(),
+                            allEvents = emptyList(),
+                            scoresStale = false,
+                            lastSuccessEpochSec = 0.0,
+                        )
+                    },
+                )
+            }
+            val activeStore = checkNotNull(store)
+            runBlocking {
+                withTimeout(15_000L) {
+                    activeStore.uiState.first { it.hasLoadedCatalog && it.visibleChannels.any { ch -> ch.channelId == liveChannel.channelId } }
+                }
+            }
+            compose.setContent {
+                val model = viewModel<MainViewModel>()
+                LaunchedEffect(activeStore) {
+                    activeStore.configureDeviceFormFactor(isTv = false, pipSupported = true)
+                    activeStore.finishOnboarding()
+                    activeStore.selectSection(NavSection.TV_GUIDE)
+                }
+                CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                    Box(Modifier.requiredSize(390.dp, 844.dp)) {
                         ProvideAndroidPlatformUi(model) {
-                            PlayerScreen(
-                                viewModel = model.store,
-                                state = MainUiState(
-                                    isTvDevice = false,
-                                    supportsHandheldPip = true,
-                                    isInPictureInPictureMode = inPip.value,
-                                    singlePlayer = ActivePlaybackState(
-                                        isSinglePlayerOpen = true,
-                                        title = "Live News",
-                                    ),
-                                ),
-                            )
+                            CompositionLocalProvider(LocalPlatformVideoSurface provides null) {
+                                DialbirdRootApp(viewModel = activeStore)
+                            }
                         }
                     }
                 }
             }
-        }
-        try {
-            enterRetainedFixtureIfNeeded()
             compose.waitUntil(timeoutMillis = 5_000) {
-                compose.onAllNodesWithText("Guide").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("Guide").fetchSemanticsNodes().isNotEmpty() &&
+                    compose.onAllNodesWithText("Night Game").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Guide").assertIsDisplayed()
             compose.onNodeWithText("More").assertIsDisplayed()
             compose.onNodeWithText("Night Game").assertIsDisplayed()
             compose.onNodeWithContentDescription("Stop Casting").assertIsDisplayed()
+            val castBarBounds = compose.onNodeWithText("Night Game").fetchSemanticsNode().boundsInRoot
+            val bottomNavBounds = compose.onNodeWithText("Guide").fetchSemanticsNode().boundsInRoot
+            assertTrue(
+                "Cast mini-bar (${castBarBounds.bottom}) must sit above bottom nav (${bottomNavBounds.top}) inside DialbirdRootApp",
+                castBarBounds.bottom <= bottomNavBounds.top + 1f,
+            )
 
-            compose.runOnIdle { showPlayerOverlay.value = true }
+            // Disconnect Cast and open the real single player on the store so DialbirdRootApp drives PlayerScreen.
+            compose.runOnIdle {
+                castState.value = CastSessionUiState(
+                    isSupported = true,
+                    connectionState = CastConnectionState.DISCONNECTED,
+                )
+            }
+            compose.waitUntil(timeoutMillis = 5_000) { !activeStore.uiState.value.cast.isConnected }
+            compose.runOnIdle { activeStore.openChannelInSinglePlayer(liveChannel) }
+            compose.waitUntil(timeoutMillis = 5_000) { activeStore.uiState.value.singlePlayer.isSinglePlayerOpen }
             // On a compact phone the tools follow the transport controls in a scrollable row.
             compose.onNodeWithText("Lock controls").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("PiP").performScrollTo().assertIsDisplayed()
 
-            compose.runOnIdle {
-                inPip.value = true
-                capturedStore?.setInPictureInPictureMode(true)
-            }
+            compose.runOnIdle { activeStore.setInPictureInPictureMode(true) }
+            compose.waitUntil(timeoutMillis = 5_000) { activeStore.uiState.value.isInPictureInPictureMode }
             compose.waitForIdle()
-            assertTrue(capturedStore!!.uiState.value.isInPictureInPictureMode)
+            assertTrue(activeStore.uiState.value.isInPictureInPictureMode)
             compose.onNodeWithText("PiP").assertDoesNotExist()
             compose.onNodeWithText("Lock controls").assertDoesNotExist()
         } finally {
-            compose.runOnIdle {
-                inPip.value = false
-                capturedStore?.setInPictureInPictureMode(false)
+            runCatching {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    store?.setInPictureInPictureMode(false)
+                    store?.closeSinglePlayer()
+                    castState.value = CastSessionUiState()
+                    store?.onCleared()
+                }
             }
+            runCatching { runBlocking { storeScope.coroutineContext[Job]?.cancelAndJoin() } }
+            runCatching { offlineClient.client.dispatcher.executorService.shutdown() }
+            runCatching { offlineClient.client.connectionPool.evictAll() }
+            runCatching { db.close() }
         }
     }
 }

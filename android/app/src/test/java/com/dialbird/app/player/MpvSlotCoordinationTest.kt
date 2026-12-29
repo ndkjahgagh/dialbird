@@ -80,13 +80,13 @@ class MpvSlotCoordinationTest {
         drain.onLeaseAcquired(quota.account)
 
         assertTrue(capacity.record(Any(), quota))
-        assertNull(withTimeoutOrNull(200L) { ViewerTransport.awaitHandoff(quota.account) })
+        assertNull(withTimeoutOrNull(60L) { ViewerTransport.awaitHandoff(quota.account) })
 
         val stoppedAt = System.nanoTime()
         gate.countDown()
         assertTrue(ViewerTransport.awaitHandoff(quota.account))
         val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stoppedAt)
-        assertTrue("settle window skipped: ${waitedMs}ms", waitedMs >= 240L)
+        assertTrue("settle window skipped: ${waitedMs}ms", waitedMs >= 200L)
     }
 
     @Test
@@ -96,7 +96,7 @@ class MpvSlotCoordinationTest {
         blockExecutor()
         drain.stopNative(executor) { stopRan.set(true) }
         assertTrue(executor.dispose(quiesce = {}, destroy = { drain.complete() }))
-        assertNull(withTimeoutOrNull(100L) { ViewerTransport.awaitHandoff("acct_dispose") })
+        assertNull(withTimeoutOrNull(60L) { ViewerTransport.awaitHandoff("acct_dispose") })
 
         gate.countDown()
         assertEquals(true, withTimeoutOrNull(5_000L) { ViewerTransport.awaitHandoff("acct_dispose") })

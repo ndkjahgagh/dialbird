@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.vod.VodDownloadManager
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -22,11 +23,12 @@ import okio.Buffer
 import okio.Path.Companion.toPath
 
 class CatchupDownloadTest {
-    private val channel = ChannelEntity(channelId = "c", sourceId = "s", title = "Station",
+    private val sourceId = "s-catchup-dl"
+    private val channel = ChannelEntity(channelId = "c", sourceId = sourceId, title = "Station",
         tvgIdLower = "station", streamRef = "xtream:live:11.ts", hasCatchup = true, catchupType = "xc", catchupDays = 1)
-    private val program = EpgProgramEntity(sourceId = "s", tvgIdLower = "station", startEpochSec = 1700000000,
+    private val program = EpgProgramEntity(sourceId = sourceId, tvgIdLower = "station", startEpochSec = 1700000000,
         endEpochSec = 1700003600, title = "Programme", feedKey = 77)
-    private val source = PlaylistSourceEntity("s", "Test", "XTREAM", "CURATED_PASSTHROUGH")
+    private val source = PlaylistSourceEntity(sourceId, "Test", "XTREAM", "CURATED_PASSTHROUGH")
     private val credentials = SourceSecrets(xtreamBaseUrl = "https://archive.example", xtreamUsername = "fixture", xtreamPassword = "dummy")
 
     @Test fun deduplicationUsesProviderTimesAndOwner() {
@@ -60,7 +62,7 @@ class CatchupDownloadTest {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         val dir = Files.createTempDirectory("dialbird-archive-").toFile()
         try {
-            CatchupTemplateEngine.setXtreamTimeshiftFormat("s", "php|yyyy-MM-dd:HH-mm")
+            CatchupTemplateEngine.setXtreamTimeshiftFormat(sourceId, "php|yyyy-MM-dd:HH-mm")
             fun resolve(ch: ChannelEntity) =
                 CatchupDownload.resolve(ch, program, source, credentials, 0, program.endEpochSec + 120, "test")
             val request = assertNotNull(resolve(channel))
@@ -68,29 +70,29 @@ class CatchupDownloadTest {
             assertNull(resolve(channel.copy(catchupSource = "https://archive.example/other.php?d={duration}")))
 
             val packets = ByteArray(1880) { if (it % 188 == 0) 0x47 else if (it % 188 == 3) 0x10 else 0 }
-            var down = false
+            val down = AtomicBoolean(false)
             val manager = VodDownloadManager(
                 dao = db.vodDownloadDao(), downloadsDir = dir.absolutePath.toPath(), minHostRequestIntervalMs = 0,
                 streamOpener = { url, _, _, _ ->
-                    if (down) throw java.io.IOException("Refused $url")
+                    if (down.get()) throw java.io.IOException("Refused $url")
                     HttpBufferedResponse(source = Buffer().write(packets), code = 200, finalUrl = url, contentLength = 1880L)
                 },
             )
             suspend fun save(id: String) = manager.enqueue(
-                downloadId = id, sourceId = "s", itemKind = VodDownloadManager.CATCHUP, itemId = id,
+                downloadId = id, sourceId = sourceId, itemKind = VodDownloadManager.CATCHUP, itemId = id,
                 title = "Programme", streamRef = "", containerExt = "ts",
             ).let { manager.download(id, request, maxStorageBytes = 0) }
             val saved = save("one")
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, saved.status, saved.errorDetail)
             assertTrue(saved.localPath.endsWith(".ts"))
-            down = true
+            down.set(true)
             val failed = save("two")
             for (row in listOf(saved, failed)) {
                 assertFalse("fixture" in row.toString() || "dummy" in row.toString(), row.errorDetail)
             }
             assertTrue("timeshift.php" in failed.errorDetail, failed.errorDetail)
         } finally {
-            CatchupTemplateEngine.removeXtreamTimeshiftFormat("s")
+            CatchupTemplateEngine.removeXtreamTimeshiftFormat(sourceId)
             db.close()
             dir.deleteRecursively()
         }

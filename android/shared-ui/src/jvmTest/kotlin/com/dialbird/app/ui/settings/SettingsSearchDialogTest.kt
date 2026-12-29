@@ -50,6 +50,7 @@ import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
@@ -74,9 +75,11 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -86,6 +89,12 @@ import java.util.concurrent.Executors
 
 @OptIn(ExperimentalTestApi::class, ExperimentalComposeUiApi::class)
 class SettingsSearchDialogTest {
+
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
 
     @Test
     fun everySettingTargetMapsToValidCardIdAndNonBlankZeroArgLabel() {
@@ -206,10 +215,11 @@ class SettingsSearchDialogTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun settingsScreenTouchAndTvSearchJumpsArriveWithoutUnavailableError() = runComposeUiTest {
+    fun settingsScreenTouchAndTvSearchJumpsArriveWithoutUnavailableError() {
         val prevLocale = Locale.getDefault()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-settings-search-test") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
@@ -217,6 +227,7 @@ class SettingsSearchDialogTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-settings-search-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -260,86 +271,92 @@ class SettingsSearchDialogTest {
                 override fun requestInputMode(inputMode: InputMode): Boolean = false
             }
 
-            setContent {
-                val st by createdStore.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides tvMode,
-                    LocalInputModeManager provides if (tvMode) keyboardModeManager else touchModeManager,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
-                                SettingsScreen(
-                                    state = st.copy(isTvDevice = tvMode),
-                                    viewModel = createdStore,
-                                    isPhoneCompact = false,
-                                )
+            runComposeUiTest {
+                setContent {
+                    val st by createdStore.uiState.collectAsStateMultiplatform()
+                    val bridge = remember { object : PlatformUiBridge {} }
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides tvMode,
+                        LocalInputModeManager provides if (tvMode) keyboardModeManager else touchModeManager,
+                        LocalDialbirdPlatformUi provides bridge,
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            ProvidePlatformBackHost {
+                                Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
+                                    SettingsScreen(
+                                        state = st.copy(isTvDevice = tvMode),
+                                        viewModel = createdStore,
+                                        isPhoneCompact = false,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-            waitForIdle()
+                waitForIdle()
 
-            val dialogSearchField = hasSetTextAction() and hasAnyAncestor(isDialog())
+                val dialogSearchField = hasSetTextAction() and hasAnyAncestor(isDialog())
 
-            // 1. Touch mode: jump scrolls + brings TimeFormat into view without failing on requestFocus().
-            onNodeWithText(searchPillLabel).performClick()
-            waitForIdle()
-            onNode(dialogSearchField).performTextInput(use24hLabel)
-            waitForIdle()
-            onNode(hasText(use24hLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
-                    onAllNodesWithText(use24hLabel).fetchSemanticsNodes().isNotEmpty()
-            }
-            onNodeWithText(unavailableLabel).assertDoesNotExist()
-            onNodeWithText(use24hLabel).assertIsDisplayed()
+                // 1. Touch mode: jump scrolls + brings TimeFormat into view without failing on requestFocus().
+                onNodeWithText(searchPillLabel).performClick()
+                waitForIdle()
+                onNode(dialogSearchField).performTextInput(use24hLabel)
+                waitForIdle()
+                onNode(hasText(use24hLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                        onAllNodesWithText(use24hLabel).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(unavailableLabel).assertDoesNotExist()
+                onNodeWithText(use24hLabel).assertIsDisplayed()
 
-            onNodeWithText(searchPillLabel).performClick()
-            waitForIdle()
-            onNode(dialogSearchField).performTextInput("background audio")
-            waitForIdle()
-            onNode(hasText(backgroundLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
-                    onAllNodesWithText(backgroundLabel).fetchSemanticsNodes().isNotEmpty()
-            }
-            onNodeWithText(unavailableLabel).assertDoesNotExist()
-            onNodeWithText(backgroundLabel).assertIsDisplayed()
+                onNodeWithText(searchPillLabel).performClick()
+                waitForIdle()
+                onNode(dialogSearchField).performTextInput("background audio")
+                waitForIdle()
+                onNode(hasText(backgroundLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                        onAllNodesWithText(backgroundLabel).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(unavailableLabel).assertDoesNotExist()
+                onNodeWithText(backgroundLabel).assertIsDisplayed()
 
-            // 2. TV mode: jump back up to StartupCache (card 3) and assert focus lands on the target row.
-            // On TV, ClubhouseTextField starts in Browse Mode (readOnly = true, no SetText) until activated via Enter.
-            tvMode = true
-            waitForIdle()
-            onNodeWithText(searchPillLabel).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(isFocused() and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty()
+                // 2. TV mode: jump back up to StartupCache (card 3) and assert focus lands on the target row.
+                // On TV, ClubhouseTextField starts in Browse Mode (readOnly = true, no SetText) until activated via Enter.
+                tvMode = true
+                waitForIdle()
+                onNodeWithText(searchPillLabel).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodes(isFocused() and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNode(isFocused() and hasAnyAncestor(isDialog())).performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+                onNode(dialogSearchField).performTextInput(startupCacheLabel)
+                waitForIdle()
+                onNode(hasText(startupCacheLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                        onAllNodes(hasText(startupCacheLabel) and isFocused()).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(unavailableLabel).assertDoesNotExist()
+                onNodeWithText(startupCacheLabel).assertIsDisplayed().assertIsFocused()
             }
-            onNode(isFocused() and hasAnyAncestor(isDialog())).performKeyInput { pressKey(Key.Enter) }
-            waitForIdle()
-            onNode(dialogSearchField).performTextInput(startupCacheLabel)
-            waitForIdle()
-            onNode(hasText(startupCacheLabel) and hasAnyAncestor(isDialog()) and !hasSetTextAction()).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
-                    onAllNodes(hasText(startupCacheLabel) and isFocused()).fetchSemanticsNodes().isNotEmpty()
-            }
-            onNodeWithText(unavailableLabel).assertDoesNotExist()
-            onNodeWithText(startupCacheLabel).assertIsDisplayed().assertIsFocused()
         } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
             runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(prevLocale)
         }
     }

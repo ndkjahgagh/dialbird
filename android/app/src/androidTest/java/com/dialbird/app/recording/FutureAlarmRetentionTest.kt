@@ -13,6 +13,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -21,9 +22,18 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class FutureAlarmRetentionTest {
+    @get:Rule val restorePreferences = com.dialbird.app.ui.RestoreDialbirdPreferencesRule()
+
     @Test fun permissionHintPreservesBothFutureStarts() = runBlocking {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("futureAlarms") == "true")
-        check(Build.HARDWARE in setOf("ranchu", "goldfish") && BuildConfig.DEBUG)
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("futureAlarms") == "true")
+        val isEmulatorHardware = Build.HARDWARE in setOf("ranchu", "goldfish", "cutf_cvm") ||
+            Build.HARDWARE.startsWith("vsoc_")
+        val allowNonEmulator = args.getString("allowNonEmulator") == "true"
+        check((isEmulatorHardware || allowNonEmulator) && BuildConfig.DEBUG) {
+            "FutureAlarmRetentionTest requires a disposable debug emulator or -e allowNonEmulator true " +
+                "(hardware=${Build.HARDWARE}, debug=${BuildConfig.DEBUG})"
+        }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val ctx = instrumentation.targetContext
         val dao = DialbirdDatabase.getInstance(ctx).recordingDao()

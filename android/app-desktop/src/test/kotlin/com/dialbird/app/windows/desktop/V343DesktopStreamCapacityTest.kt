@@ -216,7 +216,7 @@ class V343DesktopStreamCapacityTest {
             tile.stop()
             assertTrue(capacity.watch(Any(), otherAccount) {})
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -303,7 +303,7 @@ class V343DesktopStreamCapacityTest {
             assertTrue(capacity.watch(next, quotaA) {})
             capacity.release(next)
         } finally {
-            raw.releaseAll()
+            raw.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -436,7 +436,7 @@ class V343DesktopStreamCapacityTest {
             assertFalse(raw.isSlotEffectivelyAudible(0))
             assertFalse("unknown slots are never audible", raw.isSlotEffectivelyAudible(7))
         } finally {
-            raw.releaseAll()
+            raw.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -476,7 +476,7 @@ class V343DesktopStreamCapacityTest {
             withTimeout(5_000L) { while (unavailable.none { it.first == 0 && it.second == PlaybackErrorCode.RECORDING_HANDOFF }) delay(10) }
             assertEquals(PlaybackErrorCode.RECORDING_HANDOFF, unavailable.first { it.first == 0 }.second)
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -521,7 +521,7 @@ class V343DesktopStreamCapacityTest {
                 raw.slots.value[0]?.errorCode == PlaybackErrorCode.RECORDING_HANDOFF,
             )
         } finally {
-            raw.releaseAll()
+            raw.shutdown()
             tempDir.deleteRecursively()
         }
     }

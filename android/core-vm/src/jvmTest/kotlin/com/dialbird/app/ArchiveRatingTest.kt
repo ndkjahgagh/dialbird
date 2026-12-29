@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.withTimeout
 
 /** Maximum rating on archive playback that starts without a guide programme, and the adult flag on downloads. */
 class ArchiveRatingTest {
@@ -174,9 +175,15 @@ class ArchiveRatingTest {
         val nowSec = seed(store, db, engine, secrets, platform)
         store.playManualCatchup(channel, startEpochSec = nowSec - 14_400L, durationMinutes = 60)
         assertTrue(awaitCondition { engine.openCalls.size == 1 && store.uiState.value.singlePlayer.isSinglePlayerOpen })
+        val priorJobs = store.jobs.activeTrackedSnapshot().toSet()
         store.relockOnHostDeactivated()
         assertTrue(store.uiState.value.parent.restricted)
+        store.jobs.get(com.dialbird.app.store.ParentalSessionCoordinator.JOB_PARENT_FILTER)?.join()
+        awaitCatalog(store)
+        withTimeout(5_000L) { (store.jobs.activeTrackedSnapshot() - priorJobs).forEach { it.join() } }
+        assertTrue(store.uiState.value.parent.restricted)
         assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+        assertTrue(store.canEnterPictureInPicture())
     }
 
     private fun savedKey(startSec: Long) = PlaybackProgressEntity.buildKey("catchup", "c1:$startSec")

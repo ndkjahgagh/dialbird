@@ -358,8 +358,21 @@ abstract class DialbirdDatabase : RoomDatabase() {
                         "ON `epg_programs_staging` (`sourceId`, `feedKey`)",
                 )
                 // Clean up any orphaned legacy staging rows left in live tables by crashed v12 syncs (L03: case-sensitive GLOB + live-source guard).
+                // Room drops FTS4 content-sync triggers in onPreMigrate before migrations run, so rebuild FTS4 whenever rows are removed.
                 connection.execSQL("DELETE FROM `channels` WHERE (`sourceId` GLOB '*__staging*' OR `channelId` GLOB '__stg__*') AND `sourceId` NOT IN (SELECT `id` FROM `playlist_sources`)")
+                val deletedChannels = connection.prepare("SELECT changes()").use { if (it.step()) it.getLong(0) else 0L }
+                if (deletedChannels > 0L &&
+                    connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channels_fts' LIMIT 1").use { it.step() }
+                ) {
+                    connection.execSQL("INSERT INTO `channels_fts`(`channels_fts`) VALUES('rebuild')")
+                }
                 connection.execSQL("DELETE FROM `epg_programs` WHERE `sourceId` GLOB '*__staging*' AND `sourceId` NOT IN (SELECT `id` FROM `playlist_sources`)")
+                val deletedEpg = connection.prepare("SELECT changes()").use { if (it.step()) it.getLong(0) else 0L }
+                if (deletedEpg > 0L &&
+                    connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='epg_programs_fts' LIMIT 1").use { it.step() }
+                ) {
+                    connection.execSQL("INSERT INTO `epg_programs_fts`(`epg_programs_fts`) VALUES('rebuild')")
+                }
             }
         }
 

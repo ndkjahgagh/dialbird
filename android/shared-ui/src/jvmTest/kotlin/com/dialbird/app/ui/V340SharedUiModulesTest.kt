@@ -368,10 +368,11 @@ class V340SharedUiModulesTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun tvGuideSearchShowsChannelsWithoutEpgAndSettingsShowsFullSourceErrorCallout() = runComposeUiTest {
+    fun tvGuideSearchShowsChannelsWithoutEpgAndSettingsShowsFullSourceErrorCallout() {
         val prevLocale = Locale.getDefault()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v340-ui-search") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: java.io.File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
@@ -379,6 +380,7 @@ class V340SharedUiModulesTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-v340-ui-search-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -479,68 +481,74 @@ class V340SharedUiModulesTest {
             val expectedChannelsHeader = "$channelsShort (1)"
             var showSettings by mutableStateOf(false)
 
-            setContent {
-                val st by createdStore.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        if (!showSettings) {
-                            Box(Modifier.size(width = 720.dp, height = 840.dp)) {
-                                TvGuideScreen(
-                                    state = st,
-                                    viewModel = createdStore,
-                                    isPhoneCompact = true,
-                                )
-                            }
-                        } else {
-                            Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
-                                SettingsScreen(
-                                    state = st,
-                                    viewModel = createdStore,
-                                    isPhoneCompact = false,
-                                )
+            runComposeUiTest {
+                setContent {
+                    val st by createdStore.uiState.collectAsStateMultiplatform()
+                    val bridge = remember { object : PlatformUiBridge {} }
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides false,
+                        LocalDialbirdPlatformUi provides bridge,
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            if (!showSettings) {
+                                Box(Modifier.size(width = 720.dp, height = 840.dp)) {
+                                    TvGuideScreen(
+                                        state = st,
+                                        viewModel = createdStore,
+                                        isPhoneCompact = true,
+                                    )
+                                }
+                            } else {
+                                Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
+                                    SettingsScreen(
+                                        state = st,
+                                        viewModel = createdStore,
+                                        isPhoneCompact = false,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-            waitForIdle()
-            onNodeWithText(searchBtn).performClick()
-            waitForIdle()
-            onNode(hasSetTextAction()).performTextInput("espn")
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText(expectedChannelsHeader).fetchSemanticsNodes().isNotEmpty()
-            }
-            onNodeWithText(expectedChannelsHeader).assertIsDisplayed()
-            assertTrue(
-                onAllNodesWithText("ESPN").fetchSemanticsNodes().size >= 2,
-            )
-            onNodeWithText("ESPN HD").assertDoesNotExist()
+                waitForIdle()
+                onNodeWithText(searchBtn).performClick()
+                waitForIdle()
+                onNode(hasSetTextAction()).performTextInput("espn")
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText(expectedChannelsHeader).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(expectedChannelsHeader).assertIsDisplayed()
+                assertTrue(
+                    onAllNodesWithText("ESPN").fetchSemanticsNodes().size >= 2,
+                )
+                onNodeWithText("ESPN HD").assertDoesNotExist()
 
-            assertTrue(
-                createdStore.uiState.value.sources.single().lastSyncError.contains("Software caused connection abort"),
-            )
-            showSettings = true
-            waitForIdle()
-            onNodeWithText(sourcesTab).performClick()
-            waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Software caused connection abort", substring = true).fetchSemanticsNodes().isNotEmpty()
+                assertTrue(
+                    createdStore.uiState.value.sources.single().lastSyncError.contains("Software caused connection abort"),
+                )
+                showSettings = true
+                waitForIdle()
+                onNodeWithText(sourcesTab).performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Software caused connection abort", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onAllNodesWithText("Line 2 diagnostic", substring = true)[0].assertIsDisplayed()
             }
-            onAllNodesWithText("Line 2 diagnostic", substring = true)[0].assertIsDisplayed()
         } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
             runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(prevLocale)
         }
     }

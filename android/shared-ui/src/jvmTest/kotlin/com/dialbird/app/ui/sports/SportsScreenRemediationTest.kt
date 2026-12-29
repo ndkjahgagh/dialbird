@@ -41,6 +41,7 @@ import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
@@ -86,14 +87,16 @@ class SportsScreenRemediationTest {
     @Test
     fun nineInningScoresUseSharedColumnsAndChronologicalOrderInLargeRtlText() = runComposeUiTest {
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(
-                    LocalDensity provides Density(density = 1f, fontScale = 2f),
-                    LocalLayoutDirection provides LayoutDirection.Rtl,
-                ) {
-                    Column(Modifier.width(252.dp)) {
-                        PeriodScores((1..9).map { it.toString() }, 9)
-                        PeriodScores((11..18).map { it.toString() }, 9)
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(
+                        LocalDensity provides Density(density = 1f, fontScale = 2f),
+                        LocalLayoutDirection provides LayoutDirection.Rtl,
+                    ) {
+                        Column(Modifier.width(252.dp)) {
+                            PeriodScores((1..9).map { it.toString() }, 9)
+                            PeriodScores((11..18).map { it.toString() }, 9)
+                        }
                     }
                 }
             }
@@ -112,16 +115,18 @@ class SportsScreenRemediationTest {
         var opened = 0
         var played = 0
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    GameScorecard(
-                        game = GameEventItem(gameId = "nba_101", title = "Celtics at Lakers", isLive = true),
-                        modifier = Modifier.width(360.dp),
-                        boxScoreAction = {
-                            DialbirdActionPill("Box score", modifier = Modifier.testTag("box_score")) { opened++ }
-                        },
-                        onClick = { played++ },
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true) {
+                        GameScorecard(
+                            game = GameEventItem(gameId = "nba_101", title = "Celtics at Lakers", isLive = true),
+                            modifier = Modifier.width(360.dp),
+                            boxScoreAction = {
+                                DialbirdActionPill("Box score", modifier = Modifier.testTag("box_score")) { opened++ }
+                            },
+                            onClick = { played++ },
+                        )
+                    }
                 }
             }
         }
@@ -342,17 +347,19 @@ class SportsScreenRemediationTest {
             isCompleted = true,
         )
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    BoxScoreDialog(
-                        game = game,
-                        sportsState = SportsHubUiState(
-                            boxScoresByEventId = mapOf("101" to boxScore),
-                            activeBoxScore = boxScore,
-                        ),
-                        onRefresh = {},
-                        onDismiss = {},
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true) {
+                        BoxScoreDialog(
+                            game = game,
+                            sportsState = SportsHubUiState(
+                                boxScoresByEventId = mapOf("101" to boxScore),
+                                activeBoxScore = boxScore,
+                            ),
+                            onRefresh = {},
+                            onDismiss = {},
+                        )
+                    }
                 }
             }
         }
@@ -365,7 +372,7 @@ class SportsScreenRemediationTest {
     }
 
     @Test
-    fun myTeamsCardsPlayTodaysReplayAndOpenAnOfflineSingleFeedLaterInTheWeek() = runComposeUiTest {
+    fun myTeamsCardsPlayTodaysReplayAndOpenAnOfflineSingleFeedLaterInTheWeek() {
         val nowSec = System.currentTimeMillis() / 1000L
         val live = ChannelEntity(
             channelId = "live-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts",
@@ -389,32 +396,36 @@ class SportsScreenRemediationTest {
             statusName = "STATUS_SCHEDULED", feeds = listOf(feed),
         )
         withTestDialbirdStore(channels = listOf(live, archive), startForeground = true, markFirstFrameRendered = true) { store, engine ->
-            val team = MyTeamCard(
-                key = "team", displayName = "Alpha", shortName = "Alpha", badgeCode = "ALP", upcoming14d = listOf(today, later),
-            )
-            val state = store.uiState.value.copy(
-                myTeams = listOf(team), hasLoadedScoresOnce = true, unhealthyChannelIds = setOf(live.channelId),
-            )
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalMinuteClockEpoch provides nowSec * 1000L,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(1000.dp, 2_000.dp)) {
-                            MyTeamsTab(state, store, TimeZone.getDefault(), isPhoneCompact = false)
+            runComposeUiTest {
+                val team = MyTeamCard(
+                    key = "team", displayName = "Alpha", shortName = "Alpha", badgeCode = "ALP", upcoming14d = listOf(today, later),
+                )
+                val state = store.uiState.value.copy(
+                    myTeams = listOf(team), hasLoadedScoresOnce = true, unhealthyChannelIds = setOf(live.channelId),
+                )
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        CompositionLocalProvider(
+                            LocalIsTvDevice provides false,
+                            LocalMinuteClockEpoch provides nowSec * 1000L,
+                        ) {
+                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                                Box(Modifier.requiredSize(1000.dp, 2_000.dp)) {
+                                    MyTeamsTab(state, store, TimeZone.getDefault(), isPhoneCompact = false)
+                                }
+                            }
                         }
                     }
                 }
+                val cards = onAllNodes(hasClickAction() and hasAnyAncestor(hasScrollToIndexAction() and !hasAnyDescendant(hasScrollToIndexAction())))
+                cards[0].assert(hasText("Watch replay"))
+                cards[1].assert(hasText("Open channel"))
+                cards[0].performSemanticsAction(SemanticsActions.OnClick)
+                waitUntil(timeoutMillis = 5_000) { archive.channelId in engine.openedChannelIds }
+                assertFalse(live.channelId in engine.openedChannelIds)
+                cards[1].performSemanticsAction(SemanticsActions.OnClick)
+                waitUntil(timeoutMillis = 5_000) { live.channelId in engine.openedChannelIds }
             }
-            val cards = onAllNodes(hasClickAction() and hasAnyAncestor(hasScrollToIndexAction() and !hasAnyDescendant(hasScrollToIndexAction())))
-            cards[0].assert(hasText("Watch replay"))
-            cards[1].assert(hasText("Open channel"))
-            cards[0].performSemanticsAction(SemanticsActions.OnClick)
-            waitUntil(timeoutMillis = 5_000) { archive.channelId in engine.openedChannelIds }
-            assertFalse(live.channelId in engine.openedChannelIds)
-            cards[1].performSemanticsAction(SemanticsActions.OnClick)
-            waitUntil(timeoutMillis = 5_000) { live.channelId in engine.openedChannelIds }
         }
     }
 }

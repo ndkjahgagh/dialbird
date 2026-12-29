@@ -77,14 +77,25 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val liveSettingsCalls = CopyOnWriteArrayList<LiveSettingsCall>()
     val seekCalls = CopyOnWriteArrayList<Pair<Int, Long>>()
     val audioGainCalls = CopyOnWriteArrayList<Pair<Int, Int>>()
+    val volumeCalls = CopyOnWriteArrayList<Pair<Int, Float>>()
+    val playbackSpeedCalls = CopyOnWriteArrayList<Pair<Int, Float>>()
+    val audioDelayCalls = CopyOnWriteArrayList<Pair<Int, Long>>()
+    val loudnessModeCalls = CopyOnWriteArrayList<Pair<Int, BroadcastLoudnessMode>>()
+    val decoderOverrideCalls = CopyOnWriteArrayList<Pair<Int, VideoDecoderMode?>>()
 
     val trackCalls = CopyOnWriteArrayList<Pair<TrackType, String?>>()
 
     val slotPositions = ConcurrentHashMap<Int, Long>()
     val slotDurations = ConcurrentHashMap<Int, Long>()
     val slotLiveOffsets = ConcurrentHashMap<Int, Long>()
+    val slotVolumes = ConcurrentHashMap<Int, Float>()
+    val slotPlaybackSpeeds = ConcurrentHashMap<Int, Float>()
+    val slotAudioDelaysMs = ConcurrentHashMap<Int, Long>()
+    val slotLoudnessModes = ConcurrentHashMap<Int, BroadcastLoudnessMode>()
+    val slotDecoderOverrides = ConcurrentHashMap<Int, VideoDecoderMode>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
     @Volatile var autoEmitReadyOnOpen: Boolean = false
+    @Volatile var autoMaterializeRequests: Boolean = false
     @Volatile var openedBackend: String = ""
     @Volatile var ownsCapacityLeaseFlag: Boolean = false
 
@@ -148,7 +159,16 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             val gen = prepGenCounter.incrementAndGet()
             openCalls.add(OpenCall(slotId, request, config))
+            val effectiveRequest = if (autoMaterializeRequests) request.materializeAsync() else request
             val initialStatus = if (autoEmitReadyOnOpen) SlotPlaybackStatus.READY else SlotPlaybackStatus.BUFFERING
+            slotPlaybackSpeeds[slotId] = 1f
+            slotLoudnessModes[slotId] = config.loudnessMode
+            val decoderOverride = config.videoDecoderOverride
+            if (decoderOverride != null) {
+                slotDecoderOverrides[slotId] = decoderOverride
+            } else {
+                slotDecoderOverrides.remove(slotId)
+            }
             _slots.update { map ->
                 map + (slotId to PlayerSlotState(
                     slotId = slotId,
@@ -162,7 +182,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                     isBuffering = !autoEmitReadyOnOpen,
                     firstFrameRendered = autoEmitReadyOnOpen,
                     prepGen = gen,
-                    currentStreamUrl = request.url,
+                    currentStreamUrl = effectiveRequest.url,
                     preferExtensionAudio = config.preferExtensionAudio,
                     hasMediaItem = true,
                     activeEngineBackend = openedBackend,
@@ -173,6 +193,8 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
             if (startPos != null && startPos >= 0L) {
                 slotPositions[slotId] = startPos
             }
+            listeners.forEach { it.onPoolChanged() }
+            listeners.forEach { it.onPlaybackActivityChanged() }
             listeners.forEach { it.onPlaybackStatusChanged(slotId, initialStatus) }
         }
 
@@ -182,6 +204,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                 map + (slotId to cur.copy(playWhenReady = true, isPlaying = true))
             }
             listeners.forEach { it.onPlayWhenReadyChanged(slotId, true) }
+            listeners.forEach { it.onPlaybackActivityChanged() }
         }
 
         override fun pause() {
@@ -190,6 +213,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                 map + (slotId to cur.copy(playWhenReady = false, isPlaying = false))
             }
             listeners.forEach { it.onPlayWhenReadyChanged(slotId, false) }
+            listeners.forEach { it.onPlaybackActivityChanged() }
         }
 
         override fun seekTo(positionMs: Long) {
@@ -202,12 +226,30 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                 val cur = map[slotId] ?: return@update map
                 map + (slotId to cur.copy(status = SlotPlaybackStatus.IDLE, isPlaying = false, playWhenReady = false))
             }
+            listeners.forEach { it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.IDLE) }
+            listeners.forEach { it.onPlaybackActivityChanged() }
         }
 
-        override fun setVolume(volume: Float) = Unit
-        override fun setPlaybackSpeed(speed: Float) = Unit
-        override fun setAudioDelayMs(delayMs: Long) = Unit
-        override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+        override fun setVolume(volume: Float) {
+            slotVolumes[slotId] = volume
+            volumeCalls.add(slotId to volume)
+        }
+
+        override fun setPlaybackSpeed(speed: Float) {
+            slotPlaybackSpeeds[slotId] = speed
+            playbackSpeedCalls.add(slotId to speed)
+        }
+
+        override fun setAudioDelayMs(delayMs: Long) {
+            slotAudioDelaysMs[slotId] = delayMs
+            audioDelayCalls.add(slotId to delayMs)
+        }
+
+        override fun setLoudnessMode(mode: BroadcastLoudnessMode) {
+            slotLoudnessModes[slotId] = mode
+            loudnessModeCalls.add(slotId to mode)
+        }
+
         override fun setAudioGainPercent(percent: Int) {
             audioGainCalls.add(slotId to percent)
             _slots.update { map ->
@@ -218,7 +260,10 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         override fun selectTrack(type: TrackType, trackId: String?) {
             trackCalls.add(type to trackId)
         }
-        override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+        override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {
+            if (mode != null) slotDecoderOverrides[slotId] = mode else slotDecoderOverrides.remove(slotId)
+            decoderOverrideCalls.add(slotId to mode)
+        }
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot(
             videoWidth = 0,
             videoHeight = 0,
@@ -232,9 +277,9 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
             audioSampleRateHz = 0,
             bufferedDurationMs = 0L,
             droppedFrames = 0,
-            decoderMode = "",
-            isLive = false,
-            playbackSpeed = 1f,
+            decoderMode = slotDecoderOverrides[slotId]?.name.orEmpty(),
+            isLive = _slots.value[slotId]?.isLive == true,
+            playbackSpeed = slotPlaybackSpeeds[slotId] ?: 1f,
         )
         override fun ownsCapacityLease(): Boolean = ownsCapacityLeaseFlag
         override fun currentPositionMs(): Long? = slotPositions[slotId]
@@ -244,9 +289,9 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
 }
 
 internal open class ControllableStorePlatformHost(
-    var nowMs: Long = 1_796_500_000_000L,
-    var elapsedMs: Long = 50_000L,
-    var currentBootCount: Int = 10,
+    @Volatile var nowMs: Long = 1_796_500_000_000L,
+    @Volatile var elapsedMs: Long = 50_000L,
+    @Volatile var currentBootCount: Int = 10,
 ) : StorePlatformHost {
     @Volatile var biometricKeyDeletedCount: Int = 0
     @Volatile var flushPlatformStoresCount: Int = 0
@@ -306,16 +351,19 @@ internal fun runIsolatedStoreTest(
     var db: DialbirdDatabase? = null
     var scope: CoroutineScope? = null
     var store: DialbirdStore? = null
+    var offlineOkClient: okhttp3.OkHttpClient? = null
+    var primaryFailure: Throwable? = null
     try {
         Dispatchers.setMain(mainDisp)
         val createdDir = Files.createTempDirectory("dialbird-v355-store-").toFile().also { tempDir = it }
         val openedDb = DialbirdDatabase.buildJvmDatabase(File(createdDir, "test.db")).also { db = it }
         val activeScope = CoroutineScope(SupervisorJob() + mainDisp).also { scope = it }
         val engine = StoreTestPlaybackEngine()
-        val offlineHttp = IptvHttpClient(
+        val effectiveHttp = httpClient ?: IptvHttpClient(
             okhttp3.OkHttpClient.Builder()
                 .addInterceptor { throw java.io.IOException("Offline unit test client") }
-                .build(),
+                .build()
+                .also { offlineOkClient = it },
         )
         val createdStore = DialbirdStore(
             parentScope = activeScope,
@@ -334,7 +382,7 @@ internal fun runIsolatedStoreTest(
             lanPlatform = lanPlatform,
             vodDownloadPlatform = vodDownloadPlatform,
             plexPlatform = plexPlatform,
-            httpClient = httpClient ?: offlineHttp,
+            httpClient = effectiveHttp,
             castBridgeFactory = castBridgeFactory,
             ioDispatcher = Dispatchers.IO,
             defaultDispatcher = Dispatchers.Default,
@@ -350,11 +398,15 @@ internal fun runIsolatedStoreTest(
             }
             block(createdStore, openedDb, engine, prefs, secrets, platform)
         }
+    } catch (t: Throwable) {
+        primaryFailure = t
+        throw t
     } finally {
-        val currentDb = db
-        val currentScope = scope
-        if (currentDb != null && currentScope != null) {
-            runCatching {
+        var teardownFailure: Throwable? = null
+        try {
+            val currentDb = db
+            val currentScope = scope
+            if (currentDb != null && currentScope != null) {
                 closeDatabaseAfterWork(
                     scope = currentScope,
                     db = currentDb,
@@ -363,18 +415,29 @@ internal fun runIsolatedStoreTest(
                         withContext(mainDisp) { store?.onCleared() }
                     },
                 )
-            }
-        } else {
-            runCatching {
+            } else {
                 withContext(NonCancellable) {
                     withContext(mainDisp) { store?.onCleared() }
                     scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    store?.awaitDetachedShutdownWork()
                 }
+                db?.close()
             }
-            runCatching { db?.close() }
+        } catch (t: Throwable) {
+            teardownFailure = t
+        } finally {
+            offlineOkClient?.shutdownForTest()
+            runCatching { tempDir?.deleteRecursively() }
+            Dispatchers.resetMain()
+            mainExecutor.shutdownNow()
         }
-        runCatching { tempDir?.deleteRecursively() }
-        Dispatchers.resetMain()
-        mainExecutor.shutdownNow()
+        if (teardownFailure != null) {
+            val primary = primaryFailure
+            if (primary != null) {
+                primary.addSuppressed(teardownFailure)
+            } else {
+                throw teardownFailure
+            }
+        }
     }
 }

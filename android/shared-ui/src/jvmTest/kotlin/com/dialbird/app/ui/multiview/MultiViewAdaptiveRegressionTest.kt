@@ -103,15 +103,17 @@ class MultiViewAdaptiveRegressionTest {
         var tv by mutableStateOf(false)
         var audio by mutableStateOf(false)
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalIsTvDevice provides tv, LocalDensity provides Density(1f, 1f)) {
-                    MultiViewGridTile(
-                        playbackEngine = engine, tileIndex = 0, channel = channels.first(),
-                        isFocusedTile = true, isAudioPlaying = audio, errorMessage = null,
-                        tileFocusRequester = requester, onFocusTile = {}, onPromoteFullscreen = {},
-                        onRetry = {}, onSwap = {}, showHudInlineFullscreen = false,
-                        modifier = Modifier.size(300.dp, 168.dp).testTag("edge"),
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides tv, LocalDensity provides Density(1f, 1f)) {
+                        MultiViewGridTile(
+                            playbackEngine = engine, tileIndex = 0, channel = channels.first(),
+                            isFocusedTile = true, isAudioPlaying = audio, errorMessage = null,
+                            tileFocusRequester = requester, onFocusTile = {}, onPromoteFullscreen = {},
+                            onRetry = {}, onSwap = {}, showHudInlineFullscreen = false,
+                            modifier = Modifier.size(300.dp, 168.dp).testTag("edge"),
+                        )
+                    }
                 }
             }
         }

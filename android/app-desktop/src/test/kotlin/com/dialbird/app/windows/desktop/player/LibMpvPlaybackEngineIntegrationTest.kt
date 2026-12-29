@@ -193,7 +193,7 @@ class LibMpvPlaybackEngineIntegrationTest {
                 assertTrue(f!!.width > 0 && f.height > 0)
             }
         } finally {
-            engineRef?.releaseAll()
+            engineRef?.shutdown()
             tempDir.deleteRecursively()
         }
     }

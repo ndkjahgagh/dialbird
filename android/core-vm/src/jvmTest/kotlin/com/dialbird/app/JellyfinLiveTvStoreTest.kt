@@ -18,6 +18,7 @@ import com.dialbird.app.store.JellyfinLiveTuner
 import com.dialbird.app.vm.core.VmStringKey
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -36,34 +37,38 @@ class JellyfinLiveTvStoreTest {
     private val calls = CopyOnWriteArrayList<String>()
     @Volatile private var signedInUser = "user"
     @Volatile private var tunersBusy = false
-    private val http = IptvHttpClient(
-        OkHttpClient.Builder()
-            .dns(object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.42"))
-            })
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val path = req.url.encodedPath
-                val token = req.header("Authorization").orEmpty().substringAfter("Token=\"").substringBefore('"')
-                calls += listOfNotNull(path, req.url.queryParameter("liveStreamId"), token).joinToString(" ")
-                val item = path.removePrefix("/Items/").removeSuffix("/PlaybackInfo")
-                val reply = when {
-                    path == "/LiveTv/Channels" ->
-                        """{"Items":[{"Id":"a","Name":"One","ChannelNumber":"1"},{"Id":"b","Name":"Two","ChannelNumber":"2"}],"TotalRecordCount":2}"""
-                    path == "/Users/AuthenticateByName" ->
-                        """{"User":{"Id":"$signedInUser","Name":"viewer"},"AccessToken":"token-$signedInUser","ServerId":"server"}"""
-                    path == "/LiveTv/Programs" -> """{"Items":[]}"""
-                    path.endsWith("/PlaybackInfo") ->
-                        """{"PlaySessionId":"s-$item","MediaSources":[{"Id":"ms","Container":"ts","LiveStreamId":"live-$item",
-                            "SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"}]}]}"""
-                    else -> "{}"
-                }
-                val busy = tunersBusy && path.endsWith("/PlaybackInfo")
-                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(if (busy) 500 else 200).message("OK")
-                    .body(reply.toResponseBody("application/json".toMediaType())).build()
+    private val okClient = OkHttpClient.Builder()
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.42"))
+        })
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            val token = req.header("Authorization").orEmpty().substringAfter("Token=\"").substringBefore('"')
+            calls += listOfNotNull(path, req.url.queryParameter("liveStreamId"), token).joinToString(" ")
+            val item = path.removePrefix("/Items/").removeSuffix("/PlaybackInfo")
+            val reply = when {
+                path == "/LiveTv/Channels" ->
+                    """{"Items":[{"Id":"a","Name":"One","ChannelNumber":"1"},{"Id":"b","Name":"Two","ChannelNumber":"2"}],"TotalRecordCount":2}"""
+                path == "/Users/AuthenticateByName" ->
+                    """{"User":{"Id":"$signedInUser","Name":"viewer"},"AccessToken":"token-$signedInUser","ServerId":"server"}"""
+                path == "/LiveTv/Programs" -> """{"Items":[]}"""
+                path.endsWith("/PlaybackInfo") ->
+                    """{"PlaySessionId":"s-$item","MediaSources":[{"Id":"ms","Container":"ts","LiveStreamId":"live-$item",
+                        "SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"}]}]}"""
+                else -> "{}"
             }
-            .build(),
-    )
+            val busy = tunersBusy && path.endsWith("/PlaybackInfo")
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(if (busy) 500 else 200).message("OK")
+                .body(reply.toResponseBody("application/json".toMediaType())).build()
+        }
+        .build()
+    private val http = IptvHttpClient(okClient)
+
+    @AfterTest
+    fun tearDown() {
+        okClient.shutdownForTest()
+    }
     private val account = JellyfinConfig(
         enabled = true, serverUrl = "https://media.example.com", serverName = "Home", userId = "user",
         username = "viewer", accessToken = "token-a", deviceId = "device",

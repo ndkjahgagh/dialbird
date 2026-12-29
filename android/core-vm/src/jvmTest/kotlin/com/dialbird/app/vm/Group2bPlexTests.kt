@@ -27,13 +27,17 @@ import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.closeDatabaseAfterWork
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.newDaemonSingleThreadDispatcher
+import com.dialbird.app.shutdownForTest
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.nio.file.Files
-import java.util.concurrent.Executors
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -131,12 +135,13 @@ class Group2bPlexTests {
         onSmartDownloadSyncRequested: ((PlexConfig, String, PlexRouteTier) -> Unit)? = null,
         block: suspend (PlexController, FakeUi, InMemorySecretStore, DialbirdDatabase) -> Unit,
     ) = runBlocking {
-        val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "g2b-plex-main") }
-        val main = executor.asCoroutineDispatcher()
+        val (executor, main) = newDaemonSingleThreadDispatcher("g2b-plex-main")
         Dispatchers.setMain(main)
         val dir = Files.createTempDirectory("dialbird-g2b-plex-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         val scope = CoroutineScope(SupervisorJob() + main)
+        val okClients = CopyOnWriteArrayList<OkHttpClient>()
+        var controller: PlexController? = null
         try {
             val secrets = InMemorySecretStore().apply { setPlexConfig(config) }
             val ui = FakeUi(
@@ -151,7 +156,7 @@ class Group2bPlexTests {
                     ),
                 ),
             )
-            val controller = PlexController(
+            val created = PlexController(
                 parent = scope,
                 ui = ui,
                 host = NoopHost(),
@@ -162,20 +167,29 @@ class Group2bPlexTests {
                 configMutex = Mutex(),
                 toasts = ToastController(scope, mainImmediate = main),
                 strings = KeyTokenStrings,
-                clientFactory = { PlexClient(IptvHttpClient(buildClient(handler))) },
+                clientFactory = { PlexClient(IptvHttpClient(buildClient(handler).also { okClients.add(it) })) },
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = main,
                 clock = { nowMs },
                 pinPollIntervalMs = 10L,
                 onSmartDownloadSyncRequested = onSmartDownloadSyncRequested,
             )
-            withContext(main) { block(controller, ui, secrets, db) }
+            controller = created
+            withContext(main) { block(created, ui, secrets, db) }
         } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
-            runCatching { db.close() }
-            dir.deleteRecursively()
-            Dispatchers.resetMain()
-            executor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(main) { controller?.onCleared() } },
+                )
+            } finally {
+                okClients.forEach { it.shutdownForTest() }
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                main.close()
+                executor.shutdownNow()
+            }
         }
     }
 
@@ -206,7 +220,7 @@ class Group2bPlexTests {
             lanBaseUrls = listOf(baseUrl),
             clientIdentifier = "client-1",
         )
-        var unscrobbleCalled = false
+        val unscrobbleCalled = AtomicBoolean(false)
         val plexUi = PlexUiState(
             detailItem = movie,
             hubs = listOf(PlexHub(PLEX_CONTINUE_WATCHING_HUB_ID, "Continue", items = listOf(movie))),
@@ -221,7 +235,7 @@ class Group2bPlexTests {
                     "/identity" in url -> jsonResponse(req, """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}""")
                     "/:/timeline" in url -> jsonResponse(req, "{}", code = 500)
                     "/:/unscrobble" in url -> {
-                        unscrobbleCalled = true
+                        unscrobbleCalled.set(true)
                         jsonResponse(req, "{}")
                     }
                     else -> jsonResponse(req, """{"MediaContainer":{"size":0}}""")
@@ -282,7 +296,7 @@ class Group2bPlexTests {
             )
 
             assertTrue(controller.setItemWatched(movie, watched = false))
-            assertTrue(unscrobbleCalled)
+            assertTrue(unscrobbleCalled.get())
             assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
             assertNull(db.playbackProgressDao().getByKey("plex:m1", UserProfileEntity.DEFAULT_ID))
             assertNull(db.playbackProgressDao().getByKey(PlaybackProgressEntity.buildKey("offline_vod", "dl-1"), UserProfileEntity.DEFAULT_ID))
@@ -317,7 +331,7 @@ class Group2bPlexTests {
             lanBaseUrls = listOf(baseUrl),
             clientIdentifier = "client-1",
         )
-        var scrobbleCalled = false
+        val scrobbleCalled = AtomicBoolean(false)
         var uiRef: FakeUi? = null
         withController(
             config = cfg,
@@ -336,7 +350,7 @@ class Group2bPlexTests {
                         jsonResponse(req, "{}", code = 500)
                     }
                     "/:/scrobble" in url -> {
-                        scrobbleCalled = true
+                        scrobbleCalled.set(true)
                         jsonResponse(req, "{}")
                     }
                     else -> jsonResponse(req, """{"MediaContainer":{"size":0}}""")
@@ -371,7 +385,7 @@ class Group2bPlexTests {
                 ),
             )
             assertFalse(controller.setItemWatched(movie, watched = true))
-            assertFalse(scrobbleCalled)
+            assertFalse(scrobbleCalled.get())
             assertEquals(30_000L, db.playbackProgressDao().getByKey("plex:m2", "kid")?.positionMs)
         }
     }

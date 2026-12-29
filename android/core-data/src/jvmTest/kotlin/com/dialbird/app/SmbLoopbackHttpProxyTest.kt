@@ -64,8 +64,8 @@ class SmbLoopbackHttpProxyTest {
     }
 
     private fun awaitIdleSession(proxy: SmbLoopbackHttpProxy, timeoutMs: Long = 1_000L) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (proxy.idlePooledSessionCount() < 1 && System.currentTimeMillis() < deadline) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (proxy.idlePooledSessionCount() < 1 && System.nanoTime() < deadline) {
             Thread.sleep(5L)
         }
     }
@@ -444,10 +444,10 @@ class SmbLoopbackHttpProxyTest {
             val readBytes = runCatching { truncConn.inputStream.use { it.readBytes() } }.getOrDefault(ByteArray(0))
             truncConn.disconnect()
             assertTrue("Premature EOF should deliver fewer than full payload bytes", readBytes.size < payload.size)
-            val deadline = System.currentTimeMillis() + 1_000L
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L)
             var flagged = proxy.consumeAnyReadFailure()
-            while (!flagged && System.currentTimeMillis() < deadline) {
-                Thread.sleep(10L)
+            while (!flagged && System.nanoTime() < deadline) {
+                Thread.sleep(5L)
                 flagged = proxy.consumeAnyReadFailure()
             }
             assertTrue("Premature EOF must set consumeAnyReadFailure()", flagged)
@@ -497,11 +497,11 @@ class SmbLoopbackHttpProxyTest {
                 proxy.revokeUrl(urlStr)
 
                 assertTrue(sessionClosed.await(2, TimeUnit.SECONDS))
-                val deadline = System.currentTimeMillis() + 2_000L
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L)
                 while ((proxy.availableStreamPermits() < 1 || proxy.activeSocketCount() > 0) &&
-                    System.currentTimeMillis() < deadline
+                    System.nanoTime() < deadline
                 ) {
-                    Thread.sleep(20L)
+                    Thread.sleep(10L)
                 }
                 assertEquals(1, proxy.availableStreamPermits())
                 assertEquals(0, proxy.activeSocketCount())

@@ -86,8 +86,8 @@ class ParentPinDialogTest {
     fun tearDownKeys() = resetJvmKeyRepeatState()
 
     @Test
-    fun tvCreateFlowRestoresFocusToDigitOneOnConfirmAndMismatch() = runComposeUiTest {
-        withTestStore { store ->
+    fun tvCreateFlowRestoresFocusToDigitOneOnConfirmAndMismatch() = withTestStore { store ->
+        runComposeUiTest {
             val continueLbl = runBlocking { getString(Res.string.common_continue) }
             val saveLbl = runBlocking { getString(Res.string.parental_save_pin) }
             val mismatchErr = runBlocking { getString(Res.string.parental_pins_must_match) }
@@ -136,8 +136,8 @@ class ParentPinDialogTest {
 
     @OptIn(InternalComposeUiApi::class)
     @Test
-    fun tvEighthDigitMovesFocusToSubmitAndIgnoresHeldRepeatsFromFooter() = runComposeUiTest {
-        withTestStore { store ->
+    fun tvEighthDigitMovesFocusToSubmitAndIgnoresHeldRepeatsFromFooter() = withTestStore { store ->
+        runComposeUiTest {
             val continueLbl = runBlocking { getString(Res.string.common_continue) }
             val cancelLbl = runBlocking { getString(Res.string.common_cancel) }
             val closeLbl = runBlocking { getString(Res.string.common_close) }
@@ -194,15 +194,15 @@ class ParentPinDialogTest {
     }
 
     @Test
-    fun biometricUnlockTracksBusyAndRefusesDismissWhenStoreStaysLocked() = runComposeUiTest {
-        withTestStore(
-            configurePrefs = { prefs ->
-                prefs.edit(commit = true) {
-                    putBoolean("biometric_parental_enabled", true)
-                }
-            },
-            seedPin = "1234",
-        ) { store ->
+    fun biometricUnlockTracksBusyAndRefusesDismissWhenStoreStaysLocked() = withTestStore(
+        configurePrefs = { prefs ->
+            prefs.edit(commit = true) {
+                putBoolean("biometric_parental_enabled", true)
+            }
+        },
+        seedPin = "1234",
+    ) { store ->
+        runComposeUiTest {
             val useBioLbl = runBlocking { getString(Res.string.parental_use_biometrics) }
             val bioUnavailableErr = runBlocking { getString(Res.string.parental_biometric_unavailable) }
             var launchCount = 0
@@ -290,6 +290,7 @@ class ParentPinDialogTest {
         val prevLocale = Locale.getDefault()
         val mainExecutor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-parent-pin-test") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
@@ -297,6 +298,7 @@ class ParentPinDialogTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-parent-pin-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -330,16 +332,20 @@ class ParentPinDialogTest {
             }
             block(createdStore)
         } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
             runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(prevLocale)
         }
     }

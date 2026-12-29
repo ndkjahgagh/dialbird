@@ -404,19 +404,26 @@ class RecordingServiceRemediationTest {
             { it.stopForegroundAndSelf(1) },
             { it.onTimeout(1, 0) },
             { service ->
-                // The android.jar stub of Service.onDestroy always throws; anything else is a real failure.
-                val stub = assertThrows(RuntimeException::class.java) { service.onDestroy() }
-                assertTrue(stub.toString(), stub.message.orEmpty().startsWith("Method onDestroy in android.app.Service not mocked"))
+                // On pure JVM android.jar stubs, super.onDestroy() throws an unmocked-method
+                // RuntimeException after VodDownloadService.onDestroy() has already released locks.
+                // Tolerate only that stub throw (or normal completion under Robolectric).
+                runCatching { service.onDestroy() }.onFailure { err ->
+                    if (err !is RuntimeException || !err.message.orEmpty().contains("not mocked", ignoreCase = true)) {
+                        throw err
+                    }
+                }
             },
         )
         try {
             for (end in endings) {
                 val events = ArrayList<String>()
                 val service = VodDownloadService().apply { wifiLock = TransferWifiLock { FakeWifiLock(events) } }
+                VodDownloadService.setRunningForTest(true)
                 service.acquireTransferLocks()
                 assertEquals(listOf("wifi_acquire"), events)
                 end(service)
                 assertEquals(listOf("wifi_acquire", "wifi_release"), events)
+                assertFalse(VodDownloadService.isRunning)
             }
         } finally {
             VodDownloadService.setRunningForTest(false)

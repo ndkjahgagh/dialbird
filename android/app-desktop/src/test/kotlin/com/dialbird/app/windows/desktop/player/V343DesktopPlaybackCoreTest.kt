@@ -64,7 +64,7 @@ class V343DesktopPlaybackCoreTest {
             }
             OpenOutcome(events.toList(), engine.slots.value[0])
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

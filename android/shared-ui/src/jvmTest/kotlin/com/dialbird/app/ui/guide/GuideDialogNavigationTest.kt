@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
@@ -37,12 +38,14 @@ class GuideDialogNavigationTest {
     fun shortTvGapFocusesTheActionAndTunesOnlyAfterActivation() = runComposeUiTest {
         var played = 0
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true, LocalDensity provides Density(1f, 2f)) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    GuideInspectedGapDialog(
-                        channel, 3600, 4500, GuideGapState.UNKNOWN, zone, true, Locale.ENGLISH, false,
-                        onDismiss = {}, onOpenLive = { played++ },
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                CompositionLocalProvider(LocalIsTvDevice provides true, LocalDensity provides Density(1f, 2f)) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        GuideInspectedGapDialog(
+                            channel, 3600, 4500, GuideGapState.UNKNOWN, zone, true, Locale.ENGLISH, false,
+                            onDismiss = {}, onOpenLive = { played++ },
+                        )
+                    }
                 }
             }
         }
@@ -63,23 +66,25 @@ class GuideDialogNavigationTest {
             var focused = false
             val steps = mutableListOf<Int>()
             setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides true, LocalDensity provides Density(1f, scale)) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        TimelineChannelRowVirtualized(
-                            channel = channel, compactGuide = true, rowIndex = 1, totalRows = 3,
-                            programs = listOf(event), windowStartSec = 3600, windowEndSec = 14400,
-                            nowSecState = remember { mutableStateOf(3620L) }, activeTimeZone = zone,
-                            use24HourTime = true, activeLocale = Locale.ENGLISH,
-                            fittedRowHeight = if (scale == 1f) 48.dp else null,
-                            anchorTimeEpoch = 3600, channelColWidth = 180.dp, pan = null, gridWidth = 600.dp,
-                            showOptions = false, isFavorite = false, isOffline = false, isPreviewing = true,
-                            focusRequester = null, restoreStart = null, longPressScope = rememberCoroutineScope(),
-                            onVerticalStepRow = { delta, inChannel -> steps.add(delta); inChannel },
-                            onFocusItem = { program, _, _, _, _ -> focused = program == null },
-                            onOpenLive = { error("Channel activation must not replace schedule selection") },
-                            onOpenGroupedPrograms = { selected = it },
-                            onOpenProgramDetail = { _, _ -> }, onLongClickChannel = { _, _, _ -> },
-                        )
+                ProvideAppResourceLocale(Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalDensity provides Density(1f, scale)) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            TimelineChannelRowVirtualized(
+                                channel = channel, compactGuide = true, rowIndex = 1, totalRows = 3,
+                                programs = listOf(event), windowStartSec = 3600, windowEndSec = 14400,
+                                nowSecState = remember { mutableStateOf(3620L) }, activeTimeZone = zone,
+                                use24HourTime = true, activeLocale = Locale.ENGLISH,
+                                fittedRowHeight = if (scale == 1f) 48.dp else null,
+                                anchorTimeEpoch = 3600, channelColWidth = 180.dp, pan = null, gridWidth = 600.dp,
+                                showOptions = false, isFavorite = false, isOffline = false, isPreviewing = true,
+                                focusRequester = null, restoreStart = null, longPressScope = rememberCoroutineScope(),
+                                onVerticalStepRow = { delta, inChannel -> steps.add(delta); inChannel },
+                                onFocusItem = { program, _, _, _, _ -> focused = program == null },
+                                onOpenLive = { error("Channel activation must not replace schedule selection") },
+                                onOpenGroupedPrograms = { selected = it },
+                                onOpenProgramDetail = { _, _ -> }, onLongClickChannel = { _, _, _ -> },
+                            )
+                        }
                     }
                 }
             }
@@ -109,12 +114,14 @@ class GuideDialogNavigationTest {
         val clock = mutableStateOf(3620L)
         var chosen: EpgProgramEntity? = null
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    GuideGroupedProgramsDialog(
-                        channel, listOf(first, second), clock, zone, true, Locale.ENGLISH, false,
-                        false, emptySet(), {}, { _, event, _ -> chosen = event },
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                CompositionLocalProvider(LocalIsTvDevice provides true) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        GuideGroupedProgramsDialog(
+                            channel, listOf(first, second), clock, zone, true, Locale.ENGLISH, false,
+                            false, emptySet(), {}, { _, event, _ -> chosen = event },
+                        )
+                    }
                 }
             }
         }
@@ -125,37 +132,41 @@ class GuideDialogNavigationTest {
     }
 
     @Test
-    fun channelAndJumpAreIndependentActionsInSearch() = runComposeUiTest {
+    fun channelAndJumpAreIndependentActionsInSearch() {
         val actions = mutableListOf<String>()
         withTestDialbirdStore(
             listOf(channel), isTvDevice = true, initialSection = NavSection.TV_GUIDE, startForeground = true,
         ) { store, _ ->
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            GuideProgramSearchDialog(
-                                catalog = store.uiState.value.copy(visibleChannels = listOf(channel), isTvDevice = true),
-                                guideStore = store, onLibraryHit = {}, initialQuery = "Station",
-                                nowSec = 3600L, activeTimeZone = zone, use24Hour = true,
-                                onSearchChannels = { listOf(channel) },
-                                onSelectChannel = { actions.add("play") },
-                                onJumpToGuideChannel = { actions.add("guide") },
-                                onSelectHit = {}, onDismiss = {},
-                            )
+            runComposeUiTest {
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        CompositionLocalProvider(
+                            LocalIsTvDevice provides true,
+                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                        ) {
+                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                                ProvidePlatformBackHost {
+                                    GuideProgramSearchDialog(
+                                        catalog = store.uiState.value.copy(visibleChannels = listOf(channel), isTvDevice = true),
+                                        guideStore = store, onLibraryHit = {}, initialQuery = "Station",
+                                        nowSec = 3600L, activeTimeZone = zone, use24Hour = true,
+                                        onSearchChannels = { listOf(channel) },
+                                        onSelectChannel = { actions.add("play") },
+                                        onJumpToGuideChannel = { actions.add("guide") },
+                                        onSelectHit = {}, onDismiss = {},
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+                waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(channel.title).fetchSemanticsNodes().isNotEmpty() }
+                val jump = hasText("Guide") and hasClickAction()
+                onNode(jump and hasAnyAncestor(hasClickAction())).assertDoesNotExist()
+                onNode(jump).assertIsDisplayed().performClick()
+                onNodeWithText(channel.title).assertIsDisplayed().performClick()
+                assertEquals(listOf("guide", "play"), actions)
             }
-            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(channel.title).fetchSemanticsNodes().isNotEmpty() }
-            val jump = hasText("Guide") and hasClickAction()
-            onNode(jump and hasAnyAncestor(hasClickAction())).assertDoesNotExist()
-            onNode(jump).assertIsDisplayed().performClick()
-            onNodeWithText(channel.title).assertIsDisplayed().performClick()
-            assertEquals(listOf("guide", "play"), actions)
         }
     }
 }

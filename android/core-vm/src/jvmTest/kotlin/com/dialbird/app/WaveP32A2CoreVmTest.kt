@@ -73,16 +73,27 @@ import com.dialbird.app.vm.core.JvmVodDownloadPlatformHost
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.jellyfin.JellyfinControllerContext
 import com.dialbird.app.vm.jellyfin.JellyfinLibraryDelegate
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.datetime.TimeZone
 import okhttp3.MediaType.Companion.toMediaType
@@ -97,7 +108,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class WaveP32A2CoreVmTest {
 
     private fun newInMemoryDb(): DialbirdDatabase =
@@ -169,6 +184,7 @@ class WaveP32A2CoreVmTest {
     private fun createStore(
         db: DialbirdDatabase,
         scope: CoroutineScope,
+        mainImmediate: CoroutineDispatcher,
         prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
         secrets: InMemorySecretStore = InMemorySecretStore(),
         storePlatform: StorePlatformHost = JvmStorePlatformHost(),
@@ -186,8 +202,9 @@ class WaveP32A2CoreVmTest {
         storePlatform = storePlatform,
         tvHomeHook = noOpTvHomeHook(),
         vodDownloadPlatform = vodDownloadPlatform,
-        ioDispatcher = Dispatchers.Default,
-        mainImmediate = Dispatchers.Unconfined,
+        ioDispatcher = Dispatchers.IO,
+        defaultDispatcher = Dispatchers.Default,
+        mainImmediate = mainImmediate,
         autoStartStartupLoads = false,
     )
 
@@ -373,7 +390,10 @@ class WaveP32A2CoreVmTest {
     @Test
     fun m79_searchLiveNowMatches_ignoresStaleScoresAndOutOfWindowGames() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m79-main")
+        Dispatchers.setMain(mainDisp)
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val now = System.currentTimeMillis() / 1000L
             val src = source(id = "s1", name = "SportsSrc")
@@ -397,10 +417,11 @@ class WaveP32A2CoreVmTest {
             db.channelDao().insertBatch(listOf(channel))
             db.epgProgramDao().insertBatch(listOf(program))
 
-            val store = createStore(db, scope)
-            store.catalogProjection.reloadCatalogFromDb(force = true)
+            val created = createStore(db, scope, mainDisp)
+            store = created
+            created.catalogProjection.reloadCatalogFromDb(force = true)
             withTimeout(5_000L) {
-                while (store.uiState.value.visibleChannels.isEmpty()) delay(15L)
+                while (created.uiState.value.visibleChannels.isEmpty()) delay(15L)
             }
 
             fun makeGame(gameId: String, startTs: Long) = GameEventItem(
@@ -426,40 +447,51 @@ class WaveP32A2CoreVmTest {
             )
 
             // A stale search requests a refresh. Keep it from replacing the next case's fixture.
-            store.sports.setSportsForeground(false)
+            created.sports.setSportsForeground(false)
 
             // Case 1: Stale scores (> 300s old) -> must NOT match "Texans"
-            store.mutableUiState.update { cur ->
+            created.mutableUiState.update { cur ->
                 cur.copy(
                     lastScoresRefreshEpochSec = (now - 600L).toDouble(),
                     games = listOf(makeGame("g1", now - 1800L)),
                 )
             }
-            val staleMatches = store.searchLiveNowMatches("Texans")
+            val staleMatches = created.searchLiveNowMatches("Texans")
             assertTrue("Stale scores (>300s) should not corroborate live search match", staleMatches.isEmpty())
 
             // Case 2: Fresh scores, but game startTs is 12 hours old (outside NFL duration + 1h window)
-            store.mutableUiState.update { cur ->
+            created.mutableUiState.update { cur ->
                 cur.copy(
                     lastScoresRefreshEpochSec = (now - 30L).toDouble(),
                     games = listOf(makeGame("g2", now - 12 * 3600L)),
                 )
             }
-            val expiredGameMatches = store.searchLiveNowMatches("Texans")
+            val expiredGameMatches = created.searchLiveNowMatches("Texans")
             assertTrue("Out-of-window game should not corroborate live search match", expiredGameMatches.isEmpty())
 
             // Case 3: Fresh scores and in-window game -> matches!
-            store.mutableUiState.update { cur ->
+            created.mutableUiState.update { cur ->
                 cur.copy(
                     lastScoresRefreshEpochSec = (now - 30L).toDouble(),
                     games = listOf(makeGame("g3", now - 1800L)),
                 )
             }
-            val freshMatches = store.searchLiveNowMatches("Texans")
+            val freshMatches = created.searchLiveNowMatches("Texans")
             assertEquals(1, freshMatches.size)
             assertEquals(channel.channelId, freshMatches[0].channel.channelId)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExec.shutdownNow()
+            }
         }
     }
 
@@ -470,7 +502,10 @@ class WaveP32A2CoreVmTest {
     @Test
     fun p50_rebuildEpgAndSportsIndex_skipsRedundantRebuildOnFreshForegroundReturn() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-p50-main")
+        Dispatchers.setMain(mainDisp)
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val now = System.currentTimeMillis() / 1000L
             val src = source(id = "s1", name = "Live")
@@ -494,30 +529,43 @@ class WaveP32A2CoreVmTest {
             db.channelDao().insertBatch(listOf(ch))
             db.epgProgramDao().insertBatch(listOf(prog))
 
-            val store = createStore(db, scope)
-            store.hostLifecycle.isHostForeground = true
-            store.catalogProjection.reloadCatalogFromDb(force = true)
+            val created = createStore(db, scope, mainDisp)
+            store = created
+            created.hostLifecycle.isHostForeground = true
+            created.catalogProjection.reloadCatalogFromDb(force = true)
             withTimeout(5_000L) {
-                while (store.uiState.value.visibleChannels.isEmpty()) delay(15L)
+                while (created.uiState.value.visibleChannels.isEmpty()) delay(15L)
             }
-            store.epgGuide.rebuildEpgAndSportsIndex(fromForeground = false)
+            created.epgGuide.rebuildEpgAndSportsIndex(fromForeground = false)
             withTimeout(5_000L) {
-                while (store.uiState.value.epgByChannelId.isEmpty() || store.sports.catalogIndex == null) {
+                while (created.uiState.value.epgByChannelId.isEmpty() || created.sports.catalogIndex == null) {
                     delay(20L)
                 }
             }
-            val firstCatalogIndex = store.sports.catalogIndex
+            val firstCatalogIndex = created.sports.catalogIndex
             assertNotNull(firstCatalogIndex)
 
             // Fresh foreground return (<5 min, unchanged revisions) should keep the exact same CatalogIndex instance
-            store.epgGuide.rebuildEpgAndSportsIndex(fromForeground = true)
+            created.epgGuide.rebuildEpgAndSportsIndex(fromForeground = true)
+            withContext(mainDisp) {}
             delay(100L)
             assertTrue(
                 "Fresh foreground rebuild should reuse existing CatalogIndex without rebuilding",
-                store.sports.catalogIndex === firstCatalogIndex,
+                created.sports.catalogIndex === firstCatalogIndex,
             )
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExec.shutdownNow()
+            }
         }
     }
 
@@ -528,17 +576,21 @@ class WaveP32A2CoreVmTest {
     @Test
     fun m133_deepLink_waitsForFullCatalogProjectionBeforeRejectingMissingChannel() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m133-main")
+        Dispatchers.setMain(mainDisp)
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
-            val store = createStore(db, scope)
-            store.hostLifecycle.isHostForeground = true
+            val created = createStore(db, scope, mainDisp)
+            store = created
+            created.hostLifecycle.isHostForeground = true
             val dummyCachedCh = ChannelEntity(
                 channelId = "ch-cached",
                 sourceId = "s1",
                 streamRef = "https://example.com/cached.ts",
                 title = "Cached",
             )
-            store.mutableUiState.update { cur ->
+            created.mutableUiState.update { cur ->
                 cur.copy(
                     sources = listOf(source(id = "s1")),
                     allEnabledChannels = listOf(dummyCachedCh),
@@ -548,25 +600,42 @@ class WaveP32A2CoreVmTest {
                 )
             }
             // catalogProjectionGen is still 0 (only startup cache loaded, not full DB projection)
-            assertEquals(0L, store.catalogProjection.catalogProjectionGen.get())
-            store.deepLinks.handleDeepLinkChannel("ch-missing")
+            assertEquals(0L, created.catalogProjection.catalogProjectionGen.get())
+            withContext(mainDisp) {
+                created.deepLinks.handleDeepLinkChannel("ch-missing")
+            }
             assertNotNull(
                 "Pending deep link must remain queued while catalogProjectionGen == 0",
-                store.deepLinks.pendingDeepLink,
+                created.deepLinks.pendingDeepLink,
             )
 
             // Starting projection is not publication. The startup cache is still incomplete.
-            store.catalogProjection.catalogProjectionGen.incrementAndGet()
-            store.deepLinks.maybeExecutePendingDeepLink()
-            assertNotNull(store.deepLinks.pendingDeepLink)
-            store.mutableUiState.update { it.copy(catalogFromDatabase = true) }
-            store.deepLinks.maybeExecutePendingDeepLink()
+            created.catalogProjection.catalogProjectionGen.incrementAndGet()
+            withContext(mainDisp) {
+                created.deepLinks.maybeExecutePendingDeepLink()
+            }
+            assertNotNull(created.deepLinks.pendingDeepLink)
+            created.mutableUiState.update { it.copy(catalogFromDatabase = true) }
+            withContext(mainDisp) {
+                created.deepLinks.maybeExecutePendingDeepLink()
+            }
             assertNull(
                 "Pending deep link should be cleared once full DB catalog has loaded without the channel",
-                store.deepLinks.pendingDeepLink,
+                created.deepLinks.pendingDeepLink,
             )
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExec.shutdownNow()
+            }
         }
     }
 
@@ -575,8 +644,10 @@ class WaveP32A2CoreVmTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun m104_missedBannerAutoDismissesWithoutAckDoesNotRepopAndDoesNotBlockOnTimeReminder() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun m104_missedBannerAutoDismissesWithoutAckDoesNotRepopAndDoesNotBlockOnTimeReminder() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        var controller: ReminderController? = null
         try {
             val nowSec = 1_700_000_000L
             val ch = ChannelEntity(
@@ -603,7 +674,7 @@ class WaveP32A2CoreVmTest {
                 fired = false,
             )
             val ui = FakeUi(MainUiState(reminders = listOf(missedReminder)))
-            val firedIds = mutableListOf<String>()
+            val firedIds = CopyOnWriteArrayList<String>()
             val store = object : ReminderStore {
                 override suspend fun pruneExpired(cutoffSec: Long) = Unit
                 override suspend fun getById(reminderId: String): ReminderEntity? =
@@ -631,8 +702,8 @@ class WaveP32A2CoreVmTest {
                 override fun registerForegroundHandler(handler: ((String) -> Boolean)?) = Unit
                 override var activeBannerReminderId: String? = null
             }
-            val toasts = ToastController(scope, mainImmediate = Dispatchers.Unconfined)
-            val controller = ReminderController(
+            val toasts = ToastController(scope, mainImmediate = dispatcher)
+            val created = ReminderController(
                 parent = scope,
                 ui = ui,
                 host = host,
@@ -640,29 +711,28 @@ class WaveP32A2CoreVmTest {
                 alarms = alarms,
                 toasts = toasts,
                 strings = FakeStrings,
-                ioDispatcher = Dispatchers.Default,
-                mainImmediate = Dispatchers.Unconfined,
+                ioDispatcher = dispatcher,
+                mainImmediate = dispatcher,
                 nowMs = { nowSec * 1000L },
                 missedBannerAutoDismissMs = 120L,
                 watcherPollIntervalMs = 40L,
             )
+            controller = created
 
             // 1. Trigger missed banner via watcher -> auto-dismisses after 120ms without ack AND does not re-pop
-            controller.startReminderWatcher()
-            withTimeout(2_000L) {
-                while (ui.flow.value.activeReminderBanner?.reminder?.reminderId != "rem-missed") {
-                    delay(10L)
-                }
-            }
+            created.startReminderWatcher()
+            runCurrent()
+            assertEquals("rem-missed", ui.flow.value.activeReminderBanner?.reminder?.reminderId)
             assertTrue(ui.flow.value.activeReminderBanner!!.missed)
-            withTimeout(2_000L) {
-                while (ui.flow.value.activeReminderBanner != null) {
-                    delay(10L)
-                }
-            }
+
+            advanceTimeBy(121L)
+            runCurrent()
+            assertNull(ui.flow.value.activeReminderBanner)
             assertTrue("Auto-dismissed missed banner must NOT markFired", firedIds.isEmpty())
-            // Wait > 2 watcher ticks to verify the auto-dismissed missed banner is NOT re-popped
-            delay(150L)
+
+            // Advance > 2 watcher ticks in virtual time to verify the auto-dismissed missed banner is NOT re-popped
+            advanceTimeBy(120L)
+            runCurrent()
             assertNull("Auto-dismissed missed banner must not re-pop on subsequent watcher ticks", ui.flow.value.activeReminderBanner)
 
             // 2. Active missed banner is superseded immediately by a newly due on-time reminder
@@ -676,15 +746,15 @@ class WaveP32A2CoreVmTest {
                     ),
                 )
             }
-            withTimeout(2_000L) {
-                while (ui.flow.value.activeReminderBanner?.reminder?.reminderId != "rem-ontime") {
-                    delay(10L)
-                }
-            }
+            advanceTimeBy(45L)
+            runCurrent()
+            assertEquals("rem-ontime", ui.flow.value.activeReminderBanner?.reminder?.reminderId)
             assertFalse("On-time reminder should supersede missed banner", ui.flow.value.activeReminderBanner!!.missed)
-            controller.stopWatcher()
         } finally {
-            scope.cancel()
+            controller?.stopWatcher()
+            withContext(NonCancellable) {
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
         }
     }
 
@@ -694,15 +764,16 @@ class WaveP32A2CoreVmTest {
 
     @Test
     fun m156_stopLanOnboardingIfGeneration_clearsLanSetupEvenWhenEndpointIncrementsGenOnStop() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m156-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         try {
             val ui = FakeUi()
-            val toasts = ToastController(scope, mainImmediate = Dispatchers.Unconfined)
-            var gen = 0L
-            var running = false
+            val toasts = ToastController(scope, mainImmediate = mainDisp)
+            val gen = AtomicLong(0L)
+            val running = AtomicBoolean(false)
             val fakeEndpoint = object : LanOnboardingEndpoint {
-                override val isRunning: Boolean get() = running
-                override val currentGeneration: Long get() = gen
+                override val isRunning: Boolean get() = running.get()
+                override val currentGeneration: Long get() = gen.get()
                 override val boundHostIp: String = "192.168.1.50"
                 override val activePin: String = "1234"
                 override val certificateFingerprint: String = "AA:BB"
@@ -715,17 +786,17 @@ class WaveP32A2CoreVmTest {
                     cloneExportMode: Boolean,
                     cloneIncludeCredentials: Boolean,
                 ): Int {
-                    gen += 1L
-                    running = true
+                    gen.incrementAndGet()
+                    running.set(true)
                     return port
                 }
                 override fun stop(notifyTimeout: Boolean) {
                     // Matches LanOnboardingServer.stopLocked(): increments generation AND clears running
-                    gen += 1L
-                    running = false
+                    gen.incrementAndGet()
+                    running.set(false)
                 }
                 override fun stopIfGeneration(expectedGen: Long, notifyTimeout: Boolean) {
-                    if (gen == expectedGen) stop(notifyTimeout)
+                    if (gen.get() == expectedGen) stop(notifyTimeout)
                 }
             }
             val lanPlatform = object : LanPlatform {
@@ -757,8 +828,8 @@ class WaveP32A2CoreVmTest {
                 toasts = toasts,
                 strings = FakeStrings,
                 editorHandlerFactory = { null },
-                ioDispatcher = Dispatchers.Default,
-                mainImmediate = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
             )
 
             controller.startLanOnboarding()
@@ -778,7 +849,11 @@ class WaveP32A2CoreVmTest {
             assertFalse("endpoint must be stopped", fakeEndpoint.isRunning)
             assertEquals("endpoint generation must have incremented on stop", startedGen + 1L, fakeEndpoint.currentGeneration)
         } finally {
-            scope.cancel()
+            withContext(NonCancellable) {
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -788,29 +863,30 @@ class WaveP32A2CoreVmTest {
 
     @Test
     fun m85_jellyfinLibraryDelegate_autoAdvancesAcrossParentalFilteredPages() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            val fetchedStarts = mutableListOf<Int>()
-            val mockHttp = OkHttpClient.Builder()
-                .addInterceptor { chain ->
-                    val req = chain.request()
-                    val startIdx = req.url.queryParameter("StartIndex")?.toIntOrNull() ?: 0
-                    fetchedStarts += startIdx
-                    val body = when (startIdx) {
-                        0 -> """{"Items":[{"Id":"r1","Name":"Adult 1","Type":"Movie","OfficialRating":"R"}],"TotalRecordCount":180}"""
-                        1 -> """{"Items":[{"Id":"r2","Name":"Adult 2","Type":"Movie","OfficialRating":"NC-17"}],"TotalRecordCount":180}"""
-                        2 -> """{"Items":[{"Id":"g1","Name":"Family Film","Type":"Movie","OfficialRating":"G"}],"TotalRecordCount":180}"""
-                        else -> """{"Items":[],"TotalRecordCount":180}"""
-                    }
-                    Response.Builder()
-                        .request(req)
-                        .protocol(Protocol.HTTP_1_1)
-                        .code(200)
-                        .message("OK")
-                        .body(body.toResponseBody("application/json".toMediaType()))
-                        .build()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m85-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val fetchedStarts = CopyOnWriteArrayList<Int>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val startIdx = req.url.queryParameter("StartIndex")?.toIntOrNull() ?: 0
+                fetchedStarts += startIdx
+                val body = when (startIdx) {
+                    0 -> """{"Items":[{"Id":"r1","Name":"Adult 1","Type":"Movie","OfficialRating":"R"}],"TotalRecordCount":180}"""
+                    1 -> """{"Items":[{"Id":"r2","Name":"Adult 2","Type":"Movie","OfficialRating":"NC-17"}],"TotalRecordCount":180}"""
+                    2 -> """{"Items":[{"Id":"g1","Name":"Family Film","Type":"Movie","OfficialRating":"G"}],"TotalRecordCount":180}"""
+                    else -> """{"Items":[],"TotalRecordCount":180}"""
                 }
-                .build()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        try {
             val jellyfinClient = JellyfinClient(mockHttp)
             val cfg = JellyfinConfig(
                 enabled = true,
@@ -884,11 +960,11 @@ class WaveP32A2CoreVmTest {
                 platform = fakePlatform,
                 secretStore = secrets,
                 configMutex = Mutex(),
-                toasts = ToastController(scope, mainImmediate = Dispatchers.Unconfined),
+                toasts = ToastController(scope, mainImmediate = mainDisp),
                 strings = FakeStrings,
                 clientFactory = { jellyfinClient },
-                ioDispatcher = Dispatchers.Default,
-                mainImmediate = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
                 prefs = null,
             )
             val delegate = JellyfinLibraryDelegate(ctx)
@@ -898,12 +974,17 @@ class WaveP32A2CoreVmTest {
                     delay(15L)
                 }
             }
-            assertEquals(listOf(0, 1, 2), fetchedStarts)
+            assertEquals(listOf(0, 1, 2), fetchedStarts.toList())
             assertEquals(listOf("g1"), ui.flow.value.jellyfin.browseItems.map { it.id })
             assertEquals(3, ui.flow.value.jellyfin.browseNextStartIndex)
             assertTrue(ui.flow.value.jellyfin.browseHasMore)
         } finally {
-            scope.cancel()
+            withContext(NonCancellable) {
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            mockHttp.shutdownForTest()
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 
@@ -914,13 +995,16 @@ class WaveP32A2CoreVmTest {
     @Test
     fun m105_catchupSave_pausesWhenSingleConnectionViewerCapacityIsSaturated() = runBlocking {
         val db = newInMemoryDb()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m105-main")
+        Dispatchers.setMain(mainDisp)
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val tempDir = File(System.getProperty("java.io.tmpdir"), "dialbird-m105-${System.nanoTime()}").apply { mkdirs() }
         val viewerOwner = Any()
+        var store: DialbirdStore? = null
         try {
             val now = System.currentTimeMillis() / 1000L
             val src = source(
-                id = "s-single",
+                id = "s-single-m105",
                 name = "SingleConn",
                 type = SourceType.XTREAM,
                 maxConnections = 1,
@@ -960,52 +1044,54 @@ class WaveP32A2CoreVmTest {
                 ),
             )
             val dlPlatform = JvmVodDownloadPlatformHost(tempDir.absolutePath)
-            val store = createStore(
+            val created = createStore(
                 db = db,
                 scope = scope,
+                mainImmediate = mainDisp,
                 prefs = prefs,
                 secrets = secrets,
                 vodDownloadPlatform = dlPlatform,
             )
-            store.catalogProjection.reloadCatalogFromDb(force = true)
+            store = created
+            created.catalogProjection.reloadCatalogFromDb(force = true)
             withTimeout(5_000L) {
                 while (
-                    store.uiState.value.visibleChannels.isEmpty() ||
-                    store.uiState.value.sources.isEmpty() ||
-                    store.uiState.value.isProfileSelectionRequired
+                    created.uiState.value.visibleChannels.isEmpty() ||
+                    created.uiState.value.sources.isEmpty() ||
+                    created.uiState.value.isProfileSelectionRequired
                 ) {
                     delay(15L)
                 }
             }
-            store.mutableUiState.update { cur ->
+            created.mutableUiState.update { cur ->
                 cur.copy(
                     iptvVodEnabled = true,
                     onboardingCompleted = true,
                     showOnboardingOverlay = false,
                 )
             }
-            val stDiag = store.uiState.value
+            val stDiag = created.uiState.value
             assertTrue(
                 "Catch-up archive must be eligible before save " +
                     "(showOnDemand=${stDiag.showOnDemandTab}, restricted=${stDiag.isMutationRestricted}, " +
                     "profileReq=${stDiag.isProfileSelectionRequired}, profile=${stDiag.activeProfile.id}, " +
                     "sources=${stDiag.sources.size}, channels=${stDiag.visibleChannels.size})",
-                store.canSaveCatchup(ch, prog),
+                created.canSaveCatchup(ch, prog),
             )
 
             // Occupy the single provider connection with an active viewer
             val quota = ProviderQuota.forSource(src.id, listOf(src), emptyMap())
             assertTrue(StreamCapacity.device.watch(viewerOwner, quota, { true }) {})
 
-            store.saveCatchup(ch, prog)
+            created.saveCatchup(ch, prog)
             withTimeout(3_000L) {
                 while (true) {
-                    val rows = db.vodDownloadDao().getForProfile(store.uiState.value.activeProfile.id)
+                    val rows = db.vodDownloadDao().getForProfile(created.uiState.value.activeProfile.id)
                     if (rows.isNotEmpty() && rows[0].status == VodDownloadEntity.STATUS_PAUSED) break
                     delay(20L)
                 }
             }
-            val saved = db.vodDownloadDao().getForProfile(store.uiState.value.activeProfile.id).single()
+            val saved = db.vodDownloadDao().getForProfile(created.uiState.value.activeProfile.id).single()
             assertEquals(
                 "Catch-up save under viewer capacity contention should PAUSE rather than FAIL",
                 VodDownloadEntity.STATUS_PAUSED,
@@ -1013,8 +1099,19 @@ class WaveP32A2CoreVmTest {
             )
         } finally {
             StreamCapacity.device.release(viewerOwner)
-            closeDatabaseAfterWork(scope, db)
-            tempDir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                tempDir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExec.shutdownNow()
+            }
         }
     }
 }

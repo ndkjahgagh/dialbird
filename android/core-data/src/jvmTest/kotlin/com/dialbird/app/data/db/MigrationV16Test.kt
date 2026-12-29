@@ -1,14 +1,11 @@
 package com.dialbird.app.data.db
 
-import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.room.useReaderConnection
 import androidx.sqlite.execSQL
 import com.dialbird.app.data.ingest.XmltvStreamParser
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.runBlocking
 import okio.Buffer
-import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -16,79 +13,76 @@ import kotlin.test.assertTrue
 
 class MigrationV16Test {
     @Test
-    fun migration15To16AddsColumnsDropsRedundantIndexAndClearsValidators() {
-        val schema15 = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/15.json").readText()
-        val entities = Json.parseToJsonElement(schema15).jsonObject["database"]!!.jsonObject["entities"]!!.jsonArray
-        val driver = BundledSQLiteDriver()
-        driver.open(":memory:").use { db ->
-            val tables = listOf(
-                "playlist_sources",
-                "extra_epg_sources",
-                "epg_programs",
-                "epg_programs_staging",
-                "channel_prefs",
-                "vod_downloads",
-                "auto_dvr_rules",
-            )
-            for (name in tables) {
-                val e = entities.first { it.jsonObject["tableName"]!!.jsonPrimitive.content == name }.jsonObject
-                db.execSQL(e["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", name))
-                e["indices"]?.jsonArray?.forEach { idxObj ->
-                    val sql = idxObj.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", name)
-                    db.execSQL(sql)
+    fun migration15To16AddsColumnsDropsRedundantIndexAndClearsValidators() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-mig-v16-").toFile()
+        val dbFile = dir.resolve("dialbird.db")
+        try {
+            createSchemaDatabase(dbFile, 15) { conn ->
+                conn.execSQL(
+                    "INSERT INTO playlist_sources (id, name, sourceType, classificationMode, priority, maxConnections, " +
+                        "includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, " +
+                        "lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount, lastSyncError, playlistEtag, " +
+                        "playlistLastModified, epgEtag, epgLastModified, serverTimezone) " +
+                        "VALUES ('s1', 'S1', 'M3U_PLAYLIST', 'RAW_PROVIDER_SMART_FILTER', 0, 1, 1, 0, '', 0, 1, 0, 0, 0, '', '', '', 'etag-15', 'lm-15', '')",
+                )
+                conn.execSQL(
+                    "INSERT INTO extra_epg_sources (id, name, epgUrl, enabled, etag, lastSyncEpochSec, programCount, lastError) " +
+                        "VALUES ('e1', 'E1', 'https://example.invalid/epg.xml', 1, 'extra-15', 0, 0, NULL)",
+                )
+                val beforeIndexes = buildSet {
+                    conn.prepare("PRAGMA index_list(`epg_programs`)").use { stmt ->
+                        while (stmt.step()) add(stmt.getText(1))
+                    }
                 }
+                assertTrue("index_epg_programs_sourceId" in beforeIndexes)
             }
-            db.execSQL(
-                "INSERT INTO playlist_sources (id, name, sourceType, classificationMode, priority, maxConnections, " +
-                    "includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, " +
-                    "lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount, lastSyncError, playlistEtag, " +
-                    "playlistLastModified, epgEtag, epgLastModified, serverTimezone) " +
-                    "VALUES ('s1', 'S1', 'M3U_PLAYLIST', 'RAW_PROVIDER_SMART_FILTER', 0, 1, 1, 0, '', 0, 1, 0, 0, 0, '', '', '', 'etag-15', 'lm-15', '')",
-            )
-            db.execSQL(
-                "INSERT INTO extra_epg_sources (id, name, epgUrl, enabled, etag, lastSyncEpochSec, programCount, lastError) " +
-                    "VALUES ('e1', 'E1', 'https://example.invalid/epg.xml', 1, 'extra-15', 0, 0, NULL)",
-            )
 
-            // Confirm redundant index existed in v15 before migration.
-            fun indexNames(): Set<String> = buildSet {
-                db.prepare("PRAGMA index_list(`epg_programs`)").use { stmt ->
-                    while (stmt.step()) add(stmt.getText(1))
+            // Open via Room so MIGRATION_15_16..latest and Room schema identity validation execute.
+            val db = DialbirdDatabase.buildJvmDatabase(dbFile)
+            try {
+                assertTrue(DialbirdDatabase.runIntegrityQuickCheck(db).ok)
+                val epgCols = mutableSetOf<String>()
+                val stgCols = mutableSetOf<String>()
+                val prefCols = mutableSetOf<String>()
+                val dlCols = mutableSetOf<String>()
+                val ruleCols = mutableSetOf<String>()
+                val afterIndexes = mutableSetOf<String>()
+                db.useReaderConnection { conn ->
+                    suspend fun collectCols(table: String, dst: MutableSet<String>) {
+                        conn.usePrepared("PRAGMA table_info(`$table`)") { stmt ->
+                            while (stmt.step()) dst += stmt.getText(1)
+                        }
+                    }
+                    collectCols("epg_programs", epgCols)
+                    collectCols("epg_programs_staging", stgCols)
+                    collectCols("channel_prefs", prefCols)
+                    collectCols("vod_downloads", dlCols)
+                    collectCols("auto_dvr_rules", ruleCols)
+                    conn.usePrepared("PRAGMA index_list(`epg_programs`)") { stmt ->
+                        while (stmt.step()) afterIndexes += stmt.getText(1)
+                    }
                 }
-            }
-            assertTrue("index_epg_programs_sourceId" in indexNames())
-
-            DialbirdDatabase.MIGRATION_15_16.migrate(db)
-
-            fun columnsOf(table: String): Set<String> = buildSet {
-                db.prepare("PRAGMA table_info(`$table`)").use { stmt ->
-                    while (stmt.step()) add(stmt.getText(1))
+                for (col in listOf("contentRating", "isPreviouslyShown", "isPremiere", "originalAirDate")) {
+                    assertTrue(col in epgCols, "Missing $col in epg_programs")
+                    assertTrue(col in stgCols, "Missing $col in epg_programs_staging")
                 }
-            }
-            val epgCols = columnsOf("epg_programs")
-            val stgCols = columnsOf("epg_programs_staging")
-            for (col in listOf("contentRating", "isPreviouslyShown", "isPremiere", "originalAirDate")) {
-                assertTrue(col in epgCols, "Missing $col in epg_programs")
-                assertTrue(col in stgCols, "Missing $col in epg_programs_staging")
-            }
-            assertTrue("backupChannelIdsJson" in columnsOf("channel_prefs"))
-            val dlCols = columnsOf("vod_downloads")
-            assertTrue("localPosterPath" in dlCols)
-            assertTrue("localBackdropPath" in dlCols)
-            val ruleCols = columnsOf("auto_dvr_rules")
-            for (col in listOf("newOnly", "recurrenceRule", "recurrenceStartMinutes", "recurrenceDurationMinutes")) {
-                assertTrue(col in ruleCols, "Missing $col in auto_dvr_rules")
-            }
+                assertTrue("backupChannelIdsJson" in prefCols)
+                assertTrue("localPosterPath" in dlCols)
+                assertTrue("localBackdropPath" in dlCols)
+                for (col in listOf("newOnly", "recurrenceRule", "recurrenceStartMinutes", "recurrenceDurationMinutes")) {
+                    assertTrue(col in ruleCols, "Missing $col in auto_dvr_rules")
+                }
+                // P136: redundant sourceId-only index dropped, covering feedKey index retained.
+                assertFalse("index_epg_programs_sourceId" in afterIndexes)
+                assertTrue("index_epg_programs_sourceId_feedKey_startEpochSec_endEpochSec" in afterIndexes)
 
-            // P136: redundant sourceId-only index dropped, covering feedKey index retained.
-            val afterIndexes = indexNames()
-            assertFalse("index_epg_programs_sourceId" in afterIndexes)
-            assertTrue("index_epg_programs_sourceId_feedKey_startEpochSec_endEpochSec" in afterIndexes)
-
-            val clearedEtag = db.prepare("SELECT epgEtag FROM playlist_sources WHERE id = 's1'").use { it.step(); it.getText(0) }
-            val clearedExtra = db.prepare("SELECT etag FROM extra_epg_sources WHERE id = 'e1'").use { it.step(); it.getText(0) }
-            assertEquals("", clearedEtag)
-            assertEquals("", clearedExtra)
+                assertEquals("", db.playlistSourceDao().getById("s1")?.epgEtag)
+                assertEquals("", db.extraEpgSourceDao().getById("e1")?.etag)
+            } finally {
+                db.close()
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 

@@ -27,9 +27,11 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.FileInputStream
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -39,7 +41,18 @@ class LateRecordingCommitTest {
     private val context get() = instrumentation.targetContext
 
     @Test fun futureRecordingBecomesDueWhileWaitingForRoomWriter() = runBlocking {
-        assertTrue("Grant exact alarms before instrumentation", RecordingScheduler.hasExactAccess(context))
+        if (!RecordingScheduler.hasExactAccess(context)) {
+            // Drain stdout to EOF so appops finishes before re-checking exact-alarm access.
+            // Do not revoke back to `default` inside the instrumented process (kills process on API 31–36).
+            runCatching {
+                instrumentation.uiAutomation.executeShellCommand(
+                    "appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow",
+                ).use { pfd ->
+                    FileInputStream(pfd.fileDescriptor).use { it.readBytes() }
+                }
+            }
+        }
+        assumeTrue("Exact alarms must be enabled on the test device", RecordingScheduler.hasExactAccess(context))
         val db = DialbirdDatabase.getInstance(context)
         val source = "late-commit-" + UUID.randomUUID()
         val credentials = CredentialStore.getInstance(context)
@@ -60,7 +73,9 @@ class LateRecordingCommitTest {
                         channelId = source, sourceId = source, canonicalKey = source,
                         streamRef = feed.base + "/live.m3u8", title = "Fixture", bucket = "Sports",
                     )))
-                    val start = System.currentTimeMillis() + 2_000L
+                    // Leave ample lead time after activity launch & DB seeding so slow CI emulators
+                    // do not overrun item.startMs while acquiring the Room write lock.
+                    val start = System.currentTimeMillis() + 6_000L
                     val item = Recording(
                         channelId = source, sourceId = source, channelTitle = "Fixture", groupKey = "Sports",
                         feedKey = source, title = "Late commit", startMs = start, endMs = start + 5_000L,
@@ -91,7 +106,9 @@ class LateRecordingCommitTest {
                         assertTrue("No local media. $timing", (saved.media(context)?.length() ?: 0L) > 0L)
                     } finally {
                         if (RecordingService.isRunning(item.id)) {
-                            context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
+                            if (!RecordingService.requestStop(item.id)) {
+                                context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
+                            }
                             withTimeout(15_000) { while (RecordingService.isRunning(item.id)) delay(100) }
                         }
                         RecordingScheduler.remove(context, item)

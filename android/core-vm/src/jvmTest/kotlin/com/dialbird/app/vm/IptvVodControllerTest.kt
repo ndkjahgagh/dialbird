@@ -3,6 +3,7 @@ package com.dialbird.app.vm
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
@@ -283,7 +284,7 @@ class IptvVodControllerTest {
             assertTrue(e.ui.value.iptvVod.categories.isEmpty())
         } finally {
             released.countDown()
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -467,7 +468,7 @@ class IptvVodControllerTest {
             assertEquals(listOf("a", "st_vod:s1:b", "st_vod:s1:c"), vod.items.map { it.id })
             assertFalse(vod.hasMorePages)
         } finally {
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -579,7 +580,7 @@ class IptvVodControllerTest {
             assertSame(e.repos[0], e.vod.repo)
         } finally {
             released.countDown()
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -651,7 +652,7 @@ class IptvVodControllerTest {
             assertEquals(listOf("new.example.com"), e.ui.value.iptvVod.categories.map { it.name })
         } finally {
             release.countDown()
-            http.dispatcher.executorService.shutdownNow()
+            http.shutdownForTest()
         }
     }
 
@@ -722,7 +723,7 @@ class IptvVodControllerTest {
             awaitUntil { crossSource.ui.value.iptvVod.selectedDetail != null && !crossSource.ui.value.iptvVod.isLoadingDetail }
             assertEquals("xc_vod:s1:2600", crossSource.ui.value.iptvVod.selectedDetail?.item?.id)
         } finally {
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -786,7 +787,7 @@ class IptvVodControllerTest {
             assertEquals(VmStringKey.VOD_ERR_LOAD_FAILED.name, e.ui.value.iptvVod.errorMessage)
         } finally {
             released.countDown()
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -844,12 +845,12 @@ class IptvVodControllerTest {
             assertFalse(e.ui.value.iptvVod.isLoadingItems)
         } finally {
             catReleased.countDown()
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
     @Test fun refreshKeepsTheSelectedCategoryWhileItStillExists() = runTest(dispatcher) {
-        var movieCategories = listOf("c1", "c2", "c3")
+        val movieCategories = java.util.concurrent.atomic.AtomicReference(listOf("c1", "c2", "c3"))
         val itemRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
         val mockOkHttp = IptvHttpClient.createGuardedClient(
             upstreamDns = object : Dns {
@@ -861,7 +862,7 @@ class IptvVodControllerTest {
                 fun categories(ids: List<String>) =
                     ids.joinToString(",", "[", "]") { """{"category_id":"$it","category_name":"Name $it","parent_id":0}""" }
                 val body = when (url.queryParameter("action")) {
-                    "get_vod_categories" -> categories(movieCategories)
+                    "get_vod_categories" -> categories(movieCategories.get())
                     "get_series_categories" -> categories(listOf("s9", "c1"))
                     "get_vod_streams" -> {
                         itemRequests += url.queryParameter("category_id").orEmpty()
@@ -908,7 +909,7 @@ class IptvVodControllerTest {
             assertEquals("c3", e.ui.value.iptvVod.selectedCategoryId)
             assertEquals(listOf("c3"), itemRequests.distinct())
 
-            movieCategories = listOf("c1", "c2")
+            movieCategories.set(listOf("c1", "c2"))
             refresh()
             awaitUntil { idle() }
             assertEquals("a category the provider removed falls back to the first", "c1", e.ui.value.iptvVod.selectedCategoryId)
@@ -917,7 +918,7 @@ class IptvVodControllerTest {
             awaitUntil { idle() }
             assertEquals("a new kind starts at its own first category", "s9", e.ui.value.iptvVod.selectedCategoryId)
         } finally {
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 }

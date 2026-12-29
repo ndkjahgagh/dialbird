@@ -96,25 +96,25 @@ class ComposeUiSmokeTest {
     }
 
     @Test
-    fun watchNowHomeAndDialbirdRootRenderOnJvmHeadlessUiTest() = runComposeUiTest {
-        withTestDialbirdStore(
-            channels = listOf(
-                ChannelEntity(
-                    channelId = "ch-news-1",
-                    sourceId = "src-smoke",
-                    streamRef = "https://example.invalid/live/news1.m3u8",
-                    title = "Example News HD",
-                    visibility = "visible",
-                ),
+    fun watchNowHomeAndDialbirdRootRenderOnJvmHeadlessUiTest() = withTestDialbirdStore(
+        channels = listOf(
+            ChannelEntity(
+                channelId = "ch-news-1",
+                sourceId = "src-smoke",
+                streamRef = "https://example.invalid/live/news1.m3u8",
+                title = "Example News HD",
+                visibility = "visible",
             ),
-            sourceId = "src-smoke",
-            sourceName = "Example Source",
-            threadName = "dialbird-ui-smoke-main",
-            tempDirPrefix = "dialbird-shared-ui-smoke-",
-        ) { createdStore, _ ->
-            createdStore.setCountryFilterMode(CountryFilterMode.EXCLUDE_SELECTED)
-            assertEquals(CountryFilterMode.EXCLUDE_SELECTED, createdStore.uiState.value.countryFilterMode)
+        ),
+        sourceId = "src-smoke",
+        sourceName = "Example Source",
+        threadName = "dialbird-ui-smoke-main",
+        tempDirPrefix = "dialbird-shared-ui-smoke-",
+    ) { createdStore, _ ->
+        createdStore.setCountryFilterMode(CountryFilterMode.EXCLUDE_SELECTED)
+        assertEquals(CountryFilterMode.EXCLUDE_SELECTED, createdStore.uiState.value.countryFilterMode)
 
+        runComposeUiTest {
             setContent {
                 val st by createdStore.uiState.collectAsStateMultiplatform()
                 val focusRequester = remember { FocusRequester() }

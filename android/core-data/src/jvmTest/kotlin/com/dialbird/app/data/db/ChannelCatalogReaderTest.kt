@@ -33,7 +33,6 @@ class ChannelCatalogReaderTest {
             assertEquals("Changed", refreshed.last().title)
             assertTrue(refreshed.zipWithNext { a, b -> a.sortOrder < b.sortOrder }.all { it })
             for (row in refreshed.dropLast(1)) assertSame(previous[row.channelId], row)
-            println("catalog=$count shared=" + (count - 1) + " heapLimit=" + Runtime.getRuntime().maxMemory())
         } finally {
             db.close()
             dir.deleteRecursively()

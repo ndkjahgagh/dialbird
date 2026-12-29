@@ -16,12 +16,17 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.w3c.dom.Element
 import java.io.File
 import java.util.Locale
+import javax.xml.parsers.DocumentBuilderFactory
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class Patch391AppAuditFixesTest {
@@ -147,26 +152,36 @@ class Patch391AppAuditFixesTest {
             override fun getApplicationContext(): Context = this
         }
         val controller = DialbirdCastController(context)
-
-        // Initial call without GMS records a failure timestamp and leaves no queued callbacks.
-        controller.initializeIfAllowed(isTvDevice = false) { }
-        assertEquals(0, controller.pendingOnInitializedCountForTest())
-
-        // Subsequent call inside INIT_RETRY_COOLDOWN_MS must return BEFORE enqueuing onReady.
-        controller.initializeIfAllowed(isTvDevice = false) { }
-        assertEquals(0, controller.pendingOnInitializedCountForTest())
-
-        // While an init is in flight, callbacks enqueue cleanly, and release() drains them.
         val inflightController = DialbirdCastController(context)
-        inflightController.setInitInFlightForTest(true)
-        inflightController.initializeIfAllowed(isTvDevice = false) { }
-        assertEquals(1, inflightController.pendingOnInitializedCountForTest())
-        inflightController.release()
-        assertEquals(0, inflightController.pendingOnInitializedCountForTest())
+        try {
+            // Initial call without GMS records a failure timestamp and leaves no queued callbacks.
+            controller.initializeIfAllowed(isTvDevice = false) { }
+            assertEquals(0, controller.pendingOnInitializedCountForTest())
 
-        // Post-release calls must never re-enqueue callbacks.
-        inflightController.initializeIfAllowed(isTvDevice = false) { }
-        assertEquals(0, inflightController.pendingOnInitializedCountForTest())
+            // Arm initInFlight = true before the second call so if INIT_RETRY_COOLDOWN_MS were
+            // broken/removed, initializeIfAllowed would enqueue onReady and return early with count == 1.
+            controller.setInitInFlightForTest(true)
+            controller.initializeIfAllowed(isTvDevice = false) { }
+            assertEquals(
+                "Cooldown must return before enqueuing onReady even when initInFlight is true",
+                0,
+                controller.pendingOnInitializedCountForTest(),
+            )
+
+            // Contrast: without a prior failure cooldown, initInFlight = true enqueues cleanly and release() drains it.
+            inflightController.setInitInFlightForTest(true)
+            inflightController.initializeIfAllowed(isTvDevice = false) { }
+            assertEquals(1, inflightController.pendingOnInitializedCountForTest())
+            inflightController.release()
+            assertEquals(0, inflightController.pendingOnInitializedCountForTest())
+
+            // Post-release calls must never re-enqueue callbacks.
+            inflightController.initializeIfAllowed(isTvDevice = false) { }
+            assertEquals(0, inflightController.pendingOnInitializedCountForTest())
+        } finally {
+            controller.release()
+            inflightController.release()
+        }
     }
 
     @Test
@@ -209,21 +224,43 @@ class Patch391AppAuditFixesTest {
             override fun getApplicationContext(): Context = this
             override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
         }
-
-        assertNull(AppLocaleContext.resolveOverrideLocale(ctx))
-
-        assertEquals("es", AppLocaleContext.writeStoredTag(ctx, "es"))
-        assertEquals(Locale.forLanguageTag("es"), AppLocaleContext.resolveOverrideLocale(ctx))
-        // Repeated read hits the in-memory cache cleanly.
-        assertEquals(Locale.forLanguageTag("es"), AppLocaleContext.resolveOverrideLocale(ctx))
-
-        assertEquals("fr", AppLocaleContext.writeStoredTag(ctx, "fr"))
-        assertEquals(Locale.forLanguageTag("fr"), AppLocaleContext.resolveOverrideLocale(ctx))
+        val cacheField = AppLocaleContext::class.java
+            .getDeclaredField("cachedOverrideLocale")
+            .apply { isAccessible = true }
 
         AppLocaleContext.invalidateCache()
+        assertNull(cacheField.get(AppLocaleContext))
+
+        assertNull(AppLocaleContext.resolveOverrideLocale(ctx))
+        val emptyEntry = cacheField.get(AppLocaleContext)
+        assertNotNull("resolveOverrideLocale must populate in-memory cache", emptyEntry)
+        assertNull(AppLocaleContext.resolveOverrideLocale(ctx))
+        assertSame("Repeated read with unchanged stored tag must hit cached entry", emptyEntry, cacheField.get(AppLocaleContext))
+
+        assertEquals("es", AppLocaleContext.writeStoredTag(ctx, "es"))
+        assertNull("writeStoredTag must invalidate cachedOverrideLocale", cacheField.get(AppLocaleContext))
+        assertEquals(Locale.forLanguageTag("es"), AppLocaleContext.resolveOverrideLocale(ctx))
+        val esEntry = cacheField.get(AppLocaleContext)
+        assertNotNull(esEntry)
+        // Repeated read hits the exact cached instance without rebuilding.
+        assertEquals(Locale.forLanguageTag("es"), AppLocaleContext.resolveOverrideLocale(ctx))
+        assertSame(esEntry, cacheField.get(AppLocaleContext))
+
+        assertEquals("fr", AppLocaleContext.writeStoredTag(ctx, "fr"))
+        assertNull(cacheField.get(AppLocaleContext))
         assertEquals(Locale.forLanguageTag("fr"), AppLocaleContext.resolveOverrideLocale(ctx))
+        val frEntry = cacheField.get(AppLocaleContext)
+        assertNotNull(frEntry)
+
+        AppLocaleContext.invalidateCache()
+        assertNull("invalidateCache must clear cachedOverrideLocale", cacheField.get(AppLocaleContext))
+        assertEquals(Locale.forLanguageTag("fr"), AppLocaleContext.resolveOverrideLocale(ctx))
+        val frRebuiltEntry = cacheField.get(AppLocaleContext)
+        assertNotNull(frRebuiltEntry)
+        assertNotSame("Read after invalidateCache must repopulate a fresh cache entry", frEntry, frRebuiltEntry)
 
         assertEquals("", AppLocaleContext.writeStoredTag(ctx, ""))
+        assertNull(cacheField.get(AppLocaleContext))
         assertNull(AppLocaleContext.resolveOverrideLocale(ctx))
     }
 
@@ -232,18 +269,44 @@ class Patch391AppAuditFixesTest {
         val appDir = DialbirdGlobalStateRule.resolveAppDir()
 
         val proguard = File(appDir, "proguard-rules.pro").readText()
+        val castProviderKeepBlock = Regex(
+            """-keep\s+class\s+com\.dialbird\.app\.cast\.DialbirdCastOptionsProvider\s*\{[^}]*public\s+<init>\(\);[^}]*\}""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
         assertTrue(
-            "Explicit DialbirdCastOptionsProvider <init>() keep is required under R8 Full Mode",
-            proguard.contains("-keep class com.dialbird.app.cast.DialbirdCastOptionsProvider") &&
-                proguard.contains("public <init>();"),
+            "Explicit DialbirdCastOptionsProvider <init>() keep block is required under R8 Full Mode",
+            castProviderKeepBlock.containsMatchIn(proguard),
         )
         assertFalse(proguard.contains("extends androidx.work.ListenableWorker"))
         assertFalse(proguard.contains("-keep class dev.jdtech.mpv.MPVLib { *; }"))
         assertFalse(proguard.contains("-keepclassmembers enum com.hierynomus.**"))
 
-        val manifest = File(appDir, "src/main/AndroidManifest.xml").readText()
-        assertTrue(manifest.contains("android.permission.USE_FINGERPRINT"))
-        assertTrue(manifest.contains("tools:node=\"remove\""))
+        val manifestFile = File(appDir, "src/main/AndroidManifest.xml")
+        val manifestDoc = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+        }.newDocumentBuilder().parse(manifestFile)
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val toolsNs = "http://schemas.android.com/tools"
+        val usesPerms = manifestDoc.getElementsByTagName("uses-permission")
+        var fingerprintEl: Element? = null
+        for (i in 0 until usesPerms.length) {
+            val el = usesPerms.item(i) as Element
+            val name = el.getAttributeNS(androidNs, "name").ifEmpty { el.getAttribute("android:name") }
+            if (name == "android.permission.USE_FINGERPRINT") {
+                fingerprintEl = el
+                break
+            }
+        }
+        assertNotNull("Expected USE_FINGERPRINT removal element in AndroidManifest.xml", fingerprintEl)
+        val fingerprintToolsNode = fingerprintEl!!.getAttributeNS(toolsNs, "node")
+            .ifEmpty { fingerprintEl.getAttribute("tools:node") }
+        assertEquals(
+            "USE_FINGERPRINT element itself must declare tools:node=\"remove\"",
+            "remove",
+            fingerprintToolsNode,
+        )
+
+        val manifest = manifestFile.readText()
         assertFalse(manifest.contains("android:usesCleartextTraffic=\"true\""))
         assertTrue(manifest.contains("tools:ignore=\"ExportedContentProvider\""))
         assertTrue(manifest.contains("<data android:scheme=\"dialbird\" />"))

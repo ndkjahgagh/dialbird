@@ -120,7 +120,7 @@ class MpvSecurityAndTlsTest {
             assertEquals("rtsps://192.168.1.50:322/live" to true, observed[0])
             assertEquals("https://192.168.1.50:32400/video.m3u8" to false, observed[1])
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }
@@ -430,7 +430,7 @@ class MpvSecurityAndTlsTest {
             assertFalse(engine.hasSlot(0))
             assertFalse(engine.isAudioHotplugPollingScheduled)
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

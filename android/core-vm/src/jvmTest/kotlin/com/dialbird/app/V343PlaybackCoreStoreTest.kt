@@ -52,6 +52,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -150,6 +151,7 @@ class V343PlaybackCoreStoreTest {
         val dir = Files.createTempDirectory("dialbird-v343-terminal-error-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         val parentScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val offlineClient = okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()
         var store: DialbirdStore? = null
         val openedUrls = CopyOnWriteArrayList<String>()
         val stopCount = AtomicInteger(0)
@@ -157,7 +159,7 @@ class V343PlaybackCoreStoreTest {
         val engine = object : PlaybackEngine {
             val backingSlots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
             override val slots: StateFlow<Map<Int, PlayerSlotState>> get() = backingSlots
-            var prepCounter = 0L
+            val prepCounter = AtomicLong(0L)
 
             override fun addListener(listener: PlaybackEngineListener) {
                 listeners.add(listener)
@@ -170,7 +172,7 @@ class V343PlaybackCoreStoreTest {
             override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
                 override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                     openedUrls.add(request.url)
-                    prepCounter++
+                    val gen = prepCounter.incrementAndGet()
                     // Mirrors LibMpvPlaybackEngine.emitOpenError: the failure is recorded before any
                     // playWhenReady state is committed for the new open.
                     backingSlots.update { cur ->
@@ -180,7 +182,7 @@ class V343PlaybackCoreStoreTest {
                                 channelId = config.channelId,
                                 status = SlotPlaybackStatus.ERROR,
                                 playWhenReady = failsAfterOpenCommitted,
-                                prepGen = prepCounter,
+                                prepGen = gen,
                                 currentStreamUrl = request.url,
                             )
                         )
@@ -247,9 +249,7 @@ class V343PlaybackCoreStoreTest {
                 )
             }
             val createdStore = DialbirdStore(
-                httpClient = IptvHttpClient(
-                    okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build(),
-                ),
+                httpClient = IptvHttpClient(offlineClient),
                 parentScope = parentScope,
                 prefs = prefs,
                 parental = ParentalControls(prefs),
@@ -310,15 +310,27 @@ class V343PlaybackCoreStoreTest {
             assertEquals(false, errored.singlePlayer.isBuffering)
             assertEquals(true, stopCount.get() > stopsBeforeError, "terminal error must stop the slot")
             // No failover to the backup DNS or retry of the same URL for a terminal failure.
-            delay(1_500)
+            withContext(testDispatcher) {}
+            assertEquals(
+                false,
+                createdStore.jobs.isActive(com.dialbird.app.store.SettingsCoordinator.JOB_ERROR_RECOVERY),
+                "terminal error must not schedule error recovery",
+            )
+            createdStore.jobs.get(com.dialbird.app.store.HostLifecycleCoordinator.JOB_OPEN_SLOT0)?.join()
+            withContext(testDispatcher) {}
             assertEquals(1, openedUrls.size, "terminal errors must not retry/failover: $openedUrls")
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) {
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
+            try {
+                closeDatabaseAfterWork(
+                    scope = parentScope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+                )
+            } finally {
+                offlineClient.shutdownForTest()
+                dir.deleteRecursively()
             }
-            db.close()
-            dir.deleteRecursively()
             Unit
         }
     }

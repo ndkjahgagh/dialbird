@@ -193,7 +193,7 @@ class V343DesktopParentalRelockTest {
             assertEquals(listOf("Parental PIN required", "Copied"), toasts)
         } finally {
             bridge.close()
-            engine.releaseAll()
+            engine.shutdown()
             tempDir.deleteRecursively()
         }
     }

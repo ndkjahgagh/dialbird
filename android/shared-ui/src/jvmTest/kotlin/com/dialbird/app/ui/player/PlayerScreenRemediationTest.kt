@@ -356,84 +356,105 @@ class PlayerScreenRemediationTest {
         onStopRecording: (String) -> Unit = {},
     ): PlayerStoreFixture {
         val originalLocale = Locale.getDefault()
-        Locale.setDefault(Locale.ENGLISH)
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        Dispatchers.setMain(mainDispatcher)
-        val tempDir: File = Files.createTempDirectory("dialbird-player-remediation-").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
-        val parentScope = CoroutineScope(SupervisorJob() + mainDispatcher)
-        val titles = listOf("News One HD", "Sports Two HD", "Sports Three HD", "News Four HD")
-        val channels = titles.take(channelCount).mapIndexed { index, title ->
-            ChannelEntity(
-                channelId = "ch-${index + 1}",
-                sourceId = "src-1",
-                streamRef = "https://example.invalid/live/${index + 1}.m3u8",
-                title = title,
-                bucket = title.substringBefore(' '),
-                visibility = "visible",
-                hasCatchup = hasCatchup,
-                catchupDays = if (hasCatchup) 3 else 0,
-            )
-        }
-        runBlocking {
-            db.playlistSourceDao().upsert(
-                PlaylistSourceEntity(
-                    id = "src-1",
-                    name = "Test Source",
-                    sourceType = SourceType.M3U_PLAYLIST.name,
-                    classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                    maxConnections = channels.size,
-                    enabled = true,
-                ),
-            )
-            db.channelDao().insertBatch(channels)
-        }
-        val prefs = InMemoryPreferencesStore().apply {
-            edit(commit = true) { putBoolean("onboarding_completed", true) }
-        }
-        val engine = RecordingPlaybackEngine(channels.size)
-        val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-            EspnFetchSnapshot(
-                scoreboardEventsByLeague = emptyMap(),
-                teamSchedules = emptyMap(),
-                allEvents = emptyList(),
-                scoresStale = false,
-                lastSuccessEpochSec = 0.0,
-            )
-        }
-        val store = DialbirdStore(
-            parentScope = parentScope,
-            prefs = prefs,
-            parental = ParentalControls(prefs),
-            secretStore = InMemorySecretStore(),
-            dbProvider = { db },
-            playbackEngine = engine,
-            storePlatform = JvmStorePlatformHost(),
-            dvrPlatform = object : DvrPlatform by JvmDvrPlatform(prefs) {
-                override fun stopRecordingService(recordingId: String) = onStopRecording(recordingId)
-            },
-            espnFetcher = noOpEspn,
-            mainImmediate = mainDispatcher,
-        )
-        runBlocking {
-            withTimeout(10_000L) {
-                store.uiState.first { st -> st.visibleChannels.size >= channels.size }
-            }
-        }
-        store.onForegroundStart()
-        return PlayerStoreFixture(store, engine, channels) {
-            store.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope.coroutineContext[Job]?.cancelAndJoin()
+        var mainExecutor: java.util.concurrent.ExecutorService? = null
+        var mainSet = false
+        var tempDir: File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
+        var store: DialbirdStore? = null
+        fun cleanup() {
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
-            runCatching { db.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir.deleteRecursively()
+            runCatching { db?.close() }
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor?.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(originalLocale)
+        }
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
+                .also { mainExecutor = it }
+            val mainDispatcher = executor.asCoroutineDispatcher()
+            Dispatchers.setMain(mainDispatcher)
+            mainSet = true
+            val createdDir: File = Files.createTempDirectory("dialbird-player-remediation-").toFile()
+                .also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db"))
+                .also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+                .also { parentScope = it }
+            val titles = listOf("News One HD", "Sports Two HD", "Sports Three HD", "News Four HD")
+            val channels = titles.take(channelCount).mapIndexed { index, title ->
+                ChannelEntity(
+                    channelId = "ch-${index + 1}",
+                    sourceId = "src-1",
+                    streamRef = "https://example.invalid/live/${index + 1}.m3u8",
+                    title = title,
+                    bucket = title.substringBefore(' '),
+                    visibility = "visible",
+                    hasCatchup = hasCatchup,
+                    catchupDays = if (hasCatchup) 3 else 0,
+                )
+            }
+            runBlocking {
+                openedDb.playlistSourceDao().upsert(
+                    PlaylistSourceEntity(
+                        id = "src-1",
+                        name = "Test Source",
+                        sourceType = SourceType.M3U_PLAYLIST.name,
+                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                        maxConnections = channels.size,
+                        enabled = true,
+                    ),
+                )
+                openedDb.channelDao().insertBatch(channels)
+            }
+            val prefs = InMemoryPreferencesStore().apply {
+                edit(commit = true) { putBoolean("onboarding_completed", true) }
+            }
+            val engine = RecordingPlaybackEngine(channels.size)
+            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
+                EspnFetchSnapshot(
+                    scoreboardEventsByLeague = emptyMap(),
+                    teamSchedules = emptyMap(),
+                    allEvents = emptyList(),
+                    scoresStale = false,
+                    lastSuccessEpochSec = 0.0,
+                )
+            }
+            val createdStore = DialbirdStore(
+                parentScope = activeScope,
+                prefs = prefs,
+                parental = ParentalControls(prefs),
+                secretStore = InMemorySecretStore(),
+                dbProvider = { openedDb },
+                playbackEngine = engine,
+                storePlatform = JvmStorePlatformHost(),
+                dvrPlatform = object : DvrPlatform by JvmDvrPlatform(prefs) {
+                    override fun stopRecordingService(recordingId: String) = onStopRecording(recordingId)
+                },
+                espnFetcher = noOpEspn,
+                mainImmediate = mainDispatcher,
+            ).also { store = it }
+            runBlocking {
+                withTimeout(10_000L) {
+                    createdStore.uiState.first { st -> st.visibleChannels.size >= channels.size }
+                }
+            }
+            createdStore.onForegroundStart()
+            return PlayerStoreFixture(createdStore, engine, channels, ::cleanup)
+        } catch (t: Throwable) {
+            cleanup()
+            throw t
         }
     }
 
@@ -2068,18 +2089,21 @@ class PlayerScreenRemediationTest {
             onNodeWithText("HD").assertIsDisplayed()
             onNodeWithText(clock).assertIsDisplayed()
             mainClock.autoAdvance = false
-            runOnIdle { score = LiveScoreAlert("event", "League", "Final", "") }
-            mainClock.advanceTimeBy(64L)
-            onNodeWithText("Final").assertIsDisplayed()
-            onNodeWithText("HD").assertDoesNotExist()
-            mainClock.advanceTimeBy(400L)
-            runOnIdle { entry = "42" }
-            mainClock.advanceTimeBy(64L)
-            onNodeWithText(number).assertIsDisplayed()
-            onNodeWithText(clock).assertDoesNotExist()
-            onNodeWithText("Final").assertDoesNotExist()
-            onNodeWithText("HD").assertDoesNotExist()
-            mainClock.autoAdvance = true
+            try {
+                runOnIdle { score = LiveScoreAlert("event", "League", "Final", "") }
+                mainClock.advanceTimeBy(64L)
+                onNodeWithText("Final").assertIsDisplayed()
+                onNodeWithText("HD").assertDoesNotExist()
+                mainClock.advanceTimeBy(400L)
+                runOnIdle { entry = "42" }
+                mainClock.advanceTimeBy(64L)
+                onNodeWithText(number).assertIsDisplayed()
+                onNodeWithText(clock).assertDoesNotExist()
+                onNodeWithText("Final").assertDoesNotExist()
+                onNodeWithText("HD").assertDoesNotExist()
+            } finally {
+                mainClock.autoAdvance = true
+            }
             runOnIdle {
                 score = null
                 ui.showOsd = true

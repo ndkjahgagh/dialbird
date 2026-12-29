@@ -144,6 +144,7 @@ internal fun withTestDialbirdStore(
     val originalLocale = Locale.getDefault()
     val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, threadName) }
     val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+    var mainSet = false
     var tempDir: File? = null
     var db: DialbirdDatabase? = null
     var parentScope: CoroutineScope? = null
@@ -151,6 +152,7 @@ internal fun withTestDialbirdStore(
     try {
         Locale.setDefault(Locale.ENGLISH)
         Dispatchers.setMain(mainDispatcher)
+        mainSet = true
         val createdDir = Files.createTempDirectory(tempDirPrefix).toFile().also { tempDir = it }
         val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
         val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -223,16 +225,20 @@ internal fun withTestDialbirdStore(
         if (initialSection != null) createdStore.selectSection(initialSection)
         block(createdStore, engine)
     } finally {
-        store?.onCleared()
-        runBlocking {
-            withContext(NonCancellable) {
-                parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+        runCatching { store?.onCleared() }
+        runCatching {
+            runBlocking {
+                withContext(NonCancellable) {
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
             }
         }
         runCatching { db?.close() }
-        Dispatchers.resetMain()
-        mainExecutor.shutdownNow()
-        tempDir?.deleteRecursively()
+        if (mainSet) {
+            runCatching { Dispatchers.resetMain() }
+        }
+        runCatching { mainExecutor.shutdownNow() }
+        runCatching { tempDir?.deleteRecursively() }
         Locale.setDefault(originalLocale)
     }
 }

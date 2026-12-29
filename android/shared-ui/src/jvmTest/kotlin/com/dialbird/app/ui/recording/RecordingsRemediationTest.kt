@@ -10,6 +10,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
@@ -28,6 +30,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -95,6 +98,8 @@ import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaGlassLightPalette
+import com.dialbird.app.ui.theme.DialbirdPalette
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.vm.core.DvrPlatform
@@ -300,13 +305,32 @@ class RecordingsRemediationTest {
         val originalLocale = Locale.getDefault()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-rec-test-main") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
         var store: DialbirdStore? = null
+        fun cleanup() {
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
+                }
+            }
+            runCatching { db?.close() }
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
+            Locale.setDefault(originalLocale)
+        }
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-rec-remed-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -350,32 +374,10 @@ class RecordingsRemediationTest {
                 db = openedDb,
                 secrets = secrets,
                 dvrPlatform = dvrPlatform,
-                cleanup = {
-                    store?.onCleared()
-                    runBlocking {
-                        withContext(NonCancellable) {
-                            parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                        }
-                    }
-                    runCatching { db?.close() }
-                    Dispatchers.resetMain()
-                    mainExecutor.shutdownNow()
-                    tempDir?.deleteRecursively()
-                    Locale.setDefault(originalLocale)
-                },
+                cleanup = ::cleanup,
             )
         } catch (t: Throwable) {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                }
-            }
-            runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
-            Locale.setDefault(originalLocale)
+            cleanup()
             throw t
         }
     }
@@ -1461,65 +1463,93 @@ class RecordingsRemediationTest {
     }
 
     @Test
-    fun savedPlayerBindsDarkPaletteForUnavailableAndDecodeErrorStatesInLightMode() = runComposeUiTest {
+    fun savedPlayerBindsDarkPaletteForUnavailableAndDecodeErrorStatesInLightMode() {
         val harness = createStoreHarness(isTv = true)
         try {
-            val rec = Recording(
-                id = "rec-d03-dark",
-                channelId = "ch-1",
-                sourceId = "src-1",
-                channelTitle = "News HD",
-                groupKey = "news",
-                feedKey = "news",
-                title = "Missing Recording",
-                startMs = 0L,
-                endMs = 600_000L,
-                status = Recording.COMPLETE,
-            )
-            val fakePlayer = FakeSavedRecordingPlayer(
-                initialState = SavedRecordingPlaybackState(isPlaying = false, hasError = true, playWhenReady = false),
-                autoPlayOnPrepare = false,
-            )
-            var showErrorBranch by mutableStateOf(false)
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
-                val keyboardModeManager = remember {
-                    object : InputModeManager {
-                        override val inputMode: InputMode = InputMode.Keyboard
-                        override fun requestInputMode(inputMode: InputMode): Boolean = true
+            runComposeUiTest {
+                val rec = Recording(
+                    id = "rec-d03-dark",
+                    channelId = "ch-1",
+                    sourceId = "src-1",
+                    channelTitle = "News HD",
+                    groupKey = "news",
+                    feedKey = "news",
+                    title = "Missing Recording",
+                    startMs = 0L,
+                    endMs = 600_000L,
+                    status = Recording.COMPLETE,
+                )
+                val fakePlayer = FakeSavedRecordingPlayer(
+                    initialState = SavedRecordingPlaybackState(isPlaying = false, hasError = true, playWhenReady = false),
+                    autoPlayOnPrepare = false,
+                )
+                var showErrorBranch by mutableStateOf(false)
+                var hostPalette: DialbirdPalette? = null
+                setContent {
+                    val bridge = remember { object : PlatformUiBridge {} }
+                    val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                    val keyboardModeManager = remember {
+                        object : InputModeManager {
+                            override val inputMode: InputMode = InputMode.Keyboard
+                            override fun requestInputMode(inputMode: InputMode): Boolean = true
+                        }
                     }
-                }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardModeManager,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = rec,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                overrideUris = if (showErrorBranch) listOf("file:///corrupt.ts") else emptyList(),
-                                onClose = {},
-                            )
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides true,
+                        LocalInputModeManager provides keyboardModeManager,
+                        LocalDialbirdPlatformUi provides bridge,
+                        LocalSavedRecordingPlayerFactory provides factory,
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                            hostPalette = LocalDialbirdColors.current
+                            Box(Modifier.size(1280.dp, 720.dp)) {
+                                SavedPlayer(
+                                    item = rec,
+                                    viewModel = harness.store,
+                                    profileId = UserProfileEntity.DEFAULT_ID,
+                                    overrideUris = if (showErrorBranch) listOf("file:///corrupt.ts") else emptyList(),
+                                    onClose = {},
+                                )
+                            }
                         }
                     }
                 }
+
+                fun assertDarkCardSurfaceAndReadableLightText(title: String) {
+                    val pixels = onNodeWithText(title).assertIsDisplayed().captureToImage().toPixelMap()
+                    val luminances = buildList(pixels.width * pixels.height) {
+                        for (y in 0 until pixels.height) {
+                            for (x in 0 until pixels.width) {
+                                add(pixels[x, y].luminance())
+                            }
+                        }
+                    }.sorted()
+                    val bgLuminance = luminances[luminances.size / 2]
+                    val inkLuminance = luminances[luminances.size * 99 / 100]
+                    assertTrue(
+                        "Expected dark palette surface behind '$title' in light mode, got bg luminance=$bgLuminance",
+                        bgLuminance < 0.1f,
+                    )
+                    assertTrue(
+                        "Expected light foreground ink for '$title' on dark surface, got ink luminance=$inkLuminance",
+                        inkLuminance > 0.5f,
+                    )
+                    val contrast = (inkLuminance + 0.05f) / (bgLuminance + 0.05f)
+                    assertTrue("Expected readable dark-palette contrast >= 4.5 for '$title', got $contrast", contrast >= 4.5f)
+                }
+
+                mainClock.advanceTimeBy(100L)
+                waitForIdle()
+                assertFalse("Host theme must be light mode", requireNotNull(hostPalette).isDark)
+                assertDarkCardSurfaceAndReadableLightText("Recording unavailable")
+                onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
+
+                showErrorBranch = true
+                mainClock.advanceTimeBy(100L)
+                waitForIdle()
+                assertDarkCardSurfaceAndReadableLightText("Unable to play recording")
+                onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
             }
-
-            mainClock.advanceTimeBy(100L)
-            waitForIdle()
-            onNodeWithText("Recording unavailable").assertIsDisplayed()
-            onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
-
-            showErrorBranch = true
-            mainClock.advanceTimeBy(100L)
-            waitForIdle()
-            onNodeWithText("Unable to play recording").assertIsDisplayed()
-            onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
         } finally {
             harness.cleanup()
         }

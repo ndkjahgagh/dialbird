@@ -27,8 +27,18 @@ class DialbirdMigrationTest {
         DialbirdDatabase::class.java,
     )
 
+    private inline fun withTestDb(dbName: String, block: () -> Unit) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        context.deleteDatabase(dbName)
+        try {
+            block()
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
     @Test
-    fun migrateAll_1To8_preservesSeededSourceRecordingProgressAndRebuildsEpgFts() {
+    fun migrateAll_1To8_preservesSeededSourceRecordingProgressAndRebuildsEpgFts() = withTestDb(TEST_DB) {
         helper.createDatabase(TEST_DB, 1).use { db ->
             db.execSQL(
                 """
@@ -148,6 +158,7 @@ class DialbirdMigrationTest {
     @Test
     fun migrate8To9_preservesProfileScopedDataAndAddsV9TablesAndColumns() {
         val dbName = "dialbird_migration_v8_v9_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 8).use { db ->
             db.execSQL(
                 """
@@ -314,11 +325,13 @@ class DialbirdMigrationTest {
                 assertEquals(8.2, c.getDouble(1), 0.001)
             }
         }
+        }
     }
 
     @Test
     fun migrate9To10_addsPlexColumnsAndOutboxAndRuleTables() {
         val dbName = "dialbird_migration_v9_v10_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 9).use { db ->
             db.execSQL(
                 """
@@ -402,11 +415,13 @@ class DialbirdMigrationTest {
                 assertEquals(1, c.getInt(4))
             }
         }
+        }
     }
 
     @Test
     fun migrate11To12_preservesGuideAndMarksUnknownOwnershipAcrossSources() {
         val name = "dialbird_migration_v11_v12_test.db"
+        withTestDb(name) {
         helper.createDatabase(name, 11).use { db ->
             db.execSQL(
                 "INSERT INTO epg_programs (sourceId,tvgIdLower,startEpochSec,endEpochSec,title,subtitle," +
@@ -436,6 +451,164 @@ class DialbirdMigrationTest {
             db.query("SELECT COUNT(*) FROM epg_programs WHERE sourceId='src_a' AND tvgIdLower='espn.us'").use { c ->
                 assertTrue(c.moveToFirst())
                 assertEquals(3, c.getInt(0))
+            }
+        }
+        }
+    }
+
+    @Test
+    fun migrate12To13_createsStagingTablesPurgesOrphanedStagingAndPreservesLiveRows() {
+        val dbName = "dialbird_migration_v12_v13_test.db"
+        withTestDb(dbName) {
+            helper.createDatabase(dbName, 12).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO playlist_sources (
+                        id, name, sourceType, classificationMode, priority, maxConnections,
+                        includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                        enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                        lastSyncError, playlistEtag, playlistLastModified, epgEtag,
+                        epgLastModified, serverTimezone
+                    ) VALUES (
+                        'src12', 'Main IPTV', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2,
+                        0, 0, '', 0, 1, 1000, 1, 1, '', '', '', '', '', 'UTC'
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO channels (
+                        channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                        logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                        catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                    ) VALUES
+                        ('ch12', 'src12', 'ref12', 'espn.us', 'espn.us', 'ESPN', 'ESPN HD', 'Sports', 'Sports', 'visible', '', 'ESPN', 'ESPN', 'espn', 'espn', 2, 1080, 0, '', 0, '', '', '', 'espn', ' espn ', 0),
+                        ('__stg__ch12', 'src12__staging', 'ref_stg', 'espn.us', 'espn.us', 'ESPN', 'Orphan Staged', 'Sports', 'Sports', 'visible', '', 'ESPN', 'ESPN', 'espn', 'espn', 2, 1080, 0, '', 0, '', '', '', 'orphan', ' orphan ', 0)
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                        "('src12', 'espn.us', 1000, 2000, 'Live Game', '', '', 'Sports', 1, 0, '', 'live game', 0, 101), " +
+                        "('src12__staging', 'espn.us', 1000, 2000, 'Orphan Staged Show', '', '', 'Sports', 0, 0, '', 'orphan staged', 0, 101)",
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                13,
+                true,
+                DialbirdDatabase.MIGRATION_12_13,
+            ).use { dbV13 ->
+                dbV13.query("SELECT channelId, title FROM channels ORDER BY channelId").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("ch12", c.getString(0))
+                    assertEquals("ESPN HD", c.getString(1))
+                    assertFalse("Orphaned legacy staging channel must be purged", c.moveToNext())
+                }
+                dbV13.query("SELECT sourceId, title, feedKey FROM epg_programs").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("src12", c.getString(0))
+                    assertEquals("Live Game", c.getString(1))
+                    assertEquals(101L, c.getLong(2))
+                    assertFalse("Orphaned legacy staging EPG row must be purged", c.moveToNext())
+                }
+                dbV13.execSQL(
+                    """
+                    INSERT INTO channels_staging (
+                        channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                        logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                        catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                    ) VALUES (
+                        'ch12_stg', 'src12__staging', 'ref_stg', '', '', '', 'Staged Row', '', '', 'visible',
+                        '', '', '', '', '', 1, 720, 0, '', 0, '', '', '', '', ' ', 0
+                    )
+                    """.trimIndent(),
+                )
+                dbV13.execSQL(
+                    "INSERT INTO epg_programs_staging (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                        "('src12__staging', 'espn.us', 2000, 3000, 'Staged Game', '', '', 'Sports', 0, 0, '', 'staged game', 0, 101)",
+                )
+                dbV13.query("SELECT title FROM channels_staging WHERE channelId = 'ch12_stg'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("Staged Row", c.getString(0))
+                }
+                dbV13.query("SELECT title FROM epg_programs_staging WHERE sourceId = 'src12__staging'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("Staged Game", c.getString(0))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun migrate13To14_addsCatchupIdAndFeedIndexAndClearsEpgValidators() {
+        val dbName = "dialbird_migration_v13_v14_test.db"
+        withTestDb(dbName) {
+            helper.createDatabase(dbName, 13).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO playlist_sources (
+                        id, name, sourceType, classificationMode, priority, maxConnections,
+                        includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                        enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                        lastSyncError, playlistEtag, playlistLastModified, epgEtag,
+                        epgLastModified, serverTimezone
+                    ) VALUES (
+                        'src13', 'V13 IPTV', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2,
+                        0, 0, '', 0, 1, 1000, 1, 1, '', 'p-etag', 'p-lm', 'e-etag', 'e-lm', 'UTC'
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "INSERT INTO extra_epg_sources (id, name, epgUrl, enabled, etag, lastSyncEpochSec, programCount) VALUES " +
+                        "('ex13', 'Extra 13', 'https://example.invalid/epg.xml', 1, 'extra-etag', 1000, 5)",
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                        "('src13', 'espn.us', 1000, 2000, 'V13 Match', '', '', 'Sports', 1, 0, '', 'v13 match', 0, 55)",
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs_staging (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                        "('src13__staging', 'espn.us', 2000, 3000, 'V13 Staged', '', '', 'Sports', 0, 0, '', 'v13 staged', 0, 55)",
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                14,
+                true,
+                DialbirdDatabase.MIGRATION_13_14,
+            ).use { dbV14 ->
+                dbV14.query("SELECT title, feedKey, catchupId FROM epg_programs WHERE sourceId = 'src13'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("V13 Match", c.getString(0))
+                    assertEquals(55L, c.getLong(1))
+                    assertEquals("", c.getString(2))
+                }
+                dbV14.query("SELECT title, catchupId FROM epg_programs_staging WHERE sourceId = 'src13__staging'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("V13 Staged", c.getString(0))
+                    assertEquals("", c.getString(1))
+                }
+                dbV14.query("SELECT playlistEtag, epgEtag, epgLastModified FROM playlist_sources WHERE id = 'src13'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("p-etag", c.getString(0))
+                    assertEquals("", c.getString(1))
+                    assertEquals("", c.getString(2))
+                }
+                dbV14.query("SELECT etag FROM extra_epg_sources WHERE id = 'ex13'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("", c.getString(0))
+                }
+                val epgIndexes = HashSet<String>()
+                dbV14.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) epgIndexes.add(c.getString(0))
+                }
+                assertTrue("index_epg_programs_sourceId_feedKey_startEpochSec_endEpochSec" in epgIndexes)
             }
         }
     }
@@ -554,6 +727,7 @@ class DialbirdMigrationTest {
     @Test
     fun migrate10To11_addsM3uExtensionColumnsAndClearsM3uValidators() {
         val dbName = "dialbird_migration_v10_v11_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 10).use { db ->
             db.execSQL(
                 """
@@ -604,11 +778,13 @@ class DialbirdMigrationTest {
                 assertEquals("keep-lm", c.getString(2))
             }
         }
+        }
     }
 
     @Test
     fun migrate14To15AddsIsAdultColumnToChannelsAndStaging() {
         val dbName = "dialbird_migration_v14_v15_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 14).use { db ->
             db.execSQL(
                 """
@@ -653,11 +829,135 @@ class DialbirdMigrationTest {
                 assertEquals(0, c.getInt(1))
             }
         }
+        }
+    }
+
+    @Test
+    fun migrate15To16_addsXmltvMetadataBackupChainsOfflineArtAndAutoDvrColumns() {
+        val dbName = "dialbird_migration_v15_v16_test.db"
+        withTestDb(dbName) {
+            helper.createDatabase(dbName, 15).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO playlist_sources (
+                        id, name, sourceType, classificationMode, priority, maxConnections,
+                        includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                        enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                        lastSyncError, playlistEtag, playlistLastModified, epgEtag,
+                        epgLastModified, serverTimezone
+                    ) VALUES (
+                        'src15', 'V15 IPTV', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2,
+                        0, 0, '', 0, 1, 1000, 1, 1, '', 'keep-p', 'keep-plm', 'old-epg', 'old-elm', 'UTC'
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "INSERT INTO extra_epg_sources (id, name, epgUrl, enabled, etag, lastSyncEpochSec, programCount) VALUES " +
+                        "('ex15', 'Extra 15', 'https://example.invalid/epg15.xml', 1, 'old-extra', 1000, 10)",
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId) VALUES " +
+                        "('src15', 'espn.us', 1000, 2000, 'V15 Program', '', '', 'Sports', 1, 0, '', 'v15 program', 0, 7, 'cid-1')",
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs_staging (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId) VALUES " +
+                        "('src15__staging', 'espn.us', 2000, 3000, 'V15 Staged', '', '', 'Sports', 0, 0, '', 'v15 staged', 0, 7, 'cid-2')",
+                )
+                db.execSQL(
+                    "INSERT INTO channel_prefs (channelId, hidden, customEpgTvgId, epgOffsetMinutes, preferredVideoDecoder, " +
+                        "preferredAudioMode, audioOffsetMs, customSortOrder, backupChannelId) VALUES " +
+                        "('ch15', 0, '', 0, 'AUTO', 'AUTO', 0, 0, 'ch15_bak')",
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO vod_downloads (
+                        downloadId, profileId, sourceId, itemKind, itemId, seasonNumber, episodeNumber,
+                        title, subtitle, posterUrl, streamRef, localPath, status, errorDetail
+                    ) VALUES (
+                        'dl15', 'default', 'src15', 'iptv_movie', 'm15', 0, 0,
+                        'V15 Movie', '', '', 'https://example.invalid/m15.mp4', '/tmp/m15.mp4', 'COMPLETED', ''
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "INSERT INTO auto_dvr_rules (id, label, ruleType, matchQuery, channelId, prePaddingMinutes, postPaddingMinutes, enabled, createdAtEpochMs) VALUES " +
+                        "('rule15', 'Sports Rule', 'TITLE', 'Finals', 'ch15', 2, 5, 1, 1700000000000)",
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                16,
+                true,
+                DialbirdDatabase.MIGRATION_15_16,
+            ).use { dbV16 ->
+                dbV16.query(
+                    "SELECT title, catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate FROM epg_programs WHERE sourceId = 'src15'",
+                ).use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("V15 Program", c.getString(0))
+                    assertEquals("cid-1", c.getString(1))
+                    assertEquals("", c.getString(2))
+                    assertEquals(0, c.getInt(3))
+                    assertEquals(0, c.getInt(4))
+                    assertEquals("", c.getString(5))
+                }
+                dbV16.query(
+                    "SELECT title, contentRating, isPreviouslyShown, isPremiere, originalAirDate FROM epg_programs_staging WHERE sourceId = 'src15__staging'",
+                ).use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("V15 Staged", c.getString(0))
+                    assertEquals("", c.getString(1))
+                    assertEquals(0, c.getInt(2))
+                    assertEquals(0, c.getInt(3))
+                    assertEquals("", c.getString(4))
+                }
+                dbV16.query("SELECT backupChannelId, backupChannelIdsJson FROM channel_prefs WHERE channelId = 'ch15'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("ch15_bak", c.getString(0))
+                    assertEquals("[]", c.getString(1))
+                }
+                dbV16.query("SELECT title, localPosterPath, localBackdropPath FROM vod_downloads WHERE downloadId = 'dl15'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("V15 Movie", c.getString(0))
+                    assertEquals("", c.getString(1))
+                    assertEquals("", c.getString(2))
+                }
+                dbV16.query(
+                    "SELECT label, newOnly, recurrenceRule, recurrenceStartMinutes, recurrenceDurationMinutes FROM auto_dvr_rules WHERE id = 'rule15'",
+                ).use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("Sports Rule", c.getString(0))
+                    assertEquals(0, c.getInt(1))
+                    assertEquals("", c.getString(2))
+                    assertEquals(-1, c.getInt(3))
+                    assertEquals(0, c.getInt(4))
+                }
+                dbV16.query("SELECT playlistEtag, epgEtag, epgLastModified FROM playlist_sources WHERE id = 'src15'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("keep-p", c.getString(0))
+                    assertEquals("", c.getString(1))
+                    assertEquals("", c.getString(2))
+                }
+                dbV16.query("SELECT etag FROM extra_epg_sources WHERE id = 'ex15'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("", c.getString(0))
+                }
+                val epgIndexes = HashSet<String>()
+                dbV16.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) epgIndexes.add(c.getString(0))
+                }
+                assertFalse("index_epg_programs_sourceId" in epgIndexes)
+            }
+        }
     }
 
     @Test
     fun migrate16To17DropsUnusedChannelIndexesAndKeepsChannels() {
         val dbName = "dialbird_migration_v16_v17_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 16).use { db ->
             db.execSQL(
                 """
@@ -699,11 +999,13 @@ class DialbirdMigrationTest {
                 assertEquals("fox", c.getString(2))
             }
         }
+        }
     }
 
     @Test
     fun migrate17To18KeepsWatchProgressAndLeavesItsRatingBlank() {
         val dbName = "dialbird_migration_v17_v18_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 17).use { db ->
             db.execSQL(
                 "INSERT INTO playback_progress (itemKey, itemType, itemId, title, channelId, positionMs, durationMs, updatedAtEpochMs, profileId) " +
@@ -726,11 +1028,13 @@ class DialbirdMigrationTest {
                 assertEquals("", c.getString(4))
             }
         }
+        }
     }
 
     @Test
     fun migrate18To19DropsUnusedIndexesAndKeepsTheGuide() {
         val dbName = "dialbird_migration_v18_v19_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 18).use { db ->
             db.execSQL(
                 "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
@@ -754,11 +1058,13 @@ class DialbirdMigrationTest {
                 assertEquals(0, c.getInt(1))
             }
         }
+        }
     }
 
     @Test
     fun migrate19To20ReplacesEpgIndexesAddsRawLineupDigestAndKeepsRows() {
         val dbName = "dialbird_migration_v19_v20_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 19).use { db ->
             val v19Indexes = HashSet<String>()
             db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
@@ -848,11 +1154,100 @@ class DialbirdMigrationTest {
                 assertFalse(c.moveToNext())
             }
         }
+        }
+    }
+
+    @Test
+    fun migrate20To21_addsAutoRuleIdAndIndexesWhilePreservingRecordingsAndChannels() {
+        val dbName = "dialbird_migration_v20_v21_test.db"
+        withTestDb(dbName) {
+            helper.createDatabase(dbName, 20).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO recordings (
+                        id, channelId, sourceId, channelTitle, groupKey, feedKey, title, startMs, endMs,
+                        status, detail, prePaddingMinutes, postPaddingMinutes, smbRelativePath, contentRating
+                    ) VALUES
+                        ('rec20_saved', 'ch20', 'src20', 'ESPN', 'Sports', 'espn', 'Championship Final', 1000, 2000,
+                         'Complete', '', 3, 7, 'Sports/Final.ts', 'TV-PG'),
+                        ('rec20_old', 'ch20', 'src20', 'ESPN', 'Sports', 'espn', 'Dismissed Replay', 3000, 4000,
+                         'Dismissed', '', 0, 0, NULL, '')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO channels (
+                        channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                        logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                        catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                    ) VALUES (
+                        'ch20', 'src20', 'ref20', 'espn.us', 'espn.us', 'ESPN', 'ESPN HD', 'Sports', 'Sports', 'visible',
+                        '', 'ESPN', 'ESPN', 'espn:hd', '', 2, 1080, 0,
+                        '', 0, '', '', '', 'espn hd', ' espn hd ', 1
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                        "('src20', 'espn.us', 1700000000, 1700003600, 'Pregame Show', '', '', 'Sports', 1, 0, '', 'pregame show', 0, 9)",
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                21,
+                true,
+                DialbirdDatabase.MIGRATION_20_21,
+            ).use { dbV21 ->
+                dbV21.query(
+                    "SELECT id, title, status, prePaddingMinutes, postPaddingMinutes, smbRelativePath, contentRating, autoRuleId " +
+                        "FROM recordings ORDER BY startMs",
+                ).use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("rec20_saved", c.getString(0))
+                    assertEquals("Championship Final", c.getString(1))
+                    assertEquals("Complete", c.getString(2))
+                    assertEquals(3, c.getInt(3))
+                    assertEquals(7, c.getInt(4))
+                    assertEquals("Sports/Final.ts", c.getString(5))
+                    assertEquals("TV-PG", c.getString(6))
+                    assertTrue(c.isNull(7))
+
+                    assertTrue(c.moveToNext())
+                    assertEquals("rec20_old", c.getString(0))
+                    assertEquals("Dismissed", c.getString(2))
+                    assertTrue(c.isNull(7))
+                    assertFalse(c.moveToNext())
+                }
+                dbV21.query("SELECT sourceId, title FROM channels WHERE channelId = 'ch20'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("src20", c.getString(0))
+                    assertEquals("ESPN HD", c.getString(1))
+                }
+                dbV21.query("SELECT title FROM epg_programs WHERE sourceId = 'src20'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("Pregame Show", c.getString(0))
+                }
+                val channelIndexes = HashSet<String>()
+                dbV21.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) channelIndexes.add(c.getString(0))
+                }
+                assertTrue("index_channels_sourceId_channelId" in channelIndexes)
+                assertTrue("index_channels_sourceId" in channelIndexes)
+                val epgIndexes = HashSet<String>()
+                dbV21.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) epgIndexes.add(c.getString(0))
+                }
+                assertTrue("index_epg_programs_startEpochSec" in epgIndexes)
+            }
+        }
     }
 
     @Test
     fun migrate21To22() {
         val dbName = "dialbird_migration_v21_v22_test.db"
+        withTestDb(dbName) {
         helper.createDatabase(dbName, 21).use { db ->
             val v21Indexes = HashSet<String>()
             db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
@@ -902,6 +1297,7 @@ class DialbirdMigrationTest {
                 assertEquals("ESPN HD", c.getString(1))
                 assertFalse(c.moveToNext())
             }
+        }
         }
     }
 }

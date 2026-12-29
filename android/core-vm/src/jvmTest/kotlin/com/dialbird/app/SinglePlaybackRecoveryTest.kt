@@ -120,8 +120,9 @@ class SinglePlaybackRecoveryTest {
         delay(350L)
         assertTrue("tried" in playback.singleSessionTriedChannelIds)
         assertEquals(2, playback.backgroundLiveAudioReloadCount)
+        assertTrue(awaitCondition { engine.slots.value[0]?.status == SlotPlaybackStatus.IDLE })
 
-        engine.emitFirstFrame()
+        engine.emitFirstFrame { it.copy(playWhenReady = true) }
         delay(150L)
         engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
         delay(50L)
@@ -624,33 +625,39 @@ class SinglePlaybackRecoveryTest {
     private val plexFilm = PlexMediaItem(ratingKey = "7", key = "/library/metadata/7", type = "movie", title = "Film", durationMs = 6_000_000L)
 
     /** A server that lists [plexFilm] in [parts] files of equal length and agrees to convert it. */
-    private fun plexServer(decisions: MutableList<String>, parts: Int) = IptvHttpClient(
-        IptvHttpClient.createGuardedClient(
-            upstreamDns = object : Dns {
-                override fun lookup(hostname: String) = listOf(InetAddress.getByName("192.168.0.50"))
-            },
-            defaultAllowPrivateLan = false,
-        ).newBuilder().addInterceptor { chain ->
-            val url = chain.request().url.toString()
-            if ("/transcode/universal/decision" in url) decisions += url
-            val files = (0 until parts).joinToString(",") {
-                """{"id":${2 + it},"key":"/library/parts/${2 + it}/file.mkv","duration":${6_000_000 / parts},"container":"mkv","Stream":[{"id":${30 + it},"streamType":1,"codec":"hevc"}]}"""
-            }
-            val body = when {
-                "/identity" in url -> """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}"""
-                "/transcode/universal/decision" in url ->
-                    """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":8000,"Part":[{"Stream":[{"streamType":1,"codec":"h264","decision":"transcode"}]}]}]}]}}"""
-                "/library/metadata/7" in url ->
-                    """{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","title":"Film","duration":6000000,"Media":[{"id":1,"container":"mkv","Part":[$files]}]}]}}"""
-                else -> """{"MediaContainer":{"size":0}}"""
-            }
-            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                .body(body.toResponseBody("application/json".toMediaType())).build()
-        }.build(),
-    )
+    private fun plexServer(
+        decisions: MutableList<String>,
+        parts: Int,
+        onDecisionRequest: (() -> Unit)? = null,
+    ): okhttp3.OkHttpClient = IptvHttpClient.createGuardedClient(
+        upstreamDns = object : Dns {
+            override fun lookup(hostname: String) = listOf(InetAddress.getByName("192.168.0.50"))
+        },
+        defaultAllowPrivateLan = false,
+    ).newBuilder().addInterceptor { chain ->
+        val url = chain.request().url.toString()
+        if ("/transcode/universal/decision" in url) {
+            decisions += url
+            onDecisionRequest?.invoke()
+        }
+        val files = (0 until parts).joinToString(",") {
+            """{"id":${2 + it},"key":"/library/parts/${2 + it}/file.mkv","duration":${6_000_000 / parts},"container":"mkv","Stream":[{"id":${30 + it},"streamType":1,"codec":"hevc"}]}"""
+        }
+        val body = when {
+            "/identity" in url -> """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}"""
+            "/transcode/universal/decision" in url ->
+                """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":8000,"Part":[{"Stream":[{"streamType":1,"codec":"h264","decision":"transcode"}]}]}]}]}}"""
+            "/library/metadata/7" in url ->
+                """{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","title":"Film","duration":6000000,"Media":[{"id":1,"container":"mkv","Part":[$files]}]}]}}"""
+            else -> """{"MediaContainer":{"size":0}}"""
+        }
+        Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+            .body(body.toResponseBody("application/json".toMediaType())).build()
+    }.build()
 
     private fun runPlexTest(
         parts: Int = 1,
+        onDecisionRequest: (() -> Unit)? = null,
         block: suspend (DialbirdStore, StoreTestPlaybackEngine, CopyOnWriteArrayList<String>) -> Unit,
     ) {
         val decisions = CopyOnWriteArrayList<String>()
@@ -663,10 +670,15 @@ class SinglePlaybackRecoveryTest {
             lanBaseUrls = listOf("https://192-168-0-50.abc.plex.direct:32400"),
             clientIdentifier = "client",
         )
-        runIsolatedStoreTest(
-            secrets = InMemorySecretStore().apply { setPlexConfig(config) },
-            httpClient = plexServer(decisions, parts),
-        ) { store, _, engine, _, _, _ -> block(store, engine, decisions) }
+        val okClient = plexServer(decisions, parts, onDecisionRequest)
+        try {
+            runIsolatedStoreTest(
+                secrets = InMemorySecretStore().apply { setPlexConfig(config) },
+                httpClient = IptvHttpClient(okClient),
+            ) { store, _, engine, _, _, _ -> block(store, engine, decisions) }
+        } finally {
+            okClient.shutdownForTest()
+        }
     }
 
     private suspend fun openPlexFilm(
@@ -720,13 +732,28 @@ class SinglePlaybackRecoveryTest {
     }
 
     @Test
-    fun pausingWhilePlexPreparesTheConversionKeepsItPaused() = runPlexTest { store, engine, _ ->
-        openPlexFilm(store, engine)
-        store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
-        store.togglePauseSinglePlayer()
-        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
-        assertFalse(engine.openCalls.last().config.playWhenReady)
-        assertTrue(store.uiState.value.singlePlayer.isPaused)
+    fun pausingWhilePlexPreparesTheConversionKeepsItPaused() {
+        val decisionStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaseDecision = CountDownLatch(1)
+        try {
+            runPlexTest(
+                onDecisionRequest = {
+                    decisionStarted.set(true)
+                    releaseDecision.await(20, TimeUnit.SECONDS)
+                },
+            ) { store, engine, _ ->
+                openPlexFilm(store, engine)
+                store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
+                assertTrue(awaitCondition(8_000L) { decisionStarted.get() })
+                store.togglePauseSinglePlayer()
+                releaseDecision.countDown()
+                assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+                assertFalse(engine.openCalls.last().config.playWhenReady)
+                assertTrue(store.uiState.value.singlePlayer.isPaused)
+            }
+        } finally {
+            releaseDecision.countDown()
+        }
     }
 
     /** Fails a Jellyfin file, runs [meanwhile] while the server prepares the conversion, then lets it answer. */
@@ -767,7 +794,7 @@ class SinglePlaybackRecoveryTest {
             }
         } finally {
             answer.countDown()
-            server.dispatcher.executorService.shutdownNow()
+            server.shutdownForTest()
         }
     }
 

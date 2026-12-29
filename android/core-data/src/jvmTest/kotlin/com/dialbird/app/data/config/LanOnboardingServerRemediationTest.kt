@@ -78,13 +78,19 @@ class LanOnboardingServerRemediationTest {
         val process = try {
             ProcessBuilder("node", "-").redirectErrorStream(true).start()
         } catch (_: IOException) {
+            org.junit.Assume.assumeTrue("Node.js runtime not available on PATH", false)
             return
         }
-        process.outputStream.bufferedWriter().use { it.write(script) }
-        val output = process.inputStream.bufferedReader().readText().trim().lines().map { it.trim() }
-        assertEquals(0, process.waitFor(), output.toString())
-        assertEquals(cases.map { (today, months) -> SourceExpiryPolicy.presetDateIso(today, months = months.toLong()) }, output)
-        assertEquals("2027-02-28", output.first())
+        try {
+            process.outputStream.bufferedWriter().use { it.write(script) }
+            val output = process.inputStream.bufferedReader().readText().trim().lines().map { it.trim() }
+            assertTrue(process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS), "node timed out: $output")
+            assertEquals(0, process.exitValue(), output.toString())
+            assertEquals(cases.map { (today, months) -> SourceExpiryPolicy.presetDateIso(today, months = months.toLong()) }, output)
+            assertEquals("2027-02-28", output.first())
+        } finally {
+            process.destroyForcibly()
+        }
     }
 
     @Test

@@ -237,7 +237,7 @@ class CastSessionControllerTest {
         initial: MainUiState = MainUiState(),
         tv: Boolean = false,
         prefs: FakePrefs = FakePrefs(),
-        castLease: CastLease = CastLease.device,
+        castLease: CastLease = CastLease(StreamCapacity()),
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial.copy(isTvDevice = tv))

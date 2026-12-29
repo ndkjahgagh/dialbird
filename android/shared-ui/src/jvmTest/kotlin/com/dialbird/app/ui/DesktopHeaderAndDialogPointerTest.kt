@@ -44,70 +44,71 @@ class DesktopHeaderAndDialogPointerTest {
     @Test
     fun wheelRevealsAndActivatesTrailingTabsInRtl() = exerciseTabs(LayoutDirection.Rtl)
 
-    private fun exerciseTabs(direction: LayoutDirection) = runComposeUiTest {
+    private fun exerciseTabs(direction: LayoutDirection) =
         withTestDialbirdStore(channels = emptyList(), startForeground = true) { store, _ ->
-            val sections = listOf(
-                NavSection.HOME, NavSection.TV_GUIDE, NavSection.SPORTS, NavSection.VOD_LIBRARY,
-                NavSection.RECORDINGS, NavSection.FAVORITES, NavSection.ALL_CHANNELS, NavSection.SETTINGS,
-            )
-            val requesters = NavSection.entries.associateWith { FocusRequester() }
-            val state = store.uiState.value.copy(enabledModules = EnabledAppModules(iptvLive = true, plex = true))
-            fun title(section: NavSection) = runBlocking {
-                getString(DialbirdNavPolicy.navLabelRes(section, state.enabledModules, compact = false))
-            }
-            val all = title(NavSection.ALL_CHANNELS)
-            val favorites = title(NavSection.FAVORITES)
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalLayoutDirection provides direction,
-                        LocalDensity provides Density(1f),
-                    ) {
-                        Box(Modifier.size(756.dp, 84.dp)) {
-                            ReimaginedHeader(
-                                state = state,
-                                store = store,
-                                sections = sections,
-                                selected = NavSection.HOME,
-                                requesters = requesters,
-                                entry = null,
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                hasSyncError = false,
-                                hasSources = true,
-                                compact = false,
-                            )
+            runComposeUiTest {
+                val sections = listOf(
+                    NavSection.HOME, NavSection.TV_GUIDE, NavSection.SPORTS, NavSection.VOD_LIBRARY,
+                    NavSection.RECORDINGS, NavSection.FAVORITES, NavSection.ALL_CHANNELS, NavSection.SETTINGS,
+                )
+                val requesters = NavSection.entries.associateWith { FocusRequester() }
+                val state = store.uiState.value.copy(enabledModules = EnabledAppModules(iptvLive = true, plex = true))
+                fun title(section: NavSection) = runBlocking {
+                    getString(DialbirdNavPolicy.navLabelRes(section, state.enabledModules, compact = false))
+                }
+                val all = title(NavSection.ALL_CHANNELS)
+                val favorites = title(NavSection.FAVORITES)
+                setContent {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        CompositionLocalProvider(
+                            LocalIsTvDevice provides false,
+                            LocalLayoutDirection provides direction,
+                            LocalDensity provides Density(1f),
+                        ) {
+                            Box(Modifier.size(756.dp, 84.dp)) {
+                                ReimaginedHeader(
+                                    state = state,
+                                    store = store,
+                                    sections = sections,
+                                    selected = NavSection.HOME,
+                                    requesters = requesters,
+                                    entry = null,
+                                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                    hasSyncError = false,
+                                    hasSources = true,
+                                    compact = false,
+                                )
+                            }
                         }
                     }
                 }
-            }
-            waitForIdle()
-            val tabs = onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange))
-            val range = tabs.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange]
-            assertTrue(range.maxValue() > 0f)
-            assertEquals(0f, range.value(), 0.1f)
-            onNodeWithText(all).assertIsNotDisplayed()
+                waitForIdle()
+                val tabs = onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange))
+                val range = tabs.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange]
+                assertTrue(range.maxValue() > 0f)
+                assertEquals(0f, range.value(), 0.1f)
+                onNodeWithText(all).assertIsNotDisplayed()
 
-            tabs.performMouseInput {
-                enter(center)
-                scroll(1f)
-            }
-            waitForIdle()
-            assertEquals(48f, range.value(), 0.1f)
-            tabs.performMouseInput { scroll(40f) }
-            waitForIdle()
-            assertEquals(range.maxValue(), range.value(), 0.1f)
-            onNodeWithText(all).assertIsDisplayed()
-            onNodeWithText(favorites).assertIsDisplayed().performMouseInput { click() }
-            waitUntil(timeoutMillis = 3_000L) { store.uiState.value.activeSection == NavSection.FAVORITES }
-            onNodeWithText(all).performMouseInput { click() }
-            waitUntil(timeoutMillis = 3_000L) { store.uiState.value.activeSection == NavSection.ALL_CHANNELS }
+                tabs.performMouseInput {
+                    enter(center)
+                    scroll(1f)
+                }
+                waitForIdle()
+                assertEquals(48f, range.value(), 0.1f)
+                tabs.performMouseInput { scroll(40f) }
+                waitForIdle()
+                assertEquals(range.maxValue(), range.value(), 0.1f)
+                onNodeWithText(all).assertIsDisplayed()
+                onNodeWithText(favorites).assertIsDisplayed().performMouseInput { click() }
+                waitUntil(timeoutMillis = 3_000L) { store.uiState.value.activeSection == NavSection.FAVORITES }
+                onNodeWithText(all).performMouseInput { click() }
+                waitUntil(timeoutMillis = 3_000L) { store.uiState.value.activeSection == NavSection.ALL_CHANNELS }
 
-            tabs.performMouseInput { scroll(-40f) }
-            waitForIdle()
-            assertEquals(0f, range.value(), 0.1f)
+                tabs.performMouseInput { scroll(-40f) }
+                waitForIdle()
+                assertEquals(0f, range.value(), 0.1f)
+            }
         }
-    }
 
     @Test
     fun mouseOpenedDialogFocusesDefaultCloseAndOffersEscapeToNestedHandlerFirst() = runComposeUiTest {

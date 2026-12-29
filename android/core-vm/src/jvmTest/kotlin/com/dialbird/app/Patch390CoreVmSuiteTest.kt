@@ -37,15 +37,17 @@ import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.UiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -418,15 +420,16 @@ class Patch390CoreVmSuiteTest {
         assertEquals(1_750_000_000L, storedRow?.lastSyncEpochSec)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun puR5_plexLibraryDelegateDoesNotStampSmartSyncThrottleOnRelay() = runBlocking {
-        val mainExecutor = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "dialbird-pur5-main").apply { isDaemon = true }
-        }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("dialbird-pur5-main")
+        Dispatchers.setMain(mainDisp)
         val tempDir = Files.createTempDirectory("dialbird-patch390-pur5-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tempDir, "test.db"))
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var okClient: OkHttpClient? = null
+        var controller: PlexController? = null
         try {
             val lanHost = "192.168.1.50"
             val lanBase = "http://$lanHost:32400"
@@ -434,28 +437,27 @@ class Patch390CoreVmSuiteTest {
             val relayBase = "https://$relayHost:8443"
             val reachableHosts = AtomicReference(setOf(relayHost))
 
-            val httpClient = IptvHttpClient(
-                OkHttpClient.Builder().addInterceptor { chain ->
-                    val req = chain.request()
-                    val host = req.url.host
-                    val path = req.url.encodedPath
-                    val body = when {
-                        host == "plex.tv" ->
-                            """[{"name":"Den","clientIdentifier":"srv-pur5","provides":"server","connections":[{"uri":"$relayBase","local":false,"relay":true}]}]"""
-                        host !in reachableHosts.get() -> throw IOException("unreachable: $host")
-                        path == "/identity" -> """{"MediaContainer":{"machineIdentifier":"srv-pur5"}}"""
-                        path == "/library/sections" -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
-                        else -> """{"MediaContainer":{"size":0}}"""
-                    }
-                    Response.Builder()
-                        .request(req)
-                        .protocol(Protocol.HTTP_1_1)
-                        .code(200)
-                        .message("OK")
-                        .body(body.toResponseBody("application/json".toMediaType()))
-                        .build()
-                }.build(),
-            )
+            val rawOkClient = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host
+                val path = req.url.encodedPath
+                val body = when {
+                    host == "plex.tv" ->
+                        """[{"name":"Den","clientIdentifier":"srv-pur5","provides":"server","connections":[{"uri":"$relayBase","local":false,"relay":true}]}]"""
+                    host !in reachableHosts.get() -> throw IOException("unreachable: $host")
+                    path == "/identity" -> """{"MediaContainer":{"machineIdentifier":"srv-pur5"}}"""
+                    path == "/library/sections" -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
+                    else -> """{"MediaContainer":{"size":0}}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }.build().also { okClient = it }
+            val httpClient = IptvHttpClient(rawOkClient)
             val cfg = PlexConfig(
                 enabled = true,
                 accountToken = "acc-tok",
@@ -505,7 +507,7 @@ class Patch390CoreVmSuiteTest {
                 override fun slot0PositionMs(): Long? = null
                 override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
             }
-            val controller = PlexController(
+            val createdController = PlexController(
                 parent = scope,
                 ui = uiAccess,
                 host = host,
@@ -524,22 +526,23 @@ class Patch390CoreVmSuiteTest {
                     smartSyncCalls.add(Triple(c, url, tier))
                 },
             )
+            controller = createdController
 
             // 1) Load home over RELAY: must succeed, skip smart sync, and NOT stamp throttle timestamp.
-            withContext(mainDisp) { controller.loadHomeHubs(forceRefresh = false) }
+            withContext(mainDisp) { createdController.loadHomeHubs(forceRefresh = false) }
             assertTrue(
                 "Home load over Relay must finish",
                 awaitCondition { !uiFlow.value.plex.isLoadingHome && uiFlow.value.plex.sections.isNotEmpty() },
             )
-            assertEquals(PlexRouteTier.RELAY, controller.currentEndpoint?.tier)
+            assertEquals(PlexRouteTier.RELAY, createdController.currentEndpoint?.tier)
             assertTrue("Relay must never invoke smart download sync", smartSyncCalls.isEmpty())
 
             // 2) Switch to LAN within 60 s (well below 30 min throttle): non-force home load MUST trigger smart sync.
             reachableHosts.set(setOf(lanHost, relayHost))
             nowMs.addAndGet(60_000L)
-            val raced = withContext(mainDisp) { controller.raceEndpoints(forceRefresh = true) }
+            val raced = withContext(mainDisp) { createdController.raceEndpoints(forceRefresh = true) }
             assertEquals(PlexRouteTier.LAN_HTTP, raced?.tier)
-            withContext(mainDisp) { controller.loadHomeHubs(forceRefresh = false) }
+            withContext(mainDisp) { createdController.loadHomeHubs(forceRefresh = false) }
             assertTrue(
                 "First non-Relay home load must invoke smart download sync immediately",
                 awaitCondition { smartSyncCalls.size == 1 },
@@ -548,15 +551,24 @@ class Patch390CoreVmSuiteTest {
 
             // 3) Another non-force load 60 s later over LAN must now be throttled.
             nowMs.addAndGet(60_000L)
-            withContext(mainDisp) { controller.loadHomeHubs(forceRefresh = false) }
+            withContext(mainDisp) { createdController.loadHomeHubs(forceRefresh = false) }
             assertTrue(awaitCondition { !uiFlow.value.plex.isLoadingHome })
             delay(80L)
             assertEquals("Subsequent LAN load within throttle window must stay throttled", 1, smartSyncCalls.size)
         } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
-            db.close()
-            tempDir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+                )
+            } finally {
+                okClient?.shutdownForTest()
+                tempDir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 

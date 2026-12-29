@@ -16,6 +16,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
 import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.recording.MultipartTimeline
@@ -25,6 +26,7 @@ import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.SavedRecordingPlaybackState
 import com.dialbird.app.ui.SavedRecordingTracks
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
@@ -32,13 +34,20 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class DvrInteractionRegressionTest {
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
     private val item = Recording(
         id = "first", channelId = "alpha", sourceId = "src", channelTitle = "Alpha One",
         groupKey = "g", feedKey = "feed", title = "Local recording",
@@ -53,9 +62,11 @@ class DvrInteractionRegressionTest {
                 override fun requestInputMode(inputMode: InputMode) = true
             }
         }
-        CompositionLocalProvider(LocalIsTvDevice provides tv, LocalInputModeManager provides input) {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = scale)) { content() }
+        ProvideAppResourceLocale(Locale.ENGLISH) {
+            CompositionLocalProvider(LocalIsTvDevice provides tv, LocalInputModeManager provides input) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = scale)) { content() }
+                }
             }
         }
     }

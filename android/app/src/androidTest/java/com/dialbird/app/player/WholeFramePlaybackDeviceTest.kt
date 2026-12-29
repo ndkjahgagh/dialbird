@@ -39,37 +39,11 @@ class WholeFramePlaybackDeviceTest {
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val clip by lazy { instrumentation.context.assets.open("multiview-av.ts").use { it.readBytes() } }
-    private val socket = ServerSocket(0)
-    private lateinit var base: String
     private lateinit var pool: IptvPlayerPool
     private lateinit var view: SurfaceView
 
     @Before
     fun setUp() {
-        val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-            .filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
-        assumeTrue("Requires RFC1918 IPv4 interface", address != null)
-        base = "http://${address!!.hostAddress}:${socket.localPort}"
-        thread(isDaemon = true) {
-            while (true) {
-                val peer = runCatching { socket.accept() }.getOrNull() ?: break
-                thread(isDaemon = true) {
-                    runCatching {
-                        peer.use {
-                            val input = it.getInputStream().bufferedReader()
-                            val playlist = ".m3u8" in input.readLine().orEmpty()
-                            while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
-                            val body = if (playlist) PLAYLIST.toByteArray() else clip
-                            val type = if (playlist) "application/vnd.apple.mpegurl" else "video/mp2t"
-                            it.getOutputStream().write(
-                                "HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
-                                    .toByteArray() + body,
-                            )
-                        }
-                    }
-                }
-            }
-        }
         rule.runOnUiThread {
             view = SurfaceView(rule.activity)
             rule.activity.setContentView(view)
@@ -79,12 +53,46 @@ class WholeFramePlaybackDeviceTest {
 
     @After
     fun tearDown() {
-        socket.close()
         if (::pool.isInitialized) rule.runOnUiThread { pool.releaseAll() }
     }
 
+    private fun withHttpFeed(block: (base: String) -> Unit) {
+        val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
+        assumeTrue("Requires RFC1918 IPv4 interface", address != null)
+        ServerSocket(0).use { socket ->
+            val base = "http://${address!!.hostAddress}:${socket.localPort}"
+            val acceptThread = thread(isDaemon = true, name = "whole-frame-http-feed") {
+                while (!socket.isClosed) {
+                    val peer = runCatching { socket.accept() }.getOrNull() ?: break
+                    thread(isDaemon = true, name = "whole-frame-http-peer") {
+                        runCatching {
+                            peer.use {
+                                val input = it.getInputStream().bufferedReader()
+                                val playlist = ".m3u8" in input.readLine().orEmpty()
+                                while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
+                                val body = if (playlist) PLAYLIST.toByteArray() else clip
+                                val type = if (playlist) "application/vnd.apple.mpegurl" else "video/mp2t"
+                                it.getOutputStream().write(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                        .toByteArray() + body,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            try {
+                block(base)
+            } finally {
+                runCatching { socket.close() }
+                acceptThread.join(2_000)
+            }
+        }
+    }
+
     @Test
-    fun tenLocalChannelChangesRenderTheirFirstVideoFrame() {
+    fun tenLocalChannelChangesRenderTheirFirstVideoFrame() = withHttpFeed { base ->
         val slot = rule.runOnUiThread {
             pool.getOrCreateSlot(
                 slotIndex = 0,
@@ -123,14 +131,14 @@ class WholeFramePlaybackDeviceTest {
         }
     }
 
-    @Test fun liveTransportStreamKeepsMoving() = assertKeepsMoving { openLive("live.ts") }
+    @Test fun liveTransportStreamKeepsMoving() = withHttpFeed { base -> assertKeepsMoving { openLive(base, "live.ts") } }
 
-    @Test fun hlsStreamKeepsMoving() = assertKeepsMoving { openLive("live.m3u8") }
+    @Test fun hlsStreamKeepsMoving() = withHttpFeed { base -> assertKeepsMoving { openLive(base, "live.m3u8") } }
 
     @Test
     fun recordingKeepsMoving() {
         val file = File(instrumentation.targetContext.cacheDir, "whole-frame.ts").apply { writeBytes(clip) }
-        lateinit var player: ExoPlayer
+        var player: ExoPlayer? = null
         try {
             assertKeepsMoving {
                 pool.createSavedRecordingPlayer(PlayerEngineConfig(useLibassForAss = false)).also {
@@ -142,12 +150,12 @@ class WholeFramePlaybackDeviceTest {
                 }
             }
         } finally {
-            rule.runOnUiThread { player.release() }
+            rule.runOnUiThread { player?.release() }
             file.delete()
         }
     }
 
-    private fun openLive(path: String): ExoPlayer {
+    private fun openLive(base: String, path: String): ExoPlayer {
         val slot = pool.getOrCreateSlot(
             slotIndex = 0,
             isMultiView = false,

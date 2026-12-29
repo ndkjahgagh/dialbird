@@ -955,7 +955,7 @@ class V355StoreRemediationTest {
             val redacted = platform.redactDiagnosticText("url=https://host/live?pass=supersecrettoken99")
             assertFalse(redacted.contains("supersecrettoken99", ignoreCase = true))
         } finally {
-            StreamUrlResolver.updateActiveConfiguredSecrets(allSecrets = emptyList())
+            StreamUrlResolver.resetConfiguredSecretsForTest()
         }
 
         val flushesBefore = platform.flushPlatformStoresCount

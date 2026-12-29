@@ -34,6 +34,7 @@ import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ReminderAlarmNotice
+import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
@@ -49,10 +50,16 @@ class RecurringRuleDialogTest {
     private val originalLocale = Locale.getDefault()
 
     @Before
-    fun useEnglish() = Locale.setDefault(Locale.ENGLISH)
+    fun useEnglish() {
+        resetJvmKeyRepeatState()
+        Locale.setDefault(Locale.ENGLISH)
+    }
 
     @After
-    fun restoreLocale() = Locale.setDefault(originalLocale)
+    fun restoreLocale() {
+        resetJvmKeyRepeatState()
+        Locale.setDefault(originalLocale)
+    }
 
     private data class Saved(
         val label: String,

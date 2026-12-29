@@ -336,7 +336,7 @@ class Wave3BDesktopSecurityAndEglTest {
                 )
                 assertEquals(SlotPlaybackStatus.ERROR, engine.slots.value[0]?.status)
             } finally {
-                engine.releaseAll()
+                engine.shutdown()
             }
         } finally {
             tempDir.deleteRecursively()

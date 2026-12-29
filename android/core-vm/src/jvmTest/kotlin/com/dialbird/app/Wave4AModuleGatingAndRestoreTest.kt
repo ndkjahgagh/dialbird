@@ -44,18 +44,14 @@ import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,9 +59,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -75,9 +74,20 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class Wave4AModuleGatingAndRestoreTest {
 
+    private val trackedOkClients = CopyOnWriteArrayList<okhttp3.OkHttpClient>()
+
+    private fun trackOkClient(client: okhttp3.OkHttpClient): okhttp3.OkHttpClient =
+        client.also { trackedOkClients.add(it) }
+
+    @After
+    fun tearDown() {
+        trackedOkClients.forEach { it.shutdownForTest() }
+        trackedOkClients.clear()
+    }
+
     private class LocalFakePlaybackEngine : PlaybackEngine {
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
@@ -144,9 +154,10 @@ class Wave4AModuleGatingAndRestoreTest {
     @Test
     fun v330UpgradeInfersEnabledModulesFromSavedSourcesPlexJellyfinAndDvrWithoutOnboardingFlag() = runBlocking {
         val (db, dir) = createTempDb()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "wave4a-upgrade-main") }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-upgrade-main")
+        Dispatchers.setMain(mainDisp)
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             db.playlistSourceDao().upsert(
                 PlaylistSourceEntity(
@@ -197,13 +208,13 @@ class Wave4AModuleGatingAndRestoreTest {
                 ),
             )
 
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = secrets,
                 jellyfinSecretStore = secrets,
                 plexSecretStore = secrets,
-                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
+                httpClient = IptvHttpClient(trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build())),
                 dbProvider = { db },
                 playbackEngine = LocalFakePlaybackEngine(),
                 espnFetcher = noOpEspnCounter(AtomicInteger(0)),
@@ -212,45 +223,50 @@ class Wave4AModuleGatingAndRestoreTest {
                 mainImmediate = mainDisp,
                 autoStartStartupLoads = true,
             )
-            try {
-                val st = withTimeout(5_000L) {
-                    store.uiState.first { it.modulesConfigured && it.plex.isConfigured && it.jellyfin.isConfigured }
-                }
-                assertEquals(
-                    EnabledAppModules(
-                        iptvLive = true,
-                        sportsHub = true,
-                        dvrRecordings = true,
-                        iptvVod = true,
-                        plex = true,
-                        jellyfin = true,
-                    ),
-                    st.enabledModules,
-                )
-                assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, false))
-                assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, false))
-                assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, false))
-                assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, false))
-                assertTrue(prefs.getBoolean(ModulePreferenceKeys.DESKTOP_MODULE_PLEX, false))
-            } finally {
-                withContext(NonCancellable) {
-                    store.onCleared()
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
+            store = created
+            val st = withTimeout(5_000L) {
+                created.uiState.first { it.modulesConfigured && it.plex.isConfigured && it.jellyfin.isConfigured }
             }
+            assertEquals(
+                EnabledAppModules(
+                    iptvLive = true,
+                    sportsHub = true,
+                    dvrRecordings = true,
+                    iptvVod = true,
+                    plex = true,
+                    jellyfin = true,
+                ),
+                st.enabledModules,
+            )
+            assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, false))
+            assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, false))
+            assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, false))
+            assertTrue(prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, false))
+            assertTrue(prefs.getBoolean(ModulePreferenceKeys.DESKTOP_MODULE_PLEX, false))
         } finally {
-            db.close()
-            dir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 
     @Test
     fun explicitFalseChoicesArePreservedAcrossHydrationEvenWhenCredentialsAndSourcesExist() = runBlocking {
         val (db, dir) = createTempDb()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "wave4a-explicit-main") }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-explicit-main")
+        Dispatchers.setMain(mainDisp)
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             db.playlistSourceDao().upsert(
                 PlaylistSourceEntity(
@@ -282,14 +298,16 @@ class Wave4AModuleGatingAndRestoreTest {
                 ),
             )
             val httpCalls = CopyOnWriteArrayList<String>()
-            val blockingClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = false)
-                .newBuilder()
-                .addInterceptor { chain ->
-                    val url = chain.request().url.toString()
-                    httpCalls.add(url)
-                    throw IOException("Zero network allowed for disabled modules: $url")
-                }
-                .build()
+            val blockingClient = trackOkClient(
+                IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = false)
+                    .newBuilder()
+                    .addInterceptor { chain ->
+                        val url = chain.request().url.toString()
+                        httpCalls.add(url)
+                        throw IOException("Zero network allowed for disabled modules: $url")
+                    }
+                    .build(),
+            )
             val espnCalls = AtomicInteger(0)
             val reconcileCalls = AtomicInteger(0)
             val periodicScheduleCalls = CopyOnWriteArrayList<Boolean>()
@@ -311,7 +329,7 @@ class Wave4AModuleGatingAndRestoreTest {
                 }
             }
 
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = secrets,
@@ -328,54 +346,59 @@ class Wave4AModuleGatingAndRestoreTest {
                 mainImmediate = mainDisp,
                 autoStartStartupLoads = true,
             )
-            try {
-                delay(150L)
-                store.onForegroundStart()
-                store.syncSharedNasDvrLibrary(silent = true)
-                store.evaluateAutoDvrRules()
-                store.refreshSportsData(force = true)
-                store.loadJellyfinHome(forceRefresh = true)
-                delay(100L)
+            store = created
+            delay(150L)
+            created.onForegroundStart()
+            created.syncSharedNasDvrLibrary(silent = true)
+            created.evaluateAutoDvrRules()
+            created.refreshSportsData(force = true)
+            created.loadJellyfinHome(forceRefresh = true)
+            delay(100L)
 
-                val st = store.uiState.value
-                assertEquals(explicit, st.enabledModules)
-                assertFalse(st.jellyfin.isConfigured)
-                assertEquals(0, reconcileCalls.get())
-                assertEquals(0, espnCalls.get())
-                assertEquals(0, httpCalls.size)
+            val st = created.uiState.value
+            assertEquals(explicit, st.enabledModules)
+            assertFalse(st.jellyfin.isConfigured)
+            assertEquals(0, reconcileCalls.get())
+            assertEquals(0, espnCalls.get())
+            assertEquals(0, httpCalls.size)
 
-                // Disabling Plex and enabling IPTV cancels Plex and flips periodic sync cleanly.
-                store.setEnabledAppModules(
-                    EnabledAppModules(iptvLive = true, sportsHub = false, dvrRecordings = false, plex = false),
-                )
-                assertFalse(store.uiState.value.enabledModules.plex)
-                assertFalse(store.uiState.value.enabledModules.effectiveDvr)
-                assertFalse(store.uiState.value.enabledModules.effectiveSports)
-                store.loadPlexHomeHubs(forceRefresh = true)
-                store.evaluateAutoDvrRules()
-                store.refreshSportsData(force = true)
-                delay(100L)
-                assertEquals(0, espnCalls.get())
-                assertTrue(periodicScheduleCalls.lastOrNull() == true)
-            } finally {
-                withContext(NonCancellable) {
-                    store.onCleared()
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
-            }
+            // Disabling Plex and enabling IPTV cancels Plex and flips periodic sync cleanly.
+            created.setEnabledAppModules(
+                EnabledAppModules(iptvLive = true, sportsHub = false, dvrRecordings = false, plex = false),
+            )
+            assertFalse(created.uiState.value.enabledModules.plex)
+            assertFalse(created.uiState.value.enabledModules.effectiveDvr)
+            assertFalse(created.uiState.value.enabledModules.effectiveSports)
+            created.loadPlexHomeHubs(forceRefresh = true)
+            created.evaluateAutoDvrRules()
+            created.refreshSportsData(force = true)
+            delay(100L)
+            assertEquals(0, espnCalls.get())
+            assertTrue(periodicScheduleCalls.lastOrNull() == true)
         } finally {
-            db.close()
-            dir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 
     @Test
     fun preToggleBackupRestoreInfersIptvDvrAndJellyfinWithoutSilentDisableWhilePreservingUnrelatedExplicitFalse() = runBlocking {
         val (db, dir) = createTempDb()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "wave4a-backup-main") }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-backup-main")
+        Dispatchers.setMain(mainDisp)
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val exportSecrets = InMemorySecretStore()
             val src = PlaylistSourceEntity(
@@ -451,14 +474,14 @@ class Wave4AModuleGatingAndRestoreTest {
             val offlineSmb = object : SmbDvrSecretStore by smbWrites {
                 override fun getSmbDvrConfig() = SmbDvrConfig()
             }
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = targetSecrets,
                 smbSecretStore = offlineSmb,
                 jellyfinSecretStore = targetSecrets,
                 plexSecretStore = targetSecrets,
-                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
+                httpClient = IptvHttpClient(trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build())),
                 dbProvider = { db },
                 playbackEngine = LocalFakePlaybackEngine(),
                 espnFetcher = noOpEspnCounter(AtomicInteger(0)),
@@ -467,27 +490,31 @@ class Wave4AModuleGatingAndRestoreTest {
                 mainImmediate = mainDisp,
                 autoStartStartupLoads = false,
             )
-            try {
-                store.importBackupJson(preToggleBackupJson, allowPlaintextCredentials = true)
-                val st = store.uiState.value
-                assertEquals(restoredSmb, smbWrites.getSmbDvrConfig())
-                assertTrue(st.modulesConfigured)
-                assertTrue(st.enabledModules.iptvLive)
-                assertTrue(st.enabledModules.effectiveDvr)
-                assertTrue(st.enabledModules.iptvVod)
-                assertTrue(st.enabledModules.jellyfin)
-                assertTrue(st.enabledModules.plex)
-                assertTrue(st.jellyfin.isConfigured)
-            } finally {
-                withContext(NonCancellable) {
-                    store.onCleared()
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
-            }
+            store = created
+            created.importBackupJson(preToggleBackupJson, allowPlaintextCredentials = true)
+            val st = created.uiState.value
+            assertEquals(restoredSmb, smbWrites.getSmbDvrConfig())
+            assertTrue(st.modulesConfigured)
+            assertTrue(st.enabledModules.iptvLive)
+            assertTrue(st.enabledModules.effectiveDvr)
+            assertTrue(st.enabledModules.iptvVod)
+            assertTrue(st.enabledModules.jellyfin)
+            assertTrue(st.enabledModules.plex)
+            assertTrue(st.jellyfin.isConfigured)
         } finally {
-            db.close()
-            dir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 
@@ -496,9 +523,10 @@ class Wave4AModuleGatingAndRestoreTest {
         // D-02 / D-32: a backup with no league list (older or bundle-less desktop backups) must not persist an
         // empty enabled_leagues; markets are kept verbatim while this install has no metros to validate against.
         val (db, dir) = createTempDb()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "v343-sports-restore-main") }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("v343-sports-restore-main")
+        Dispatchers.setMain(mainDisp)
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val backupJson = ConfigBackupCodec.exportJson(
                 sources = emptyList(),
@@ -518,14 +546,14 @@ class Wave4AModuleGatingAndRestoreTest {
                 edit(commit = true) { putStringSet("enabled_leagues", setOf("nfl")) }
             }
             val secrets = InMemorySecretStore()
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = secrets,
                 smbSecretStore = secrets,
                 jellyfinSecretStore = secrets,
                 plexSecretStore = secrets,
-                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
+                httpClient = IptvHttpClient(trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build())),
                 dbProvider = { db },
                 playbackEngine = LocalFakePlaybackEngine(),
                 espnFetcher = noOpEspnCounter(AtomicInteger(0)),
@@ -534,31 +562,36 @@ class Wave4AModuleGatingAndRestoreTest {
                 mainImmediate = mainDisp,
                 autoStartStartupLoads = false,
             )
-            try {
-                store.importBackupJson(backupJson, allowPlaintextCredentials = false)
-                assertFalse("empty league list must remove enabled_leagues", prefs.contains("enabled_leagues"))
-                assertEquals(setOf("BOSTON"), prefs.getStringSet("selected_metros", emptySet()))
-                assertEquals(setOf("Northeast"), prefs.getStringSet("selected_regions", emptySet()))
-                assertEquals(setOf("BOSTON"), store.uiState.value.selectedMetros)
-            } finally {
-                withContext(NonCancellable) {
-                    store.onCleared()
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
-            }
+            store = created
+            created.importBackupJson(backupJson, allowPlaintextCredentials = false)
+            assertFalse("empty league list must remove enabled_leagues", prefs.contains("enabled_leagues"))
+            assertEquals(setOf("BOSTON"), prefs.getStringSet("selected_metros", emptySet()))
+            assertEquals(setOf("Northeast"), prefs.getStringSet("selected_regions", emptySet()))
+            assertEquals(setOf("BOSTON"), created.uiState.value.selectedMetros)
         } finally {
-            db.close()
-            dir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 
     @Test
     fun plexSmbPlaybackHookReturnsStructuredMetadataProbesOffMainAndFailsOverToHttp() = runBlocking {
         val (db, dir) = createTempDb()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "wave4a-smb-main") }
-        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val (mainExecutor, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-smb-main")
+        Dispatchers.setMain(mainDisp)
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var store: DialbirdStore? = null
         try {
             val prefs = InMemoryPreferencesStore()
             ModuleGatingPolicy.persistModules(
@@ -597,17 +630,17 @@ class Wave4AModuleGatingAndRestoreTest {
                 }
             }
 
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = secrets,
                 plexSecretStore = secrets,
-                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                httpClient = IptvHttpClient(trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
                     check(chain.request().url.encodedPath == "/identity")
                     okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
                         .code(200).message("OK")
                         .body("""{"MediaContainer":{"machineIdentifier":"m-1"}}""".toResponseBody(null)).build()
-                }.build()),
+                }.build())),
                 dbProvider = { db },
                 playbackEngine = LocalFakePlaybackEngine(),
                 plexPlatform = fakePlexPlatform,
@@ -616,66 +649,70 @@ class Wave4AModuleGatingAndRestoreTest {
                 mainImmediate = mainDisp,
                 autoStartStartupLoads = false,
             )
-            try {
-                store.mutableUiState.update { it.copy(
-                    enabledModules = it.enabledModules.copy(plex = true),
-                    plex = it.plex.copy(isConfigured = true, homeSessionLocked = false),
-                ) }
-                suspend fun resolveRoute() = withContext(mainDisp) {
-                    store.plexController.raceEndpoints(
-                        forceRefresh = true, sampleServerFilePath = "/volume/media/Movies/AgeOfUltron.mkv",
-                    )
-                }
-                assertEquals(PlexRouteTier.LAN_SMB, resolveRoute()?.tier)
-                assertTrue(probedThreads.isNotEmpty())
-                assertFalse(probedThreads.contains("wave4a-smb-main"))
-                probedThreads.clear()
-                probeResult.set(false)
-                assertEquals(PlexRouteTier.LAN_HTTP, resolveRoute()?.tier)
-                assertTrue(probedThreads.isNotEmpty())
-                assertFalse(probedThreads.contains("wave4a-smb-main"))
-
-                val httpFallback = "http://192.168.1.50:32400/library/parts/200/file.mkv?X-Plex-Token=srv-tok"
-                val smbPlan = PlexPlaybackPlan(
-                    ratingKey = "555",
-                    sessionIdentifier = "sess-1",
-                    playbackMode = PlexPlaybackMode.FORCE_DIRECT_PLAY,
-                    routeTier = PlexRouteTier.LAN_SMB,
-                    primaryUrl = "plexsmb://media/Movies/AgeOfUltron.mkv",
-                    fallbackUrl = httpFallback,
-                    apiBaseUrl = "http://192.168.1.50:32400",
-                    token = "srv-tok",
-                    isDirectPlay = true,
-                    smbPath = "plexsmb://media/Movies/AgeOfUltron.mkv",
-                    allowPrivateLan = true,
-                    headers = mapOf("X-Plex-Token" to "srv-tok"),
+            store = created
+            created.mutableUiState.update { it.copy(
+                enabledModules = it.enabledModules.copy(plex = true),
+                plex = it.plex.copy(isConfigured = true, homeSessionLocked = false),
+            ) }
+            suspend fun resolveRoute() = withContext(mainDisp) {
+                created.plexController.raceEndpoints(
+                    forceRefresh = true, sampleServerFilePath = "/volume/media/Movies/AgeOfUltron.mkv",
                 )
-
-                // 1. Synchronous buildPlexPlaybackRequest attaches HTTP fallback header for player engines.
-                val syncReq = store.buildPlexPlaybackRequest(smbPlan, "555")
-                assertEquals("plexsmb://media/Movies/AgeOfUltron.mkv", syncReq.url)
-                assertEquals(httpFallback, syncReq.headers[DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER])
-
-                // 2. HTTP-only Plex plan does not attach the SMB fallback header.
-                val httpOnlyPlan = smbPlan.copy(
-                    routeTier = PlexRouteTier.LAN_HTTP,
-                    primaryUrl = httpFallback,
-                    fallbackUrl = null,
-                    smbPath = null,
-                )
-                val httpOnlyReq = store.buildPlexPlaybackRequest(httpOnlyPlan, "555")
-                assertEquals(httpFallback, httpOnlyReq.url)
-                assertFalse(DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER in httpOnlyReq.headers)
-            } finally {
-                withContext(NonCancellable) {
-                    store.onCleared()
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
             }
+            assertEquals(PlexRouteTier.LAN_SMB, resolveRoute()?.tier)
+            assertTrue(probedThreads.isNotEmpty())
+            assertFalse(probedThreads.contains("wave4a-smb-main"))
+            probedThreads.clear()
+            probeResult.set(false)
+            assertEquals(PlexRouteTier.LAN_HTTP, resolveRoute()?.tier)
+            assertTrue(probedThreads.isNotEmpty())
+            assertFalse(probedThreads.contains("wave4a-smb-main"))
+
+            val httpFallback = "http://192.168.1.50:32400/library/parts/200/file.mkv?X-Plex-Token=srv-tok"
+            val smbPlan = PlexPlaybackPlan(
+                ratingKey = "555",
+                sessionIdentifier = "sess-1",
+                playbackMode = PlexPlaybackMode.FORCE_DIRECT_PLAY,
+                routeTier = PlexRouteTier.LAN_SMB,
+                primaryUrl = "plexsmb://media/Movies/AgeOfUltron.mkv",
+                fallbackUrl = httpFallback,
+                apiBaseUrl = "http://192.168.1.50:32400",
+                token = "srv-tok",
+                isDirectPlay = true,
+                smbPath = "plexsmb://media/Movies/AgeOfUltron.mkv",
+                allowPrivateLan = true,
+                headers = mapOf("X-Plex-Token" to "srv-tok"),
+            )
+
+            // 1. Synchronous buildPlexPlaybackRequest attaches HTTP fallback header for player engines.
+            val syncReq = created.buildPlexPlaybackRequest(smbPlan, "555")
+            assertEquals("plexsmb://media/Movies/AgeOfUltron.mkv", syncReq.url)
+            assertEquals(httpFallback, syncReq.headers[DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER])
+
+            // 2. HTTP-only Plex plan does not attach the SMB fallback header.
+            val httpOnlyPlan = smbPlan.copy(
+                routeTier = PlexRouteTier.LAN_HTTP,
+                primaryUrl = httpFallback,
+                fallbackUrl = null,
+                smbPath = null,
+            )
+            val httpOnlyReq = created.buildPlexPlaybackRequest(httpOnlyPlan, "555")
+            assertEquals(httpFallback, httpOnlyReq.url)
+            assertFalse(DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER in httpOnlyReq.headers)
         } finally {
-            db.close()
-            dir.deleteRecursively()
-            mainExecutor.shutdownNow()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExecutor.shutdownNow()
+            }
         }
     }
 

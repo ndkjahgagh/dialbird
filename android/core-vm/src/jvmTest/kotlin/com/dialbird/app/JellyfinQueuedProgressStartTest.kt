@@ -42,30 +42,34 @@ class JellyfinQueuedProgressStartTest {
             )
         }
         val queued = CompletableDeferred<Unit>()
-        runIsolatedStoreTest(
-            prefs = prefs, secrets = secrets, httpClient = IptvHttpClient(http), autoStartStartupLoads = true,
-            initialCustomSeedPresent = true,
-            runCustomSeedBootstrap = {
-                queued.await()
-                CustomSeedBootstrapResult(state = CustomSeedBootstrapState.NONE_OR_DONE, seedPresent = true)
-            },
-        ) { store, db, _, _, _, _ ->
-            val dao = db.plexOfflineProgressOutboxDao()
-            suspend fun queue(itemId: String) = dao.queueNewProgress(
-                PlexOfflineProgressOutboxEntity(
-                    profileId = "p", plexUserUuid = "u1", serverMachineId = PlexOfflineOutboxSyncer.jellyfinServerId(server),
-                    ratingKey = itemId, positionMs = 600_000L, durationMs = 0L, markedWatched = false,
-                    updatedAtEpochMs = System.currentTimeMillis(),
-                ),
-            )
-            queue("m1")
-            store.onForegroundStart()
-            queued.complete(Unit)
-            assertTrue(awaitCondition(10_000L) { stops.size == 1 }, "sent once the server is known")
+        try {
+            runIsolatedStoreTest(
+                prefs = prefs, secrets = secrets, httpClient = IptvHttpClient(http), autoStartStartupLoads = true,
+                initialCustomSeedPresent = true,
+                runCustomSeedBootstrap = {
+                    queued.await()
+                    CustomSeedBootstrapResult(state = CustomSeedBootstrapState.NONE_OR_DONE, seedPresent = true)
+                },
+            ) { store, db, _, _, _, _ ->
+                val dao = db.plexOfflineProgressOutboxDao()
+                suspend fun queue(itemId: String) = dao.queueNewProgress(
+                    PlexOfflineProgressOutboxEntity(
+                        profileId = "p", plexUserUuid = "u1", serverMachineId = PlexOfflineOutboxSyncer.jellyfinServerId(server),
+                        ratingKey = itemId, positionMs = 600_000L, durationMs = 0L, markedWatched = false,
+                        updatedAtEpochMs = System.currentTimeMillis(),
+                    ),
+                )
+                queue("m1")
+                store.onForegroundStart()
+                queued.complete(Unit)
+                assertTrue(awaitCondition(10_000L) { stops.size == 1 }, "sent once the server is known")
 
-            queue("m2")
-            store.onNetworkConnectivityChanged()
-            assertTrue(awaitCondition(5_000L) { stops.size == 2 }, "sent when the network returns")
+                queue("m2")
+                store.onNetworkConnectivityChanged()
+                assertTrue(awaitCondition(5_000L) { stops.size == 2 }, "sent when the network returns")
+            }
+        } finally {
+            http.shutdownForTest()
         }
     }
 }

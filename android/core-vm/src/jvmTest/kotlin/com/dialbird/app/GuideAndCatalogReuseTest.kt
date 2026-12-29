@@ -32,6 +32,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
@@ -86,12 +87,14 @@ class GuideAndCatalogReuseTest {
     private fun withStore(block: suspend Fixture.() -> Unit) = runBlocking {
         val driver = SupplyQueryCounter()
         val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>().setDriver(driver).build()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("guide-reuse-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore()
         val platform = ControllableStorePlatformHost()
         val saved = CopyOnWriteArrayList<StartupCatalogSnapshot>()
+        var store: DialbirdStore? = null
         try {
-            val store = DialbirdStore(
+            val created = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 parental = ParentalControls(prefs),
@@ -107,13 +110,22 @@ class GuideAndCatalogReuseTest {
                         return true to StartupCacheStats(exists = true)
                     }
                 },
-                ioDispatcher = Dispatchers.Default,
-                mainImmediate = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO,
+                defaultDispatcher = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 autoStartStartupLoads = false,
-            )
-            Fixture(store, db, platform, driver.runs, saved).block()
+            ).also { store = it }
+            withContext(mainDisp) {
+                Fixture(created, db, platform, driver.runs, saved).block()
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+            )
+            mainExec.shutdownNow()
         }
     }
 

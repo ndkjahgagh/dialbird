@@ -28,6 +28,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.directory
 import kotlinx.coroutines.runBlocking
+import org.junit.Assume.assumeFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -90,7 +91,26 @@ class SavedRecordingPlayerUiTest {
             compose.waitUntil(timeoutMillis = 10_000) {
                 activeModel?.let { it.uiState.value.onboardingCompleted && !it.store.isBackgroundInitActive } == true
             }
-            compose.runOnUiThread { requireNotNull(activeModel).selectSection(NavSection.RECORDINGS) }
+            val model = requireNotNull(activeModel)
+            // Handle leftover multi-profile picker or retained-fixture lock UI cleanly (matches AdaptiveUiTest / LivePictureInPictureDeviceTest).
+            val ordinaryProfile = hasText("Ordinary") and hasClickAction() and hasAnyAncestor(isDialog())
+            if (model.uiState.value.isProfileSelectionRequired &&
+                compose.onAllNodes(ordinaryProfile).fetchSemanticsNodes().isNotEmpty()
+            ) {
+                compose.onNode(ordinaryProfile).performScrollTo().performClick()
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    !model.uiState.value.isProfileSelectionRequired && !model.uiState.value.isProfilePickerVisible
+                }
+            } else if (model.uiState.value.isProfilePickerVisible && !model.uiState.value.isProfileSelectionRequired) {
+                compose.runOnUiThread { model.store.dismissProfilePicker() }
+                compose.waitUntil(timeoutMillis = 5_000) { !model.uiState.value.isProfilePickerVisible }
+            }
+            val settled = model.uiState.value
+            assumeFalse(
+                "Saved recording UI test requires an unlocked non-Kids profile",
+                settled.isProfileSelectionRequired || settled.activeProfile.isKidsProfile || settled.parent.restricted,
+            )
+            compose.runOnUiThread { model.selectSection(NavSection.RECORDINGS) }
             compose.waitUntil(timeoutMillis = 10_000) {
                 compose.onAllNodesWithText(uniqueTitle, substring = true)
                     .fetchSemanticsNodes().isNotEmpty()

@@ -1,5 +1,6 @@
 package com.dialbird.app.data.playback
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.PublicDohResolver
@@ -103,6 +104,8 @@ class ProxySsrfAndKeepAliveTest {
         }
     }
 
+    private val createdOkClients = CopyOnWriteArrayList<OkHttpClient>()
+
     private val localClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -111,8 +114,9 @@ class ProxySsrfAndKeepAliveTest {
 
     @After
     fun tearDown() {
-        localClient.dispatcher.executorService.shutdown()
-        localClient.connectionPool.evictAll()
+        localClient.closeForTest()
+        createdOkClients.forEach { it.closeForTest() }
+        createdOkClients.clear()
     }
 
     private fun httpGet(url: String): Pair<Int, String> =
@@ -134,6 +138,7 @@ class ProxySsrfAndKeepAliveTest {
             responder(req)
         })
         .build()
+        .also { createdOkClients += it }
 
     private fun fakeResponse(
         req: Request,
@@ -505,6 +510,7 @@ class ProxySsrfAndKeepAliveTest {
                 chain.proceed(req)
             })
             .build()
+            .also { createdOkClients += it }
 
         LoopbackUpstream { path, sock ->
             when (path) {
@@ -639,9 +645,9 @@ class ProxySsrfAndKeepAliveTest {
         val silentClient = Socket("127.0.0.1", proxy.boundPort)
         try {
             silentClient.soTimeout = 3_000
-            val deadline = System.currentTimeMillis() + 3_000
-            while (proxy.activeClientSocketCount == 0 && System.currentTimeMillis() < deadline) {
-                Thread.sleep(15)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (proxy.activeClientSocketCount == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(5)
             }
             assertTrue("Expected accepted client socket to be tracked", proxy.activeClientSocketCount >= 1)
 
@@ -725,7 +731,7 @@ class ProxySsrfAndKeepAliveTest {
 
     @Test
     fun derivedClientCacheBoundsSizeWithLruEviction() {
-        val base = OkHttpClient.Builder().build()
+        val base = OkHttpClient.Builder().build().also { createdOkClients += it }
         try {
             val cache = ProxyTrustStore.DerivedClientCache(base, maxEntries = 3)
             val k1 = ProxyTrustStore.ClientCacheKey("h1.plex.direct", loopback = false)

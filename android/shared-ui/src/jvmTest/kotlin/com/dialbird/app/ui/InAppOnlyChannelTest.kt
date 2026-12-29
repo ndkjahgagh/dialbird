@@ -69,8 +69,8 @@ class InAppOnlyChannelTest {
     private fun offeredOnlyForOrdinaryChannels(
         vararg actions: String,
         content: @Composable (DialbirdStore, MainUiState, ChannelEntity) -> Unit,
-    ) = runComposeUiTest {
-        withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+    ) = withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+        runComposeUiTest {
             var shown by mutableStateOf(ordinary)
             setContent { Host { key(shown) { content(store, store.state(), shown) } } }
             for (channel in listOf(ordinary, tuner)) {
@@ -90,8 +90,8 @@ class InAppOnlyChannelTest {
         }
 
     @Test
-    fun theGuideOffersNeitherCastNorAnotherPlayer() = runComposeUiTest {
-        withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+    fun theGuideOffersNeitherCastNorAnotherPlayer() = withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+        runComposeUiTest {
             setContent { Host { TvGuideScreen(store.state(), store, TimeZone.getTimeZone("UTC"), isPhoneCompact = true) } }
             for (channel in listOf(ordinary, tuner)) {
                 onNodeWithContentDescription("Channel options for ${channel.title}").performClick()
@@ -162,8 +162,8 @@ class InAppOnlyChannelTest {
     }
 
     @Test
-    fun aRunningCastCanStillBeReachedFromThePlayer() = runComposeUiTest {
-        withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+    fun aRunningCastCanStillBeReachedFromThePlayer() = withTestDialbirdStore(channels = listOf(ordinary)) { store, _ ->
+        runComposeUiTest {
             val connected = CastSessionUiState(isSupported = true, connectionState = CastConnectionState.CONNECTED)
             setContent { Host { PlayerHeader(store, store.state().copy(cast = connected), tuner) } }
             onNodeWithText("cast badge").assertExists()

@@ -22,6 +22,7 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -30,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -49,6 +52,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class Wave4ARemediationTest {
@@ -105,10 +109,12 @@ class Wave4ARemediationTest {
             .build()
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun h40_pictureInPictureSurvivesBackgroundForVodAndStopsWhenPipCloses() = runBlocking {
         val tmpDir = Files.createTempDirectory("dialbird-wave4a-h40-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-h40-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore().apply {
             edit(commit = true) {
                 putBoolean("onboarding_completed", true)
@@ -116,49 +122,59 @@ class Wave4ARemediationTest {
             }
         }
         val engine = FakeSlot0Engine()
+        Dispatchers.setMain(mainDisp)
         val store = DialbirdStore(
             parentScope = scope,
             prefs = prefs,
             dbProvider = { db },
             playbackEngine = engine,
             autoStartStartupLoads = false,
-            mainImmediate = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
         )
         try {
-            store.onForegroundStart()
-            store.activeTarget = ActivePlaybackTarget.IptvVodItem(
-                item = VodCatalogItem(
-                    id = "vod-1",
-                    sourceId = "src-1",
-                    kind = VodKind.MOVIE,
-                    title = "Sample Movie",
-                    categoryId = "cat-1",
-                    categoryName = "Movies",
-                    streamRef = "https://example.invalid/movie.m3u8",
-                ),
-            )
-            store.uiStateHolder.update { cur ->
-                cur.copy(
-                    isTvDevice = false,
-                    bgAudioEnabled = false,
-                    singlePlayer = cur.singlePlayer.copy(
-                        isSinglePlayerOpen = true,
-                        isLiveStream = false,
-                        isPaused = false,
+            withContext(mainDisp) {
+                store.onForegroundStart()
+                store.activeTarget = ActivePlaybackTarget.IptvVodItem(
+                    item = VodCatalogItem(
+                        id = "vod-1",
+                        sourceId = "src-1",
+                        kind = VodKind.MOVIE,
+                        title = "Sample Movie",
+                        categoryId = "cat-1",
+                        categoryName = "Movies",
+                        streamRef = "https://example.invalid/movie.m3u8",
                     ),
                 )
-            }
-            // Backgrounding with keepPictureInPicture = true must NOT stop slot 0 even for VOD with bgAudioEnabled = false.
-            store.onBackgroundStop(keepLiveAudioAlive = false, keepPictureInPicture = true)
-            assertEquals("PiP active on VOD must keep slot 0 alive on background", 0, engine.slot0.stopCalls.get())
+                store.uiStateHolder.update { cur ->
+                    cur.copy(
+                        isTvDevice = false,
+                        bgAudioEnabled = false,
+                        singlePlayer = cur.singlePlayer.copy(
+                            isSinglePlayerOpen = true,
+                            isLiveStream = false,
+                            isPaused = false,
+                        ),
+                    )
+                }
+                // Backgrounding with keepPictureInPicture = true must NOT stop slot 0 even for VOD with bgAudioEnabled = false.
+                store.onBackgroundStop(keepLiveAudioAlive = false, keepPictureInPicture = true)
+                assertEquals("PiP active on VOD must keep slot 0 alive on background", 0, engine.slot0.stopCalls.get())
 
-            // Closing PiP while still backgrounded must suspend slot 0.
-            store.onPictureInPictureStoppedWhileBackgrounded()
-            assertEquals("Closing PiP while backgrounded must stop slot 0", 1, engine.slot0.stopCalls.get())
+                // Closing PiP while still backgrounded must suspend slot 0.
+                store.onPictureInPictureStoppedWhileBackgrounded()
+                assertEquals("Closing PiP while backgrounded must stop slot 0", 1, engine.slot0.stopCalls.get())
+            }
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store.onCleared() } },
+            )
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }
@@ -166,10 +182,12 @@ class Wave4ARemediationTest {
     private class PlexRoutes(val store: DialbirdStore, val db: DialbirdDatabase, val lanCalls: List<String>, val wanCalls: List<String>)
 
     /** A Plex server with a LAN and a WAN address. [lan] may fail or delay a LAN request before it is answered. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun withPlexRoutes(lan: (path: String) -> Unit, wan: () -> Unit = {}, block: suspend PlexRoutes.() -> Unit) = runBlocking {
         val tmpDir = Files.createTempDirectory("dialbird-wave4a-plex-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wave4a-plex-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore().apply {
             edit(commit = true) {
                 putBoolean("onboarding_completed", true)
@@ -217,6 +235,7 @@ class Wave4ARemediationTest {
             }
             .build()
 
+        Dispatchers.setMain(mainDisp)
         val store = DialbirdStore(
             parentScope = scope,
             prefs = prefs,
@@ -226,23 +245,32 @@ class Wave4ARemediationTest {
             playbackEngine = FakeSlot0Engine(),
             httpClient = IptvHttpClient(client),
             autoStartStartupLoads = false,
-            mainImmediate = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
             ioDispatcher = Dispatchers.IO,
             defaultDispatcher = Dispatchers.Default,
         )
         try {
-            store.uiStateHolder.update { cur ->
-                cur.copy(
-                    enabledModules = cur.enabledModules.copy(plex = true),
-                    plex = cur.plex.copy(isConfigured = true, homeSessionLocked = false),
-                )
+            withContext(mainDisp) {
+                store.uiStateHolder.update { cur ->
+                    cur.copy(
+                        enabledModules = cur.enabledModules.copy(plex = true),
+                        plex = cur.plex.copy(isConfigured = true, homeSessionLocked = false),
+                    )
+                }
+                // The first race picks LAN.
+                assertEquals(LAN, store.plexController.raceEndpoints(forceRefresh = true)?.baseUrl)
+                PlexRoutes(store, db, lanCalls, wanCalls).block()
             }
-            // The first race picks LAN.
-            assertEquals(LAN, store.plexController.raceEndpoints(forceRefresh = true)?.baseUrl)
-            PlexRoutes(store, db, lanCalls, wanCalls).block()
         } finally {
-            store.onCleared()
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store.onCleared() } },
+            )
+            client.shutdownForTest()
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }
@@ -250,10 +278,10 @@ class Wave4ARemediationTest {
     @Test
     fun h42_plexTransportFailureInvalidatesDeadLanRouteAndRetriesBackupOnce() {
         for (failure in listOf(IOException("LAN dropped"), SocketTimeoutException("timeout"))) {
-            var lanAlive = true
-            withPlexRoutes(lan = { if (!lanAlive) throw failure }) {
+            val lanAlive = AtomicBoolean(true)
+            withPlexRoutes(lan = { if (!lanAlive.get()) throw failure }) {
                 // Roaming off LAN: LAN dies, WAN stays reachable.
-                lanAlive = false
+                lanAlive.set(false)
                 store.plexController.loadHomeHubs(forceRefresh = true)
                 withTimeout(5_000) {
                     store.uiState.first {
@@ -285,7 +313,7 @@ class Wave4ARemediationTest {
             val movie = PlexMediaItem(ratingKey = "42", key = "/library/metadata/42", type = "movie", title = "Movie", durationMs = 100_000L)
             store.plexController.reportTimelineTransition(movie, "session", "paused", 30_000L, 100_000L, owner = null)
             val queued = withTimeout(5_000) {
-                while (db.plexOfflineProgressOutboxDao().getPending().isEmpty() || lanCalls.last() != "/identity") delay(10)
+                while (db.plexOfflineProgressOutboxDao().getPending().isEmpty() || lanCalls.count { it == "/identity" } < 2) delay(10)
                 db.plexOfflineProgressOutboxDao().getPending()
             }
             assertEquals(listOf("42" to 30_000L), queued.map { it.ratingKey to it.positionMs })
@@ -296,16 +324,16 @@ class Wave4ARemediationTest {
     @Test
     fun plexShowAndItsSeasonsLoadTogether() {
         val seasonsRequested = CountDownLatch(1)
-        var together = false
+        val together = AtomicBoolean(false)
         withPlexRoutes(
             lan = {
                 if (it == "/library/metadata/show/children") seasonsRequested.countDown()
-                if (it == "/library/metadata/show") together = seasonsRequested.await(3, TimeUnit.SECONDS)
+                if (it == "/library/metadata/show") together.set(seasonsRequested.await(3, TimeUnit.SECONDS))
             },
         ) {
             store.plexController.openItemDetail(PlexMediaItem(ratingKey = "show", key = "/library/metadata/show", type = "show", title = "Show"))
             val detail = withTimeout(8_000) { store.uiState.first { it.plex.detailChildren.isNotEmpty() } }.plex
-            assertTrue("The seasons must not wait for the show's own details", together)
+            assertTrue("The seasons must not wait for the show's own details", together.get())
             assertEquals("The seasons inherit the rating that arrived with the show", "TV-PG", detail.detailChildren.single().contentRating)
             assertFalse(detail.isLoadingDetail)
         }
@@ -313,27 +341,30 @@ class Wave4ARemediationTest {
 
     @Test
     fun plexSearchThatOutlivesItsModuleReportsNoError() {
-        var alive = true
-        var searching = false
+        val alive = AtomicBoolean(true)
+        val searching = AtomicBoolean(false)
         val probing = CountDownLatch(1)
         val release = CountDownLatch(1)
         withPlexRoutes(
             lan = {
-                if (!alive && searching) {
+                if (!alive.get() && searching.get()) {
                     probing.countDown()
                     release.await(5, TimeUnit.SECONDS)
                 }
-                if (!alive) throw IOException("LAN unreachable")
+                if (!alive.get()) throw IOException("LAN unreachable")
             },
-            wan = { if (!alive) throw IOException("WAN unreachable") },
+            wan = { if (!alive.get()) throw IOException("WAN unreachable") },
         ) {
-            alive = false
-            assertEquals(null, store.plexController.raceEndpoints(forceRefresh = true))
-            searching = true
-            store.plexController.search("movie")
-            assertTrue(withContext(Dispatchers.IO) { probing.await(5, TimeUnit.SECONDS) })
-            store.uiStateHolder.update { it.copy(enabledModules = it.enabledModules.copy(plex = false)) }
-            release.countDown()
+            try {
+                alive.set(false)
+                assertEquals(null, store.plexController.raceEndpoints(forceRefresh = true))
+                searching.set(true)
+                store.plexController.search("movie")
+                assertTrue(withContext(Dispatchers.IO) { probing.await(5, TimeUnit.SECONDS) })
+                store.uiStateHolder.update { it.copy(enabledModules = it.enabledModules.copy(plex = false)) }
+            } finally {
+                release.countDown()
+            }
             withTimeout(5_000) { store.uiState.first { !it.plex.isLoadingItems } }
             assertEquals(null, store.uiState.value.plex.errorMessage)
         }

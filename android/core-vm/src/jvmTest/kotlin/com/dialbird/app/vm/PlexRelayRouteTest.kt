@@ -19,6 +19,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
 import com.dialbird.app.runIsolatedStoreTest
+import com.dialbird.app.shutdownForTest
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
@@ -71,31 +72,30 @@ class PlexRelayRouteTest {
         val lookups get() = calls.count { it.host == "plex.tv" }
         fun paths(base: String) = calls.filter { it.host == host(base) }.map { it.path }
 
-        val client = IptvHttpClient(
-            OkHttpClient.Builder().addInterceptor { chain ->
-                val req = chain.request()
-                val path = req.url.encodedPath
-                calls += Call(req.url.host, path, req.header("X-Plex-Token"))
-                val body = when {
-                    req.url.host == "plex.tv" -> {
-                        onLookup()
-                        directory.joinToString(",", """[{"name":"Den","clientIdentifier":"srv-1","provides":"server","connections":[""", "]}]") {
-                            """{"uri":"${it.first}","local":false,"relay":${it.second}}"""
-                        }
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            calls += Call(req.url.host, path, req.header("X-Plex-Token"))
+            val body = when {
+                req.url.host == "plex.tv" -> {
+                    onLookup()
+                    directory.joinToString(",", """[{"name":"Den","clientIdentifier":"srv-1","provides":"server","connections":[""", "]}]") {
+                        """{"uri":"${it.first}","local":false,"relay":${it.second}}"""
                     }
-                    path == "/identity" -> {
-                        val id = servers[req.url.host] ?: throw IOException("unreachable")
-                        """{"MediaContainer":{"machineIdentifier":"$id"}}"""
-                    }
-                    req.url.host !in servers -> throw IOException("unreachable")
-                    path == "/library/sections" -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
-                    path == "/video/:/transcode/universal/decision" -> """{"MediaContainer":{"generalDecisionCode":1001}}"""
-                    else -> """{"MediaContainer":{"size":0}}"""
                 }
-                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                    .body(body.toResponseBody("application/json".toMediaType())).build()
-            }.build(),
-        )
+                path == "/identity" -> {
+                    val id = servers[req.url.host] ?: throw IOException("unreachable")
+                    """{"MediaContainer":{"machineIdentifier":"$id"}}"""
+                }
+                req.url.host !in servers -> throw IOException("unreachable")
+                path == "/library/sections" -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
+                path == "/video/:/transcode/universal/decision" -> """{"MediaContainer":{"generalDecisionCode":1001}}"""
+                else -> """{"MediaContainer":{"size":0}}"""
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val client = IptvHttpClient(okClient)
     }
 
     private val config = PlexConfig(
@@ -143,6 +143,7 @@ class PlexRelayRouteTest {
                 net.block(store, db, secrets)
             }
         } finally {
+            net.okClient.shutdownForTest()
             dir.deleteRecursively()
         }
     }

@@ -2,6 +2,8 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.newDaemonSingleThreadDispatcher
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.FollowedProgrammeRule
@@ -51,6 +53,7 @@ class FollowAlertBookingTest {
     private val nowSec = 9_000L
 
     /** The time the controller sees. */
+    @Volatile
     private var clockSec = nowSec
 
     private class FakeUi(initial: MainUiState) : UiStateAccess {
@@ -143,7 +146,9 @@ class FollowAlertBookingTest {
     private fun withEnv(block: suspend (Env) -> Unit): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-follow-alerts-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("follow-alerts-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var controller: UxPersonalizationAndDiagnosticsController? = null
         try {
             val channels = listOf(channel("a"), channel("b"))
             db.playlistSourceDao().upsert(source)
@@ -158,7 +163,7 @@ class FollowAlertBookingTest {
             )
             val host = AlertHost()
             val prefs = HookedPrefs()
-            val controller = UxPersonalizationAndDiagnosticsController(
+            val created = UxPersonalizationAndDiagnosticsController(
                 parent = scope,
                 ui = ui,
                 prefs = prefs,
@@ -167,19 +172,24 @@ class FollowAlertBookingTest {
                 tmdbSecretStore = InMemorySecretStore(),
                 httpClient = IptvHttpClient(),
                 host = host,
-                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                toasts = ToastController(scope, mainImmediate = mainDisp),
                 strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 nowMs = { clockSec * 1000L },
                 elapsedMs = { 0L },
                 defaultDispatcher = Dispatchers.Default,
-            )
-            block(Env(db, ui, host, prefs, controller))
-            controller.onCleared()
+            ).also { controller = it }
+            withContext(mainDisp) {
+                block(Env(db, ui, host, prefs, created))
+            }
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+            )
+            mainExec.shutdownNow()
             dir.deleteRecursively()
         }
     }

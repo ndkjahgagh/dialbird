@@ -492,17 +492,17 @@ class MultiViewAndSyncRemediationTest {
 
     @Test
     fun tileSwapCandidatesSucceedsAtGlobalDeviceLimitWithExternalLease() = runTest(dispatcher) {
-        val srcA = mvSource("srcA", max = 4)
-        val srcB = mvSource("srcB", max = 2)
-        val srcExt = mvSource("srcExt", max = 1)
+        val srcA = mvSource("srcA-mvremed", max = 4)
+        val srcB = mvSource("srcB-mvremed", max = 2)
+        val srcExt = mvSource("srcExt-mvremed", max = 1)
         val tilesA = listOf(
-            mvChan("a1", "srcA"),
-            mvChan("a2", "srcA"),
-            mvChan("a3", "srcA"),
-            mvChan("a4", "srcA"),
+            mvChan("a1", "srcA-mvremed"),
+            mvChan("a2", "srcA-mvremed"),
+            mvChan("a3", "srcA-mvremed"),
+            mvChan("a4", "srcA-mvremed"),
         )
-        val chB = mvChan("b1", "srcB")
-        val chExt = mvChan("e1", "srcExt")
+        val chB = mvChan("b1", "srcB-mvremed")
+        val chExt = mvChan("e1", "srcExt-mvremed")
         val allSources = listOf(srcA, srcB, srcExt)
         val budget = MultiViewBudget(
             sourceConnectionSum = 5,
@@ -530,11 +530,11 @@ class MultiViewAndSyncRemediationTest {
                 assertTrue(
                     StreamCapacity.device.watch(
                         e.tiles.slots.getValue(idx).capacityOwner,
-                        ProviderQuota("srcA", 4),
+                        ProviderQuota("srcA-mvremed", 4),
                     ) {},
                 )
             }
-            assertTrue(StreamCapacity.device.record(externalOwner, ProviderQuota("srcExt", 1)))
+            assertTrue(StreamCapacity.device.record(externalOwner, ProviderQuota("srcExt-mvremed", 1)))
 
             // Swapping tile 3 to saturated srcExt must still be blocked.
             e.c.swapMultiViewTile(3, chExt)
@@ -921,8 +921,8 @@ class MultiViewAndSyncRemediationTest {
     fun sportsRecomputeRechecksModuleEvenWithoutCancellation() = exerciseSportsDisable(false)
 
     private fun exerciseSportsDisable(cancelWork: Boolean): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "sports-guard-main") }
-        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "sports-guard-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "sports-guard-main").apply { isDaemon = true } }
+        val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "sports-guard-io").apply { isDaemon = true } }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
         val ioDispatcher = ioExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -931,7 +931,7 @@ class MultiViewAndSyncRemediationTest {
             val epgRelease = CompletableDeferred<Unit>()
             val epgExited = CompletableDeferred<Unit>()
             val matchJob = CompletableDeferred<Job>()
-            var tvHomeSyncs = 0
+            val tvHomeSyncs = java.util.concurrent.atomic.AtomicInteger(0)
             val host = object : SportsHost {
                 override fun isHostForeground() = true
                 override fun catalogGen() = 1L
@@ -949,7 +949,7 @@ class MultiViewAndSyncRemediationTest {
                         epgExited.complete(Unit)
                     }
                 }
-                override fun scheduleTvHomeChannelSync() { tvHomeSyncs++ }
+                override fun scheduleTvHomeChannelSync() { tvHomeSyncs.incrementAndGet() }
                 override fun reclassifyLocalChannelsAsync() = Unit
             }
             val bundle = SportsConfigBundle(
@@ -1015,11 +1015,13 @@ class MultiViewAndSyncRemediationTest {
             // Flush main dispatcher to verify no stale publish occurred.
             withContext(mainDispatcher) { Unit }
             assertTrue("disabled Sports module must not be repopulated by stale recompute", ui.value.games.isEmpty())
-            assertEquals(0, tvHomeSyncs)
+            assertEquals(0, tvHomeSyncs.get())
         } finally {
             withContext(NonCancellable) {
                 parent.coroutineContext[Job]?.cancelAndJoin()
             }
+            mainDispatcher.close()
+            ioDispatcher.close()
             mainExec.shutdownNow()
             ioExec.shutdownNow()
         }

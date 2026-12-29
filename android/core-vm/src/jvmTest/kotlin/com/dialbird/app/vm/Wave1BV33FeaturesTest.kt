@@ -79,6 +79,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.shutdownForTest
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class Wave1BV33FeaturesTest {
@@ -94,10 +97,10 @@ class Wave1BV33FeaturesTest {
         val seekCalls = CopyOnWriteArrayList<Pair<Int, Long>>()
         val audioGainCalls = CopyOnWriteArrayList<Pair<Int, Int>>()
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        private var nextPrepGen = 1L
-        var simulatedPositionMs: Long = 0L
+        private val nextPrepGen = AtomicLong(1L)
+        @Volatile var simulatedPositionMs: Long = 0L
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle =
@@ -132,7 +135,7 @@ class Wave1BV33FeaturesTest {
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openedCalls.add(OpenedCall(slotId, request, config))
-                val gen = nextPrepGen++
+                val gen = nextPrepGen.getAndIncrement()
                 _slots.update { cur ->
                     cur + (
                         slotId to PlayerSlotState(
@@ -237,25 +240,47 @@ class Wave1BV33FeaturesTest {
         interceptor: Interceptor? = null,
         configureDb: suspend (DialbirdDatabase, InMemorySecretStore) -> Unit = { _, _ -> },
     ): TestHarness = runBlocking {
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v33-test-main") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dialbird-v33-test-main").apply { isDaemon = true }
+        }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var scope: CoroutineScope? = null
         var createdStore: DialbirdStore? = null
+        var okHttpClient: OkHttpClient? = null
         fun releaseResources() {
-            createdStore?.onCleared()
-            runCatching {
-                runBlocking {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                        scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            try {
+                val curDb = db
+                val curScope = scope
+                if (curDb != null && curScope != null) {
+                    runBlocking {
+                        closeDatabaseAfterWork(
+                            scope = curScope,
+                            db = curDb,
+                            store = createdStore,
+                            onBeforeJoin = {
+                                kotlinx.coroutines.withContext(mainDispatcher) { createdStore?.onCleared() }
+                            },
+                        )
                     }
+                } else {
+                    runBlocking {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            kotlinx.coroutines.withContext(mainDispatcher) { createdStore?.onCleared() }
+                            scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                            createdStore?.awaitDetachedShutdownWork()
+                        }
+                    }
+                    curDb?.close()
                 }
+            } finally {
+                okHttpClient?.shutdownForTest()
+                tempDir?.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDispatcher.close()
+                mainExecutor.shutdownNow()
             }
-            runCatching { db?.close() }
-            runCatching { tempDir?.deleteRecursively() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
         }
         try {
             Dispatchers.setMain(mainDispatcher)
@@ -267,7 +292,7 @@ class Wave1BV33FeaturesTest {
 
             val okHttp = OkHttpClient.Builder().apply {
                 if (interceptor != null) addInterceptor(interceptor)
-            }.build()
+            }.build().also { okHttpClient = it }
             val httpClient = IptvHttpClient(okHttp)
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { scope = it }
             val fakeEngine = FakePlaybackEngine()

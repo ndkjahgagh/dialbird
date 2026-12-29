@@ -72,7 +72,7 @@ class LibMpvLifecycleAndHttpStatusTest {
                 engine.removeListener(listener)
             }
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             server.stop(0)
             tempDir.deleteRecursively()
         }
@@ -121,7 +121,7 @@ class LibMpvLifecycleAndHttpStatusTest {
             ViewerTransport.awaitHandoffForQuota("one", 2)
             assertTrue(System.nanoTime() - from < TimeUnit.MILLISECONDS.toNanos(100))
         } finally {
-            engine.releaseAll()
+            engine.shutdown()
             server.stop(0)
             ViewerTransport.resetForTests()
             tempDir.deleteRecursively()
@@ -199,24 +199,28 @@ class LibMpvLifecycleAndHttpStatusTest {
                     closed.set(true)
                     runCatching { server.close() }
                     runCatching { acceptThread.join(1_000L) }
-                    engine.releaseAll()
+                    engine.shutdown()
                 }
             }
 
             // Rapid open -> immediate release stress cycles must never throw Invalid memory access.
             repeat(5) { idx ->
                 val engine = LibMpvPlaybackEngine(paths = paths)
-                val slot0 = engine.acquireSlot(0)
-                engine.setSurfaceViewportSize(0, 320, 180)
-                slot0.open(
-                    request = ResolvedPlaybackRequest(
-                        url = "http://127.0.0.1:1/nonexistent-$idx.ts",
-                        userAgent = "DialbirdTest/1.0",
-                        allowPrivateLan = true,
-                    ),
-                    config = SlotPlaybackConfig(channelId = "stress-$idx", isLive = true, playWhenReady = true),
-                )
-                engine.releaseAll()
+                try {
+                    val slot0 = engine.acquireSlot(0)
+                    engine.setSurfaceViewportSize(0, 320, 180)
+                    slot0.open(
+                        request = ResolvedPlaybackRequest(
+                            url = "http://127.0.0.1:1/nonexistent-$idx.ts",
+                            userAgent = "DialbirdTest/1.0",
+                            allowPrivateLan = true,
+                        ),
+                        config = SlotPlaybackConfig(channelId = "stress-$idx", isLive = true, playWhenReady = true),
+                    )
+                    engine.releaseAll()
+                } finally {
+                    engine.shutdown()
+                }
             }
 
             assertTrue(

@@ -106,6 +106,26 @@ class Media3MultiViewRemediationTest {
     }
 
     @Test
+    fun avcStartCodeAtSliceOffsetIgnoresZeroByteBeforeFrom() {
+        // AND-MEDIUM-8: Preceding TS/PES header byte at data[from - 1] == 0x00 must NEVER be treated
+        // as part of a 4-byte Annex-B start code when the NAL unit starts right at `from`.
+        val sink = RecordingOutput()
+        val payload = aud + idr + aud
+        val packet = ParsableByteArray(byteArrayOf(0x00, 0x00) + payload + byteArrayOf(0x00))
+        packet.position = 2
+        sink.reader.sampleData(packet, payload.size)
+        assertEquals(2 + payload.size, packet.position)
+
+        sink.reader.sampleMetadata(10L, 0, aud.size, idr.size + aud.size, null)
+        assertTrue("Leading AUD must be held for coalescing even when data[from - 1] == 0x00", sink.samples.isEmpty())
+        sink.reader.sampleMetadata(20L, C.BUFFER_FLAG_KEY_FRAME, idr.size, aud.size, null)
+        assertEquals(
+            listOf(Sample(20L, C.BUFFER_FLAG_KEY_FRAME, aud.size + idr.size, aud.size)),
+            sink.samples,
+        )
+    }
+
+    @Test
     fun avcFourBytePrefixesIncludeTheLeadingZeroOnce() {
         val delimiter = byteArrayOf(0) + aud
         val picture = byteArrayOf(0) + slice

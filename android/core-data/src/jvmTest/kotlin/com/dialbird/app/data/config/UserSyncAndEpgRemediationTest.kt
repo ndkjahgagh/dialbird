@@ -1,5 +1,6 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -20,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -29,6 +31,7 @@ import okio.Path.Companion.toPath
 import okio.fakefilesystem.FakeFileSystem
 import java.io.EOFException
 import java.io.IOException
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -39,6 +42,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class UserSyncAndEpgRemediationTest {
+    @AfterTest
+    fun tearDown() {
+        StreamUrlResolver.resetConfiguredSecretsForTest()
+    }
 
     @Test
     fun syncPurgesOnlyAcceptedDeletionsWithDownloadRowsAvailableToTheTransferManager() = runBlocking {
@@ -347,37 +354,40 @@ class UserSyncAndEpgRemediationTest {
                 ),
             )
             var extraAttempts = 0
-            val extraClient = IptvHttpClient(
-                OkHttpClient.Builder()
-                    .addInterceptor { chain ->
-                        extraAttempts++
-                        if (extraAttempts == 1) throw EOFException("unexpected end of stream")
-                        val xml = """
-                            <tv>
-                              <channel id="espn.us"><display-name>ESPN</display-name></channel>
-                              <programme start="${fmtXmltv(nowSec + 600L)}" stop="${fmtXmltv(nowSec + 4_200L)}" channel="espn.us">
-                                <title>Fresh Show</title>
-                              </programme>
-                            </tv>
-                        """.trimIndent()
-                        Response.Builder()
-                            .request(chain.request())
-                            .protocol(Protocol.HTTP_1_1)
-                            .code(200)
-                            .message("OK")
-                            .body(xml.toResponseBody("application/xml".toMediaType()))
-                            .build()
-                    }
-                    .build(),
-            )
-            val extraRepo = SyncRepository(db, secrets, httpClient = extraClient)
-            db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra-1", name = "Extra", epgUrl = extraUrl, enabled = true))
-            val extraResults = extraRepo.syncExtraEpgSources(listOf(ExtraEpgInput("extra-1", "Extra", extraUrl)))
-            assertEquals(1, extraResults.size)
-            assertNull(extraResults.single().error)
-            assertTrue(extraAttempts >= 2, "Expected transient retry in syncExtraEpgSources")
-            // Merged total = 2 (Earlier Preserved Show + Fresh Show), not just delta 1!
-            assertEquals(2, extraResults.single().programCount)
+            val extraOkClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    extraAttempts++
+                    if (extraAttempts == 1) throw EOFException("unexpected end of stream")
+                    val xml = """
+                        <tv>
+                          <channel id="espn.us"><display-name>ESPN</display-name></channel>
+                          <programme start="${fmtXmltv(nowSec + 600L)}" stop="${fmtXmltv(nowSec + 4_200L)}" channel="espn.us">
+                            <title>Fresh Show</title>
+                          </programme>
+                        </tv>
+                    """.trimIndent()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(xml.toResponseBody("application/xml".toMediaType()))
+                        .build()
+                }
+                .build()
+            try {
+                val extraClient = IptvHttpClient(extraOkClient)
+                val extraRepo = SyncRepository(db, secrets, httpClient = extraClient)
+                db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra-1", name = "Extra", epgUrl = extraUrl, enabled = true))
+                val extraResults = extraRepo.syncExtraEpgSources(listOf(ExtraEpgInput("extra-1", "Extra", extraUrl)))
+                assertEquals(1, extraResults.size)
+                assertNull(extraResults.single().error)
+                assertTrue(extraAttempts >= 2, "Expected transient retry in syncExtraEpgSources")
+                // Merged total = 2 (Earlier Preserved Show + Fresh Show), not just delta 1!
+                assertEquals(2, extraResults.single().programCount)
+            } finally {
+                extraOkClient.closeForTest()
+            }
 
             // P2-21: Streaming computeEpgScope is deterministic.
             val sA = EpgSyncCoordinator.computeEpgScope(extraUrl, 1L, 3, setOf("b", "a"), mapOf("k" to "v"))
@@ -393,16 +403,19 @@ class UserSyncAndEpgRemediationTest {
         val lock = Mutex()
         var active = 0
         var maxActive = 0
-        val started = CompletableDeferred<Unit>()
+        val peakReached = CompletableDeferred<Unit>()
         val runner = object : EditorProbeRunner {
             override suspend fun probeTarget(target: EditorProbeTarget, timeoutMs: Long): EditorProbeResult {
-                lock.withLock {
+                val current = lock.withLock {
                     active++
                     if (active > maxActive) maxActive = active
+                    active
                 }
-                started.complete(Unit)
+                if (current >= LanPlaylistEditorHandler.PROBE_CONCURRENCY) {
+                    peakReached.complete(Unit)
+                }
                 return try {
-                    delay(80)
+                    withTimeout(2_000L) { peakReached.await() }
                     EditorProbeResult(channelId = target.channelId, ok = true, statusCode = 200)
                 } finally {
                     lock.withLock { active-- }
@@ -440,6 +453,7 @@ class UserSyncAndEpgRemediationTest {
         ).awaitAll()
         assertEquals(200, r1.first)
         assertEquals(200, r2.first)
+        assertTrue(maxActive > 1, "Expected concurrent probes (> 1), saw $maxActive")
         assertTrue(maxActive <= LanPlaylistEditorHandler.PROBE_CONCURRENCY, "Expected <= 5 concurrent probes, saw $maxActive")
 
         // cancelAllProbes() cancels the child probe job and returns HTTP 200 ok=false WITHOUT cancelling caller coroutine.

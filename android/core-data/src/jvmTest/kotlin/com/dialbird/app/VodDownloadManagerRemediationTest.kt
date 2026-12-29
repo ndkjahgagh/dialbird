@@ -43,11 +43,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -892,36 +894,36 @@ class VodDownloadManagerRemediationTest {
         assertEquals(VodDownloadEntity.STATUS_COMPLETED, dao.getById(e1.downloadId)?.status)
 
         // B) Concurrent downloads share quota enforcement across the directory
-        val dirConcurrent = "/p137_concurrent_quota".toPath().also { fs.createDirectories(it) }
-        val bothOpened = AtomicInteger(0)
-        val firstChunkWritten = CompletableDeferred<Unit>()
-        val releaseSecondChunk = CompletableDeferred<Unit>()
+        val concFs = SynchronizedFileSystem(FakeFileSystem())
+        val dirConcurrent = "/p137_concurrent_quota".toPath().also { concFs.createDirectories(it) }
+        val step1Entered = AtomicInteger(0)
+        val bothAtSecondChunk = CompletableDeferred<Unit>()
         val concMgr = VodDownloadManager(
             dao = dao,
             downloadsDir = dirConcurrent,
-            fileSystem = fs,
+            fileSystem = concFs,
             ioDispatcher = Dispatchers.IO,
-            defaultMaxStorageBytes = 50L,
+            defaultMaxStorageBytes = 60L, // Two 20B first chunks fit (40B <= 60B); 25B second chunk exceeds 60B combined
             maxConcurrentPerIptvHost = 2,
             minHostRequestIntervalMs = 0L,
             streamOpener = { url, _, _, _ ->
-                val idx = bothOpened.incrementAndGet()
                 var step = 0
                 val src = object : Source {
                     override fun read(sink: Buffer, byteCount: Long): Long {
                         return when (step++) {
                             0 -> {
-                                sink.write(ByteArray(30) { 0x41 })
-                                if (idx == 1) firstChunkWritten.complete(Unit)
-                                30L
+                                sink.write(ByteArray(20) { 0x41 })
+                                20L
                             }
                             1 -> {
-                                runBlocking {
-                                    if (idx == 2) firstChunkWritten.await()
-                                    releaseSecondChunk.await()
+                                if (step1Entered.incrementAndGet() >= 2) {
+                                    bothAtSecondChunk.complete(Unit)
                                 }
-                                sink.write(ByteArray(15) { 0x42 })
-                                15L
+                                runBlocking {
+                                    withTimeout(3_000L) { bothAtSecondChunk.await() }
+                                }
+                                sink.write(ByteArray(25) { 0x42 })
+                                25L
                             }
                             else -> -1L
                         }
@@ -936,13 +938,10 @@ class VodDownloadManagerRemediationTest {
         concMgr.enqueue("dl_c2", sourceId = "plex", itemKind = "plex_movie", itemId = "c2", title = "C2", streamRef = "https://cdn.example.com/c2.mp4")
         val j1 = async(Dispatchers.IO) { concMgr.download("dl_c1", ResolvedPlaybackRequest("https://cdn.example.com/c1.mp4", "UA")) }
         val j2 = async(Dispatchers.IO) { concMgr.download("dl_c2", ResolvedPlaybackRequest("https://cdn.example.com/c2.mp4", "UA")) }
-        withTimeout(3_000L) { firstChunkWritten.await() }
-        delay(50)
-        releaseSecondChunk.complete(Unit)
         val (r1, r2) = awaitAll(j1, j2)
         assertTrue(
             r1.errorDetail == VodDownloadManager.ERR_QUOTA_EXCEEDED || r2.errorDetail == VodDownloadManager.ERR_QUOTA_EXCEEDED,
-            "At least one concurrent download must hit quota when combined bytes exceed 50B: r1=${r1.status}/${r1.errorDetail}, r2=${r2.status}/${r2.errorDetail}",
+            "At least one concurrent download must hit quota when combined bytes exceed 60B: r1=${r1.status}/${r1.errorDetail}, r2=${r2.status}/${r2.errorDetail}",
         )
 
         // C) Sidecars respect maxStorageBytes remaining quota (use isolated FakeFileSystem since Okio's FakeFileSystem.openFiles is not thread-safe after Part B's concurrent IO)
@@ -1045,6 +1044,8 @@ class VodDownloadManagerRemediationTest {
 
         // 2. M3U concurrent Movies + Series coalesces into 1 HTTP fetch, and playlistUrl/UA changes invalidate cache
         val m3uFetches = AtomicInteger(0)
+        val fetchEntered = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
         val m3uBody = """
             #EXTM3U
             #EXTINF:-1 group-title="Movies",Matrix (1999)
@@ -1055,8 +1056,11 @@ class VodDownloadManagerRemediationTest {
         val m3uOkClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
-                m3uFetches.incrementAndGet()
-                Thread.sleep(40)
+                val n = m3uFetches.incrementAndGet()
+                if (n == 1) {
+                    fetchEntered.complete(Unit)
+                    runBlocking { withTimeout(3_000L) { releaseFetch.await() } }
+                }
                 Response.Builder()
                     .request(chain.request())
                     .protocol(Protocol.HTTP_1_1)
@@ -1066,23 +1070,35 @@ class VodDownloadManagerRemediationTest {
                     .build()
             }
             .build()
-        val m3uRepo = IptvVodRepository(httpClient = IptvHttpClient(m3uOkClient))
-        val m3uSource = PlaylistSourceEntity(id = "m3u1", name = "M3U", sourceType = SourceType.M3U_PLAYLIST.name, classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name)
-        val m3uSecretsA = SourceSecrets(playlistUrl = "https://cdn.example.com/v1.m3u")
-        val (movCats, serCats) = coroutineScope {
-            val d1 = async(Dispatchers.IO) { m3uRepo.getCategoriesAsync(m3uSource, m3uSecretsA, VodKind.MOVIE, "UA-1") }
-            val d2 = async(Dispatchers.IO) { m3uRepo.getCategoriesAsync(m3uSource, m3uSecretsA, VodKind.SERIES, "UA-1") }
-            d1.await() to d2.await()
+        try {
+            val m3uRepo = IptvVodRepository(httpClient = IptvHttpClient(m3uOkClient))
+            val m3uSource = PlaylistSourceEntity(id = "m3u1", name = "M3U", sourceType = SourceType.M3U_PLAYLIST.name, classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name)
+            val m3uSecretsA = SourceSecrets(playlistUrl = "https://cdn.example.com/v1.m3u")
+            val (movCats, serCats) = coroutineScope {
+                val d1 = async(Dispatchers.IO) { m3uRepo.getCategoriesAsync(m3uSource, m3uSecretsA, VodKind.MOVIE, "UA-1") }
+                withTimeout(3_000L) { fetchEntered.await() }
+                // UNDISPATCHED enters getCategoriesAsync synchronously up to the in-flight M3U lock while d1 is mid-flight.
+                val d2 = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                    m3uRepo.getCategoriesAsync(m3uSource, m3uSecretsA, VodKind.SERIES, "UA-1")
+                }
+                assertFalse(d2.isCompleted, "d2 must wait on in-flight M3U fetch rather than hitting a populated cache")
+                releaseFetch.complete(Unit)
+                d1.await() to d2.await()
+            }
+            assertEquals(1, m3uFetches.get(), "Concurrent Movies + Series M3U loads must coalesce")
+            assertEquals(listOf("Movies"), movCats.map { it.name })
+            assertEquals(listOf("Series"), serCats.map { it.name })
+            // Changing playlistUrl invalidates cache
+            m3uRepo.getCategoriesAsync(m3uSource, SourceSecrets(playlistUrl = "https://cdn.example.com/v2.m3u"), VodKind.MOVIE, "UA-1")
+            assertEquals(2, m3uFetches.get())
+            // Changing userAgent invalidates cache
+            m3uRepo.getCategoriesAsync(m3uSource, SourceSecrets(playlistUrl = "https://cdn.example.com/v2.m3u"), VodKind.MOVIE, "UA-2")
+            assertEquals(3, m3uFetches.get())
+        } finally {
+            releaseFetch.complete(Unit)
+            m3uOkClient.closeForTest()
+            xtOkClient.closeForTest()
         }
-        assertEquals(1, m3uFetches.get(), "Concurrent Movies + Series M3U loads must coalesce")
-        assertEquals(listOf("Movies"), movCats.map { it.name })
-        assertEquals(listOf("Series"), serCats.map { it.name })
-        // Changing playlistUrl invalidates cache
-        m3uRepo.getCategoriesAsync(m3uSource, SourceSecrets(playlistUrl = "https://cdn.example.com/v2.m3u"), VodKind.MOVIE, "UA-1")
-        assertEquals(2, m3uFetches.get())
-        // Changing userAgent invalidates cache
-        m3uRepo.getCategoriesAsync(m3uSource, SourceSecrets(playlistUrl = "https://cdn.example.com/v2.m3u"), VodKind.MOVIE, "UA-2")
-        assertEquals(3, m3uFetches.get())
 
         // 3. Backup DNS strips per-entry Cookie & merges headers case-insensitively without duplicates
         val cookieHeadersRef = StoredStreamHeaders.encode(
@@ -1142,21 +1158,25 @@ class VodDownloadManagerRemediationTest {
                     .build()
             }
             .build()
-        val stalkerRepo = IptvVodRepository(httpClient = IptvHttpClient(stalkerOkClient))
-        val stalkerSource = PlaylistSourceEntity(id = "st1", name = "Stalker", sourceType = SourceType.STALKER.name, classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name)
-        val stalkerSecrets = SourceSecrets(
-            portalUrl = "https://portal.example.com/c/",
-            portalMac = "00:1A:79:11:22:33",
-            portalUser = "user1",
-            portalPassword = "SUPER_SECRET_STALKER_PASS",
-        )
-        stalkerRepo.getItemsAsync(stalkerSource, stalkerSecrets, VodKind.MOVIE, "*", "All", page = 1, globalDefaultUserAgent = "UA")
-        stalkerRepo.getItemsAsync(stalkerSource, stalkerSecrets, VodKind.SERIES, "*", "All", page = 1, globalDefaultUserAgent = "UA")
-        assertEquals(1, stalkerPageCalls.get(), "Stalker unified VOD page must not double-cache across MOVIE and SERIES")
-        val sig = stalkerRepo.stalkerPortalSignatureForTest("st1")
-        assertNotNull(sig)
-        assertFalse("SUPER_SECRET_STALKER_PASS" in sig, "Stalker portal cache signature must not retain plaintext password")
-        assertEquals(64, sig.length)
+        try {
+            val stalkerRepo = IptvVodRepository(httpClient = IptvHttpClient(stalkerOkClient))
+            val stalkerSource = PlaylistSourceEntity(id = "st1", name = "Stalker", sourceType = SourceType.STALKER.name, classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name)
+            val stalkerSecrets = SourceSecrets(
+                portalUrl = "https://portal.example.com/c/",
+                portalMac = "00:1A:79:11:22:33",
+                portalUser = "user1",
+                portalPassword = "SUPER_SECRET_STALKER_PASS",
+            )
+            stalkerRepo.getItemsAsync(stalkerSource, stalkerSecrets, VodKind.MOVIE, "*", "All", page = 1, globalDefaultUserAgent = "UA")
+            stalkerRepo.getItemsAsync(stalkerSource, stalkerSecrets, VodKind.SERIES, "*", "All", page = 1, globalDefaultUserAgent = "UA")
+            assertEquals(1, stalkerPageCalls.get(), "Stalker unified VOD page must not double-cache across MOVIE and SERIES")
+            val sig = stalkerRepo.stalkerPortalSignatureForTest("st1")
+            assertNotNull(sig)
+            assertFalse("SUPER_SECRET_STALKER_PASS" in sig, "Stalker portal cache signature must not retain plaintext password")
+            assertEquals(64, sig.length)
+        } finally {
+            stalkerOkClient.closeForTest()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1448,25 +1468,40 @@ class VodDownloadManagerRemediationTest {
         }
         val activeEscaped = AtomicInteger(0)
         val maxEscaped = AtomicInteger(0)
+        val e1Entered = CompletableDeferred<Unit>()
+        val releaseE1 = CompletableDeferred<Unit>()
         val externalScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val e1 = externalScope.async(capturedCtx!!) {
-            ConcurrentDownloadCoordinator.withClaim("/p238|escaped_key") {
-                val c = activeEscaped.incrementAndGet()
-                maxEscaped.updateAndGet { prev -> maxOf(prev, c) }
-                delay(40)
-                activeEscaped.decrementAndGet()
+        try {
+            val e1 = externalScope.async(capturedCtx!!) {
+                ConcurrentDownloadCoordinator.withClaim("/p238|escaped_key") {
+                    val c = activeEscaped.incrementAndGet()
+                    maxEscaped.updateAndGet { prev -> maxOf(prev, c) }
+                    e1Entered.complete(Unit)
+                    try {
+                        withTimeout(3_000L) { releaseE1.await() }
+                    } finally {
+                        activeEscaped.decrementAndGet()
+                    }
+                }
             }
-        }
-        val e2 = externalScope.async(Dispatchers.Default) {
-            ConcurrentDownloadCoordinator.withClaim("/p238|escaped_key") {
-                val c = activeEscaped.incrementAndGet()
-                maxEscaped.updateAndGet { prev -> maxOf(prev, c) }
-                delay(40)
-                activeEscaped.decrementAndGet()
+            withTimeout(3_000L) { e1Entered.await() }
+            // UNDISPATCHED synchronously attempts to acquire the same claim while e1 holds it.
+            val e2 = externalScope.async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                ConcurrentDownloadCoordinator.withClaim("/p238|escaped_key") {
+                    val c = activeEscaped.incrementAndGet()
+                    maxEscaped.updateAndGet { prev -> maxOf(prev, c) }
+                    activeEscaped.decrementAndGet()
+                }
             }
+            assertFalse(e2.isCompleted, "e2 must wait while e1 holds the claim with an expired ClaimedKeysContext")
+            assertEquals(1, activeEscaped.get())
+            releaseE1.complete(Unit)
+            awaitAll(e1, e2)
+            assertEquals(1, maxEscaped.get(), "Expired ClaimedKeysContext must not bypass ConcurrentDownloadCoordinator")
+        } finally {
+            releaseE1.complete(Unit)
+            externalScope.cancel()
         }
-        awaitAll(e1, e2)
-        assertEquals(1, maxEscaped.get(), "Expired ClaimedKeysContext must not bypass ConcurrentDownloadCoordinator")
 
         // 3. OfflineDownloadMetadataCodec does NOT silently wipe metadata to "[]" on encode error
         assertFailsWith<IllegalStateException> {
@@ -1572,60 +1607,7 @@ class VodDownloadManagerRemediationTest {
     }
 }
 
-private class ThreadSafeVodDownloadDao : VodDownloadDao {
-    private val lock = Any()
-    private val map = LinkedHashMap<String, VodDownloadEntity>()
-
-    override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
-        flowOf(synchronized(lock) { map.values.filter { it.profileId == profileId } })
-
-    override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.filter { it.profileId == profileId } }
-
-    override suspend fun getAll(): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.toList() }
-
-    override suspend fun getById(downloadId: String): VodDownloadEntity? =
-        synchronized(lock) { map[downloadId] }
-
-    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
-        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
-
-    override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        synchronized(lock) { map.values.filter { it.itemKind == itemKind && it.itemId == itemId && it.profileId == profileId } }
-
-    override suspend fun upsert(entity: VodDownloadEntity) {
-        synchronized(lock) { map[entity.downloadId] = entity }
-    }
-
-    override suspend fun updateProgress(
-        downloadId: String,
-        bytesDownloaded: Long,
-        totalBytes: Long,
-        status: String,
-        errorDetail: String,
-        updatedAtEpochMs: Long,
-    ) {
-        synchronized(lock) {
-            val cur = map[downloadId] ?: return
-            map[downloadId] = cur.copy(
-                bytesDownloaded = bytesDownloaded,
-                totalBytes = totalBytes,
-                status = status,
-                errorDetail = errorDetail,
-                updatedAtEpochMs = updatedAtEpochMs,
-            )
-        }
-    }
-
-    override suspend fun deleteById(downloadId: String) {
-        synchronized(lock) { map.remove(downloadId) }
-    }
-
-    override suspend fun deleteForProfile(profileId: String) {
-        synchronized(lock) { map.entries.removeAll { it.value.profileId == profileId } }
-    }
-}
+private class ThreadSafeVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()
 
 private class InMemoryVodMetadataCacheDao : VodMetadataCacheDao {
     private val map = LinkedHashMap<String, VodMetadataCacheEntity>()

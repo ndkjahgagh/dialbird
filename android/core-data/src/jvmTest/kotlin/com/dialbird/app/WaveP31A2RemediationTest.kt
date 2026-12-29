@@ -36,7 +36,12 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.UtcOffset
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.IOException
 import okio.buffer
@@ -388,25 +393,56 @@ class WaveP31A2RemediationTest {
 
     @Test
     fun m183_lanOnlyBlocksPublicOnlyHostAndAllowsDualStackWithLanIp() {
-        val publicOnlyClient = IptvHttpClient.createGuardedClient(
-            upstreamDns = object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> =
-                    listOf(InetAddress.getByAddress(byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)))
-            },
-        )
-        val pubReq = Request.Builder()
+        val publicIp = InetAddress.getByAddress(byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34))
+        val lanIp = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 25))
+        val lanReq = Request.Builder()
             .url("http://dual.local:8080/discover.json")
             .tag(
                 IptvHttpClient.OriginZonePolicy::class.java,
                 IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true, rootOriginHost = "dual.local"),
             )
             .build()
-        try {
-            publicOnlyClient.newCall(pubReq).execute().use {}
-            fail("Expected public-only host to be blocked by lanOnly")
-        } catch (e: IOException) {
-            assertTrue(e.message.orEmpty().contains("LAN-only", ignoreCase = true))
+
+        IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(publicIp)
+            },
+        ).useForTest { publicOnlyClient ->
+            try {
+                publicOnlyClient.newCall(lanReq).execute().use {}
+                fail("Expected public-only host to be blocked by lanOnly")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("LAN-only", ignoreCase = true))
+            }
         }
+
+        // Dual-stack host resolving to both public and private LAN IPs must be allowed under lanOnly,
+        // with LanOnlyFilteringDns stripping the public address so only the private LAN IP can be dialed.
+        var filteredAddrs: List<InetAddress>? = null
+        lateinit var dualStackClient: OkHttpClient
+        dualStackClient = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(publicIp, lanIp)
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                filteredAddrs = dualStackClient.dns.lookup(chain.request().url.host)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"FriendlyName":"HDHomeRun"}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        dualStackClient.useForTest { client ->
+            client.newCall(lanReq).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertTrue(resp.body!!.string().contains("HDHomeRun"))
+            }
+        }
+        assertEquals(listOf(lanIp), filteredAddrs)
     }
 
     // ==================== P19 & P49: Streaming StartupCatalogCache decode & compiled secrets ====================

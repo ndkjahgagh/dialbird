@@ -686,7 +686,7 @@ class SportsControllerTest {
         e.ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = true)) }
         e.controller.updateScoreAlertPolling()
         runCurrent()
-        assertTrue(e.espn.calls.size >= 2)
+        assertEquals(2, e.espn.calls.size)
         assertNull(e.ui.value.activeScoreAlert, "a change made while restricted must not alert after unlock")
         e.close()
     }

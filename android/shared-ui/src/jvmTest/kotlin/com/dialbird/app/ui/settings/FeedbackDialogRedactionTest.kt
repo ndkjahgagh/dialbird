@@ -26,15 +26,31 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import java.util.ArrayDeque
 import java.util.Locale
 
 @OptIn(ExperimentalTestApi::class)
 class FeedbackDialogRedactionTest {
 
+    private fun clearFeedbackEventsForTest() {
+        val field = FeedbackEvents::class.java.getDeclaredField("events").apply { isAccessible = true }
+        synchronized(FeedbackEvents) {
+            (field.get(FeedbackEvents) as ArrayDeque<*>).clear()
+        }
+    }
+
+    @Before
+    fun resetGlobalStateBefore() {
+        StreamUrlResolver.resetConfiguredSecretsForTest()
+        clearFeedbackEventsForTest()
+    }
+
     @After
     fun clearConfiguredSecrets() {
-        StreamUrlResolver.updateActiveConfiguredSecrets(allSecrets = emptyList())
+        StreamUrlResolver.resetConfiguredSecretsForTest()
+        clearFeedbackEventsForTest()
     }
 
     @Test

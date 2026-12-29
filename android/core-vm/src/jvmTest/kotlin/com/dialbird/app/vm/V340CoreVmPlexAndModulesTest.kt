@@ -87,6 +87,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.Executors
 import kotlinx.serialization.encodeToString
+import com.dialbird.app.closeDatabaseAfterWork
+import com.dialbird.app.shutdownForTest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -108,9 +112,15 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class V340CoreVmPlexAndModulesTest {
 
-    private val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v340-test-main") }
+    private val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-v340-test-main").apply { isDaemon = true }
+    }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
+    private val trackedOkClients = CopyOnWriteArrayList<okhttp3.OkHttpClient>()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private fun trackOkClient(client: okhttp3.OkHttpClient): okhttp3.OkHttpClient =
+        client.also { trackedOkClients.add(it) }
 
     @Before
     fun setUp() {
@@ -120,7 +130,10 @@ class V340CoreVmPlexAndModulesTest {
     @After
     fun tearDown() {
         StreamUrlResolver.resetConfiguredSecretsForTest()
+        trackedOkClients.forEach { it.shutdownForTest() }
+        trackedOkClients.clear()
         Dispatchers.resetMain()
+        runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
     }
 
@@ -133,7 +146,7 @@ class V340CoreVmPlexAndModulesTest {
     private class FakePlaybackEngine : PlaybackEngine {
         val openedCalls = CopyOnWriteArrayList<Pair<ResolvedPlaybackRequest, SlotPlaybackConfig>>()
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
@@ -149,9 +162,9 @@ class V340CoreVmPlexAndModulesTest {
         override fun removeListener(listener: PlaybackEngineListener) { listeners.remove(listener) }
 
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
-            var posMs = 0L
-            var durMs = 100_000L
-            var playWhenReadyState = true
+            @Volatile var posMs = 0L
+            @Volatile var durMs = 100_000L
+            @Volatile var playWhenReadyState = true
 
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openedCalls.add(request to config)
@@ -326,7 +339,7 @@ class V340CoreVmPlexAndModulesTest {
                     .build()
             }
             .build()
-        return okClient to recorded
+        return trackOkClient(okClient) to recorded
     }
 
     // -------------------------------------------------------------------------
@@ -389,12 +402,13 @@ class V340CoreVmPlexAndModulesTest {
             assertTrue(st.jellyfin.isConfigured)
             assertTrue(st.showOnDemandTab)
         } finally {
-            withContext(NonCancellable) {
-                store.onCleared()
-                storeScope.coroutineContext[Job]?.cancelAndJoin()
-                db.close()
-                dir.deleteRecursively()
-            }
+            closeDatabaseAfterWork(
+                scope = storeScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store.onCleared() } },
+            )
+            dir.deleteRecursively()
         }
     }
 
@@ -443,14 +457,16 @@ class V340CoreVmPlexAndModulesTest {
             playlistUrl = "https://iptv.example.invalid/channels.m3u",
         ))
         val nonPlexRequests = CopyOnWriteArrayList<String>()
-        val okClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = false)
-            .newBuilder()
-            .addInterceptor { chain ->
-                val url = chain.request().url.toString()
-                nonPlexRequests.add(url)
-                throw IOException("Should not execute any HTTP call when dormant: $url")
-            }
-            .build()
+        val okClient = trackOkClient(
+            IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = false)
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    nonPlexRequests.add(url)
+                    throw IOException("Should not execute any HTTP call when dormant: $url")
+                }
+                .build(),
+        )
         val espnCalls = AtomicInteger(0)
         val espnFetcher = EspnFetcher { _, _, _, _, _ ->
             espnCalls.incrementAndGet()
@@ -507,12 +523,13 @@ class V340CoreVmPlexAndModulesTest {
             store.selectSection(NavSection.SPORTS)
             assertEquals(NavSection.VOD_LIBRARY, store.uiState.value.activeSection)
         } finally {
-            withContext(NonCancellable) {
-                store.onCleared()
-                storeScope.coroutineContext[Job]?.cancelAndJoin()
-                db.close()
-                dir.deleteRecursively()
-            }
+            closeDatabaseAfterWork(
+                scope = storeScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store.onCleared() } },
+            )
+            dir.deleteRecursively()
         }
     }
 
@@ -612,12 +629,13 @@ class V340CoreVmPlexAndModulesTest {
             assertEquals("", store.uiState.value.plex.serverName)
             assertTrue(secrets.getPlexConfig().isConfigured)
         } finally {
-            withContext(NonCancellable) {
-                store.onCleared()
-                storeScope.coroutineContext[Job]?.cancelAndJoin()
-                db.close()
-                dir.deleteRecursively()
-            }
+            closeDatabaseAfterWork(
+                scope = storeScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store.onCleared() } },
+            )
+            dir.deleteRecursively()
         }
     }
 
@@ -1072,23 +1090,24 @@ class V340CoreVmPlexAndModulesTest {
         val (db, dir) = createTempDb()
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
         val recorded = CopyOnWriteArrayList<Triple<String, String, Map<String, String>>>()
-        var terminateNextTimeline = false
+        val terminateNextTimeline = AtomicBoolean(false)
         val fakeDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("192.168.0.50"))
         }
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
-            .newBuilder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val hdrs = req.headers.names().associateWith { req.header(it).orEmpty() }
-                val urlStr = req.url.toString()
-                recorded.add(Triple(req.method, urlStr, hdrs))
-                val body = when {
-                    "/identity" in urlStr ->
-                        """{"MediaContainer":{"machineIdentifier":"srv-machine-1","version":"1.41.0"}}"""
-                    "/video/:/transcode/universal/decision" in urlStr ->
-                        """{"MediaContainer":{"generalDecisionCode":1001,"mdeDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":25000,"Part":[{"Stream":[{"streamType":1,"codec":"hevc","decision":"copy"},{"streamType":2,"codec":"aac","decision":"transcode"}]}]}]}]}}"""
-                    "/:/timeline" in urlStr && terminateNextTimeline ->
+        val okClient = trackOkClient(
+            IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val hdrs = req.headers.names().associateWith { req.header(it).orEmpty() }
+                    val urlStr = req.url.toString()
+                    recorded.add(Triple(req.method, urlStr, hdrs))
+                    val body = when {
+                        "/identity" in urlStr ->
+                            """{"MediaContainer":{"machineIdentifier":"srv-machine-1","version":"1.41.0"}}"""
+                        "/video/:/transcode/universal/decision" in urlStr ->
+                            """{"MediaContainer":{"generalDecisionCode":1001,"mdeDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":25000,"Part":[{"Stream":[{"streamType":1,"codec":"hevc","decision":"copy"},{"streamType":2,"codec":"aac","decision":"transcode"}]}]}]}]}}"""
+                        "/:/timeline" in urlStr && terminateNextTimeline.get() ->
                         """{"MediaContainer":{"size":0,"terminationCode":2006,"terminationText":"Stopped by server admin"}}"""
                     "/library/metadata/555" in urlStr ->
                         """{"MediaContainer":{"Metadata":[{
@@ -1114,7 +1133,8 @@ class V340CoreVmPlexAndModulesTest {
                     .body(body.toResponseBody(mediaType.toMediaType()))
                     .build()
             }
-            .build()
+            .build(),
+        )
 
         val secrets = InMemorySecretStore()
         secrets.setPlexConfig(
@@ -1248,7 +1268,7 @@ class V340CoreVmPlexAndModulesTest {
 
             // P0-3 + P0-5: Server-terminated timeline response surfaces toast, stops playback & transcode, queues ZERO offline retries!
             activeTargetRef = ActivePlaybackTarget.PlexItemTarget(item = item1, plan = plan2)
-            terminateNextTimeline = true
+            terminateNextTimeline.set(true)
             controller.reportTimelineTransition(
                 item = item1,
                 sessionIdentifier = plan2.sessionIdentifier,
@@ -1273,7 +1293,7 @@ class V340CoreVmPlexAndModulesTest {
             )
 
             // P0-5: Playback stop & disconnectPlex also tear down active transcode sessions
-            terminateNextTimeline = false
+            terminateNextTimeline.set(false)
             val (_, plan3) = controller.planPlayback(item1, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE)
             controller.reportTimelineTransition(
                 item = item1,
@@ -1958,7 +1978,7 @@ class V340CoreVmPlexAndModulesTest {
                 controller.shutdownForModuleDisabled()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             db.close()
             dir.deleteRecursively()
         }

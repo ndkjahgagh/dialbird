@@ -129,12 +129,15 @@ class WaveV359CoreVmPerfTest {
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val engine = StoreTestPlaybackEngine()
         var store: DialbirdStore? = null
+        var offlineOkClient: okhttp3.OkHttpClient? = null
+        var primaryFailure: Throwable? = null
         try {
             Dispatchers.setMain(mainDisp)
             val offlineHttp = IptvHttpClient(
                 okhttp3.OkHttpClient.Builder()
                     .addInterceptor { throw java.io.IOException("Offline unit test client") }
-                    .build(),
+                    .build()
+                    .also { offlineOkClient = it },
             )
             val created = DialbirdStore(
                 parentScope = scope,
@@ -160,17 +163,30 @@ class WaveV359CoreVmPerfTest {
                 created.hostLifecycle.isHostForeground = true
                 block(created, engine, secrets, platform)
             }
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
-            runCatching {
-                withContext(NonCancellable) {
-                    withContext(mainDisp) { store?.onCleared() }
-                    scope.coroutineContext[Job]?.cancelAndJoin()
-                }
+            var teardownFailure: Throwable? = null
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } catch (t: Throwable) {
+                teardownFailure = t
+            } finally {
+                offlineOkClient?.shutdownForTest()
+                runCatching { tempDir.deleteRecursively() }
+                Dispatchers.resetMain()
+                mainExecutor.shutdownNow()
             }
-            runCatching { db.close() }
-            runCatching { tempDir.deleteRecursively() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
+            if (teardownFailure != null) {
+                val primary = primaryFailure
+                if (primary != null) primary.addSuppressed(teardownFailure) else throw teardownFailure
+            }
         }
     }
 
@@ -319,7 +335,8 @@ class WaveV359CoreVmPerfTest {
     fun a1_profileInitializeSkipsUnchangedCommitAndReportsReachability() = runBlocking {
         val tempDir = Files.createTempDirectory("dialbird-v359-prof-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tempDir, "profile.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavev359-prof-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         try {
             val counting = CountingPreferencesStore()
             val uiFlow = MutableStateFlow(MainUiState())
@@ -336,9 +353,9 @@ class WaveV359CoreVmPerfTest {
                 host = object : com.dialbird.app.vm.ProfileHost {
                     override suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity) = Unit
                 },
-                toasts = ToastController(scope, mainImmediate = Dispatchers.Unconfined),
+                toasts = ToastController(scope, mainImmediate = mainDisp),
                 ioDispatcher = Dispatchers.IO,
-                mainImmediate = Dispatchers.Unconfined,
+                mainImmediate = mainDisp,
             )
             // First initialize writes all 4 metadata keys once.
             assertTrue(profiles.initializeReturningReachable())
@@ -358,8 +375,9 @@ class WaveV359CoreVmPerfTest {
             db.close()
             assertFalse(profiles.initializeReturningReachable())
         } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
             runCatching { db.close() }
-            runCatching { scope.coroutineContext[Job]?.cancelAndJoin() }
+            mainExec.shutdownNow()
             runCatching { tempDir.deleteRecursively() }
         }
     }
@@ -555,7 +573,6 @@ class WaveV359CoreVmPerfTest {
             assertEquals("c2", store.uiState.value.singlePlayer.activeChannelId)
             assertEquals("c4", store.singlePlayback.pendingZapChannelId)
 
-            delay(SinglePlaybackCoordinator.ZAP_RAPID_DEBOUNCE_MS + 120L)
             assertTrue(
                 awaitCondition(timeoutMs = 2_000L) {
                     store.uiState.value.singlePlayer.activeChannelId == "c4"

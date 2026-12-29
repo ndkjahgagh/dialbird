@@ -149,12 +149,16 @@ class OnDemandAndPlexRemediationTest {
     private fun editableTextMatcher(): SemanticsMatcher =
         SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText)
 
+    private val createdArtworkHosts = CopyOnWriteArrayList<RecordingArtworkHost>()
+
     @After
     fun clearKeys() {
+        createdArtworkHosts.forEach { runCatching { it.shutdown() } }
+        createdArtworkHosts.clear()
         resetJvmKeyRepeatState()
     }
 
-    private class RecordingArtworkHost(
+    private inner class RecordingArtworkHost(
         private val failWithDecodeError: Boolean = false,
     ) : PlatformArtworkHost {
         val requests = CopyOnWriteArrayList<ImageRequest>()
@@ -180,12 +184,20 @@ class OnDemandAndPlexRemediationTest {
             }
             .build()
 
+        init {
+            createdArtworkHosts.add(this)
+        }
+
         override fun defaultImageLoader(): ImageLoader = loader
 
         override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader = loader
 
         override fun evictJellyfinDiskCacheKeysAsync(keys: Collection<String>) {
             evictedKeys.addAll(keys)
+        }
+
+        fun shutdown() {
+            loader.shutdown()
         }
     }
 
@@ -194,6 +206,7 @@ class OnDemandAndPlexRemediationTest {
         val prevLocale = Locale.getDefault()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-vod-remed-test") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var mainSet = false
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var parentScope: CoroutineScope? = null
@@ -201,6 +214,7 @@ class OnDemandAndPlexRemediationTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             Dispatchers.setMain(mainDispatcher)
+            mainSet = true
             val createdDir = Files.createTempDirectory("dialbird-vod-remed-").toFile().also { tempDir = it }
             val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
             val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
@@ -258,16 +272,20 @@ class OnDemandAndPlexRemediationTest {
             store = createdStore
             block(createdStore)
         } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            runCatching { store?.onCleared() }
+            runCatching {
+                runBlocking {
+                    withContext(NonCancellable) {
+                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                    }
                 }
             }
             runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
+            if (mainSet) {
+                runCatching { Dispatchers.resetMain() }
+            }
+            runCatching { mainExecutor.shutdownNow() }
+            runCatching { tempDir?.deleteRecursively() }
             Locale.setDefault(prevLocale)
         }
     }

@@ -652,12 +652,26 @@ class V320HardeningAndFeaturesTest {
         }
 
         // PCM 16-bit buffer integration check through BroadcastLoudnessAudioProcessor.
-        val pcmIn = ByteBuffer.allocate(16 * 4).order(ByteOrder.nativeOrder())
-        repeat(32) { pcmIn.putShort(2000) }
+        val pcmIn = ByteBuffer.allocate(quietSamples.size * 4).order(ByteOrder.nativeOrder())
+        val pcmInShorts = ShortArray(quietSamples.size)
+        for (i in quietSamples.indices) {
+            val s = (quietSamples[i] * 32767f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            pcmInShorts[i] = s
+            pcmIn.putShort(s)
+            pcmIn.putShort(s)
+        }
         pcmIn.flip()
         processor.queueInput(pcmIn)
-        val pcmOut = processor.output
-        assertEquals(64, pcmOut.remaining())
+        val pcmOut = processor.output.order(ByteOrder.nativeOrder())
+        assertEquals(quietSamples.size * 4, pcmOut.remaining())
+        val pcmOutShorts = ShortArray(quietSamples.size)
+        for (i in quietSamples.indices) {
+            pcmOutShorts[i] = pcmOut.short
+            pcmOut.short // right channel
+        }
+        val pcmInRms = sqrt(pcmInShorts.map { it.toDouble() * it.toDouble() }.average())
+        val pcmOutRms = sqrt(pcmOutShorts.map { it.toDouble() * it.toDouble() }.average())
+        assertTrue("Expected PCM-16 loudness lift ($pcmOutRms vs $pcmInRms)", pcmOutRms > pcmInRms * 1.4)
     }
 
     @Test

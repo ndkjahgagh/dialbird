@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import androidx.fragment.app.FragmentActivity
 import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastLease
 import com.dialbird.app.cast.CastMediaPayload
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastSessionUiState
@@ -24,6 +25,7 @@ import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.plex.PlexPlaybackPlan
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.CastHost
 import com.dialbird.app.vm.CastSessionController
 import com.dialbird.app.vm.core.AndroidCastBridge
@@ -421,66 +423,69 @@ class WaveP33B2aAppServicesTest {
             toasts = com.dialbird.app.vm.ToastController(parent, dispatcher),
             strings = StubStrings,
             castProgressIntervalMs = 0L,
+            castLease = CastLease(StreamCapacity()),
         )
-        controller.wireCastControllerIfNeeded()
+        try {
+            controller.wireCastControllerIfNeeded()
 
-        // M180: Stale persisted ref is cleared when CastContext initializes with no connected session.
-        prefs.putLastCastRef("""{"type":"live"}""", "old-sid")
-        device.onInitializedWithoutConnectedSession?.invoke()
-        assertEquals("old-sid", prefs.lastCastSessionId())
-        testScheduler.advanceTimeBy(30_001L)
-        assertNull(prefs.lastCastSessionId())
-        assertNull(prefs.lastCastRefJson())
-        assertTrue(prefs.clearCount >= 1)
+            // M180: Stale persisted ref is cleared when CastContext initializes with no connected session.
+            prefs.putLastCastRef("""{"type":"live"}""", "old-sid")
+            device.onInitializedWithoutConnectedSession?.invoke()
+            assertEquals("old-sid", prefs.lastCastSessionId())
+            testScheduler.advanceTimeBy(30_001L)
+            assertNull(prefs.lastCastSessionId())
+            assertNull(prefs.lastCastRefJson())
+            assertTrue(prefs.clearCount >= 1)
 
-        // M54: Wi-Fi blip resume keeps rich Jellyfin in-memory target instead of stubbing playSessionId.
-        val richJf = ActivePlaybackTarget.JellyfinItemTarget(
-            item = JellyfinItem(id = "jf-1", name = "Test Film", type = "Movie"),
-            plan = JellyfinPlaybackPlan(
-                itemId = "jf-1",
-                mediaSourceId = "ms-real-123",
-                playSessionId = "ps-real-456",
-                directPlayUrl = "https://jf.lan/Videos/jf-1/stream",
-                allowPrivateLan = true,
-            ),
-        )
-        val ref = CastTargetRef(
-            type = "jellyfin",
-            vodItemId = "jf-1",
-            loadNonce = "nonce-1",
-            contentHash = "hash-1",
-        )
-        device.stateFlow.value = CastSessionUiState(isSupported = true, connectionState = CastConnectionState.CONNECTED)
-        device.activeRemoteMedia = true
-        device.remoteRef = ref
-        device.remoteHash = "hash-1"
-        controller.updateActiveCastTarget(richJf, ref)
-        runCurrent()
+            // M54: Wi-Fi blip resume keeps rich Jellyfin in-memory target instead of stubbing playSessionId.
+            val richJf = ActivePlaybackTarget.JellyfinItemTarget(
+                item = JellyfinItem(id = "jf-1", name = "Test Film", type = "Movie"),
+                plan = JellyfinPlaybackPlan(
+                    itemId = "jf-1",
+                    mediaSourceId = "ms-real-123",
+                    playSessionId = "ps-real-456",
+                    directPlayUrl = "https://jf.lan/Videos/jf-1/stream",
+                    allowPrivateLan = true,
+                ),
+            )
+            val ref = CastTargetRef(
+                type = "jellyfin",
+                vodItemId = "jf-1",
+                loadNonce = "nonce-1",
+                contentHash = "hash-1",
+            )
+            device.stateFlow.value = CastSessionUiState(isSupported = true, connectionState = CastConnectionState.CONNECTED)
+            device.activeRemoteMedia = true
+            device.remoteRef = ref
+            device.remoteHash = "hash-1"
+            controller.updateActiveCastTarget(richJf, ref)
+            runCurrent()
 
-        device.onSessionConnected?.invoke("Living Room TV", true)
-        runCurrent()
-        assertSame(richJf, controller.activeCastTarget)
-        assertEquals("ps-real-456", (controller.activeCastTarget as ActivePlaybackTarget.JellyfinItemTarget).plan.playSessionId)
+            device.onSessionConnected?.invoke("Living Room TV", true)
+            runCurrent()
+            assertSame(richJf, controller.activeCastTarget)
+            assertEquals("ps-real-456", (controller.activeCastTarget as ActivePlaybackTarget.JellyfinItemTarget).plan.playSessionId)
 
-        // M55: Ending Part 1 of a multi-part Plex movie advances to Part 2 without marking watched.
-        val plexMulti = ActivePlaybackTarget.PlexItemTarget(
-            item = PlexMediaItem(ratingKey = "99", key = "/library/metadata/99", type = "movie", title = "Epic"),
-            plan = PlexPlaybackPlan(
-                ratingKey = "99",
-                sessionIdentifier = "px-sess-1",
-                playbackMode = PlexPlaybackMode.AUTO,
-                routeTier = PlexRouteTier.LAN_HTTP,
-                primaryUrl = "https://plex.lan/part1.mkv",
-                partSpan = PlexPartSpan(mediaId = 1L, partId = 10L, startMs = 0L, durationMs = 3_600_000L, totalMs = 7_200_000L),
-            ),
-        )
-        controller.updateActiveCastTarget(plexMulti, CastTargetRef(type = "plex", vodItemId = "99", loadNonce = "n2", contentHash = "h2"))
-        device.onMediaEnded?.invoke()
-        assertEquals(false, host.lastPersistMarkCompleted)
-        assertEquals(3_600_000L, host.advancedToNextPartMs)
-        assertNotNull(controller.activeCastTarget)
-
-        controller.onCleared()
-        parent.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            // M55: Ending Part 1 of a multi-part Plex movie advances to Part 2 without marking watched.
+            val plexMulti = ActivePlaybackTarget.PlexItemTarget(
+                item = PlexMediaItem(ratingKey = "99", key = "/library/metadata/99", type = "movie", title = "Epic"),
+                plan = PlexPlaybackPlan(
+                    ratingKey = "99",
+                    sessionIdentifier = "px-sess-1",
+                    playbackMode = PlexPlaybackMode.AUTO,
+                    routeTier = PlexRouteTier.LAN_HTTP,
+                    primaryUrl = "https://plex.lan/part1.mkv",
+                    partSpan = PlexPartSpan(mediaId = 1L, partId = 10L, startMs = 0L, durationMs = 3_600_000L, totalMs = 7_200_000L),
+                ),
+            )
+            controller.updateActiveCastTarget(plexMulti, CastTargetRef(type = "plex", vodItemId = "99", loadNonce = "n2", contentHash = "h2"))
+            device.onMediaEnded?.invoke()
+            assertEquals(false, host.lastPersistMarkCompleted)
+            assertEquals(3_600_000L, host.advancedToNextPartMs)
+            assertNotNull(controller.activeCastTarget)
+        } finally {
+            controller.onCleared()
+            parent.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
     }
 }

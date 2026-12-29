@@ -1,5 +1,6 @@
 package com.dialbird.app.data.playback
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.sun.net.httpserver.HttpsConfigurator
@@ -11,6 +12,8 @@ import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.util.Date
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -188,17 +191,21 @@ class PlaybackProxyOriginTest {
         }
         try {
             val client = OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, tm).build()
-            OriginBoundPlaybackProxy(client).use { proxy ->
-                val url = "https://127.0.0.1:${server.address.port}/part.ts"
-                for ((host, expected) in listOf(certificateHost to 200, "127.0.0.3" to 502)) {
-                    val route = proxy.registerSession(url, "test", emptyMap(), allowPrivateLan = true, verifyHost = host)
-                    val connection = java.net.URI(route).toURL().openConnection() as java.net.HttpURLConnection
-                    try {
-                        org.junit.Assert.assertEquals(expected, connection.responseCode)
-                    } finally {
-                        connection.disconnect()
+            try {
+                OriginBoundPlaybackProxy(client).use { proxy ->
+                    val url = "https://127.0.0.1:${server.address.port}/part.ts"
+                    for ((host, expected) in listOf(certificateHost to 200, "127.0.0.3" to 502)) {
+                        val route = proxy.registerSession(url, "test", emptyMap(), allowPrivateLan = true, verifyHost = host)
+                        val connection = java.net.URI(route).toURL().openConnection() as java.net.HttpURLConnection
+                        try {
+                            org.junit.Assert.assertEquals(expected, connection.responseCode)
+                        } finally {
+                            connection.disconnect()
+                        }
                     }
                 }
+            } finally {
+                client.closeForTest()
             }
         } finally {
             server.stop(0)
@@ -244,13 +251,17 @@ class PlaybackProxyOriginTest {
         val serverA = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val portA = serverA.localPort
 
+        val connPool = Executors.newCachedThreadPool { r ->
+            Thread(r, "origin-proxy-test-conn").apply { isDaemon = true }
+        }
+
         fun startHttpServer(
             socket: ServerSocket,
             handler: (path: String, headers: Map<String, String>) -> Triple<Int, String, String>,
         ): Thread = Thread {
             while (running.get() && !socket.isClosed) {
                 val sock = runCatching { socket.accept() }.getOrNull() ?: break
-                Thread {
+                connPool.execute {
                     sock.use { client ->
                         client.soTimeout = 3_000
                         val reader = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
@@ -283,7 +294,7 @@ class PlaybackProxyOriginTest {
                         out.write(bodyBytes)
                         out.flush()
                     }
-                }.apply { isDaemon = true; start() }
+                }
             }
         }.apply { isDaemon = true; start() }
 
@@ -386,11 +397,14 @@ class PlaybackProxyOriginTest {
             assertTrue(originBRecordedHeaders.isEmpty())
         } finally {
             running.set(false)
+            httpClient.closeForTest()
             proxy.close()
             runCatching { serverA.close() }
             runCatching { serverB.close() }
             runCatching { threadA.join(500L) }
             runCatching { threadB.join(500L) }
+            connPool.shutdownNow()
+            connPool.awaitTermination(2, TimeUnit.SECONDS)
         }
     }
 }

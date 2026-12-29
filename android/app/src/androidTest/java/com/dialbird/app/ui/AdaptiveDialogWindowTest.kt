@@ -1,5 +1,6 @@
 package com.dialbird.app.ui
 
+import android.view.View
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.Box
@@ -42,6 +43,17 @@ import org.junit.Test
 class AdaptiveDialogWindowTest {
     @get:Rule val compose = createComposeRule()
 
+    private fun awaitFocusedWindow(): View {
+        var focused: View? = null
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            focused = compose.runOnIdle {
+                WindowInspector.getGlobalWindowViews().filter { it.hasWindowFocus() }.singleOrNull()
+            }
+            focused != null
+        }
+        return checkNotNull(focused)
+    }
+
     @Test
     fun invalidPlaylistShowsItsErrorAndCanBeCorrectedWithoutEnlargingTheWindow() {
         val saved = mutableListOf<String>()
@@ -69,6 +81,8 @@ class AdaptiveDialogWindowTest {
             assertEquals(node.size.height.toFloat(), node.boundsInWindow.height, 1f)
         }
         val field = compose.onNode(hasSetTextAction() and hasText("Playlist URL or document"))
+        val beforeWindow = awaitFocusedWindow()
+        val (beforeWidth, beforeHeight) = compose.runOnIdle { beforeWindow.width to beforeWindow.height }
         // Run the same transaction with a software keyboard on the phone matrix.
         // TV remotes and hardware-only keyboards have no IME inset to wait for.
         val useIme = InstrumentationRegistry.getArguments().getString("requireSourceIme") == "true"
@@ -92,6 +106,12 @@ class AdaptiveDialogWindowTest {
         }
         compose.waitUntil(5_000) { compose.onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(error).assertIsDisplayed()
+        val afterWindow = awaitFocusedWindow()
+        val (afterWidth, afterHeight) = compose.runOnIdle { afterWindow.width to afterWindow.height }
+        assertTrue(
+            "Validation error must not enlarge dialog window: before=${beforeWidth}x${beforeHeight}, after=${afterWidth}x${afterHeight}",
+            afterWidth <= beforeWidth && afterHeight <= beforeHeight,
+        )
         compose.runOnIdle { assertTrue(saved.isEmpty() && !dismissed) }
         val url = "https://example.invalid/test.m3u"
         field.assertIsDisplayed().performTextReplacement(url)
@@ -120,8 +140,8 @@ class AdaptiveDialogWindowTest {
         for (size in listOf(140.dp, 116.dp, 160.dp)) {
             compose.runOnIdle { width.value = size }
             compose.onNodeWithTag("inside").performTouchInput { click() }
+            val window = awaitFocusedWindow()
             compose.runOnIdle {
-                val window = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
                 val flags = (window.layoutParams as WindowManager.LayoutParams).flags
                 assertTrue(flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
                 assertEquals(0, dismissed)

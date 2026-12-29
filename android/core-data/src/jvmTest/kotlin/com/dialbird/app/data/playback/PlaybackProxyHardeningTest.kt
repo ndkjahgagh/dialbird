@@ -1,5 +1,6 @@
 package com.dialbird.app.data.playback
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -131,6 +132,11 @@ class PlaybackProxyHardeningTest {
         .retryOnConnectionFailure(false)
         .build()
 
+    @After
+    fun tearDown() {
+        client.closeForTest()
+    }
+
     private fun get(url: String): Pair<Int, String> =
         client.newCall(Request.Builder().url(url).build()).execute().use { it.code to it.body!!.string() }
 
@@ -199,27 +205,31 @@ class PlaybackProxyHardeningTest {
                 },
             )
             .build()
-        Upstream { path, sock ->
-            if (path.startsWith("/start")) {
-                respond(sock, 302, "Location: http://cdn.example.invalid/live.m3u8\r\n", "")
-            } else {
-                respond(sock, 404, "", "")
+        try {
+            Upstream { path, sock ->
+                if (path.startsWith("/start")) {
+                    respond(sock, 302, "Location: http://cdn.example.invalid/live.m3u8\r\n", "")
+                } else {
+                    respond(sock, 404, "", "")
+                }
+            }.use { upstream ->
+                OriginBoundPlaybackProxy(upstreamClient).use { proxy ->
+                    val route = proxy.registerSession(
+                        targetUrl = "http://127.0.0.1:${upstream.port}/start",
+                        userAgent = "DialbirdTest/3.4.3",
+                        headers = emptyMap(),
+                        allowPrivateLan = true,
+                    )
+                    assertEquals(403, get(route).first)
+                    assertEquals(
+                        OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_BY_POLICY,
+                        proxy.lastFailureForSession(route)?.proxyKind,
+                    )
+                    assertTrue("only the loopback origin may be dialled: $connectTargets", connectTargets.all { it.isLoopbackAddress })
+                }
             }
-        }.use { upstream ->
-            OriginBoundPlaybackProxy(upstreamClient).use { proxy ->
-                val route = proxy.registerSession(
-                    targetUrl = "http://127.0.0.1:${upstream.port}/start",
-                    userAgent = "DialbirdTest/3.4.3",
-                    headers = emptyMap(),
-                    allowPrivateLan = true,
-                )
-                assertEquals(403, get(route).first)
-                assertEquals(
-                    OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_BY_POLICY,
-                    proxy.lastFailureForSession(route)?.proxyKind,
-                )
-                assertTrue("only the loopback origin may be dialled: $connectTargets", connectTargets.all { it.isLoopbackAddress })
-            }
+        } finally {
+            upstreamClient.closeForTest()
         }
     }
 
@@ -567,26 +577,28 @@ class PlaybackProxyHardeningTest {
 
     @Test
     fun stalledProgressiveStreamsDoNotStarveNewRequestsAndAreCancelledOnUnregister() = OriginBoundPlaybackProxy().use { proxy ->
+        val stalledCount = 20 // more than the old 16 core workers
         val stallRelease = CountDownLatch(1)
-        val stalledStarted = AtomicInteger(0)
+        val stalledLatch = CountDownLatch(stalledCount)
         Upstream { path, sock ->
             if (path.startsWith("/stall")) {
                 val out = sock.getOutputStream()
                 out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
                 out.write(ByteArray(8 * 1024) { 0x47 })
                 out.flush()
-                stalledStarted.incrementAndGet()
+                stalledLatch.countDown()
                 stallRelease.await(20, TimeUnit.SECONDS)
             } else {
                 respond(sock, 200, "Content-Type: video/mp2t\r\n", "FAST")
             }
         }.use { upstream ->
+            val readers = Executors.newFixedThreadPool(stalledCount) { r ->
+                Thread(r, "proxy-hardening-reader").apply { isDaemon = true }
+            }
+            val sockets = CopyOnWriteArrayList<Socket>()
             try {
                 assertTrue(proxy.maxWorkerThreads >= 32)
                 val stallUrl = proxy.registerSession("http://127.0.0.1:${upstream.port}/stall", "DialbirdTest/3.4.3", emptyMap(), allowPrivateLan = true)
-                val stalledCount = 20 // more than the old 16 core workers
-                val readers = Executors.newFixedThreadPool(stalledCount)
-                val sockets = CopyOnWriteArrayList<Socket>()
                 repeat(stalledCount) {
                     readers.execute {
                         runCatching {
@@ -600,31 +612,29 @@ class PlaybackProxyHardeningTest {
                         }
                     }
                 }
-                val deadline = System.currentTimeMillis() + 10_000
-                while (stalledStarted.get() < stalledCount && System.currentTimeMillis() < deadline) Thread.sleep(25)
-                assertEquals(stalledCount, stalledStarted.get())
+                assertTrue("Timed out waiting for $stalledCount stalled workers", stalledLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(stalledCount, proxy.activeCallCount(stallUrl))
 
-                // A new open must be served immediately instead of queueing behind the stalled workers.
+                // A new open must be served while all 20 stalled workers are still held (proving non-starvation).
                 val fastUrl = proxy.registerSession("http://127.0.0.1:${upstream.port}/fast", "DialbirdTest/3.4.3", emptyMap(), allowPrivateLan = true)
-                val t0 = System.nanoTime()
                 client.newCall(Request.Builder().url(fastUrl).build()).execute().use { resp ->
                     assertEquals(200, resp.code)
                     assertEquals("FAST", resp.body!!.string())
                 }
-                assertTrue("fast request took too long", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) < 3_000)
+                assertEquals(stalledCount, proxy.activeCallCount(stallUrl))
 
                 // Closing the session cancels its in-flight upstream calls and frees the workers.
                 proxy.unregisterSession(stallUrl)
                 assertEquals(0, proxy.activeCallCount(stallUrl))
-                val freeDeadline = System.currentTimeMillis() + 5_000
-                while (proxy.activeWorkerCount > 0 && System.currentTimeMillis() < freeDeadline) Thread.sleep(25)
+                val freeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (proxy.activeWorkerCount > 0 && System.nanoTime() < freeDeadline) Thread.sleep(10)
                 assertEquals("stalled workers must be released after unregister", 0, proxy.activeWorkerCount)
-                sockets.forEach { runCatching { it.close() } }
-                readers.shutdownNow()
                 Unit
             } finally {
                 stallRelease.countDown()
+                sockets.forEach { runCatching { it.close() } }
+                readers.shutdownNow()
+                readers.awaitTermination(3, TimeUnit.SECONDS)
             }
         }
     }

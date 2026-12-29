@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,7 +83,8 @@ class WaveP21AStoreTest {
     fun m205_uiWatchlistAndUxSettingTogglesUseAsyncApply() = runBlocking {
         val tmpDir = Files.createTempDirectory("dialbird-p21a-m205-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep21a-m205")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = TrackingPreferencesStore()
         prefs.edit(commit = true) { putBoolean("onboarding_completed", true) }
         val store = DialbirdStore(
@@ -91,29 +93,32 @@ class WaveP21AStoreTest {
             dbProvider = { db },
             playbackEngine = FakeMultiViewEngine(),
             autoStartStartupLoads = false,
-            mainImmediate = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined,
-            defaultDispatcher = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
         )
         try {
-            val syncBefore = prefs.syncCommitCount.get()
-            val asyncBefore = prefs.asyncApplyCount.get()
+            withContext(mainDisp) {
+                val syncBefore = prefs.syncCommitCount.get()
+                val asyncBefore = prefs.asyncApplyCount.get()
 
-            val added = store.toggleVodWatchlist(
-                VodWatchlistItem(
-                    itemKey = "movie:99",
-                    itemKind = "movie",
-                    itemId = "99",
-                    title = "Example Movie",
-                ),
-            )
-            assertTrue(added)
-            store.setShowFormatBadges(false)
+                val added = store.toggleVodWatchlist(
+                    VodWatchlistItem(
+                        itemKey = "movie:99",
+                        itemKind = "movie",
+                        itemId = "99",
+                        title = "Example Movie",
+                    ),
+                )
+                assertTrue(added)
+                store.setShowFormatBadges(false)
 
-            assertEquals(syncBefore, prefs.syncCommitCount.get())
-            assertTrue(prefs.asyncApplyCount.get() >= asyncBefore + 2)
+                assertEquals(syncBefore, prefs.syncCommitCount.get())
+                assertTrue(prefs.asyncApplyCount.get() >= asyncBefore + 2)
+            }
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }
@@ -122,7 +127,8 @@ class WaveP21AStoreTest {
     fun m196_autoFillMultiViewPopulatesCacheAndAssignsTilesColdAndWarm() = runBlocking {
         val tmpDir = Files.createTempDirectory("dialbird-p21a-m196-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep21a-m196")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val prefs = InMemoryPreferencesStore().apply {
             edit(commit = true) { putBoolean("onboarding_completed", true) }
         }
@@ -132,59 +138,62 @@ class WaveP21AStoreTest {
             dbProvider = { db },
             playbackEngine = FakeMultiViewEngine(),
             autoStartStartupLoads = false,
-            mainImmediate = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined,
-            defaultDispatcher = Dispatchers.Unconfined,
+            mainImmediate = mainDisp,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
         )
         try {
-            val src = PlaylistSourceEntity(
-                id = "s1",
-                name = "Sports Provider",
-                sourceType = SourceType.M3U_PLAYLIST.name,
-                classificationMode = ClassificationMode.entries.first().name,
-                maxConnections = 4,
-                enabled = true,
-            )
-            val ch1 = ChannelEntity(
-                channelId = "sp1",
-                sourceId = "s1",
-                title = "ESPN HD",
-                bucket = "US Sports",
-                visibility = "visible",
-                streamRef = "https://cdn.example.com/1.ts",
-                heightPx = 1080,
-            )
-            val ch2 = ChannelEntity(
-                channelId = "sp2",
-                sourceId = "s1",
-                title = "NFL Network",
-                bucket = "US Sports",
-                visibility = "visible",
-                streamRef = "https://cdn.example.com/2.ts",
-                heightPx = 1080,
-            )
-            store.onForegroundStart()
-            store.uiStateHolder.update { cur ->
-                cur.copy(
-                    activeSection = NavSection.MULTI_VIEW,
-                    sources = listOf(src),
-                    visibleChannels = listOf(ch1, ch2),
-                    allEnabledChannels = listOf(ch1, ch2),
-                    catalogRevision = 42L,
-                    multiViewBudget = MultiViewBudgetPolicy.computeBudget(
-                        enabledSources = listOf(src),
-                        deviceDecoderCap = 4,
-                    ),
+            withContext(mainDisp) {
+                val src = PlaylistSourceEntity(
+                    id = "s1",
+                    name = "Sports Provider",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.entries.first().name,
+                    maxConnections = 4,
+                    enabled = true,
                 )
+                val ch1 = ChannelEntity(
+                    channelId = "sp1",
+                    sourceId = "s1",
+                    title = "ESPN HD",
+                    bucket = "US Sports",
+                    visibility = "visible",
+                    streamRef = "https://cdn.example.com/1.ts",
+                    heightPx = 1080,
+                )
+                val ch2 = ChannelEntity(
+                    channelId = "sp2",
+                    sourceId = "s1",
+                    title = "NFL Network",
+                    bucket = "US Sports",
+                    visibility = "visible",
+                    streamRef = "https://cdn.example.com/2.ts",
+                    heightPx = 1080,
+                )
+                store.onForegroundStart()
+                store.uiStateHolder.update { cur ->
+                    cur.copy(
+                        activeSection = NavSection.MULTI_VIEW,
+                        sources = listOf(src),
+                        visibleChannels = listOf(ch1, ch2),
+                        allEnabledChannels = listOf(ch1, ch2),
+                        catalogRevision = 42L,
+                        multiViewBudget = MultiViewBudgetPolicy.computeBudget(
+                            enabledSources = listOf(src),
+                            deviceDecoderCap = 4,
+                        ),
+                    )
+                }
+                // Cold cache invocation
+                store.autoFillMultiView()
+                assertTrue(awaitCondition { store.uiState.value.multiView.tileChannels.size == 2 })
+                // Warm cache invocation
+                store.autoFillMultiView()
+                assertTrue(awaitCondition { store.uiState.value.multiView.tileChannels.size == 2 })
             }
-            // Cold cache invocation
-            store.autoFillMultiView()
-            assertEquals(2, store.uiState.value.multiView.tileChannels.size)
-            // Warm cache invocation
-            store.autoFillMultiView()
-            assertEquals(2, store.uiState.value.multiView.tileChannels.size)
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(scope, db, store = store, onBeforeJoin = { withContext(mainDisp) { store.onCleared() } })
+            mainExec.shutdownNow()
             tmpDir.deleteRecursively()
         }
     }

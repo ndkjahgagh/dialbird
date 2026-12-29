@@ -506,12 +506,12 @@ class GoogleMaxAuditRegressionTest {
         ViewerTransport.resetForTests()
         try {
             ViewerTransport.captureClosed("account_A_scoped_test")
-            val handedOffUnrelated = withTimeoutOrNull(1_000L) {
+            val handedOffUnrelated = withTimeoutOrNull(2_000L) {
                 ViewerTransport.awaitHandoff("account_B_scoped_test")
             }
             assertEquals(true, handedOffUnrelated)
             // Matching account MUST still wait for its settle window immediately after close.
-            val handedOffMatchingTooSoon = withTimeoutOrNull(100L) {
+            val handedOffMatchingTooSoon = withTimeoutOrNull(50L) {
                 ViewerTransport.awaitHandoff("account_A_scoped_test")
             }
             assertEquals(null, handedOffMatchingTooSoon)

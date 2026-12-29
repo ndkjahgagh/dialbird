@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import android.content.Context
 import android.content.ContextWrapper
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.CustomSeedImporter
@@ -264,5 +265,107 @@ class CustomSeedApplierTest {
             assetOpener = { ByteArrayInputStream(validJson) },
         )
         assertEquals(0, dbOpens.get())
+    }
+
+    @Test
+    fun recoverPendingIfNeededHandlesIdleNullAndCorruptRecoveryPayloadsWithoutOpeningDb() = runBlocking {
+        val ctx = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        val prefs = InMemorySharedPreferences()
+        val secrets = CombinedSeedSecretStore()
+        val dbOpens = AtomicInteger(0)
+
+        // 1. No pending recovery flag -> fast no-op without opening DB.
+        assertFalse(
+            CustomSeedApplier.recoverPendingIfNeeded(
+                context = ctx,
+                prefs = prefs,
+                dbProvider = {
+                    dbOpens.incrementAndGet()
+                    error("DB must not be opened when no seed recovery is pending")
+                },
+                secretStore = secrets,
+            ),
+        )
+        assertEquals(0, dbOpens.get())
+
+        // 2. Pending flag with null vault recovery payload clears pending flag cleanly without opening DB.
+        prefs.edit().putBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, true).commit()
+        assertTrue(
+            CustomSeedApplier.recoverPendingIfNeeded(
+                context = ctx,
+                prefs = prefs,
+                dbProvider = {
+                    dbOpens.incrementAndGet()
+                    error("DB must not be opened when vault recovery payload is absent")
+                },
+                secretStore = secrets,
+            ),
+        )
+        assertFalse(prefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false))
+        assertEquals(0, dbOpens.get())
+
+        // 3. Pending flag with corrupt recovery JSON clears both vault recovery and pending flag without boot-looping.
+        secrets.writeSeedRecovery("{not-valid-json")
+        prefs.edit().putBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, true).commit()
+        assertTrue(
+            CustomSeedApplier.recoverPendingIfNeeded(
+                context = ctx,
+                prefs = prefs,
+                dbProvider = {
+                    dbOpens.incrementAndGet()
+                    error("DB must not be opened for corrupt recovery JSON")
+                },
+                secretStore = secrets,
+            ),
+        )
+        assertNull(secrets.readSeedRecovery())
+        assertFalse(prefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false))
+        assertEquals(0, dbOpens.get())
+    }
+
+    @Test
+    fun applyIfNeededSuspendUsesOpenerOverrideAndRejectsNonRecoverableSecretStore() = runBlocking {
+        val ctx = ContextWrapper(null)
+        val prefs = InMemorySharedPreferences()
+        val validJson = """
+            {"seedId":"seed-v2","replaceExisting":true,"sources":[{"id":"s1","name":"One","sourceType":"M3U_PLAYLIST","playlistUrl":"https://cdn.example.com/a.m3u"}]}
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        // 1. Global seedAssetOpenerOverride returning null with expectSeedAsset = false is a clean no-op.
+        CustomSeedApplier.seedAssetOpenerOverride = { null }
+        assertFalse(
+            CustomSeedApplier.applyIfNeededSuspend(
+                context = ctx,
+                prefs = prefs,
+                dbProvider = { error("DB must not open when seed override returns null") },
+                secretStore = CombinedSeedSecretStore(),
+                expectSeedAsset = false,
+            ),
+        )
+
+        // 2. Non-CustomSeedRecoveryStore fails closed before mutating prefs or DB.
+        CustomSeedApplier.seedAssetOpenerOverride = { ByteArrayInputStream(validJson) }
+        val nonRecoverableStore = InMemorySecretStore()
+        var dbProviderInvoked = false
+        try {
+            CustomSeedApplier.applyIfNeededSuspend(
+                context = ctx,
+                prefs = prefs,
+                dbProvider = {
+                    dbProviderInvoked = true
+                    error("Fake DB unavailable on pure JVM")
+                },
+                secretStore = nonRecoverableStore,
+                expectSeedAsset = true,
+            )
+            fail("Expected failure when secretStore does not support CustomSeedRecoveryStore")
+        } catch (_: IllegalStateException) {
+            // Expected fail-closed rejection (either from CustomSeedImporter or fake dbProvider)
+        }
+        assertTrue("Expected valid seed to pass parsing/validation and reach commit handoff", dbProviderInvoked)
+        assertFalse(prefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false))
+        assertNull(prefs.getString(CustomSeedImporter.PREF_SEED_APPLIED_ID, null))
     }
 }

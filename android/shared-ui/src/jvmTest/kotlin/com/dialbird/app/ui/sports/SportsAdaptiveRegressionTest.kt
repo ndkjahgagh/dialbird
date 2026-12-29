@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.sports.TeamCompetitor
@@ -86,13 +87,15 @@ class SportsAdaptiveRegressionTest {
         var width by mutableStateOf(620)
         var scale by mutableStateOf(1f)
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalLayoutDirection provides LayoutDirection.Rtl,
-                    LocalDensity provides Density(1f, scale),
-                ) {
-                    Box(Modifier.size(width.dp, 550.dp)) { GameScorecard(game.copy(broadcastNetworks = listOf("Regional Athletics Network")), onClick = {}) }
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides true,
+                        LocalLayoutDirection provides LayoutDirection.Rtl,
+                        LocalDensity provides Density(1f, scale),
+                    ) {
+                        Box(Modifier.size(width.dp, 550.dp)) { GameScorecard(game.copy(broadcastNetworks = listOf("Regional Athletics Network")), onClick = {}) }
+                    }
                 }
             }
         }

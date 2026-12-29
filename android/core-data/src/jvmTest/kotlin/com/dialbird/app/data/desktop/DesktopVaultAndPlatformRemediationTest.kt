@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.config.loadOrCreateTlsIdentity
 import com.dialbird.app.data.ingest.BoundedBufferedSource
 import com.dialbird.app.data.ingest.CredentialTransportException
@@ -244,7 +245,7 @@ class DesktopVaultAndPlatformRemediationTest {
     fun pairingTlsRotateKeyPersistsToKeyStoreForSubsequentLoads() {
         val dir = tempDir("dialbird-pairing-tls-")
         val key = PlatformCrypto.randomBytes(32)
-        val store = WindowsTlsKeyStore(
+        fun newDiskStore() = WindowsTlsKeyStore(
             tlsKeysFile = File(dir, "tls-keys.vault.json"),
             pairedClientsFile = File(dir, "clients.vault.json"),
             os = DesktopOs.LINUX,
@@ -254,25 +255,49 @@ class DesktopVaultAndPlatformRemediationTest {
                 }
             },
         )
+        val store = newDiskStore()
+        val freshStore = newDiskStore()
         val previous = PlatformTlsKeyStoreRegistry.currentOrNull()
+        forgetCachedCompanionServerIdentity()
         PlatformTlsKeyStoreRegistry.register(store)
         try {
-            val alias = "test_rotate_persist_${System.nanoTime()}"
+            val alias = PairingTls.COMPANION_ALIAS
             val initial = loadOrCreateTlsIdentity(alias = alias, rotateKey = false)
             val initialFp = PairingTls.certificateFingerprint(initial.certificateChain.first())
+            val initialCertDer = initial.certificateChain.first().encoded
+            val initialKeyBytes = initial.privateKey.encoded
 
             val rotated = loadOrCreateTlsIdentity(alias = alias, rotateKey = true)
             val rotatedFp = PairingTls.certificateFingerprint(rotated.certificateChain.first())
+            val rotatedCertDer = rotated.certificateChain.first().encoded
+            val rotatedKeyBytes = rotated.privateKey.encoded
             assertNotEquals(initialFp, rotatedFp, "rotateKey=true must produce a new identity")
+            assertFalse(rotatedCertDer.contentEquals(initialCertDer), "rotated certificate DER must differ from initial")
+            assertFalse(rotatedKeyBytes.contentEquals(initialKeyBytes), "rotated private key must differ from initial")
 
-            // Reload directly from disk store (bypassing in-memory cache by verifying persisted material).
-            val persisted = assertNotNull(store.load(alias), "rotated key must be persisted to PlatformTlsKeyStore")
+            // Reload directly from disk via a fresh store instance and verify exact rotated bytes on disk.
+            val persisted = assertNotNull(freshStore.load(alias), "rotated key must be persisted to PlatformTlsKeyStore")
+            assertTrue(persisted.certDerChain.isNotEmpty())
+            assertContentEquals(rotatedCertDer, persisted.certDerChain.first(), "persisted cert DER must match rotated cert")
+            assertContentEquals(rotatedKeyBytes, persisted.pkcs8PrivateKey, "persisted private key must match rotated key")
+            assertFalse(persisted.certDerChain.first().contentEquals(initialCertDer), "persisted cert must not be stale initial cert")
+            assertFalse(persisted.pkcs8PrivateKey.contentEquals(initialKeyBytes), "persisted key must not be stale initial key")
+
+            // Evict JvmTlsIdentityCache and switch to freshStore so loadOrCreateTlsIdentity reads from disk.
+            PlatformTlsKeyStoreRegistry.register(freshStore)
+            forgetCachedCompanionServerIdentity()
             val reloaded = loadOrCreateTlsIdentity(alias = alias, rotateKey = false)
             assertEquals(rotatedFp, PairingTls.certificateFingerprint(reloaded.certificateChain.first()))
-            assertTrue(persisted.certDerChain.isNotEmpty())
+            assertContentEquals(rotatedCertDer, reloaded.certificateChain.first().encoded)
+            assertContentEquals(rotatedKeyBytes, reloaded.privateKey.encoded)
         } finally {
-            if (previous != null) PlatformTlsKeyStoreRegistry.register(previous)
-            else PlatformTlsKeyStoreRegistry.unregister(store)
+            forgetCachedCompanionServerIdentity()
+            if (previous != null) {
+                PlatformTlsKeyStoreRegistry.register(previous)
+            } else {
+                PlatformTlsKeyStoreRegistry.unregister(freshStore)
+                PlatformTlsKeyStoreRegistry.unregister(store)
+            }
         }
     }
 

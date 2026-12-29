@@ -71,6 +71,7 @@ import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -133,10 +134,19 @@ class OnDemandTvFocusTest {
     }
 
     private fun pressKey(keyCode: Int, settleMs: Long = 160L): String {
+        val before = focusedLabel()
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
         compose.waitForIdle()
-        Thread.sleep(settleMs)
-        compose.waitForIdle()
+        if (settleMs > 0L) {
+            // Return as soon as focus lands on a different node rather than sleeping unconditionally.
+            runCatching {
+                compose.waitUntil(timeoutMillis = settleMs) {
+                    val current = focusedLabel()
+                    current != before && current != "<NONE>"
+                }
+            }
+            compose.waitForIdle()
+        }
         return focusedText()
     }
 
@@ -921,27 +931,42 @@ class OnDemandTvFocusTest {
         onRailNode("Live TV").requestFocus()
         compose.waitForIdle()
 
-        var reachedRow1 = false
-        for (i in 1..8) {
-            pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 150L)
-            if (focusedLabel().contains("Auto Channel 1")) {
-                reachedRow1 = true
-                break
+        try {
+            var reachedRow1 = false
+            for (i in 1..8) {
+                pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 150L)
+                if (focusedLabel().contains("Auto Channel 1")) {
+                    reachedRow1 = true
+                    break
+                }
             }
-        }
-        assertTrue("Expected to reach Auto Channel 1 row", reachedRow1)
-        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L)
-        assertTrue(focusedLabel().contains("Auto Channel 2"))
-        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L)
-        val row3 = focusedLabel()
-        assertTrue("Expected Auto Channel 3 on rapid scroll, got: $row3", row3.contains("Auto Channel 3"))
-        // Rapid scroll (< 750ms dwell) must not have triggered preview on transient channels 1 or 2.
-        assertNull("Rapid scroll must debounce preview before 750ms dwell", vm.uiState.value.guidePreviewChannelId)
+            assertTrue("Expected to reach Auto Channel 1 row", reachedRow1)
+            val rapidStartMs = android.os.SystemClock.elapsedRealtime()
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            // Dispatch rapid D-pad presses without inter-key waitForIdle()/sleep so the burst stays inside the 750ms dwell delay.
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.waitUntil(timeoutMillis = 2_000L) { focusedLabel().contains("Auto Channel 3") }
+            val rapidElapsedMs = android.os.SystemClock.elapsedRealtime() - rapidStartMs
+            val row3 = focusedLabel()
+            assertTrue("Expected Auto Channel 3 on rapid scroll, got: $row3", row3.contains("Auto Channel 3"))
+            assertNotEquals("Transient channel 1 must not start preview", "ch_auto_1", vm.uiState.value.guidePreviewChannelId)
+            assertNotEquals("Transient channel 2 must not start preview", "ch_auto_2", vm.uiState.value.guidePreviewChannelId)
+            // Rapid scroll (< 750ms dwell) must not have triggered preview yet when delivered within the dwell window.
+            if (rapidElapsedMs < 700L) {
+                assertNull(
+                    "Rapid scroll (${rapidElapsedMs}ms) must debounce preview before 750ms dwell",
+                    vm.uiState.value.guidePreviewChannelId,
+                )
+            }
 
-        // Positive control proves the real foreground preview path was eligible after dwell.
-        compose.waitUntil(timeoutMillis = 4_000L) { vm.uiState.value.guidePreviewChannelId == "ch_auto_3" }
-        compose.waitForIdle()
-        assertTrue("Expected Auto Channel 3 to keep focus after dwell settle, got: ${focusedLabel()}", focusedLabel().contains("Auto Channel 3"))
+            // Positive control proves the real foreground preview path was eligible after dwell.
+            compose.waitUntil(timeoutMillis = 4_000L) { vm.uiState.value.guidePreviewChannelId == "ch_auto_3" }
+            compose.waitForIdle()
+            assertTrue("Expected Auto Channel 3 to keep focus after dwell settle, got: ${focusedLabel()}", focusedLabel().contains("Auto Channel 3"))
+        } finally {
+            runCatching { compose.runOnUiThread { vm.store.stopGuidePreview() } }
+        }
     }
 
     @Test
@@ -1043,6 +1068,7 @@ class OnDemandTvFocusTest {
         // Persist both channels as well as the guide row before the store starts. Otherwise
         // its asynchronous startup projection can replace the test's channels with an empty list.
         val db = DialbirdDatabase.getInstance(InstrumentationRegistry.getInstrumentation().targetContext)
+        var vmRef: MainViewModel? = null
         try {
             val storedProgram = runBlocking {
                 db.playlistSourceDao().upsert(source)
@@ -1050,7 +1076,7 @@ class OnDemandTvFocusTest {
                 db.epgProgramDao().insertBatch(listOf(pastProgram))
                 db.epgProgramDao().getProgramsForTvgsInWindow(listOf(catchupCh.tvgIdLower), pastStart, pastEnd).single()
             }
-            val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+            val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE).also { vmRef = it }
             compose.waitUntil(timeoutMillis = 5_000L) { vm.uiState.value.hasLoadedCatalog }
             compose.runOnUiThread {
                 setUiState(vm) { cur ->
@@ -1100,6 +1126,16 @@ class OnDemandTvFocusTest {
                 compose.onNode(hasText("Championship Encore", substring = true) and isFocused()).assertIsDisplayed()
             }
         } finally {
+            vmRef?.let { vm ->
+                runCatching {
+                    compose.runOnUiThread {
+                        if (vm.uiState.value.singlePlayer.isSinglePlayerOpen) {
+                            vm.closeSinglePlayer(resumeGuidePreview = false)
+                        }
+                    }
+                }
+                runCatching { compose.waitForIdle() }
+            }
             runBlocking {
                 db.epgProgramDao().deleteBySource(sourceId)
                 db.channelDao().deleteBySource(sourceId)

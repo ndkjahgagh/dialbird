@@ -1,6 +1,7 @@
 package com.dialbird.app
 
 import android.os.Build
+import android.os.Bundle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.data.db.*
@@ -22,12 +23,32 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class UpgradeRetentionTest {
+    private fun requireDisposableEmulator(args: Bundle) {
+        val isEmulatorHardware = Build.HARDWARE in setOf("ranchu", "goldfish", "cutf_cvm") ||
+            Build.HARDWARE.startsWith("vsoc_")
+        val allowNonEmulator = args.getString("allowNonEmulator") == "true"
+        check((isEmulatorHardware || allowNonEmulator) && BuildConfig.DEBUG) {
+            "Retention tests require a disposable debug emulator or -e allowNonEmulator true " +
+                "(hardware=${Build.HARDWARE}, debug=${BuildConfig.DEBUG})"
+        }
+    }
+
     @Test fun retainInstalledState() = runBlocking {
-        val phase = InstrumentationRegistry.getArguments().getString("retention")
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("retention")
         assumeTrue(phase == "seed" || phase == "verify")
-        check(Build.HARDWARE in setOf("ranchu", "goldfish") && BuildConfig.DEBUG)
-        if (phase == "seed") assertEquals(363, BuildConfig.VERSION_CODE)
-        else assertEquals(380, BuildConfig.VERSION_CODE)
+        requireDisposableEmulator(args)
+        val expectedCode = args.getString("expectedVersionCode")?.toIntOrNull()
+        if (phase == "seed") {
+            assertEquals(expectedCode ?: 363, BuildConfig.VERSION_CODE)
+        } else if (expectedCode != null) {
+            assertEquals(expectedCode, BuildConfig.VERSION_CODE)
+        } else {
+            assertTrue(
+                "Expected upgraded BuildConfig.VERSION_CODE in 394..395 (or pass -e expectedVersionCode), got ${BuildConfig.VERSION_CODE}",
+                BuildConfig.VERSION_CODE == 394 || BuildConfig.VERSION_CODE == 395,
+            )
+        }
         verifyFixture(phase == "seed", origin = 363)
     }
 
@@ -36,7 +57,7 @@ class UpgradeRetentionTest {
         val args = InstrumentationRegistry.getArguments()
         val phase = args.getString("retention391")
         assumeTrue(phase == "seed" || phase == "verify")
-        check(Build.HARDWARE in setOf("ranchu", "goldfish") && BuildConfig.DEBUG)
+        requireDisposableEmulator(args)
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val installed = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         assertEquals("3.9.1", installed.versionName)

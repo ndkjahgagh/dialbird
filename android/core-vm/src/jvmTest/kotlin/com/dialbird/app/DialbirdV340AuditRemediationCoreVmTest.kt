@@ -107,11 +107,14 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -128,6 +131,9 @@ class DialbirdV340AuditRemediationCoreVmTest {
         Thread(r, "dialbird-audit-corevm-main").apply { isDaemon = true }
     }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
+    private val trackedOkHttpClients = CopyOnWriteArrayList<OkHttpClient>()
+
+    private fun trackOkClient(client: OkHttpClient): OkHttpClient = client.also { trackedOkHttpClients.add(it) }
 
     @BeforeTest
     fun setUp() {
@@ -136,6 +142,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
 
     @AfterTest
     fun tearDown() {
+        trackedOkHttpClients.forEach { it.shutdownForTest() }
+        trackedOkHttpClients.clear()
         Dispatchers.resetMain()
         runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
@@ -150,16 +158,16 @@ class DialbirdV340AuditRemediationCoreVmTest {
     private class FakePlaybackEngine : PlaybackEngine {
         val openedCalls = CopyOnWriteArrayList<OpenedCall>()
         val releasedSlots = CopyOnWriteArrayList<Int>()
-        var slot0PositionMs: Long = 0L
-        var slot0DurationMs: Long = 0L
+        @Volatile var slot0PositionMs: Long = 0L
+        @Volatile var slot0DurationMs: Long = 0L
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        private var nextPrepGen = 1L
+        private val nextPrepGen = AtomicLong(1L)
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle =
-            handles.getOrPut(slotId) { FakeSlotHandle(slotId) }
+            handles.computeIfAbsent(slotId) { FakeSlotHandle(slotId) }
 
         override fun releaseSlot(slotId: Int) {
             handles.remove(slotId)
@@ -177,7 +185,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openedCalls.add(OpenedSlotCallCompat(slotId, request, config).toOpenedCall())
-                val gen = nextPrepGen++
+                val gen = nextPrepGen.getAndIncrement()
                 _slots.update { cur ->
                     cur + (
                         slotId to PlayerSlotState(
@@ -273,9 +281,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
         smbSecretStore: SmbDvrSecretStore = (secretStore as? SmbDvrSecretStore) ?: InMemorySecretStore(),
         jellyfinSecretStore: JellyfinSecretStore = (secretStore as? JellyfinSecretStore) ?: InMemorySecretStore(),
         plexSecretStore: PlexSecretStore = (secretStore as? PlexSecretStore) ?: InMemorySecretStore(),
-        httpClient: IptvHttpClient = IptvHttpClient(
-            OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
-        ),
+        httpClient: IptvHttpClient? = null,
         storePlatform: StorePlatformHost = JvmStorePlatformHost(),
         dvrPlatform: DvrPlatform? = null,
         plexPlatform: PlexPlatform? = null,
@@ -292,6 +298,9 @@ class DialbirdV340AuditRemediationCoreVmTest {
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
         val engine = FakePlaybackEngine()
         var store: DialbirdStore? = null
+        val effectiveHttp = httpClient ?: IptvHttpClient(
+            trackOkClient(OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build()),
+        )
         try {
             seedDb(db)
             val defaultDlDir = dir.resolve("downloads").apply { mkdirs() }
@@ -316,7 +325,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 plexPlatform = plexPlatform,
                 vodDownloadPlatform = resolvedVodDownloadPlatform,
                 espnFetcher = noOpEspn(),
-                httpClient = httpClient,
+                httpClient = effectiveHttp,
                 castBridgeFactory = castBridgeFactory,
                 ioDispatcher = Dispatchers.IO,
                 defaultDispatcher = Dispatchers.Default,
@@ -329,11 +338,12 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 block(created, db, engine)
             }
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                scope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             dir.deleteRecursively()
         }
     }
@@ -418,21 +428,23 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 smbPathMappings = listOf(PlexSmbPathMapping("/data/movies", "Media", "Movies", "map-1")),
             ),
         )
-        val okClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val url = req.url.toString()
-                when {
-                    url.startsWith("http://192.168.1.50:32400/identity") ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-a","friendlyName":"PlexOne"}}""")
-                    url.startsWith("https://other.example.com:32400/identity") ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-b","friendlyName":"PlexTwo"}}""")
-                    url.startsWith("https://other.example.com:32400/library/sections") ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"Directory":[]}}""")
-                    else -> jsonResponse(req, 404, "{}")
+        val okClient = trackOkClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    when {
+                        url.startsWith("http://192.168.1.50:32400/identity") ->
+                            jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-a","friendlyName":"PlexOne"}}""")
+                        url.startsWith("https://other.example.com:32400/identity") ->
+                            jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-b","friendlyName":"PlexTwo"}}""")
+                        url.startsWith("https://other.example.com:32400/library/sections") ->
+                            jsonResponse(req, 200, """{"MediaContainer":{"Directory":[]}}""")
+                        else -> jsonResponse(req, 404, "{}")
+                    }
                 }
-            }
-            .build()
+                .build(),
+        )
 
         withStore(secretStore = secretStore, httpClient = IptvHttpClient(okClient)) { store, _, _ ->
             // 1. Same server, same token, same host with null SMB overrides -> preserves allowSmbDirectPath=false & SMB state
@@ -487,18 +499,22 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 homeSessionLocked = false,
             ),
         )
-        var homeUsersJson = """{"users":[{"uuid":"owner-uuid","id":1,"title":"Owner","username":"owner","hasPassword":false,"protected":true,"admin":true,"restricted":false}]}"""
-        val okClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val url = req.url.toString()
-                when {
-                    url.contains("/api/v2/home/users") -> jsonResponse(req, 200, homeUsersJson)
-                    url.endsWith("/identity") -> jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1","friendlyName":"PlexOne"}}""")
-                    else -> jsonResponse(req, 200, """{"MediaContainer":{"Directory":[]}}""")
+        val homeUsersJson = AtomicReference(
+            """{"users":[{"uuid":"owner-uuid","id":1,"title":"Owner","username":"owner","hasPassword":false,"protected":true,"admin":true,"restricted":false}]}""",
+        )
+        val okClient = trackOkClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    when {
+                        url.contains("/api/v2/home/users") -> jsonResponse(req, 200, homeUsersJson.get())
+                        url.endsWith("/identity") -> jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1","friendlyName":"PlexOne"}}""")
+                        else -> jsonResponse(req, 200, """{"MediaContainer":{"Directory":[]}}""")
+                    }
                 }
-            }
-            .build()
+                .build(),
+        )
 
         withStore(secretStore = secretStore, httpClient = IptvHttpClient(okClient)) { store, _, _ ->
             // Unhydrated unbound switch must fail closed -> locked until homeUsers are hydrated
@@ -515,7 +531,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertTrue(store.uiState.value.plex.homeSessionLocked)
 
             // Hydrated unprotected singleton matching owner -> unlocks cleanly
-            homeUsersJson = """{"users":[{"uuid":"owner-uuid","id":1,"title":"Owner","username":"owner","hasPassword":false,"protected":false,"admin":true,"restricted":false}]}"""
+            homeUsersJson.set("""{"users":[{"uuid":"owner-uuid","id":1,"title":"Owner","username":"owner","hasPassword":false,"protected":false,"admin":true,"restricted":false}]}""")
             store.plexController.loadHomeUsers()
             withTimeout(5_000) {
                 store.uiState.first { it.plex.homeUsersHydrated && !it.plex.homeSessionLocked }
@@ -546,17 +562,19 @@ class DialbirdV340AuditRemediationCoreVmTest {
             val rosterRequested = CompletableDeferred<Unit>()
             val releaseRoster = CountDownLatch(1)
             val serverRequests = AtomicInteger()
-            val client = OkHttpClient.Builder().addInterceptor { chain ->
-                val req = chain.request()
-                if (req.url.encodedPath == "/api/v2/home/users") {
-                    rosterRequested.complete(Unit)
-                    check(releaseRoster.await(5, TimeUnit.SECONDS))
-                    jsonResponse(req, 200, """{"users":[$roster]}""")
-                } else {
-                    serverRequests.incrementAndGet()
-                    jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1"}}""")
-                }
-            }.build()
+            val client = trackOkClient(
+                OkHttpClient.Builder().addInterceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.encodedPath == "/api/v2/home/users") {
+                        rosterRequested.complete(Unit)
+                        check(releaseRoster.await(5, TimeUnit.SECONDS))
+                        jsonResponse(req, 200, """{"users":[$roster]}""")
+                    } else {
+                        serverRequests.incrementAndGet()
+                        jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1"}}""")
+                    }
+                }.build(),
+            )
             withStore(secretStore = secrets, httpClient = IptvHttpClient(client), autoStartStartupLoads = true) { store, _, _ ->
                 try {
                     withTimeout(5_000) { rosterRequested.await() }
@@ -1206,23 +1224,25 @@ class DialbirdV340AuditRemediationCoreVmTest {
             title = "Sport 2",
             visibility = "visible",
         )
-        val okClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val host = req.url.host
-                when {
-                    host == "primary.example.com" && req.url.queryParameter("action") == "get_short_epg" ->
-                        jsonResponse(req, 200, """{"epg_listings":[]}""")
-                    host == "backup1.example.com" && req.url.queryParameter("action") == "get_short_epg" ->
-                        jsonResponse(
-                            req,
-                            200,
-                            """{"epg_listings":[{"title":"Mirror EPG Show","description":"Mirror","start_timestamp":"${nowEpoch - 120}","stop_timestamp":"${nowEpoch + 3000}","channel_id":"xtream:9001"}]}""",
-                        )
-                    else -> jsonResponse(req, 404, "{}")
+        val okClient = trackOkClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val host = req.url.host
+                    when {
+                        host == "primary.example.com" && req.url.queryParameter("action") == "get_short_epg" ->
+                            jsonResponse(req, 200, """{"epg_listings":[]}""")
+                        host == "backup1.example.com" && req.url.queryParameter("action") == "get_short_epg" ->
+                            jsonResponse(
+                                req,
+                                200,
+                                """{"epg_listings":[{"title":"Mirror EPG Show","description":"Mirror","start_timestamp":"${nowEpoch - 120}","stop_timestamp":"${nowEpoch + 3000}","channel_id":"xtream:9001"}]}""",
+                            )
+                        else -> jsonResponse(req, 404, "{}")
+                    }
                 }
-            }
-            .build()
+                .build(),
+        )
 
         withStore(
             secretStore = secretStore,
@@ -1299,8 +1319,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
             store.promoteMultiViewTileToFullscreen(0)
             withTimeout(5_000) {
                 store.uiState.first { it.singlePlayer.isSinglePlayerOpen }
-                while (engine.openedCalls.none { !it.config.isMultiView }) kotlinx.coroutines.yield()
             }
+            assertTrue(awaitCondition(5_000L) { engine.openedCalls.any { !it.config.isMultiView } })
             assertTrue(engine.openedCalls.first { !it.config.isMultiView }.request.url.contains("backup1.example.com"))
             val externalCandidates = assertNotNull(store.resolveCurrentPlaybackRequestCandidates(store.activeTarget))
             assertTrue(externalCandidates.first.first().url.contains("backup1.example.com"))
@@ -1326,16 +1346,18 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 deviceId = "dev-1",
             ),
         )
-        val okClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                jsonResponse(
-                    req,
-                    200,
-                    """{"PlaySessionId":"sess-1","MediaSources":[{"Id":"ms1","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[]}]}""",
-                )
-            }
-            .build()
+        val okClient = trackOkClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    jsonResponse(
+                        req,
+                        200,
+                        """{"PlaySessionId":"sess-1","MediaSources":[{"Id":"ms1","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[]}]}""",
+                    )
+                }
+                .build(),
+        )
         val epAllowed = JellyfinItem(
             id = "jf-ep-1",
             name = "Friendly Opener",
@@ -1411,8 +1433,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 lanBaseUrls = listOf("http://192.168.1.50:32400"),
             ),
         )
-        val clearedJellyfin = CompletableDeferred<Unit>()
-        val clearedPlex = CompletableDeferred<Unit>()
+        val clearJellyfinAttempts = AtomicInteger(0)
+        val clearPlexAttempts = AtomicInteger(0)
         val throwingVault = object : SourceSecretProvider by backing,
             SmbDvrSecretStore by backing,
             JellyfinSecretStore by backing,
@@ -1426,11 +1448,11 @@ class DialbirdV340AuditRemediationCoreVmTest {
             override fun getUserSyncConfig() = backing.getUserSyncConfig()
             override fun clearSmbDvrConfig() { throw IllegalStateException("Keystore SMB delete error") }
             override fun clearJellyfinConfig() {
-                clearedJellyfin.complete(Unit)
+                clearJellyfinAttempts.incrementAndGet()
                 throw IllegalStateException("Keystore JF delete error")
             }
             override fun clearPlexConfig() {
-                clearedPlex.complete(Unit)
+                clearPlexAttempts.incrementAndGet()
                 throw IllegalStateException("Keystore Plex delete error")
             }
         }
@@ -1444,12 +1466,16 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertFalse(withTimeout(5_000) { smbCallback.await() })
             assertTrue(store.uiState.value.smbDvr.enabled)
 
+            store.dismissToast()
             store.disconnectJellyfin()
-            withTimeout(5_000) { clearedJellyfin.await() }
+            val jfToast = withTimeout(5_000) { store.toastState.first { it != null } }
+            assertNotNull(jfToast)
+            assertEquals(1, clearJellyfinAttempts.get())
             assertTrue(store.uiState.value.jellyfin.isConfigured)
 
             store.disconnectPlex()
-            withTimeout(5_000) { clearedPlex.await() }
+            withTimeout(5_000) { store.uiState.first { it.plex.errorMessage != null } }
+            assertEquals(1, clearPlexAttempts.get())
             assertTrue(store.uiState.value.plex.isConfigured)
         }
     }
@@ -1779,10 +1805,12 @@ class DialbirdV340AuditRemediationCoreVmTest {
             }
         }
         val httpClient = IptvHttpClient(
-            OkHttpClient.Builder().addInterceptor { chain ->
-                plexNetworkCalls.incrementAndGet()
-                jsonResponse(chain.request(), 200, """{"MediaContainer":{"size":0}}""")
-            }.build(),
+            trackOkClient(
+                OkHttpClient.Builder().addInterceptor { chain ->
+                    plexNetworkCalls.incrementAndGet()
+                    jsonResponse(chain.request(), 200, """{"MediaContainer":{"size":0}}""")
+                }.build(),
+            ),
         )
         var store: DialbirdStore? = null
         try {
@@ -1875,11 +1903,12 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 assertEquals(1, bootAttempts.get())
             }
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                scope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             dir.deleteRecursively()
         }
     }
@@ -1892,16 +1921,18 @@ class DialbirdV340AuditRemediationCoreVmTest {
     fun d10_coldStartPlexForegroundNetworkAndOutboxEnforceStoredHomeLockBeforeInitializeFromStore() = runBlocking {
         val plexHits = CopyOnWriteArrayList<String>()
         val httpClient = IptvHttpClient(
-            OkHttpClient.Builder().addInterceptor { chain ->
-                val req = chain.request()
-                plexHits.add(req.url.toString())
-                val body = if ("/identity" in req.url.encodedPath) {
-                    """{"MediaContainer":{"machineIdentifier":"m1","version":"1.41.0"}}"""
-                } else {
-                    """{"MediaContainer":{"size":0}}"""
-                }
-                jsonResponse(req, 200, body)
-            }.build(),
+            trackOkClient(
+                OkHttpClient.Builder().addInterceptor { chain ->
+                    val req = chain.request()
+                    plexHits.add(req.url.toString())
+                    val body = if ("/identity" in req.url.encodedPath) {
+                        """{"MediaContainer":{"machineIdentifier":"m1","version":"1.41.0"}}"""
+                    } else {
+                        """{"MediaContainer":{"size":0}}"""
+                    }
+                    jsonResponse(req, 200, body)
+                }.build(),
+            ),
         )
         val secretStore = InMemorySecretStore().apply {
             setPlexConfig(
@@ -2011,10 +2042,12 @@ class DialbirdV340AuditRemediationCoreVmTest {
         withStore(
             secretStore = secretStore,
             httpClient = IptvHttpClient(
-                OkHttpClient.Builder().addInterceptor { chain ->
-                    requestedUrls.add(chain.request().url.toString())
-                    throw IOException("Offline test")
-                }.build(),
+                trackOkClient(
+                    OkHttpClient.Builder().addInterceptor { chain ->
+                        requestedUrls.add(chain.request().url.toString())
+                        throw IOException("Offline test")
+                    }.build(),
+                ),
             ),
         ) { store, _, _ ->
             store.mutableUiState.update { it.copy(activeProfile = kidsBound, profiles = listOf(kidsBound)) }
@@ -2069,10 +2102,11 @@ class DialbirdV340AuditRemediationCoreVmTest {
             )
         }
         val httpClient = IptvHttpClient(
-            IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder()
-                .addInterceptor { chain ->
-                    val req = chain.request()
-                    val path = req.url.encodedPath
+            trackOkClient(
+                IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder()
+                    .addInterceptor { chain ->
+                        val req = chain.request()
+                        val path = req.url.encodedPath
                     when {
                         path == "/identity" ->
                             jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m-p13","version":"1.41.0"}}""")
@@ -2151,6 +2185,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
                     }
                 }
                 .build(),
+            ),
         )
 
         val kidsProfile = UserProfileEntity(id = "kids-p13", name = "Kids", isKidsProfile = true, plexHomeUserUuid = "u-kid")

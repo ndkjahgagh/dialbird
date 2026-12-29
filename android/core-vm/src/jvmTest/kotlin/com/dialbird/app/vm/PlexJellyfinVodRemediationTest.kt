@@ -82,6 +82,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
+import com.dialbird.app.shutdownForTest
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -230,8 +231,8 @@ class PlexJellyfinVodRemediationTest {
     fun p1_21_plexTimelineHeartbeatReadsCallbacksOnMainAndRunsKeystoreNetworkRoomStrictlyOffMain(): Unit = runBlocking {
         val mainThreadName = "remed-plex-main"
         val ioThreadName = "remed-plex-io"
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, mainThreadName) }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, ioThreadName) }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, mainThreadName).apply { isDaemon = true } }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, ioThreadName).apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         val ioDisp = ioExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
@@ -370,7 +371,7 @@ class PlexJellyfinVodRemediationTest {
                 controller.shutdownForModuleDisabled()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             db.close()
             dir.deleteRecursively()
             mainExec.shutdownNow()
@@ -384,7 +385,7 @@ class PlexJellyfinVodRemediationTest {
 
     @Test
     fun p1_22_plexLoadHomeHubsAndBrowseJobAreIsolatedAndCancelledCleanly(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-iso-main") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-iso-main").apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
         val (db, dir) = createTempDb("dialbird-p1-22-iso-")
@@ -534,7 +535,7 @@ class PlexJellyfinVodRemediationTest {
                 controller.shutdownForModuleDisabled()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             db.close()
             dir.deleteRecursively()
             mainExec.shutdownNow()
@@ -547,7 +548,7 @@ class PlexJellyfinVodRemediationTest {
 
     @Test
     fun p1_22_configurePlexServerManuallyPreservesInteractiveHomeSessionOnSameServerAndClearsOnSwap(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-manual-main") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-manual-main").apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
         val (db, dir) = createTempDb("dialbird-p1-22-manual-")
@@ -662,7 +663,7 @@ class PlexJellyfinVodRemediationTest {
                 controller.shutdownForModuleDisabled()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             db.close()
             dir.deleteRecursively()
             mainExec.shutdownNow()
@@ -675,8 +676,8 @@ class PlexJellyfinVodRemediationTest {
 
     @Test
     fun p1_22_mutatePlexConfigEnforcesMutationGuardAndSerializesUiUpdatesWithSecretStore(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-mut-main") }
-        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-mut-io") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-mut-main").apply { isDaemon = true } }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-mut-io").apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         val ioDisp = ioExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
@@ -913,7 +914,7 @@ class PlexJellyfinVodRemediationTest {
                 scope = parent,
                 scheduler = testScheduler,
                 db = db,
-                onBeforeCancel = { okClient.dispatcher.executorService.shutdownNow() },
+                onBeforeCancel = { okClient.shutdownForTest() },
             )
             dir.deleteRecursively()
         }
@@ -925,7 +926,7 @@ class PlexJellyfinVodRemediationTest {
 
     @Test
     fun p2_13_addSubtitlePutFailureAbortsWithoutPollingOrPoisoningClaimsAndOutboxUsesDeviceName(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-sub-main") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-sub-main").apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
         val (db, dir) = createTempDb("dialbird-p2-13-sub-")
@@ -1085,7 +1086,7 @@ class PlexJellyfinVodRemediationTest {
                 controller.shutdownForModuleDisabled()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             db.close()
             dir.deleteRecursively()
             mainExec.shutdownNow()
@@ -1152,7 +1153,7 @@ class PlexJellyfinVodRemediationTest {
 
     @Test
     fun p1_30_jellyfinStaleAttemptGenSuppressesErrorOverwriteAndProgressReportingSwallowsErrors(): Unit = runBlocking {
-        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-jf-auth-main") }
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "remed-jf-auth-main").apply { isDaemon = true } }
         val mainDisp = mainExec.asCoroutineDispatcher()
         Dispatchers.setMain(mainDisp)
         val uncaughtErrors = CopyOnWriteArrayList<Throwable>()
@@ -1268,7 +1269,7 @@ class PlexJellyfinVodRemediationTest {
             releasePwProbe.countDown()
             jf.shutdownForModuleDisabled()
             scope.coroutineContext[Job]?.cancelAndJoin()
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
             mainExec.shutdownNow()
         }
     }
@@ -1301,6 +1302,7 @@ class PlexJellyfinVodRemediationTest {
                 ),
             ),
         )
+        val createdClients = CopyOnWriteArrayList<OkHttpClient>()
         val jf = JellyfinController(
             parent = parent,
             ui = ui,
@@ -1311,31 +1313,38 @@ class PlexJellyfinVodRemediationTest {
             configMutex = Mutex(),
             toasts = ToastController(parent, mainImmediate = dispatcher),
             strings = KeyTokenStrings,
-            clientFactory = { clientsCreated++; JellyfinClient(OkHttpClient()) },
+            clientFactory = {
+                clientsCreated++
+                JellyfinClient(OkHttpClient().also { createdClients.add(it) })
+            },
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
         )
 
-        // 1. Blank libraryViewName on multi-view server under restricted session MUST fail closed BEFORE isLoadingDetail = true
-        val unknownViewItem = JellyfinItem(id = "unk-1", name = "Mystery Film", type = "Movie", libraryViewName = "")
-        jf.openJellyfinDetail(unknownViewItem)
-        assertNull(ui.value.jellyfin.selectedDetailItem)
-        assertFalse(ui.value.jellyfin.isLoadingDetail)
-        assertEquals(0, clientsCreated)
+        try {
+            // 1. Blank libraryViewName on multi-view server under restricted session MUST fail closed BEFORE isLoadingDetail = true
+            val unknownViewItem = JellyfinItem(id = "unk-1", name = "Mystery Film", type = "Movie", libraryViewName = "")
+            jf.openJellyfinDetail(unknownViewItem)
+            assertNull(ui.value.jellyfin.selectedDetailItem)
+            assertFalse(ui.value.jellyfin.isLoadingDetail)
+            assertEquals(0, clientsCreated)
 
-        // 2. Unrestricted session allows opening an item with blank libraryViewName
-        ui.update { it.copy(parent = ParentRules(enabled = false)) }
-        jf.openJellyfinDetail(unknownViewItem)
-        assertEquals("unk-1", ui.value.jellyfin.selectedDetailItem?.id)
-        assertTrue(ui.value.jellyfin.isLoadingDetail)
-        jf.dismissJellyfinDetail()
+            // 2. Unrestricted session allows opening an item with blank libraryViewName
+            ui.update { it.copy(parent = ParentRules(enabled = false)) }
+            jf.openJellyfinDetail(unknownViewItem)
+            assertEquals("unk-1", ui.value.jellyfin.selectedDetailItem?.id)
+            assertTrue(ui.value.jellyfin.isLoadingDetail)
+            jf.dismissJellyfinDetail()
 
-        // 3. shutdownForModuleDisabled calls clearJellyfinArtworkAuth exactly ONCE (not twice!)
-        platform.clearArtworkCalls = 0
-        jf.shutdownForModuleDisabled()
-        assertEquals(1, platform.clearArtworkCalls)
-        assertEquals(1, platform.shutdownLoaderCalls)
-        parent.cancel()
+            // 3. shutdownForModuleDisabled calls clearJellyfinArtworkAuth exactly ONCE (not twice!)
+            platform.clearArtworkCalls = 0
+            jf.shutdownForModuleDisabled()
+            assertEquals(1, platform.clearArtworkCalls)
+            assertEquals(1, platform.shutdownLoaderCalls)
+        } finally {
+            createdClients.forEach { it.shutdownForTest() }
+            parent.cancel()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1426,7 +1435,7 @@ class PlexJellyfinVodRemediationTest {
         } finally {
             vod.onCleared()
             parent.cancel()
-            mockOkHttp.dispatcher.executorService.shutdownNow()
+            mockOkHttp.shutdownForTest()
         }
     }
 
@@ -1519,7 +1528,7 @@ class PlexJellyfinVodRemediationTest {
         } finally {
             jf.shutdownForModuleDisabled()
             parent.cancel()
-            okClient.dispatcher.executorService.shutdownNow()
+            okClient.shutdownForTest()
         }
     }
 
@@ -1625,7 +1634,7 @@ class PlexJellyfinVodRemediationTest {
                 scope = parent,
                 scheduler = testScheduler,
                 db = db,
-                onBeforeCancel = { okClient.dispatcher.executorService.shutdownNow() },
+                onBeforeCancel = { okClient.shutdownForTest() },
             )
             dir.deleteRecursively()
         }

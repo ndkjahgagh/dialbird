@@ -15,6 +15,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.settings.TvCloneImportDialog
 import com.dialbird.app.ui.settings.cards.UdpxyRelaySection
@@ -71,10 +72,12 @@ class KeyboardAndNavigationRegressionTest {
     fun enterReleaseFromAnotherFieldDoesNotSubmitSearch() = runComposeUiTest {
         var submits = 0
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                Column {
-                    ClubhouseTextField("a", {}, Modifier.testTag("first"), onSearch = { submits++ })
-                    ClubhouseTextField("b", {}, Modifier.testTag("second"), onSearch = { submits++ })
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    Column {
+                        ClubhouseTextField("a", {}, Modifier.testTag("first"), onSearch = { submits++ })
+                        ClubhouseTextField("b", {}, Modifier.testTag("second"), onSearch = { submits++ })
+                    }
                 }
             }
         }
@@ -97,13 +100,15 @@ class KeyboardAndNavigationRegressionTest {
     @Test
     fun tvPinClearAndFinalDeleteReturnToFirstDigit() = runComposeUiTest {
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePinPromptDialog(
-                            title = "Profile", subtitle = "PIN",
-                            onSubmitPin = { false }, onSuccess = {}, onDismiss = {},
-                        )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                CompositionLocalProvider(LocalIsTvDevice provides true) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            ProfilePinPromptDialog(
+                                title = "Profile", subtitle = "PIN",
+                                onSubmitPin = { false }, onSuccess = {}, onDismiss = {},
+                            )
+                        }
                     }
                 }
             }
@@ -122,14 +127,16 @@ class KeyboardAndNavigationRegressionTest {
         val started = CompletableDeferred<Unit>()
         try {
             setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            TvCloneImportDialog(
-                                onDiscoverTvs = { started.complete(Unit); finish.await(); emptyList() },
-                                onPullAndImport = { _, _, _, _ -> error("Unexpected import") },
-                                onDismiss = {},
-                            )
+                ProvideAppResourceLocale(Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            ProvidePlatformBackHost {
+                                TvCloneImportDialog(
+                                    onDiscoverTvs = { started.complete(Unit); finish.await(); emptyList() },
+                                    onPullAndImport = { _, _, _, _ -> error("Unexpected import") },
+                                    onDismiss = {},
+                                )
+                            }
                         }
                     }
                 }
@@ -145,7 +152,7 @@ class KeyboardAndNavigationRegressionTest {
     }
 
     @Test
-    fun favoriteReorderRowOnlyPermitsMovingTheChannel() = runDesktopComposeUiTest(width = 360, height = 610) {
+    fun favoriteReorderRowOnlyPermitsMovingTheChannel() {
         val channels = listOf("One", "Two").map {
             ChannelEntity(channelId = it, sourceId = "src-ui", title = "Local $it",
                 visibility = "visible", streamRef = "https://example.invalid/$it.ts")
@@ -154,32 +161,38 @@ class KeyboardAndNavigationRegressionTest {
             channels, favorites = channels.map { it.channelId },
             initialSection = NavSection.FAVORITES, isTvDevice = false,
         ) { store, engine ->
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    FavoritesScreen(state = store.uiState.collectAsState().value, viewModel = store, isPhoneCompact = true)
+            runDesktopComposeUiTest(width = 360, height = 610) {
+                setContent {
+                    ProvideAppResourceLocale(Locale.ENGLISH) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            FavoritesScreen(state = store.uiState.collectAsState().value, viewModel = store, isPhoneCompact = true)
+                        }
+                    }
                 }
+                onNodeWithText("Reorder").performClick()
+                onNode(hasText("Local One") and hasClickAction()).assertDoesNotExist()
+                onNodeWithText("Local One").assertIsDisplayed().performTouchInput { click() }
+                onNodeWithContentDescription("Move Local One down").assertIsEnabled()
+                waitForIdle()
+                assertNull(store.uiState.value.guidePreviewChannelId)
+                assertNull(engine.slots.value[0])
+                assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
             }
-            onNodeWithText("Reorder").performClick()
-            onNode(hasText("Local One") and hasClickAction()).assertDoesNotExist()
-            onNodeWithText("Local One").assertIsDisplayed().performTouchInput { click() }
-            onNodeWithContentDescription("Move Local One down").assertIsEnabled()
-            waitForIdle()
-            assertNull(store.uiState.value.guidePreviewChannelId)
-            assertNull(engine.slots.value[0])
-            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
         }
     }
 
     @Test
     fun editingAProfileKeepsGroupSelectionsInOneScrollableList() = runDesktopComposeUiTest(width = 410, height = 520) {
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                ProvidePlatformBackHost {
-                    ProfileEditorDialog(
-                        existing = null, availableGroups = List(40) { "Station group $it" },
-                        onSave = { _, _, _, _, _, _, _, _, _, _ -> error("Unexpected save") },
-                        onDismiss = {},
-                    )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    ProvidePlatformBackHost {
+                        ProfileEditorDialog(
+                            existing = null, availableGroups = List(40) { "Station group $it" },
+                            onSave = { _, _, _, _, _, _, _, _, _, _ -> error("Unexpected save") },
+                            onDismiss = {},
+                        )
+                    }
                 }
             }
         }
@@ -195,12 +208,14 @@ class KeyboardAndNavigationRegressionTest {
     fun relayDoneAndHardwareEnterSubmitTheCurrentDraftOnce() = runComposeUiTest {
         val saved = mutableListOf<String>()
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                UdpxyRelaySection(
-                    loadAddress = { saved.lastOrNull().orEmpty() },
-                    onSaveAddress = { saved.add(it) },
-                    enabled = true,
-                )
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    UdpxyRelaySection(
+                        loadAddress = { saved.lastOrNull().orEmpty() },
+                        onSaveAddress = { saved.add(it) },
+                        enabled = true,
+                    )
+                }
             }
         }
         val first = "http://192.168.1.2:4022"

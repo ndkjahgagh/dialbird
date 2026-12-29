@@ -1,6 +1,7 @@
 package com.dialbird.app
 
 import android.content.pm.ServiceInfo
+import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.player.AndroidCaBundleExporter
@@ -9,6 +10,7 @@ import com.dialbird.app.player.MpvSerialExecutor
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import com.dialbird.app.vod.VodDownloadService
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -41,6 +43,9 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 class Wave3CMpvLifecycleAndServiceTest {
+
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -386,15 +391,21 @@ class Wave3CMpvLifecycleAndServiceTest {
                     }
                 }
                 .build()
-            val sameRes = MpvStreamSecurity.resolveAuthenticatedRedirects(
-                req.copy(url = "https://origin.example.com/a"),
-                httpClient = sameOriginClient,
-            ) as MpvStreamSecurity.RedirectResolutionResult.Success
+            val sameRes = try {
+                MpvStreamSecurity.resolveAuthenticatedRedirects(
+                    req.copy(url = "https://origin.example.com/a"),
+                    httpClient = sameOriginClient,
+                ) as MpvStreamSecurity.RedirectResolutionResult.Success
+            } finally {
+                sameOriginClient.connectionPool.evictAll()
+                mockClient.connectionPool.evictAll()
+            }
             assertFalse(sameRes.strippedCrossOriginHeaders)
             assertEquals("https://origin.example.com/b", sameRes.request.url)
             assertEquals("secret-plex-tok", sameRes.request.headers["X-Plex-Token"])
             assertEquals("secret-emby-tok", sameRes.request.headers["X-Emby-Token"])
         } finally {
+            HeadUnsupportedCache.shared.clear()
             StreamUrlResolver.setStrictHttpsCredentialsEnabled(prevStrict)
         }
     }
@@ -571,17 +582,22 @@ class Wave3CMpvLifecycleAndServiceTest {
 
     @Test
     fun mainViewModelDeclaresUiStateBeforeNetworkCallbackAndGuardsConcurrentCallbacks() {
-        // Verify uiState backing field is declared BEFORE connectivityManager / plexNetworkCallback
-        val fields = MainViewModel::class.java.declaredFields.map { it.name }
-        val uiStateIdx = fields.indexOf("uiState")
-        val connMgrIdx = fields.indexOf("connectivityManager")
-        val plexCbIdx = fields.indexOf("plexNetworkCallback")
-        assertTrue("uiState field missing", uiStateIdx >= 0)
-        assertTrue("connectivityManager field missing", connMgrIdx >= 0)
-        assertTrue("plexNetworkCallback field missing", plexCbIdx >= 0)
+        // Verify source initialization order in MainViewModel.kt directly rather than relying
+        // on unspecified JVM Class.getDeclaredFields() ordering.
+        val sourceFile = File(DialbirdGlobalStateRule.resolveAppDir(), "src/main/java/com/dialbird/app/MainViewModel.kt")
+        assertTrue("MainViewModel.kt missing at ${sourceFile.path}", sourceFile.isFile)
+        val source = sourceFile.readText()
+        val uiStateIdx = source.indexOf("val uiState:")
+        val connMgrIdx = source.indexOf("private val connectivityManager:")
+        val plexCbIdx = source.indexOf("private var plexNetworkCallback:")
+        val registerIdx = source.indexOf("registerPlexConnectivityCallback()")
+        assertTrue("uiState property missing in MainViewModel.kt", uiStateIdx >= 0)
+        assertTrue("connectivityManager property missing in MainViewModel.kt", connMgrIdx >= 0)
+        assertTrue("plexNetworkCallback property missing in MainViewModel.kt", plexCbIdx >= 0)
+        assertTrue("registerPlexConnectivityCallback() init call missing in MainViewModel.kt", registerIdx >= 0)
         assertTrue(
-            "uiState ($uiStateIdx) must be initialized before connectivityManager ($connMgrIdx) and plexNetworkCallback ($plexCbIdx)",
-            uiStateIdx < connMgrIdx && uiStateIdx < plexCbIdx,
+            "uiState ($uiStateIdx) must be declared and initialized before connectivityManager ($connMgrIdx), plexNetworkCallback ($plexCbIdx), and registerPlexConnectivityCallback ($registerIdx)",
+            uiStateIdx < connMgrIdx && uiStateIdx < plexCbIdx && uiStateIdx < registerIdx,
         )
 
         // Verify handleNetworkCallbackEvent safely handles null uiState, inactive state, and concurrent initial suppression

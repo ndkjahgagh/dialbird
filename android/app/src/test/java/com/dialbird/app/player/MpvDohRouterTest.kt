@@ -224,24 +224,28 @@ class MpvDohRouterTest {
     @Test fun closingASessionClosesItsIdleProviderSocketAndLeavesOtherSlotsAlone() {
         val connections = AtomicInteger()
         val closed = ConcurrentHashMap(mapOf("/one.ts" to CountDownLatch(1), "/two.ts" to CountDownLatch(1)))
+        val acceptedSockets = CopyOnWriteArrayList<Socket>()
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { provider ->
             thread(isDaemon = true) {
                 while (true) {
                     val socket = try { provider.accept() } catch (_: IOException) { break }
+                    acceptedSockets.add(socket)
                     connections.incrementAndGet()
                     thread(isDaemon = true) {
                         var path = ""
-                        try {
-                            val input = socket.getInputStream().bufferedReader()
-                            while (true) {
-                                path = (input.readLine() ?: break).split(' ')[1]
-                                while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
-                                socket.getOutputStream().write(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 5\r\n\r\nvideo".toByteArray(),
-                                )
+                        socket.use { sock ->
+                            try {
+                                val input = sock.getInputStream().bufferedReader()
+                                while (true) {
+                                    path = (input.readLine() ?: break).split(' ')[1]
+                                    while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
+                                    sock.getOutputStream().write(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 5\r\n\r\nvideo".toByteArray(),
+                                    )
+                                }
+                            } catch (_: IOException) {
+                                // Closed by the proxy.
                             }
-                        } catch (_: IOException) {
-                            // Closed by the proxy.
                         }
                         closed[path]?.countDown()
                     }
@@ -269,6 +273,7 @@ class MpvDohRouterTest {
                     assertTrue(closed.getValue("/two.ts").await(3, TimeUnit.SECONDS))
                 }
             } finally {
+                acceptedSockets.forEach { runCatching { it.close() } }
                 client.connectionPool.evictAll()
                 upstream.connectionPool.evictAll()
             }
@@ -446,13 +451,15 @@ class MpvDohRouterTest {
                 val socket = try { provider.accept() } catch (_: IOException) { break }
                 connections.incrementAndGet()
                 thread(isDaemon = true) {
-                    try {
-                        val out = socket.getOutputStream()
-                        out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
-                        val packets = ByteArray(188 * 100) { if (it % 188 == 0) 0x47 else 0 }
-                        while (true) out.write(packets)
-                    } catch (_: IOException) {
-                        upstreamClosed.countDown()
+                    socket.use { sock ->
+                        try {
+                            val out = sock.getOutputStream()
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
+                            val packets = ByteArray(188 * 100) { if (it % 188 == 0) 0x47 else 0 }
+                            while (true) out.write(packets)
+                        } catch (_: IOException) {
+                            upstreamClosed.countDown()
+                        }
                     }
                 }
             }

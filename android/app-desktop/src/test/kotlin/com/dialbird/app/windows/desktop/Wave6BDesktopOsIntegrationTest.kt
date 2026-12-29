@@ -53,7 +53,7 @@ class Wave6BDesktopOsIntegrationTest {
             try {
                 assertTrue(desktopEngine.supportsJellyfinFfmpegAudio())
             } finally {
-                desktopEngine.releaseAll()
+                desktopEngine.shutdown()
             }
 
             var sportsEnabled = false
@@ -599,7 +599,7 @@ class Wave6BDesktopOsIntegrationTest {
                 assertEquals(0.40f, bridge.getMediaVolumeFraction(), 0.001f)
             } finally {
                 bridge.close()
-                engine.releaseAll()
+                engine.shutdown()
             }
 
             // IdleCursorController ~3s auto-hide and immediate restore

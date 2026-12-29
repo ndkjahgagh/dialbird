@@ -32,13 +32,16 @@ import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -49,6 +52,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class LiveTvTexansSearchTest {
 
     private class NoOpPlaybackEngine : PlaybackEngine {
@@ -85,8 +89,11 @@ class LiveTvTexansSearchTest {
     ) {
         val dir: File = Files.createTempDirectory("dialbird-texans-search-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dialbird-texans-search-main")
+        Dispatchers.setMain(mainDisp)
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
         val engine = NoOpPlaybackEngine()
+        val offlineOkClient = OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build()
         var store: DialbirdStore? = null
         try {
             seedDb(db)
@@ -98,9 +105,7 @@ class LiveTvTexansSearchTest {
                 }
             }
             val secrets = InMemorySecretStore()
-            val httpClient = IptvHttpClient(
-                OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
-            )
+            val httpClient = IptvHttpClient(offlineOkClient)
             val espn = object : EspnFetcher {
                 override suspend fun fetchMyTeamsAndLeague(
                     myTeams: List<MyTeamConfig>,
@@ -131,15 +136,26 @@ class LiveTvTexansSearchTest {
                 httpClient = httpClient,
                 ioDispatcher = Dispatchers.IO,
                 defaultDispatcher = Dispatchers.Default,
-                mainImmediate = Dispatchers.Default,
+                mainImmediate = mainDisp,
                 autoStartStartupLoads = autoStartStartupLoads,
             )
             store = created
             block(created, db, engine)
         } finally {
-            runCatching { store?.onCleared() }
-            closeDatabaseAfterWork(scope, db, store = store)
-            dir.deleteRecursively()
+            try {
+                closeDatabaseAfterWork(
+                    scope = scope,
+                    db = db,
+                    store = store,
+                    onBeforeJoin = { withContext(mainDisp) { store?.onCleared() } },
+                )
+            } finally {
+                offlineOkClient.shutdownForTest()
+                dir.deleteRecursively()
+                Dispatchers.resetMain()
+                mainDisp.close()
+                mainExec.shutdownNow()
+            }
         }
     }
 

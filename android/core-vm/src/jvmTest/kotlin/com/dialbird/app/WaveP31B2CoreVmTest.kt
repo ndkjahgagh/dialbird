@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okio.Buffer
 import okio.Path.Companion.toPath
@@ -42,14 +43,16 @@ class WaveP31B2CoreVmTest {
     fun m77_resumeVodDownloadUsesIptvResolverAndFailsGracefullyOnBlankStalkerRef() = runBlocking {
         val db = newInMemoryDb()
         val tempDir = Files.createTempDirectory("wave_p31b2_m77_").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("wavep31b2-m77")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var controller: VodDownloadController? = null
         try {
-            val seenUa = ArrayList<String>()
-            val seenHeaders = ArrayList<Map<String, String>>()
+            val seenUa = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val seenHeaders = java.util.concurrent.CopyOnWriteArrayList<Map<String, String>>()
             val mgr = VodDownloadManager(
                 dao = db.vodDownloadDao(),
                 downloadsDir = tempDir.absolutePath.toPath(),
-                ioDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO,
                 usableSpaceBytesProvider = { -1L },
                 streamOpener = { url, ua, hdrs, _ ->
                     seenUa += ua
@@ -69,14 +72,14 @@ class WaveP31B2CoreVmTest {
                     uiFlow.update(transform)
                 }
             }
-            val controller = VodDownloadController(
+            val ctrl = VodDownloadController(
                 parent = scope,
                 ui = uiAccess,
                 dbProvider = { db },
                 secretStore = InMemorySecretStore(),
                 httpClient = IptvHttpClient(),
                 platform = VodDownloadPlatformHost.NoOp,
-                toasts = ToastController(scope, Dispatchers.Unconfined),
+                toasts = ToastController(scope, mainDisp),
                 playback = object : com.dialbird.app.vm.core.PlaybackHost {
                     override val activeTarget: ActivePlaybackTarget? = null
                     override fun isSinglePlayerOpen() = false
@@ -86,8 +89,8 @@ class WaveP31B2CoreVmTest {
                     override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
                 },
                 openOfflineFile = {},
-                ioDispatcher = Dispatchers.Unconfined,
-                mainImmediate = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
                 managerOverride = mgr,
                 iptvResumeRequestResolver = { entry ->
                     if (entry.downloadId == "dl_custom_ua") {
@@ -100,24 +103,24 @@ class WaveP31B2CoreVmTest {
                         null
                     }
                 },
-            )
+            ).also { controller = it }
 
             // 1) IPTV row with resolver -> sends custom UA & Referer and completes
             mgr.enqueue("dl_custom_ua", sourceId = "src1", itemKind = "iptv_movie", itemId = "m1", title = "CustomUA", streamRef = "https://cdn.example.com/movie.mp4")
             db.vodDownloadDao().updateProgress("dl_custom_ua", 0L, 32L, VodDownloadEntity.STATUS_PAUSED, "", 1L)
-            controller.resumeVodDownload("dl_custom_ua")
+            withContext(mainDisp) { ctrl.resumeVodDownload("dl_custom_ua") }
             withTimeout(5_000L) {
                 while (db.vodDownloadDao().getById("dl_custom_ua")?.status != VodDownloadEntity.STATUS_COMPLETED) {
                     delay(10)
                 }
             }
-            assertEquals(listOf("CustomProviderUA/9.0"), seenUa)
+            assertEquals(listOf("CustomProviderUA/9.0"), seenUa.toList())
             assertEquals("https://portal.example.com/", seenHeaders.single()["Referer"])
 
             // 2) Stalker row with blank streamRef and null resolver -> explicit user-friendly message
             mgr.enqueue("dl_stalker_cold", sourceId = "src_stk", itemKind = "iptv_movie", itemId = "s1", title = "StalkerFilm", streamRef = "")
             db.vodDownloadDao().updateProgress("dl_stalker_cold", 0L, -1L, VodDownloadEntity.STATUS_PAUSED, "", 1L)
-            controller.resumeVodDownload("dl_stalker_cold")
+            withContext(mainDisp) { ctrl.resumeVodDownload("dl_stalker_cold") }
             withTimeout(5_000L) {
                 while (db.vodDownloadDao().getById("dl_stalker_cold")?.status != VodDownloadEntity.STATUS_FAILED) {
                     delay(10)
@@ -126,7 +129,12 @@ class WaveP31B2CoreVmTest {
             val failedStalker = db.vodDownloadDao().getById("dl_stalker_cold")!!
             assertTrue(failedStalker.errorDetail.contains("Open the title in On Demand"))
         } finally {
-            closeDatabaseAfterWork(scope, db)
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                onBeforeJoin = { withContext(mainDisp) { controller?.onCleared() } },
+            )
+            mainExec.shutdownNow()
             tempDir.deleteRecursively()
         }
     }

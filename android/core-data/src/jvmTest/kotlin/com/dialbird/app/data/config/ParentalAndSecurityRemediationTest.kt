@@ -12,10 +12,12 @@ import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.Recording
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -286,23 +288,30 @@ class ParentalAndSecurityRemediationTest {
         assertTrue(PublicDohPolicy.parseDnsWireAddresses(truncatedPacket).isEmpty())
 
         val prevDoh = PublicDohResolver.isEnabled()
+        val prevProvider = PublicDohResolver.currentProvider().id
         try {
             PublicDohResolver.configure(true, "cloudflare")
             val lock = Mutex()
             var inFlight = 0
             var maxInFlight = 0
+            val bothEntered = CompletableDeferred<Unit>()
             PublicDohResolver.resolveHostSuspend("concurrent.example.invalid") { _, _ ->
-                lock.withLock {
+                val current = lock.withLock {
                     inFlight++
                     if (inFlight > maxInFlight) maxInFlight = inFlight
+                    inFlight
                 }
-                delay(40)
-                lock.withLock { inFlight-- }
+                if (current >= 2) bothEntered.complete(Unit)
+                try {
+                    withTimeout(2_000L) { bothEntered.await() }
+                } finally {
+                    lock.withLock { inFlight-- }
+                }
                 null
             }
             assertEquals(2, maxInFlight, "Expected A and AAAA DoH queries to execute concurrently")
         } finally {
-            PublicDohResolver.configure(prevDoh, "cloudflare")
+            PublicDohResolver.configure(prevDoh, prevProvider)
         }
 
         // P1-47 / P2-19: CustomSeedImporter rejects file:/// & UNC URLs + duplicate IDs, parses Stalker/Dispatcharr/headers, and recovers from corrupt JSON.

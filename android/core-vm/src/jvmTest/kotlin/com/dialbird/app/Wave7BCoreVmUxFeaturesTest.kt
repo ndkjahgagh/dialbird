@@ -98,18 +98,18 @@ class Wave7BCoreVmUxFeaturesTest {
         val releasedSlots = CopyOnWriteArrayList<Int>()
         val focusedAudioSlots = CopyOnWriteArrayList<Int>()
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val handles = HashMap<Int, FakeSlotHandle>()
+        private val handles = java.util.concurrent.ConcurrentHashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        private var nextPrepGen = 1L
-        var simulatedPositionMs: Long = 0L
-        var simulatedDurationMs: Long = 100_000L
-        var diagnosticsSequence: MutableList<StreamDiagnosticsSnapshot> = mutableListOf()
-        private var diagIdx = 0
+        private val nextPrepGen = java.util.concurrent.atomic.AtomicLong(1L)
+        @Volatile var simulatedPositionMs: Long = 0L
+        @Volatile var simulatedDurationMs: Long = 100_000L
+        @Volatile var diagnosticsSequence: MutableList<StreamDiagnosticsSnapshot> = mutableListOf()
+        private val diagIdx = java.util.concurrent.atomic.AtomicInteger(0)
 
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle =
-            handles.getOrPut(slotId) { FakeSlotHandle(slotId) }
+            handles.computeIfAbsent(slotId) { FakeSlotHandle(slotId) }
 
         override fun releaseSlot(slotId: Int) {
             releasedSlots.add(slotId)
@@ -138,7 +138,7 @@ class Wave7BCoreVmUxFeaturesTest {
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openedCalls.add(OpenedCall(slotId, request, config))
-                val gen = nextPrepGen++
+                val gen = nextPrepGen.getAndIncrement()
                 _slots.update { cur ->
                     cur + (
                         slotId to PlayerSlotState(
@@ -178,10 +178,10 @@ class Wave7BCoreVmUxFeaturesTest {
             override fun currentPositionMs(): Long? = simulatedPositionMs
             override fun durationMs(): Long? = simulatedDurationMs
             override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {
-                if (diagnosticsSequence.isEmpty()) return StreamDiagnosticsSnapshot.EMPTY
-                val idx = diagIdx.coerceAtMost(diagnosticsSequence.lastIndex)
-                diagIdx++
-                return diagnosticsSequence[idx]
+                val seq = diagnosticsSequence
+                if (seq.isEmpty()) return StreamDiagnosticsSnapshot.EMPTY
+                val idx = diagIdx.getAndIncrement().coerceAtMost(seq.lastIndex)
+                return seq[idx]
             }
         }
     }
@@ -201,11 +201,12 @@ class Wave7BCoreVmUxFeaturesTest {
             prefs: InMemoryPreferencesStore,
         ) -> Unit,
     ) = runBlocking {
-        val mainThread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val (mainExec, mainThread) = newDaemonSingleThreadDispatcher("wave7b-main")
         var tempDir: File? = null
         var db: DialbirdDatabase? = null
         var scope: CoroutineScope? = null
         var store: DialbirdStore? = null
+        var primaryFailure: Throwable? = null
         try {
             Dispatchers.setMain(mainThread)
             val createdDir = Files.createTempDirectory("dialbird-wave7b-").toFile().also { tempDir = it }
@@ -213,8 +214,8 @@ class Wave7BCoreVmUxFeaturesTest {
             val activeScope = CoroutineScope(SupervisorJob() + mainThread).also { scope = it }
             val engine = FakePlaybackEngine()
             val secrets = InMemorySecretStore()
-            var nowMs = 1_796_500_000_000L
-            val persistedCaptionOffsets = HashMap<String, Int>()
+            val nowMs = 1_796_500_000_000L
+            val persistedCaptionOffsets = java.util.concurrent.ConcurrentHashMap<String, Int>()
             val storePlatform = object : StorePlatformHost {
                 override fun currentTimeMs(): Long = nowMs
                 override fun elapsedRealtimeMs(): Long = 10_000L
@@ -233,30 +234,53 @@ class Wave7BCoreVmUxFeaturesTest {
                 storePlatform = storePlatform,
                 dvrPlatform = dvrPlatformOverride ?: JvmDvrPlatform(prefs),
                 espnFetcher = espnFetcherOverride,
-                ioDispatcher = mainThread,
-                defaultDispatcher = mainThread,
+                ioDispatcher = Dispatchers.IO,
+                defaultDispatcher = Dispatchers.Default,
                 mainImmediate = mainThread,
                 autoStartStartupLoads = false,
                 userSyncTransport = userSyncTransport,
                 introDbClientOverride = introDbClientOverride,
                 speedTestRunnerOverride = speedTestRunnerOverride,
             ).also { store = it }
-            createdStore.onForegroundStart()
             withContext(mainThread) {
+                createdStore.onForegroundStart()
                 block(createdStore, openedDb, engine, secrets, prefs)
             }
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
             IptvHttpClient.configureDoh(false, "cloudflare")
-            runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    withContext(mainThread) { store?.onCleared() }
-                    scope?.coroutineContext?.get(kotlinx.coroutines.Job)?.cancelAndJoin()
+            var teardownFailure: Throwable? = null
+            try {
+                val curDb = db
+                val curScope = scope
+                if (curDb != null && curScope != null) {
+                    closeDatabaseAfterWork(
+                        scope = curScope,
+                        db = curDb,
+                        store = store,
+                        onBeforeJoin = { withContext(mainThread) { store?.onCleared() } },
+                    )
+                } else {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        withContext(mainThread) { store?.onCleared() }
+                        scope?.coroutineContext?.get(kotlinx.coroutines.Job)?.cancelAndJoin()
+                        store?.awaitDetachedShutdownWork()
+                    }
+                    db?.close()
                 }
+            } catch (t: Throwable) {
+                teardownFailure = t
+            } finally {
+                runCatching { tempDir?.deleteRecursively() }
+                Dispatchers.resetMain()
+                mainExec.shutdownNow()
             }
-            runCatching { db?.close() }
-            runCatching { tempDir?.deleteRecursively() }
-            Dispatchers.resetMain()
-            mainThread.close()
+            if (teardownFailure != null) {
+                val primary = primaryFailure
+                if (primary != null) primary.addSuppressed(teardownFailure) else throw teardownFailure
+            }
         }
     }
 

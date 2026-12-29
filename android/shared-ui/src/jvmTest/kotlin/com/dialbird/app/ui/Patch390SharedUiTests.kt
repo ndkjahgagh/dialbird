@@ -22,15 +22,23 @@ import com.dialbird.app.ui.player.computeMiniGuideBaseChannels
 import com.dialbird.app.ui.player.computeMiniGuideUnfilteredBaseOrNull
 import com.dialbird.app.ui.settings.SettingTarget
 import com.dialbird.app.ui.vod.VodWatchlistIndex
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class Patch390SharedUiTests {
+
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
 
     private fun channel(id: String, bucket: String = "News") = ChannelEntity(
         channelId = id,
@@ -299,8 +307,13 @@ class Patch390SharedUiTests {
         var refreshed = 0
         search.onOpenSearch = { opened++ }
         search.onRefresh = { refreshed++ }
-        assertTrue(search.handleKeyEvent(f5))
-        assertEquals(1, refreshed)
-        assertEquals(0, opened)
+        try {
+            assertTrue(search.handleKeyEvent(f5))
+            assertEquals(1, refreshed)
+            assertEquals(0, opened)
+        } finally {
+            observeJvmKeyUp(KeyEvent(key = Key.F5, type = KeyEventType.KeyUp))
+            resetJvmKeyRepeatState()
+        }
     }
 }

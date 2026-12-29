@@ -2,6 +2,7 @@ package com.dialbird.app
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.net.TestJvmUri
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
@@ -31,6 +32,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @UnstableApi
 class Patch390SmbAndWorkerTest {
@@ -38,16 +40,12 @@ class Patch390SmbAndWorkerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
-    private fun testDataSpec(position: Long = 0L, length: Long = C.LENGTH_UNSET.toLong()): DataSpec {
-        // Plain JVM unit tests use returnDefaultValues Android stubs where Uri.EMPTY is null.
-        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeField.get(null)
-        val alloc = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
-        val spec = alloc.invoke(unsafe, DataSpec::class.java) as DataSpec
-        DataSpec::class.java.getDeclaredField("position").apply { isAccessible = true }.setLong(spec, position)
-        DataSpec::class.java.getDeclaredField("length").apply { isAccessible = true }.setLong(spec, length)
-        return spec
-    }
+    private fun testDataSpec(position: Long = 0L, length: Long = C.LENGTH_UNSET.toLong()): DataSpec =
+        DataSpec.Builder()
+            .setUri(TestJvmUri("content://test/recording.ts"))
+            .setPosition(position)
+            .setLength(length)
+            .build()
 
     private fun stubContext(): Context = object : ContextWrapper(null) {}
 
@@ -116,11 +114,17 @@ class Patch390SmbAndWorkerTest {
         }
         assertArrayEquals(initial, firstChunk)
 
+        val writerError = AtomicReference<Throwable?>()
         val writerThread = Thread {
-            Thread.sleep(60L)
-            FileOutputStream(file, true).use { it.write(tail); it.flush() }
-            growing.set(false)
-        }.apply { start() }
+            try {
+                Thread.sleep(60L)
+                FileOutputStream(file, true).use { it.write(tail); it.flush() }
+            } catch (t: Throwable) {
+                writerError.set(t)
+            } finally {
+                growing.set(false)
+            }
+        }.apply { isDaemon = true; start() }
         try {
             val tailOut = ByteArray(256)
             var tailRead = 0
@@ -135,6 +139,8 @@ class Patch390SmbAndWorkerTest {
             writerThread.join(2_000L)
             dsGrowing.close()
         }
+        assertFalse("Writer thread did not exit cleanly", writerThread.isAlive)
+        writerError.get()?.let { throw AssertionError("Writer thread failed", it) }
     }
 
     @Test

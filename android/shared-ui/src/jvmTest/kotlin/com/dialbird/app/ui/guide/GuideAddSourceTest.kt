@@ -44,38 +44,39 @@ class GuideAddSourceTest {
     @Test
     fun addSourceOnHomeOpensTheSourcesSection() = opensSources("Add source", NavSection.HOME, isTv = true)
 
-    private fun opensSources(button: String, from: NavSection, isTv: Boolean) = runComposeUiTest {
+    private fun opensSources(button: String, from: NavSection, isTv: Boolean) =
         withTestDialbirdStore(channels = emptyList(), isTvDevice = isTv, initialSection = from) { store, _ ->
-            setContent {
-                val state by store.uiState.collectAsStateMultiplatform()
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides isTv,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(if (isTv) Modifier.size(960.dp, 540.dp) else Modifier.size(380.dp, 700.dp)) {
-                                if (state.activeSection == NavSection.SETTINGS) {
-                                    SettingsScreen(state, store, isPhoneCompact = !isTv)
-                                } else {
-                                    val empty = state.copy(sources = emptyList(), visibleChannels = emptyList(), hasLoadedCatalog = true)
-                                    if (from == NavSection.HOME) {
-                                        WatchNowHomeScreen(empty, store, remember { FocusRequester() })
+            runComposeUiTest {
+                setContent {
+                    val state by store.uiState.collectAsStateMultiplatform()
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides isTv,
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            ProvidePlatformBackHost {
+                                Box(if (isTv) Modifier.size(960.dp, 540.dp) else Modifier.size(380.dp, 700.dp)) {
+                                    if (state.activeSection == NavSection.SETTINGS) {
+                                        SettingsScreen(state, store, isPhoneCompact = !isTv)
                                     } else {
-                                        TvGuideScreen(empty, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = !isTv)
+                                        val empty = state.copy(sources = emptyList(), visibleChannels = emptyList(), hasLoadedCatalog = true)
+                                        if (from == NavSection.HOME) {
+                                            WatchNowHomeScreen(empty, store, remember { FocusRequester() })
+                                        } else {
+                                            TvGuideScreen(empty, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = !isTv)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                onNodeWithText(button).performClick()
+                waitUntil(timeoutMillis = 5_000) { store.uiState.value.activeSection == NavSection.SETTINGS }
+                waitForIdle()
+                onNodeWithText("Paste or import M3U").assertIsDisplayed()
+                onNode(hasText("Sources") and SemanticsMatcher.expectValue(SemanticsProperties.Selected, true)).assertExists()
+                assertFalse(store.uiState.value.pendingOpenSources)
             }
-            onNodeWithText(button).performClick()
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.activeSection == NavSection.SETTINGS }
-            waitForIdle()
-            onNodeWithText("Paste or import M3U").assertIsDisplayed()
-            onNode(hasText("Sources") and SemanticsMatcher.expectValue(SemanticsProperties.Selected, true)).assertExists()
-            assertFalse(store.uiState.value.pendingOpenSources)
         }
-    }
 }

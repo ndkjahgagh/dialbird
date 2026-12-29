@@ -79,7 +79,7 @@ class CastLeaseTest {
         assertEquals(1, session.closes)
         assertNull(prefs.sid)
         assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
-        assertNull(withTimeoutOrNull(100L) { ViewerTransport.awaitHandoff("s1") })
+        assertNull(withTimeoutOrNull(50L) { ViewerTransport.awaitHandoff("s1") })
     }
 
     @Test
@@ -162,5 +162,80 @@ class CastLeaseTest {
         assertFalse(tracker.isFinished(MediaStatus.PLAYER_STATE_UNKNOWN, ""))
         assertTrue(tracker.isFinished(MediaStatus.PLAYER_STATE_PLAYING, "someone-else"))
         assertTrue(tracker.isFinished(MediaStatus.PLAYER_STATE_IDLE, "ours"))
+    }
+
+    @Test
+    fun holdCleansUpAndDoesNotLeakLeaseWhenWatchFiresOnFinishedSynchronously() {
+        val controller = Any()
+        val quota = ProviderQuota("s1", 1)
+        assertTrue(lease.acquire(controller, quota) {})
+        var endedCount = 0
+        val earlySession = FakeSession()
+
+        lease.detach(
+            controller = controller,
+            fallbackQuota = quota,
+            onSessionEnded = { endedCount++ },
+            watch = { onFinished ->
+                onFinished(true)
+                earlySession
+            },
+        )
+
+        assertEquals("Session returned after synchronous finish must be closed", 1, earlySession.closes)
+        assertEquals(0, earlySession.ends)
+        assertEquals(1, endedCount)
+        assertFalse("Early finish during watch must not leak capacity lease", capacity.owns(lease.owner))
+        assertEquals(0, capacity.totalUsage())
+        assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
+    }
+
+    @Test
+    fun detachAndReclaimNeverHijackNewerForegroundControllerLease() = runBlocking {
+        val controllerA = Any()
+        val controllerB = Any()
+        val quota = ProviderQuota("s1", 1)
+        var pausedB = 0
+
+        // Controller A acquires, then newer Controller B takes over ownership.
+        assertTrue(lease.acquire(controllerA, quota) {})
+        assertTrue(lease.acquire(controllerB, quota) { pausedB++ })
+
+        // Stale Controller A detaching must NOT invoke watch or replace Controller B's foreground lease.
+        var watchCalls = 0
+        lease.detach(
+            controller = controllerA,
+            fallbackQuota = quota,
+            onSessionEnded = {},
+            watch = {
+                watchCalls++
+                FakeSession()
+            },
+        )
+        assertEquals("Stale controller detach must not hijack foreground lease", 0, watchCalls)
+        assertTrue(capacity.owns(lease.owner))
+
+        // Racing reclaim where Controller B acquires during connect() must NOT overwrite Controller B.
+        val freshCapacity = StreamCapacity()
+        val freshLease = CastLease(freshCapacity)
+        var reclaimWatchCalls = 0
+        var freshPausedB = 0
+        freshLease.reclaim(
+            prefs = prefs,
+            recording = quota,
+            quotaFor = { quota },
+        ) { _, _ ->
+            // Simulate foreground controller acquiring while connect() was in flight.
+            assertTrue(freshLease.acquire(controllerB, quota) { freshPausedB++ })
+            val watcher: CastSessionWatcher = {
+                reclaimWatchCalls++
+                FakeSession()
+            }
+            watcher
+        }
+        assertEquals("Reclaim must not overwrite lease acquired during connect", 0, reclaimWatchCalls)
+        assertTrue(freshCapacity.owns(freshLease.owner))
+        assertTrue(freshCapacity.record(Any(), quota))
+        assertEquals("Active foreground controller B must receive preemption callback", 1, freshPausedB)
     }
 }

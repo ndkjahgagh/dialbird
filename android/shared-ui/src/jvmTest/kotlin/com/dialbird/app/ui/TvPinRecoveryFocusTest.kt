@@ -11,11 +11,19 @@ import java.util.Locale
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Before
 import org.junit.Test
 
 @OptIn(ExperimentalTestApi::class)
 class TvPinRecoveryFocusTest {
+    @Before
+    fun setUpKeys() = resetJvmKeyRepeatState()
+
+    @After
+    fun tearDownKeys() = resetJvmKeyRepeatState()
+
     private fun label(id: StringResource) = runBlocking { getString(id) }
 
     @Test
@@ -61,16 +69,20 @@ class TvPinRecoveryFocusTest {
             repeat(4) { first.assertIsFocused().performKeyInput { pressKey(Key.Enter) } }
             unlock.assertIsEnabled().assertIsFocused()
             mainClock.autoAdvance = false
-            unlock.performKeyInput { pressKey(Key.Enter) }
-            mainClock.advanceTimeBy(250)
-            assertEquals(1, submits)
-            first.assertIsNotEnabled()
-            unlock.assertIsNotEnabled()
-            cancel.assertIsEnabled().assertIsFocused()
-            remaining = 0
-            mainClock.advanceTimeBy(2_100)
-            first.assertIsEnabled().assertIsFocused()
-            unlock.assertIsNotEnabled()
-            assertEquals(1, submits)
+            try {
+                unlock.performKeyInput { pressKey(Key.Enter) }
+                mainClock.advanceTimeBy(250)
+                assertEquals(1, submits)
+                first.assertIsNotEnabled()
+                unlock.assertIsNotEnabled()
+                cancel.assertIsEnabled().assertIsFocused()
+                remaining = 0
+                mainClock.advanceTimeBy(2_100)
+                first.assertIsEnabled().assertIsFocused()
+                unlock.assertIsNotEnabled()
+                assertEquals(1, submits)
+            } finally {
+                mainClock.autoAdvance = true
+            }
         }
 }

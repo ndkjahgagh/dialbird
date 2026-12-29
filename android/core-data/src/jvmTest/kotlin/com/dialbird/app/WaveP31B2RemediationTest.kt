@@ -46,6 +46,7 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import okio.fakefilesystem.FakeFileSystem
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -55,6 +56,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class WaveP31B2RemediationTest {
+
+    private val createdClients = mutableListOf<OkHttpClient>()
+
+    @After
+    fun tearDownClients() {
+        createdClients.forEach { it.closeForTest() }
+        createdClients.clear()
+    }
 
     private fun newInMemoryDb(): DialbirdDatabase =
         Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
@@ -77,6 +86,7 @@ class WaveP31B2RemediationTest {
                 },
             )
             .build()
+        createdClients += ok
         return IptvHttpClient(baseClient = ok)
     }
 
@@ -248,7 +258,7 @@ class WaveP31B2RemediationTest {
     fun m36_concurrentTranscodesShareQuotaViaCoordinatorAndEnforceCap() = runBlocking {
         val db = newInMemoryDb()
         try {
-            val fs = FakeFileSystem()
+            val fs = SynchronizedFileSystem(FakeFileSystem())
             val dir = "/m36_downloads".toPath().also { fs.createDirectories(it) }
             val cfg = PlexConfig(
                 accountToken = "tok123",
@@ -256,14 +266,14 @@ class WaveP31B2RemediationTest {
                 clientIdentifier = "cid",
                 lanBaseUrls = listOf("http://192.168.1.20:32400"),
             )
-            val firstSegWritten = CompletableDeferred<Unit>()
-            val releaseSecondSeg = CompletableDeferred<Unit>()
+            val seg1Entered = AtomicInteger(0)
+            val bothAtSeg1 = CompletableDeferred<Unit>()
             val downloader = PlexTranscodeDownloader(
                 dao = db.vodDownloadDao(),
                 downloadsDir = dir,
                 plexClient = PlexClient(mockHttpClient { 200 to "{}" }),
                 fileSystem = fs,
-                defaultMaxStorageBytes = 50L, // Two 30B+15B transcodes exceed 50B combined
+                defaultMaxStorageBytes = 60L, // Two 20B seg0 writes fit (40B <= 60B); 25B seg1 exceeds 60B combined
                 textFetcher = { url, _, _ ->
                     if ("start.m3u8" in url) {
                         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nindex.m3u8\n"
@@ -279,13 +289,15 @@ class WaveP31B2RemediationTest {
                             if (done) return -1L
                             done = true
                             return if (isSeg0) {
-                                sink.write(ByteArray(30) { 0x41 })
-                                firstSegWritten.complete(Unit)
-                                30L
+                                sink.write(ByteArray(20) { 0x41 })
+                                20L
                             } else {
-                                runBlocking { releaseSecondSeg.await() }
-                                sink.write(ByteArray(15) { 0x42 })
-                                15L
+                                if (seg1Entered.incrementAndGet() >= 2) {
+                                    bothAtSeg1.complete(Unit)
+                                }
+                                runBlocking { withTimeout(5_000L) { bothAtSeg1.await() } }
+                                sink.write(ByteArray(25) { 0x42 })
+                                25L
                             }
                         }
                         override fun timeout(): Timeout = Timeout.NONE
@@ -307,9 +319,6 @@ class WaveP31B2RemediationTest {
             val j2 = async(Dispatchers.IO) {
                 downloader.downloadTranscoded("tx_2", item2, PlexDownloadMode.TRANSCODED_720P_4M, cfg, "http://192.168.1.20:32400", PlexRouteTier.LAN_HTTP)
             }
-            withTimeout(5_000L) { firstSegWritten.await() }
-            delay(50)
-            releaseSecondSeg.complete(Unit)
             val (r1, r2) = awaitAll(j1, j2)
             assertTrue(
                 "At least one concurrent transcode must hit quota: r1=${r1.status}/${r1.errorDetail}, r2=${r2.status}/${r2.errorDetail}",

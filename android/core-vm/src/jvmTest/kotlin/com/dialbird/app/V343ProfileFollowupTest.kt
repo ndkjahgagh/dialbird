@@ -41,7 +41,9 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalCoroutinesApi::class)
 class V343ProfileFollowupTest {
 
-    private val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v343-followup-main") }
+    private val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-v343-followup-main").apply { isDaemon = true }
+    }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
 
     @BeforeTest
@@ -52,6 +54,7 @@ class V343ProfileFollowupTest {
     @AfterTest
     fun tearDown() {
         Dispatchers.resetMain()
+        runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
     }
 
@@ -99,8 +102,7 @@ class V343ProfileFollowupTest {
             controller.initialize()
             block(Harness(controller, uiFlow, prefs, parental, db, pinHashes))
         } finally {
-            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tempDir.deleteRecursively()
         }
     }

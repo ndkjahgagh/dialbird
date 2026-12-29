@@ -313,7 +313,7 @@ class Astra62AuditRegressionTest {
 
     // #12 / P0-08: Local content:// M3U playlists fail closed by default and require explicit LAN opt-in
     @Test
-    fun localContentUriPlaylist_isTreatedAsPrivateLanCapable() {
+    fun localContentUriPlaylist_failsClosedWithoutExplicitPrivateLanOptIn() {
         val localUri = "content://com.android.externalstorage.documents/document/primary:tv.m3u"
         assertFalse(
             StreamUrlResolver.isSourceConfiguredOnPrivateLan(

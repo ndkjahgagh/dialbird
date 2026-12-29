@@ -428,7 +428,8 @@ class V340Phase3OfflineDownloadsTest {
                 plexServerMachineId = "mach-1",
             )
 
-            // Attempt 1: fails on segment 1 -> checkpoint saved at 1 completed segment & stopTranscodeSession called!
+            // Attempt 1: fails on segment 1 -> stopTranscodeSession is called and partial/checkpoint files are
+            // discarded so a stopped server session is never spliced into a fresh one on retry.
             val attempt1 = downloader.downloadTranscoded(
                 downloadId = enqueued.downloadId,
                 item = item,

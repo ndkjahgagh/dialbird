@@ -41,15 +41,33 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
 class LocalTvDemoTest {
     private val sample = byteArrayOf(1, 5, 7)
     private lateinit var clip: File
+    private val createdClips = mutableListOf<File>()
     private val platform = object : PlatformUiBridge {
         override fun createDemoClipFile(): File =
-            File.createTempFile("preview test ", ".mp4").also { clip = it }
+            File.createTempFile("preview test ", ".mp4").also {
+                clip = it
+                createdClips += it
+            }
+    }
+
+    @After
+    fun cleanupTempClips() {
+        createdClips.forEach { file ->
+            if (file.exists()) {
+                file.delete()
+            }
+        }
+        createdClips.clear()
+        if (::clip.isInitialized && clip.exists()) {
+            clip.delete()
+        }
     }
     private var released = 0
     private var failPrepare = false

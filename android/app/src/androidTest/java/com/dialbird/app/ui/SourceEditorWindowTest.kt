@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performScrollToIndex
 import android.graphics.Rect
 import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import androidx.compose.ui.test.hasClickAction
@@ -86,8 +87,15 @@ class SourceEditorWindowTest {
             return rect
         }
         fun assertSecureSourceWindow() {
+            var focusedWindow: View? = null
+            compose.waitUntil(timeoutMillis = 5_000L) {
+                focusedWindow = compose.runOnIdle {
+                    WindowInspector.getGlobalWindowViews().filter { it.hasWindowFocus() }.singleOrNull()
+                }
+                focusedWindow != null && focusedWindow !== decor
+            }
             compose.runOnIdle {
-                val window = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
+                val window = checkNotNull(focusedWindow)
                 assertTrue("Expected a separate editor window", window !== decor)
                 val flags = (window.layoutParams as WindowManager.LayoutParams).flags
                 assertTrue("Source credentials must be protected", flags and WindowManager.LayoutParams.FLAG_SECURE != 0)

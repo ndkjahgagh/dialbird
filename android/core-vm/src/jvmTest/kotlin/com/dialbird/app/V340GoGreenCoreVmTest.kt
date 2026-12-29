@@ -87,6 +87,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -100,6 +101,10 @@ class V340GoGreenCoreVmTest {
         Thread(r, "dialbird-gogreen-vm-main").apply { isDaemon = true }
     }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
+    private val trackedOkClients = CopyOnWriteArrayList<okhttp3.OkHttpClient>()
+
+    private fun trackOkClient(client: okhttp3.OkHttpClient): okhttp3.OkHttpClient =
+        client.also { trackedOkClients.add(it) }
 
     @BeforeTest
     fun setUp() {
@@ -108,6 +113,8 @@ class V340GoGreenCoreVmTest {
 
     @AfterTest
     fun tearDown() {
+        trackedOkClients.forEach { it.shutdownForTest() }
+        trackedOkClients.clear()
         Dispatchers.resetMain()
         runCatching { testDispatcher.close() }
         mainExecutor.shutdownNow()
@@ -174,7 +181,10 @@ class V340GoGreenCoreVmTest {
                 assertEquals(null, store.activeTarget)
             }
         } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
+            withContext(NonCancellable) {
+                withContext(testDispatcher) { store.onCleared() }
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
         }
     }
 
@@ -200,7 +210,7 @@ class V340GoGreenCoreVmTest {
     private class RecordingFakePlaybackEngine : PlaybackEngine {
         val backingSlots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> get() = backingSlots
-        val releasedSlotIds = ArrayList<Int>()
+        val releasedSlotIds = CopyOnWriteArrayList<Int>()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
@@ -253,7 +263,7 @@ class V340GoGreenCoreVmTest {
             }
             val createdStore = DialbirdStore(
                 httpClient = IptvHttpClient(
-                    okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build(),
+                    trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
                 ),
                 parentScope = parentScope,
                 prefs = prefs,
@@ -340,11 +350,12 @@ class V340GoGreenCoreVmTest {
                 createdStore.flushShutdownStopReports(timeoutMs = 300L)
             }
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -485,6 +496,7 @@ class V340GoGreenCoreVmTest {
         val tempDir = Files.createTempDirectory("dialbird-gogreen-a05-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
+        var controller: VodDownloadController? = null
         try {
             val targetFile = tempDir.resolve("owner_movie.mp4").apply { writeText("KEEP_ME") }
             val ownerRow = plexEntry.copy(
@@ -510,7 +522,7 @@ class V340GoGreenCoreVmTest {
             val toasts = ToastController(scope, mainImmediate = testDispatcher)
             val parentJob = requireNotNull(scope.coroutineContext[Job])
             val priorChildren = parentJob.children.toSet()
-            val controller = VodDownloadController(
+            val createdController = VodDownloadController(
                 parent = scope,
                 ui = uiAccess,
                 dbProvider = { db },
@@ -531,10 +543,11 @@ class V340GoGreenCoreVmTest {
                 plexConfigProvider = { PlexConfig() },
                 plexRouteProvider = { null },
             )
+            controller = createdController
             val downloadJob = parentJob.children.single { it !in priorChildren }
-            controller.pauseVodDownload("owner_dl_a05")
-            controller.resumeVodDownload("owner_dl_a05")
-            controller.deleteVodDownload("owner_dl_a05")
+            createdController.pauseVodDownload("owner_dl_a05")
+            createdController.resumeVodDownload("owner_dl_a05")
+            createdController.deleteVodDownload("owner_dl_a05")
             withTimeout(5_000L) {
                 downloadJob.children.toList().forEach { it.join() }
             }
@@ -542,10 +555,11 @@ class V340GoGreenCoreVmTest {
             assertEquals(VodDownloadEntity.STATUS_DOWNLOADING, preserved?.status)
             assertTrue(targetFile.isFile)
         } finally {
-            withContext(NonCancellable) {
-                scope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                onBeforeJoin = { withContext(testDispatcher) { controller?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -626,7 +640,7 @@ class V340GoGreenCoreVmTest {
             override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
         }
         val fakePlatform = object : PlexPlatform {
-            var artworkToken: String? = null
+            @Volatile var artworkToken: String? = null
             override fun clearPlexArtworkAuth() { artworkToken = null }
             override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) { artworkToken = token }
             override fun elapsedRealtime(): Long = 1_000L
@@ -634,24 +648,26 @@ class V340GoGreenCoreVmTest {
         val fakeDns = object : okhttp3.Dns {
             override fun lookup(hostname: String) = listOf(java.net.InetAddress.getByName("203.0.113.20"))
         }
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
-            .newBuilder()
-            .addInterceptor { chain ->
-                val url = chain.request().url.toString()
-                val body = when {
-                    "/library/sections" in url -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
-                    "/hubs" in url -> """{"MediaContainer":{"Hub":[]}}"""
-                    else -> """{"MediaContainer":{}}"""
+        val okClient = trackOkClient(
+            IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    val body = when {
+                        "/library/sections" in url -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
+                        "/hubs" in url -> """{"MediaContainer":{"Hub":[]}}"""
+                        else -> """{"MediaContainer":{}}"""
+                    }
+                    okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
                 }
-                okhttp3.Response.Builder()
-                    .request(chain.request())
-                    .protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(body.toResponseBody("application/json".toMediaType()))
-                    .build()
-            }
-            .build()
+                .build(),
+        )
         val controller = PlexController(
             parent = scope,
             ui = ui,
@@ -935,7 +951,7 @@ class V340GoGreenCoreVmTest {
             }
             val createdStore = DialbirdStore(
                 httpClient = IptvHttpClient(
-                    okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build(),
+                    trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
                 ),
                 parentScope = parentScope,
                 prefs = prefs,
@@ -983,11 +999,12 @@ class V340GoGreenCoreVmTest {
             assertTrue((searched.ftsSearchChannelIds?.size ?: 0) >= 310)
             assertTrue("ch-news-310" in searched.ftsSearchChannelIds!!)
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) {
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             dir.deleteRecursively()
             Unit
         }
@@ -1004,7 +1021,7 @@ class V340GoGreenCoreVmTest {
         val engine = object : PlaybackEngine {
             val backingSlots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
             override val slots: StateFlow<Map<Int, PlayerSlotState>> get() = backingSlots
-            var prepCounter = 0L
+            val prepCounter = AtomicLong(0L)
 
             override fun addListener(listener: PlaybackEngineListener) {
                 listeners.add(listener)
@@ -1017,7 +1034,7 @@ class V340GoGreenCoreVmTest {
             override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
                 override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                     openedUrls.add(request.url)
-                    prepCounter++
+                    val gen = prepCounter.incrementAndGet()
                     backingSlots.update { cur ->
                         cur + (
                             slotId to PlayerSlotState(
@@ -1029,7 +1046,7 @@ class V340GoGreenCoreVmTest {
                                 status = SlotPlaybackStatus.BUFFERING,
                                 playWhenReady = config.playWhenReady,
                                 isBuffering = true,
-                                prepGen = prepCounter,
+                                prepGen = gen,
                                 currentStreamUrl = request.url,
                                 preferExtensionAudio = config.preferExtensionAudio,
                                 hasMediaItem = true,
@@ -1103,7 +1120,7 @@ class V340GoGreenCoreVmTest {
             }
             val createdStore = DialbirdStore(
                 httpClient = IptvHttpClient(
-                    okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build(),
+                    trackOkClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
                 ),
                 parentScope = parentScope,
                 prefs = prefs,
@@ -1148,11 +1165,12 @@ class V340GoGreenCoreVmTest {
                 openedUrls.toList(),
             )
         } finally {
-            store?.onCleared()
-            withContext(NonCancellable) {
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             dir.deleteRecursively()
             Unit
         }

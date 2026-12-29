@@ -1223,7 +1223,7 @@ class MultiViewControllerTest {
     }
 
     @Test
-    fun firstFrameClearsTileErrorAndRestoresAudio() = runTest(dispatcher) {
+    fun firstFrameClearsTileErrorWithoutStealingAudio() = runTest(dispatcher) {
         val start = mvState(tiles = chans.take(2)).let {
             it.copy(
                 multiView = it.multiView.copy(
@@ -1471,60 +1471,63 @@ class MultiViewControllerTest {
             override fun resetSlotRetryFlags(slotIndex: Int) { flippedFlag = false }
             override fun updateMultiViewTileVideoCaps(layout: String, focusedSlotIndex: Int, tileCount: Int, smartScalingEnabled: Boolean) = Unit
         }
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
-        val ui = FakeUi(mvState(tiles = listOf(ch)))
-        val host = object : MultiViewHost {
-            override fun isHostForeground() = true
-            override fun allowsChannelWithPrefs(channel: ChannelEntity, rules: ParentRules, channelPrefs: Map<String, ChannelPrefEntity>) = true
-            override suspend fun allowsCurrentBroadcast(channel: ChannelEntity) = true
-            override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
-            override fun liveRequest(channel: ChannelEntity) = ResolvedPlaybackRequest(url = channel.streamRef, userAgent = "DialbirdTest")
-            override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig()
-            override fun selectSection(section: NavSection) = Unit
-            override fun openPromotedTile(channel: ChannelEntity) = Unit
-            override fun refreshActiveConfiguredSecrets() = Unit
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
+        try {
+            val ui = FakeUi(mvState(tiles = listOf(ch)))
+            val host = object : MultiViewHost {
+                override fun isHostForeground() = true
+                override fun allowsChannelWithPrefs(channel: ChannelEntity, rules: ParentRules, channelPrefs: Map<String, ChannelPrefEntity>) = true
+                override suspend fun allowsCurrentBroadcast(channel: ChannelEntity) = true
+                override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
+                override fun liveRequest(channel: ChannelEntity) = ResolvedPlaybackRequest(url = channel.streamRef, userAgent = "DialbirdTest")
+                override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig()
+                override fun selectSection(section: NavSection) = Unit
+                override fun openPromotedTile(channel: ChannelEntity) = Unit
+                override fun refreshActiveConfiguredSecrets() = Unit
+            }
+            val ctrl = MultiViewController(
+                parent = parent,
+                ui = ui,
+                host = host,
+                playback = FakePlayback(ui),
+                playerPool = recordingTiles,
+                platform = FakePlatform(),
+                store = FakeStore(),
+                secretStore = FakeSecrets(),
+                circuitBreaker = FailoverCircuitBreaker(),
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = dispatcher),
+                strings = FakeStrings,
+                initialDecoderCap = 4,
+                ioDispatcher = dispatcher,
+                defaultDispatcher = dispatcher,
+                mainImmediate = dispatcher,
+                nowMs = { NOW_MS },
+            )
+
+            flippedFlag = true
+            ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = false, forcedFormat = StreamFormat.HLS)
+            assertEquals(
+                Triple(0, "https://example.invalid/live/demo/token/101.m3u8", StreamFormat.HLS),
+                startedStreams.last(),
+            )
+
+            // Subsequent hold/reload retry preserves the flipped .m3u8 URL.
+            ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = false, forcedFormat = StreamFormat.HLS)
+            assertEquals(
+                Triple(0, "https://example.invalid/live/demo/token/101.m3u8", StreamFormat.HLS),
+                startedStreams.last(),
+            )
+
+            // Explicit user reset restores original .ts URL and AUTO format.
+            ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = true)
+            assertEquals(
+                Triple(0, tsUrl, StreamFormat.AUTO),
+                startedStreams.last(),
+            )
+        } finally {
+            parent.cancel()
         }
-        val ctrl = MultiViewController(
-            parent = parent,
-            ui = ui,
-            host = host,
-            playback = FakePlayback(ui),
-            playerPool = recordingTiles,
-            platform = FakePlatform(),
-            store = FakeStore(),
-            secretStore = FakeSecrets(),
-            circuitBreaker = FailoverCircuitBreaker(),
-            configMutex = Mutex(),
-            toasts = ToastController(parent, mainImmediate = dispatcher),
-            strings = FakeStrings,
-            initialDecoderCap = 4,
-            ioDispatcher = dispatcher,
-            defaultDispatcher = dispatcher,
-            mainImmediate = dispatcher,
-            nowMs = { NOW_MS },
-        )
-
-        flippedFlag = true
-        ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = false, forcedFormat = StreamFormat.HLS)
-        assertEquals(
-            Triple(0, "https://example.invalid/live/demo/token/101.m3u8", StreamFormat.HLS),
-            startedStreams.last(),
-        )
-
-        // Subsequent hold/reload retry preserves the flipped .m3u8 URL.
-        ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = false, forcedFormat = StreamFormat.HLS)
-        assertEquals(
-            Triple(0, "https://example.invalid/live/demo/token/101.m3u8", StreamFormat.HLS),
-            startedStreams.last(),
-        )
-
-        // Explicit user reset restores original .ts URL and AUTO format.
-        ctrl.retryMultiViewTile(tileIndex = 0, resetRecovery = true)
-        assertEquals(
-            Triple(0, tsUrl, StreamFormat.AUTO),
-            startedStreams.last(),
-        )
-        parent.cancel()
     }
 
     @Test
@@ -1542,147 +1545,159 @@ class MultiViewControllerTest {
 
     @Test
     fun playbackEngineTilePlaybackFencesInFlightOpenAndReleasesOnMultiViewExit() = runTest(dispatcher) {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
-        val releasedSlots = mutableListOf<Int>()
-        val openedUrls = mutableListOf<String>()
-        val slotsFlow = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val fakeEngine = object : PlaybackEngine {
-            override val slots: StateFlow<Map<Int, PlayerSlotState>> = slotsFlow
-            override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-                @Throws(Exception::class)
-                override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                    gate.await()
-                    openedUrls += request.url
-                    slotsFlow.update { it + (slotId to PlayerSlotState(slotId = slotId, channelId = config.channelId, isMultiView = config.isMultiView, currentStreamUrl = request.url)) }
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
+        try {
+            val releasedSlots = mutableListOf<Int>()
+            val openedUrls = mutableListOf<String>()
+            val slotsFlow = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val fakeEngine = object : PlaybackEngine {
+                override val slots: StateFlow<Map<Int, PlayerSlotState>> = slotsFlow
+                override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+                    @Throws(Exception::class)
+                    override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                        gate.await()
+                        openedUrls += request.url
+                        slotsFlow.update { it + (slotId to PlayerSlotState(slotId = slotId, channelId = config.channelId, isMultiView = config.isMultiView, currentStreamUrl = request.url)) }
+                    }
+                    override fun play() = Unit
+                    override fun pause() = Unit
+                    override fun seekTo(positionMs: Long) = Unit
+                    override fun stop() = Unit
+                    override fun setVolume(volume: Float) = Unit
+                    override fun setPlaybackSpeed(speed: Float) = Unit
+                    override fun setAudioDelayMs(delayMs: Long) = Unit
+                    override fun setLoudnessMode(mode: com.dialbird.app.player.BroadcastLoudnessMode) = Unit
+                    override fun selectTrack(type: com.dialbird.app.player.TrackType, trackId: String?) = Unit
+                    override fun setVideoDecoderOverride(mode: com.dialbird.app.player.VideoDecoderMode?) = Unit
+                    override fun snapshotDiagnostics() = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
                 }
-                override fun play() = Unit
-                override fun pause() = Unit
-                override fun seekTo(positionMs: Long) = Unit
-                override fun stop() = Unit
-                override fun setVolume(volume: Float) = Unit
-                override fun setPlaybackSpeed(speed: Float) = Unit
-                override fun setAudioDelayMs(delayMs: Long) = Unit
-                override fun setLoudnessMode(mode: com.dialbird.app.player.BroadcastLoudnessMode) = Unit
-                override fun selectTrack(type: com.dialbird.app.player.TrackType, trackId: String?) = Unit
-                override fun setVideoDecoderOverride(mode: com.dialbird.app.player.VideoDecoderMode?) = Unit
-                override fun snapshotDiagnostics() = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
+                override fun releaseSlot(slotId: Int) {
+                    releasedSlots += slotId
+                    slotsFlow.update { it - slotId }
+                }
+                override fun supportsSoftwareVideoDecoder() = false
+                override fun recommendedMaxMultiViewSlots() = 2
             }
-            override fun releaseSlot(slotId: Int) {
-                releasedSlots += slotId
-                slotsFlow.update { it - slotId }
-            }
-            override fun supportsSoftwareVideoDecoder() = false
-            override fun recommendedMaxMultiViewSlots() = 2
+            val tiles = PlaybackEngineTilePlayback(fakeEngine, parent, mainImmediate = dispatcher)
+            val slot0 = tiles.getOrCreateSlot(0, isMultiView = true)
+            tiles.playStream(slot0, "a", ResolvedPlaybackRequest("https://example.invalid/a.ts", "UA"))
+            runCurrent()
+            assertTrue(slotsFlow.value.isEmpty(), "open is still suspended before slots map populates")
+
+            tiles.releaseMultiViewSlots()
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf(0), releasedSlots)
+            assertTrue(openedUrls.isEmpty(), "cancelled in-flight open must not finish after releaseMultiViewSlots")
+        } finally {
+            parent.cancel()
         }
-        val tiles = PlaybackEngineTilePlayback(fakeEngine, parent, mainImmediate = dispatcher)
-        val slot0 = tiles.getOrCreateSlot(0, isMultiView = true)
-        tiles.playStream(slot0, "a", ResolvedPlaybackRequest("https://example.invalid/a.ts", "UA"))
-        runCurrent()
-        assertTrue(slotsFlow.value.isEmpty(), "open is still suspended before slots map populates")
-
-        tiles.releaseMultiViewSlots()
-        gate.complete(Unit)
-        runCurrent()
-
-        assertEquals(listOf(0), releasedSlots)
-        assertTrue(openedUrls.isEmpty(), "cancelled in-flight open must not finish after releaseMultiViewSlots")
-        parent.cancel()
     }
 
     @Test
     fun tileOpenThatThrowsIsNotAnUncaughtException() = runTest(dispatcher) {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
-        val opened = mutableListOf<String>()
-        val engine = object : PlaybackEngine {
-            override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(emptyMap())
-            override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-                @Throws(Exception::class)
-                override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                    opened += config.channelId
-                    if (config.channelId == "refused") error("no address")
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
+        try {
+            val opened = mutableListOf<String>()
+            val engine = object : PlaybackEngine {
+                override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(emptyMap())
+                override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+                    @Throws(Exception::class)
+                    override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                        opened += config.channelId
+                        if (config.channelId == "refused") error("no address")
+                    }
+                    override fun play() = Unit
+                    override fun pause() = Unit
+                    override fun seekTo(positionMs: Long) = Unit
+                    override fun stop() = Unit
+                    override fun setVolume(volume: Float) = Unit
+                    override fun setPlaybackSpeed(speed: Float) = Unit
+                    override fun setAudioDelayMs(delayMs: Long) = Unit
+                    override fun setLoudnessMode(mode: com.dialbird.app.player.BroadcastLoudnessMode) = Unit
+                    override fun selectTrack(type: com.dialbird.app.player.TrackType, trackId: String?) = Unit
+                    override fun setVideoDecoderOverride(mode: com.dialbird.app.player.VideoDecoderMode?) = Unit
+                    override fun snapshotDiagnostics() = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
                 }
-                override fun play() = Unit
-                override fun pause() = Unit
-                override fun seekTo(positionMs: Long) = Unit
-                override fun stop() = Unit
-                override fun setVolume(volume: Float) = Unit
-                override fun setPlaybackSpeed(speed: Float) = Unit
-                override fun setAudioDelayMs(delayMs: Long) = Unit
-                override fun setLoudnessMode(mode: com.dialbird.app.player.BroadcastLoudnessMode) = Unit
-                override fun selectTrack(type: com.dialbird.app.player.TrackType, trackId: String?) = Unit
-                override fun setVideoDecoderOverride(mode: com.dialbird.app.player.VideoDecoderMode?) = Unit
-                override fun snapshotDiagnostics() = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
+                override fun releaseSlot(slotId: Int) = Unit
+                override fun supportsSoftwareVideoDecoder() = false
+                override fun recommendedMaxMultiViewSlots() = 2
             }
-            override fun releaseSlot(slotId: Int) = Unit
-            override fun supportsSoftwareVideoDecoder() = false
-            override fun recommendedMaxMultiViewSlots() = 2
+            val tiles = PlaybackEngineTilePlayback(engine, parent, mainImmediate = dispatcher)
+            val slot = tiles.getOrCreateSlot(0, isMultiView = true)
+            for (channel in listOf("refused", "next")) {
+                tiles.playStream(slot, channel, ResolvedPlaybackRequest("https://example.invalid/$channel.ts", "UA"))
+                runCurrent()
+            }
+            assertEquals(listOf("refused", "next"), opened)
+        } finally {
+            parent.cancel()
         }
-        val tiles = PlaybackEngineTilePlayback(engine, parent, mainImmediate = dispatcher)
-        val slot = tiles.getOrCreateSlot(0, isMultiView = true)
-        for (channel in listOf("refused", "next")) {
-            tiles.playStream(slot, channel, ResolvedPlaybackRequest("https://example.invalid/$channel.ts", "UA"))
-            runCurrent()
-        }
-        assertEquals(listOf("refused", "next"), opened)
-        parent.cancel()
     }
 
     @Test
     fun releaseMultiViewSlotsCancelsPendingTileHydration() = runTest(dispatcher) {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
-        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val hydratingStore = object : MultiViewStore {
-            override suspend fun channelById(channelId: String): ChannelEntity? {
-                gate.await()
-                return channel(channelId, streamRef = "https://example.invalid/$channelId.ts")
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
+        try {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val hydratingStore = object : MultiViewStore {
+                override suspend fun channelById(channelId: String): ChannelEntity? {
+                    gate.await()
+                    return channel(channelId, streamRef = "https://example.invalid/$channelId.ts")
+                }
+                override suspend fun savePresetIfRoom(entity: MultiViewPresetEntity, maxPresets: Int) = true
+                override suspend fun deletePreset(id: String) = Unit
             }
-            override suspend fun savePresetIfRoom(entity: MultiViewPresetEntity, maxPresets: Int) = true
-            override suspend fun deletePreset(id: String) = Unit
+            val ui = FakeUi(mvState(tiles = listOf(channel("a", streamRef = ""))))
+            val tiles = FakeTiles()
+            val ctrl = MultiViewController(
+                parent = parent,
+                ui = ui,
+                host = FakeHost(),
+                playback = FakePlayback(ui),
+                playerPool = tiles,
+                platform = FakePlatform(),
+                store = hydratingStore,
+                secretStore = FakeSecrets(),
+                circuitBreaker = FailoverCircuitBreaker(),
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = dispatcher),
+                strings = FakeStrings,
+                initialDecoderCap = 4,
+                ioDispatcher = dispatcher,
+                defaultDispatcher = dispatcher,
+                mainImmediate = dispatcher,
+                nowMs = { NOW_MS },
+            )
+
+            ctrl.retryMultiViewTile(0)
+            runCurrent()
+            ctrl.releaseMultiViewSlotsOnly()
+            gate.complete(Unit)
+            runCurrent()
+
+            assertTrue(ui.value.multiView.tileChannels.single().streamRef.isEmpty())
+        } finally {
+            parent.cancel()
         }
-        val ui = FakeUi(mvState(tiles = listOf(channel("a", streamRef = ""))))
-        val tiles = FakeTiles()
-        val ctrl = MultiViewController(
-            parent = parent,
-            ui = ui,
-            host = FakeHost(),
-            playback = FakePlayback(ui),
-            playerPool = tiles,
-            platform = FakePlatform(),
-            store = hydratingStore,
-            secretStore = FakeSecrets(),
-            circuitBreaker = FailoverCircuitBreaker(),
-            configMutex = Mutex(),
-            toasts = ToastController(parent, mainImmediate = dispatcher),
-            strings = FakeStrings,
-            initialDecoderCap = 4,
-            ioDispatcher = dispatcher,
-            defaultDispatcher = dispatcher,
-            mainImmediate = dispatcher,
-            nowMs = { NOW_MS },
-        )
-
-        ctrl.retryMultiViewTile(0)
-        runCurrent()
-        ctrl.releaseMultiViewSlotsOnly()
-        gate.complete(Unit)
-        runCurrent()
-
-        assertTrue(ui.value.multiView.tileChannels.single().streamRef.isEmpty())
-        parent.cancel()
     }
 
     @Test
     fun retryMultiViewTileFailsClosedWhenHydratedStreamStillEmpty() = runTest(dispatcher) {
         val e = env(mvState(tiles = listOf(channel("a", streamRef = ""))))
-        e.store.hydrated["a"] = channel("a", streamRef = "")
+        try {
+            e.store.hydrated["a"] = channel("a", streamRef = "")
 
-        e.c.retryMultiViewTile(0)
-        runCurrent()
+            e.c.retryMultiViewTile(0)
+            runCurrent()
 
-        assertEquals(PlaybackErrorCode.UNAVAILABLE, e.ui.value.multiView.tileErrorCodes[0])
-        assertEquals("ERR_SOURCE_CREDS_UNAVAILABLE", e.ui.value.multiView.tileErrors[0])
-        e.parent.cancel()
+            assertEquals(PlaybackErrorCode.UNAVAILABLE, e.ui.value.multiView.tileErrorCodes[0])
+            assertEquals("ERR_SOURCE_CREDS_UNAVAILABLE", e.ui.value.multiView.tileErrors[0])
+        } finally {
+            e.parent.cancel()
+        }
     }
 
     @Test

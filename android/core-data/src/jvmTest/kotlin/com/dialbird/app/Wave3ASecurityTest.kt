@@ -323,16 +323,21 @@ class Wave3ASecurityTest {
                 baseUrl = baseUrl,
                 token = secretToken,
             )
-            val redirectRes = redirectDownloader.downloadTranscoded(
-                downloadId = "sec_redir",
-                item = redirectItem,
-                mode = PlexDownloadMode.TRANSCODED_1080P_8M,
-                config = cfg,
-                baseUrl = baseUrl,
-                routeTier = PlexRouteTier.WAN,
-                sessionIdentifier = "sess-redir",
-            )
+            val redirectRes = try {
+                redirectDownloader.downloadTranscoded(
+                    downloadId = "sec_redir",
+                    item = redirectItem,
+                    mode = PlexDownloadMode.TRANSCODED_1080P_8M,
+                    config = cfg,
+                    baseUrl = baseUrl,
+                    routeTier = PlexRouteTier.WAN,
+                    sessionIdentifier = "sess-redir",
+                )
+            } finally {
+                redirectClient.closeForTest()
+            }
             assertEquals(VodDownloadEntity.STATUS_FAILED, redirectRes.status)
+            assertTrue(redirectTargetRequests.isNotEmpty(), "Expected cross-origin redirect request to be intercepted")
             assertTrue(redirectTargetRequests.all { it.second == null && secretToken !in it.first })
             assertFalse(secretToken in redirectRes.errorDetail)
         } finally {

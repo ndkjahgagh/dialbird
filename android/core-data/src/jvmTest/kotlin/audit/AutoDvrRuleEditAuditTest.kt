@@ -72,14 +72,16 @@ class AutoDvrRuleEditAuditTest {
     @Test
     fun interruptedTransactionControl() = runBlocking {
         dao.upsert(rule)
+        var threw = false
         try {
             db.runInWriteTransaction {
                 dao.deleteById(rule.id)
                 throw IOException("simulated interrupted write")
             }
         } catch (_: IOException) {
-            // An interrupted update must roll back the original row.
+            threw = true
         }
+        assertTrue("Expected interrupted write transaction to propagate IOException", threw)
         assertEquals(rule, dao.getAll().single())
     }
 }

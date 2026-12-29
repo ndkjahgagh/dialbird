@@ -130,7 +130,7 @@ class DispatcharrLiveSmokeTest {
         http.client.newCall(req).execute().use { resp ->
             assertTrue("EPG HTTP ${resp.code}", resp.isSuccessful)
             XmltvStreamParser.parseAndStreamBatches(
-                source = resp.body!!.source(),
+                source = resp.body.source(),
                 sourceId = source.id,
                 activeTvgIdsLower = active,
                 windowStartEpochSec = now - 14 * 3600,

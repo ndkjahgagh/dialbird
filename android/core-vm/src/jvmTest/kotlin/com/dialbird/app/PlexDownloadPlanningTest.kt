@@ -24,7 +24,7 @@ class PlexDownloadPlanningTest {
         val settled = AtomicInteger()
         store.enqueuePlexDownload(movie, onSettled = { settled.incrementAndGet() })
         assertTrue(awaitCondition(timeoutMs = 10_000L) { settled.get() > 0 })
-        assertEquals(1, settled.get())
         assertTrue(awaitCondition { store.toastState.value != null })
+        assertEquals(1, settled.get())
     }
 }

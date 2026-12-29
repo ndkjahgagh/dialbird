@@ -81,7 +81,7 @@ class WatchNowHomeAccessTest {
     }
 
     @Test
-    fun simpleModeRendersItsLiveShortcutWithoutStartingPlayback() = runComposeUiTest {
+    fun simpleModeRendersItsLiveShortcutWithoutStartingPlayback() {
         val first = ChannelEntity("one", "src-ui", "https://example.invalid/one.ts", title = "Local TV")
         val favorite = first.copy(channelId = "two", title = "Game Night", streamRef = "https://example.invalid/two.ts")
         withTestDialbirdStore(
@@ -89,31 +89,33 @@ class WatchNowHomeAccessTest {
             favorites = listOf(favorite.channelId),
             startForeground = true,
         ) { store, engine ->
-            val state = store.uiState.value.copy(
-                simpleTvMode = true,
-                visibleChannels = listOf(first, favorite),
-                favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
-                enabledModules = allModules.copy(plex = false, jellyfin = false),
-            )
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        Box(Modifier.size(380.dp, 700.dp)) {
-                            WatchNowHomeScreen(state, store, remember { FocusRequester() })
+            runComposeUiTest {
+                val state = store.uiState.value.copy(
+                    simpleTvMode = true,
+                    visibleChannels = listOf(first, favorite),
+                    favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
+                    enabledModules = allModules.copy(plex = false, jellyfin = false),
+                )
+                setContent {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        CompositionLocalProvider(
+                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                        ) {
+                            Box(Modifier.size(380.dp, 700.dp)) {
+                                WatchNowHomeScreen(state, store, remember { FocusRequester() })
+                            }
                         }
                     }
                 }
+                waitForIdle()
+                assertTrue(engine.openedChannelIds.isEmpty())
+                onNodeWithText("Live TV").assertIsDisplayed()
             }
-            waitForIdle()
-            assertTrue(engine.openedChannelIds.isEmpty())
-            onNodeWithText("Live TV").assertIsDisplayed()
         }
     }
 
     @Test
-    fun compactModernHomeLetsViewerStartFavoriteWithoutAutoplay() = runComposeUiTest {
+    fun compactModernHomeLetsViewerStartFavoriteWithoutAutoplay() {
         val first = ChannelEntity("one", "src-ui", "https://example.invalid/one.ts", title = "Local TV")
         val favorite = first.copy(channelId = "two", title = "Game Night", streamRef = "https://example.invalid/two.ts")
         withTestDialbirdStore(
@@ -121,27 +123,29 @@ class WatchNowHomeAccessTest {
             favorites = listOf(favorite.channelId),
             startForeground = true,
         ) { store, engine ->
-            val state = store.uiState.value.copy(
-                visibleChannels = listOf(first, favorite),
-                favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
-                enabledModules = allModules.copy(plex = false, jellyfin = false),
-            )
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        Box(Modifier.size(380.dp, 700.dp)) {
-                            WatchNowHomeScreen(state, store, remember { FocusRequester() })
+            runComposeUiTest {
+                val state = store.uiState.value.copy(
+                    visibleChannels = listOf(first, favorite),
+                    favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
+                    enabledModules = allModules.copy(plex = false, jellyfin = false),
+                )
+                setContent {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        CompositionLocalProvider(
+                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                        ) {
+                            Box(Modifier.size(380.dp, 700.dp)) {
+                                WatchNowHomeScreen(state, store, remember { FocusRequester() })
+                            }
                         }
                     }
                 }
+                waitForIdle()
+                assertTrue(engine.openedChannelIds.isEmpty())
+                onNodeWithText("Watch live").assertIsDisplayed().performClick()
+                waitUntil(timeoutMillis = 5_000) { favorite.channelId in engine.openedChannelIds }
+                assertEquals(listOf(favorite.channelId), engine.openedChannelIds.toList())
             }
-            waitForIdle()
-            assertTrue(engine.openedChannelIds.isEmpty())
-            onNodeWithText("Watch live").assertIsDisplayed().performClick()
-            waitUntil(timeoutMillis = 5_000) { favorite.channelId in engine.openedChannelIds }
-            assertEquals(listOf(favorite.channelId), engine.openedChannelIds.toList())
         }
     }
 
@@ -506,7 +510,7 @@ class WatchNowHomeAccessTest {
     }
 
     @Test
-    fun watchNowHomeScreenHidesLockedPlexWatchlistAndGatedOnDemandAction() = runComposeUiTest {
+    fun watchNowHomeScreenHidesLockedPlexWatchlistAndGatedOnDemandAction() {
         val ch = ChannelEntity(
             channelId = "ch-home-1",
             sourceId = "src-home",
@@ -515,53 +519,55 @@ class WatchNowHomeAccessTest {
             visibility = "visible",
         )
         withTestDialbirdStore(channels = listOf(ch), sourceId = "src-home") { store, _ ->
-            val lockedPlexState = store.uiState.value.copy(
-                enabledModules = allModules.copy(iptvVod = false, jellyfin = false, plex = true),
-                modulesConfigured = true,
-                plex = PlexUiState(
-                    isConfigured = true,
-                    serverMachineId = "srv-1",
-                    activeHomeUserUuid = "u-1",
-                    homeSessionLocked = true,
-                ),
-                vodWatchlist = listOf(
-                    VodWatchlistItem(
-                        profileId = store.uiState.value.activeProfile.id,
-                        itemKey = "plex_movie:99",
-                        itemKind = "plex_movie",
-                        itemId = "99",
-                        sourceId = "plex",
-                        title = "Secret Locked Plex Movie",
-                        serverIdentity = "srv-1",
-                        userIdentity = "u-1",
+            runComposeUiTest {
+                val lockedPlexState = store.uiState.value.copy(
+                    enabledModules = allModules.copy(iptvVod = false, jellyfin = false, plex = true),
+                    modulesConfigured = true,
+                    plex = PlexUiState(
+                        isConfigured = true,
+                        serverMachineId = "srv-1",
+                        activeHomeUserUuid = "u-1",
+                        homeSessionLocked = true,
                     ),
-                ),
-            )
-            setContent {
-                val entryFocus = remember { FocusRequester() }
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            WatchNowHomeScreen(
-                                state = lockedPlexState,
-                                viewModel = store,
-                                entryFocus = entryFocus,
-                            )
+                    vodWatchlist = listOf(
+                        VodWatchlistItem(
+                            profileId = store.uiState.value.activeProfile.id,
+                            itemKey = "plex_movie:99",
+                            itemKind = "plex_movie",
+                            itemId = "99",
+                            sourceId = "plex",
+                            title = "Secret Locked Plex Movie",
+                            serverIdentity = "srv-1",
+                            userIdentity = "u-1",
+                        ),
+                    ),
+                )
+                setContent {
+                    val entryFocus = remember { FocusRequester() }
+                    val bridge = remember { object : PlatformUiBridge {} }
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides false,
+                        LocalDialbirdPlatformUi provides bridge,
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                WatchNowHomeScreen(
+                                    state = lockedPlexState,
+                                    viewModel = store,
+                                    entryFocus = entryFocus,
+                                )
+                            }
                         }
                     }
                 }
+                waitForIdle()
+                onAllNodesWithText("Home Live Channel", substring = true)[0].assertIsDisplayed()
+                assertEquals(
+                    "Locked Plex Home watchlist item must not render on Watch Now Home",
+                    0,
+                    onAllNodesWithText("Secret Locked Plex Movie", substring = true).fetchSemanticsNodes().size,
+                )
             }
-            waitForIdle()
-            onAllNodesWithText("Home Live Channel", substring = true)[0].assertIsDisplayed()
-            assertEquals(
-                "Locked Plex Home watchlist item must not render on Watch Now Home",
-                0,
-                onAllNodesWithText("Secret Locked Plex Movie", substring = true).fetchSemanticsNodes().size,
-            )
         }
     }
 }

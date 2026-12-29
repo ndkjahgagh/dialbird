@@ -141,11 +141,14 @@ import kotlinx.coroutines.withTimeout
 @OptIn(ExperimentalCoroutinesApi::class)
 class V340RemediationCoreVmTest {
 
-    private val offlineHttp = IptvHttpClient(
-        okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
-    )
+    private val offlineOkClient = okhttp3.OkHttpClient.Builder()
+        .addInterceptor { throw IOException("Offline test") }
+        .build()
+    private val offlineHttp = IptvHttpClient(offlineOkClient)
 
-    private val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v340-vm-main") }
+    private val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-v340-vm-main").apply { isDaemon = true }
+    }
     private val testDispatcher = mainExecutor.asCoroutineDispatcher()
 
     @BeforeTest
@@ -157,6 +160,7 @@ class V340RemediationCoreVmTest {
     fun tearDown() {
         IptvHttpClient.configureDoh(false, "cloudflare")
         StreamUrlResolver.resetConfiguredSecretsForTest()
+        offlineOkClient.shutdownForTest()
         Dispatchers.resetMain()
         mainExecutor.shutdownNow()
     }
@@ -559,11 +563,12 @@ class V340RemediationCoreVmTest {
             assertEquals(MediaSegmentType.RECAP, createdStore.activeSkipSegment(8_000L)?.type)
             assertEquals(MediaSegmentType.PREVIEW, createdStore.activeSkipSegment(21_000L)?.type)
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
 
@@ -634,11 +639,12 @@ class V340RemediationCoreVmTest {
             }
             assertTrue(kidsStore.uiState.value.visibleChannels.isEmpty())
         } finally {
-            withContext(NonCancellable) {
-                kidsStore?.onCleared()
-                kidsScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            kidsDb.close()
+            closeDatabaseAfterWork(
+                scope = kidsScope,
+                db = kidsDb,
+                store = kidsStore,
+                onBeforeJoin = { withContext(testDispatcher) { kidsStore?.onCleared() } },
+            )
             kidsDir.deleteRecursively()
         }
 
@@ -702,11 +708,12 @@ class V340RemediationCoreVmTest {
             }
             assertEquals("default", matchStore.uiState.value.activeProfile.id)
         } finally {
-            withContext(NonCancellable) {
-                matchStore?.onCleared()
-                matchScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            matchDb.close()
+            closeDatabaseAfterWork(
+                scope = matchScope,
+                db = matchDb,
+                store = matchStore,
+                onBeforeJoin = { withContext(testDispatcher) { matchStore?.onCleared() } },
+            )
             matchDir.deleteRecursively()
         }
     }
@@ -965,11 +972,12 @@ class V340RemediationCoreVmTest {
             val rawTombstones = prefs.getString("user_sync_tombstones_v1", null).orEmpty()
             assertTrue(rawTombstones.contains("ch-1"), "resetChannelPrefIds must record UserSync tombstone for ch-1")
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -1425,11 +1433,12 @@ class V340RemediationCoreVmTest {
             assertFalse(createdStore.isTargetAllowedByRules(matureJellyfin, permissiveGlobal))
             assertFalse(createdStore.isTargetAllowedByRules(rPlex, permissiveGlobal))
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -1597,17 +1606,29 @@ class V340RemediationCoreVmTest {
             createdStore.mutableUiState.update { it.copy(parent = it.parent.copy(unlocked = false)) }
             assertEquals("", createdStore.enqueueIptvVodDownload(movie.copy(id = "another-movie")))
 
-            // disconnectPlex / disconnectJellyfin blocked when mutation restricted
+            // disconnectPlex / disconnectJellyfin blocked when mutation restricted:
+            // verify parental guard toast fires AND drain any async jobs before checking secretStore.
+            val priorJobs = createdStore.jobs.activeTrackedSnapshot().toSet()
+            createdStore.dismissToast()
             createdStore.disconnectPlex()
+            assertNotNull(withTimeout(5_000) { createdStore.toastState.first { it != null } })
+
+            createdStore.dismissToast()
             createdStore.disconnectJellyfin()
+            assertNotNull(withTimeout(5_000) { createdStore.toastState.first { it != null } })
+
+            withContext(testDispatcher) {}
+            withTimeout(5_000) { (createdStore.jobs.activeTrackedSnapshot() - priorJobs).forEach { it.join() } }
+            withContext(Dispatchers.IO) {}
             assertTrue(secretStore.getPlexConfig().isConfigured)
             assertTrue(secretStore.getJellyfinConfig().isConfigured)
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -1798,11 +1819,12 @@ class V340RemediationCoreVmTest {
             createdStore.importBackupJson(sanitizedExport, passphrase = null, allowPlaintextCredentials = false)
             assertEquals("sha256:existing-hash", db.userProfileDao().getById("prof-2")?.pinHash)
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -1915,11 +1937,12 @@ class V340RemediationCoreVmTest {
             assertEquals(openedBeforeBlocked, engine.openedChannelIds.size)
             assertFalse(createdStore.uiState.value.singlePlayer.isSinglePlayerOpen)
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }
@@ -1972,9 +1995,12 @@ class V340RemediationCoreVmTest {
                 assertEquals(listOf("New Show"), store.uiState.value.followedProgrammes.map { it.titleQuery })
             }
         } finally {
-            store.onCleared()
-            parent.coroutineContext[Job]?.cancelAndJoin()
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parent,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store.onCleared() } },
+            )
             dir.deleteRecursively()
         }
     }
@@ -2193,11 +2219,12 @@ class V340RemediationCoreVmTest {
             assertEquals("u-owner", completedSmartEp.plexUserUuid)
             assertTrue(File(completedSmartEp.localPath).isFile, "Smart download completed without a local file")
         } finally {
-            withContext(NonCancellable) {
-                store?.onCleared()
-                parentScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
+            closeDatabaseAfterWork(
+                scope = parentScope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
+            )
             tempDir.deleteRecursively()
         }
     }

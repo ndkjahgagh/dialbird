@@ -41,6 +41,7 @@ import com.dialbird.app.ui.browse.BindReorderFocusEffect
 import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
 import com.dialbird.app.ui.browse.ReorderFocusTarget
 import com.dialbird.app.ui.browse.FavoritesScreen
+import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
@@ -610,15 +611,20 @@ class ChannelListPreviewUiTest {
             }
 
             // Move focus rapidly across rows before 750ms elapses; intermediate ch-2 must be skipped.
-            onNode(hasText("Rapid One") and isFocusable()).requestFocus()
-            waitForIdle()
-            onNode(hasText("Rapid Two") and isFocusable()).requestFocus()
-            waitForIdle()
-            onNode(hasText("Rapid Three") and isFocusable()).requestFocus()
-            waitForIdle()
+            mainClock.autoAdvance = false
+            try {
+                onNode(hasText("Rapid One") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                onNode(hasText("Rapid Two") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                onNode(hasText("Rapid Three") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                assertFalse("Transient ch-2 must be debounced", engine.openedChannelIds.contains("ch-2"))
+            } finally {
+                mainClock.autoAdvance = true
+            }
 
-            assertFalse("Transient ch-2 must be debounced", engine.openedChannelIds.contains("ch-2"))
-
+            mainClock.advanceTimeBy(GuideAutoPreviewPolicy.DWELL_DELAY_MS + 100L)
             waitUntil(timeoutMillis = 5_000) {
                 store.uiState.value.guidePreviewChannelId == "ch-3" && engine.slots.value[0]?.channelId == "ch-3"
             }
@@ -658,15 +664,20 @@ class ChannelListPreviewUiTest {
                 onAllNodes(hasText("Rapid Three") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
             }
 
-            onNode(hasText("Rapid One") and isFocusable()).requestFocus()
-            waitForIdle()
-            onNode(hasText("Rapid Two") and isFocusable()).requestFocus()
-            waitForIdle()
-            onNode(hasText("Rapid Three") and isFocusable()).requestFocus()
-            waitForIdle()
+            mainClock.autoAdvance = false
+            try {
+                onNode(hasText("Rapid One") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                onNode(hasText("Rapid Two") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                onNode(hasText("Rapid Three") and isFocusable()).requestFocus()
+                mainClock.advanceTimeBy(50L)
+                assertFalse("Transient ch-2 must be debounced on AllChannelsScreen", engine.openedChannelIds.contains("ch-2"))
+            } finally {
+                mainClock.autoAdvance = true
+            }
 
-            assertFalse("Transient ch-2 must be debounced on AllChannelsScreen", engine.openedChannelIds.contains("ch-2"))
-
+            mainClock.advanceTimeBy(GuideAutoPreviewPolicy.DWELL_DELAY_MS + 100L)
             waitUntil(timeoutMillis = 5_000) {
                 store.uiState.value.guidePreviewChannelId == "ch-3" && engine.slots.value[0]?.channelId == "ch-3"
             }

@@ -1,6 +1,7 @@
 package com.dialbird.app.ui
 
 import android.content.pm.PackageManager
+import android.os.Build
 import android.view.KeyEvent
 import androidx.compose.ui.test.*
 import com.dialbird.app.NavSection
@@ -32,9 +33,22 @@ class MultiViewInsetDeviceTest : DialogStoreDeviceFixture() {
         val failed = compose.onNode(hasContentDescription("offline", substring = true) and hasClickAction())
         val tile = failed.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         val density = compose.activity.resources.displayMetrics.density
-        val metrics = compose.activity.resources.displayMetrics
-        val windowW = metrics.widthPixels.toFloat()
-        val windowH = metrics.heightPixels.toFloat()
+        // Measure against the activity's actual window bounds (decorView / WindowMetrics)
+        // so edge-to-edge, cutout, or multi-window layouts match boundsInWindow() coordinates.
+        val (windowW, windowH) = compose.runOnIdle {
+            val decor = compose.activity.window.decorView
+            when {
+                decor.width > 0 && decor.height > 0 -> decor.width.toFloat() to decor.height.toFloat()
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    val bounds = compose.activity.windowManager.currentWindowMetrics.bounds
+                    bounds.width().toFloat() to bounds.height().toFloat()
+                }
+                else -> {
+                    val metrics = compose.activity.resources.displayMetrics
+                    metrics.widthPixels.toFloat() to metrics.heightPixels.toFloat()
+                }
+            }
+        }
         val smallestWidthDp = compose.activity.resources.configuration.smallestScreenWidthDp
         val widthDp = tile.width / density
         val heightDp = tile.height / density

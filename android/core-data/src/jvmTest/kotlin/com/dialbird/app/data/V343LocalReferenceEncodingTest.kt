@@ -65,7 +65,10 @@ class V343LocalReferenceEncodingTest {
     @Test
     fun theJdkReallyMapsEncodedSeparatorsToUncOnWindows() {
         // Pure path mapping (no I/O): documents why classification must decode first.
-        if (!System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) return
+        org.junit.Assume.assumeTrue(
+            "Windows-only JDK UNC URI mapping behavior",
+            System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true),
+        )
         val mapped = File(URI("file:///%5C%5C192.168.1.50%5Cshare%5Cx.m3u")).path
         assertTrue(mapped.startsWith("\\\\192.168.1.50"), mapped)
         for (raw in listOf("file:/%2F%2F192.168.1.50/share/x.m3u", "file:/%2F/192.168.1.50/share/x.m3u")) {

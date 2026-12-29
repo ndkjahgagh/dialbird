@@ -327,20 +327,7 @@ class V343SyncM3uLocalAndExtensionsTest {
         val dir = Files.createTempDirectory("dialbird-v343-mig-").toFile()
         val dbFile = dir.resolve("dialbird.db")
         try {
-            val schema = Json.parseToJsonElement(
-                File("schemas/com.dialbird.app.data.db.DialbirdDatabase/10.json").readText(),
-            ).jsonObject["database"]!!.jsonObject
-            val conn = BundledSQLiteDriver().open(dbFile.absolutePath)
-            try {
-                for (entity in schema["entities"]!!.jsonArray) {
-                    val obj = entity.jsonObject
-                    val table = obj["tableName"]!!.jsonPrimitive.content
-                    conn.execSQL(obj["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
-                    obj["indices"]?.jsonArray?.forEach { idx ->
-                        conn.execSQL(idx.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
-                    }
-                }
-                for (q in schema["setupQueries"]!!.jsonArray) conn.execSQL(q.jsonPrimitive.content)
+            com.dialbird.app.data.db.createSchemaDatabase(dbFile, 10) { conn ->
                 conn.execSQL(
                     "INSERT INTO playlist_sources (id, name, sourceType, classificationMode, priority, maxConnections, " +
                         "includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, lastSyncEpochSec, " +
@@ -361,9 +348,6 @@ class V343SyncM3uLocalAndExtensionsTest {
                         "catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder) " +
                         "VALUES ('ch1', 'm3u', 'ref', '', '', '', 'Kept', '', '', 'visible', '', '', '', '', '', 1, 720, 0, '', 0, '', '', '', '', ' ', 0)",
                 )
-                conn.execSQL("PRAGMA user_version = 10")
-            } finally {
-                conn.close()
             }
 
             val db = DialbirdDatabase.buildJvmDatabase(dbFile)
@@ -387,14 +371,14 @@ class V343SyncM3uLocalAndExtensionsTest {
 
     @Test
     fun v11AndV12SchemasAreExported() {
-        val v11 = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/11.json")
+        val v11 = com.dialbird.app.data.db.resolveSchemaFile(11)
         assertTrue(v11.isFile, "Room schema 11.json must be exported for migration testing")
         val text11 = v11.readText()
         assertTrue("`tvgShiftMinutes` INTEGER NOT NULL DEFAULT 0" in text11)
         assertTrue("`catchupCorrectionMinutes` INTEGER NOT NULL DEFAULT 0" in text11)
         assertTrue("`streamHeadersRef` TEXT NOT NULL DEFAULT ''" in text11)
 
-        val v12 = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/12.json")
+        val v12 = com.dialbird.app.data.db.resolveSchemaFile(12)
         assertTrue(v12.isFile, "Room schema 12.json must be exported for migration testing")
         val text12 = v12.readText()
         assertTrue("`feedKey` INTEGER NOT NULL DEFAULT 0" in text12)
