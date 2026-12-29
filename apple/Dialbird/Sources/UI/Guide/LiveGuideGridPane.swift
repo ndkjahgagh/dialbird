@@ -245,7 +245,9 @@ extension LiveGuideView {
                         }
                         .padding(14)
                     }
+                    #if os(tvOS)
                     .focusSection()
+                    #endif
                     .onChange(of: destination, initial: true) { _, result in
                         if result == .unavailable { cancelReplayReturn() }
                     }

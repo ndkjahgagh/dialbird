@@ -198,7 +198,9 @@ struct LiveGuideView: View {
                     if let ch = selectedChannel {
                         Divider().overlay(theme.cardDivider)
                         inspectorPane(channel: ch, state: st, selectedProgram: currentInspection == nil ? nil : inspectedProgram)
+                            #if os(tvOS)
                             .focusSection()
+                            #endif
                             .frame(width: 340)
                             .background(translucentOverlay ? theme.drawer.opacity(0.76) : theme.drawer)
                     }
