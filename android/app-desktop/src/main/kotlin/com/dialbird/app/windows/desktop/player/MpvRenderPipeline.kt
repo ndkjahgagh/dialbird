@@ -416,8 +416,8 @@ internal class MpvRenderPipeline(
     private val glParams = LibMpvNative.RenderParamList(8)
     private val swParams = LibMpvNative.RenderParamList(8)
     private val swSizeMem = Memory(8)
-    private val swFormatMem = Memory(5).apply {
-        val bytes = "bgra\u0000".toByteArray(Charsets.US_ASCII)
+    private val swFormatMem = Memory(SW_RENDER_FORMAT.length + 1L).apply {
+        val bytes = "$SW_RENDER_FORMAT\u0000".toByteArray(Charsets.US_ASCII)
         write(0L, bytes, 0, bytes.size)
     }
     private val swStrideMem = Memory(Native.POINTER_SIZE.toLong())
@@ -1063,6 +1063,16 @@ internal class MpvRenderPipeline(
          * `MPV_RENDER_PARAM_FLIP_Y` for the offscreen FBO + `glReadPixels` readback path.
          */
         internal const val FBO_READBACK_FLIP_Y = 0
+
+        /**
+         * `MPV_RENDER_PARAM_SW_FORMAT` for software readback.
+         *
+         * The Skia raster pool already wraps buffers as `ColorType.BGRA_8888` + `ColorAlphaType.OPAQUE`.
+         * Using opaque `"bgr0"` instead of `"bgra"` is required for `libmpv` builds without `zimg`
+         * (including our pinned LGPL Linux `libmpv.so.2`), whose `draw_bmp.c` OSD/subtitle blender
+         * rejects alpha-bearing target formats with `"Failed rendering OSD."` and drops all captions.
+         */
+        internal const val SW_RENDER_FORMAT = "bgr0"
 
         /** Default grace period before reclaiming offscreen Skia BGRA raster slots & GL FBO/PBO buffers when stopped/paused. */
         internal const val DEFAULT_IDLE_RECLAIM_DELAY_MS = 7_500L

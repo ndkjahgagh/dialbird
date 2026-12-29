@@ -71,11 +71,29 @@ class DesktopCaptionPresentationTest {
     }
 
     @Test
+    fun softwareRenderFormatIsOpaqueBgr0SoCpuOsdBlendsCaptions() {
+        assertEquals("bgr0", MpvRenderPipeline.SW_RENDER_FORMAT)
+    }
+
+    @Test
     fun embeddedAssAndPgsEdgeMarkersStaySquareAndExpireAfterASeek() = runBlocking {
+        assertEmbeddedAssAndPgsEdgeMarkersStaySquare(forceSoftwareRender = false)
+    }
+
+    @Test
+    fun embeddedAssAndPgsEdgeMarkersRenderInSoftwareMode() = runBlocking {
+        assertEmbeddedAssAndPgsEdgeMarkersStaySquare(forceSoftwareRender = true)
+    }
+
+    private suspend fun assertEmbeddedAssAndPgsEdgeMarkersStaySquare(forceSoftwareRender: Boolean) {
         assumeTrue(LibMpvNative.isAvailable())
         val root = Files.createTempDirectory("dialbird-caption-markers").toFile()
         val paths = WindowsPlatformPaths.detect(root).ensureDirectories()
-        val engine = LibMpvPlaybackEngine(paths, audioEndpointMonitor = null)
+        val engine = LibMpvPlaybackEngine(
+            paths,
+            forceSoftwareRender = forceSoftwareRender,
+            audioEndpointMonitor = null,
+        )
         try {
             // Silent 640x360 test clip. Each embedded track draws three 24px squares from 1s to 6s.
             val local = paths.recordingsDir.resolve("markers.mkv")

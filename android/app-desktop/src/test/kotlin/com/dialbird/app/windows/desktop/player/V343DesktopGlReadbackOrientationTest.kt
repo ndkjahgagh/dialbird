@@ -130,7 +130,10 @@ class V343DesktopGlReadbackOrientationTest {
             val dst = Memory(SIZE.toLong() * SIZE * 4)
             val size = Memory(8).apply { setInt(0, SIZE); setInt(4, SIZE) }
             val stride = Memory(8).apply { setLong(0, SIZE * 4L) }
-            val format = Memory(5).apply { write(0, "bgra\u0000".toByteArray(Charsets.US_ASCII), 0, 5) }
+            val format = Memory(MpvRenderPipeline.SW_RENDER_FORMAT.length + 1L).apply {
+                val bytes = "${MpvRenderPipeline.SW_RENDER_FORMAT}\u0000".toByteArray(Charsets.US_ASCII)
+                write(0, bytes, 0, bytes.size)
+            }
             val params = LibMpvNative.RenderParamList(6).apply {
                 addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_SIZE, size)
                 addPointer(LibMpvNative.MPV_RENDER_PARAM_SW_FORMAT, format)
