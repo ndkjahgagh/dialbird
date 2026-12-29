@@ -5,6 +5,9 @@ import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.CastPrefs
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 /** A running Cast session that is observed without a view model. */
@@ -30,6 +33,8 @@ typealias CastSessionWatcher = (onFinished: (sessionEnded: Boolean) -> Unit) -> 
 class CastLease(private val capacity: StreamCapacity) {
     private class Unattended(val quota: ProviderQuota, val onSessionEnded: () -> Unit) {
         @Volatile var session: UnattendedCastSession? = null
+        var closed: Boolean = false
+        var preempted: Boolean = false
     }
 
     private val lock = Any()
@@ -52,7 +57,10 @@ class CastLease(private val capacity: StreamCapacity) {
             if (!capacity.watch(owner = owner, quota = quota, isAudible = { true }, pause = pause)) return false
             holder = controller
             holderQuota = quota
-            unattended.also { unattended = null }
+            unattended?.also {
+                it.closed = true
+                unattended = null
+            }
         }
         previous?.session?.close()
         return true
@@ -65,7 +73,10 @@ class CastLease(private val capacity: StreamCapacity) {
             holder = null
             holderQuota = null
             capacity.release(owner)
-            unattended.also { unattended = null }
+            unattended?.also {
+                it.closed = true
+                unattended = null
+            }
         }
         previous?.session?.close()
     }
@@ -88,7 +99,8 @@ class CastLease(private val capacity: StreamCapacity) {
                 else -> null
             }
         }
-        val kept = quota != null && hold(quota, onSessionEnded, watch)
+        val expectedHolder = if (held) controller else null
+        val kept = quota != null && hold(expectedHolder, quota, onSessionEnded, watch)
         if (held && !kept) release(controller)
         val stillCasting = synchronized(lock) {
             if (attached !== controller) return
@@ -107,36 +119,62 @@ class CastLease(private val capacity: StreamCapacity) {
         prefs: CastPrefs,
         recording: ProviderQuota,
         quotaFor: (sourceId: String) -> ProviderQuota,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        watchDispatcher: CoroutineDispatcher? = null,
         connect: suspend (sessionId: String, ref: CastTargetRef) -> CastSessionWatcher?,
     ) {
         if (isHeld()) return
-        val sessionId = prefs.lastCastSessionId()?.takeIf { it.isNotBlank() } ?: return
-        val ref = prefs.lastCastRefJson()?.let { raw ->
-            runCatching { refJson.decodeFromString(CastTargetRef.serializer(), raw) }.getOrNull()
+        val persisted = withContext(ioDispatcher) {
+            val sid = prefs.lastCastSessionId()?.takeIf { it.isNotBlank() } ?: return@withContext null
+            val raw = prefs.lastCastRefJson() ?: return@withContext null
+            val decoded = runCatching { refJson.decodeFromString(CastTargetRef.serializer(), raw) }.getOrNull()
+                ?: return@withContext null
+            Triple(sid, decoded, prefs.unreachableCastSessionId())
         } ?: return
+        val (sessionId, ref, unreachableSid) = persisted
         val quota = quotaFor(ref.sourceId)
         if (quota.account != recording.account) return
         if (capacity.accountUsage(quota.account) + 2 <= recording.limit &&
             capacity.totalUsage() + 2 <= ProviderQuota.DEVICE_LIMIT
         ) return
-        if (prefs.unreachableCastSessionId() == sessionId) return
+        if (unreachableSid == sessionId) return
         val watch = connect(sessionId, ref)
         if (watch == null) {
             // A controller that took over meanwhile has reached the session itself.
-            if (!isHeld()) prefs.markCastSessionUnreachable(sessionId)
+            if (!isHeld()) {
+                withContext(ioDispatcher) { prefs.markCastSessionUnreachable(sessionId) }
+            }
             return
         }
         if (isHeld()) return
-        if (hold(quota, prefs::clearLastCastRef, watch)) PlaybackActivityGate.setCastPlaybackActive(true)
+        val held = if (watchDispatcher != null) {
+            withContext(watchDispatcher) {
+                hold(expectedHolder = null, quota = quota, onSessionEnded = prefs::clearLastCastRef, watch = watch)
+            }
+        } else {
+            hold(expectedHolder = null, quota = quota, onSessionEnded = prefs::clearLastCastRef, watch = watch)
+        }
+        if (held && synchronized(lock) { unattended != null || attached != null }) {
+            PlaybackActivityGate.setCastPlaybackActive(true)
+        }
     }
 
     private fun isHeld(): Boolean = synchronized(lock) { holder != null || unattended != null }
 
-    private fun hold(quota: ProviderQuota, onSessionEnded: () -> Unit, watch: CastSessionWatcher): Boolean {
+    private fun hold(
+        expectedHolder: Any?,
+        quota: ProviderQuota,
+        onSessionEnded: () -> Unit,
+        watch: CastSessionWatcher,
+    ): Boolean {
         val entry = Unattended(quota, onSessionEnded)
-        val session = watch { sessionEnded -> finish(entry, sessionEnded) } ?: return false
-        entry.session = session
-        val held = synchronized(lock) {
+        val claimed = synchronized(lock) {
+            val ownerMatches = if (expectedHolder != null) {
+                holder === expectedHolder && unattended == null
+            } else {
+                holder == null && unattended == null
+            }
+            if (!ownerMatches) return@synchronized false
             capacity.watch(owner = owner, quota = quota, isAudible = { true }) { preempt(entry) }.also { acquired ->
                 if (acquired) {
                     holder = null
@@ -145,25 +183,74 @@ class CastLease(private val capacity: StreamCapacity) {
                 }
             }
         }
-        if (!held) session.close()
-        return held
+        if (!claimed) return false
+
+        val session = try {
+            watch { sessionEnded -> finish(entry, sessionEnded) }
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                if (unattended === entry) {
+                    entry.closed = true
+                    unattended = null
+                    capacity.release(owner)
+                }
+            }
+            throw t
+        }
+        if (session == null) {
+            synchronized(lock) {
+                if (unattended === entry) {
+                    entry.closed = true
+                    unattended = null
+                    capacity.release(owner)
+                }
+            }
+            return false
+        }
+
+        var endAfterLock = false
+        var closeAfterLock = false
+        val stillActive = synchronized(lock) {
+            if (unattended === entry && !entry.closed) {
+                entry.session = session
+                true
+            } else {
+                endAfterLock = entry.preempted
+                closeAfterLock = true
+                false
+            }
+        }
+        if (endAfterLock) runCatching { session.end() }
+        if (closeAfterLock) runCatching { session.close() }
+        return stillActive
     }
 
     private fun preempt(entry: Unattended) {
+        val (session, unobserved) = synchronized(lock) {
+            if (unattended !== entry) return
+            entry.preempted = true
+            entry.closed = true
+            unattended = null
+            capacity.release(owner)
+            entry.session to (attached == null)
+        }
         // The recorder waits for this settle window right after its lease is granted.
         ViewerTransport.remoteCastClosed(entry.quota.account)
-        entry.session?.end()
-        finish(entry, sessionEnded = true)
+        session?.end()
+        session?.close()
+        entry.onSessionEnded()
+        if (unobserved) PlaybackActivityGate.setCastPlaybackActive(false)
     }
 
     private fun finish(entry: Unattended, sessionEnded: Boolean) {
-        val unobserved = synchronized(lock) {
+        val (session, unobserved) = synchronized(lock) {
             if (unattended !== entry) return
+            entry.closed = true
             unattended = null
             capacity.release(owner)
-            attached == null
+            entry.session to (attached == null)
         }
-        entry.session?.close()
+        session?.close()
         if (sessionEnded) entry.onSessionEnded()
         if (unobserved) PlaybackActivityGate.setCastPlaybackActive(false)
     }

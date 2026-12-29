@@ -129,6 +129,15 @@ class LinuxLgplScriptsTest(unittest.TestCase):
         # Idempotent --verify-only passes when already cached.
         self.assertEqual(provisioner.main(["--pin", str(self.pin_path), "--output-dir", str(out_dir), "--verify-only"]), 0)
 
+        # H-3: unexpected extra *.so* in output_dir must invalidate cache and be cleaned on reprovision.
+        rogue = out_dir / "librogue_gpl.so.1"
+        rogue.write_bytes(b"\x7fELFrogue")
+        self.assertFalse(provisioner.is_output_dir_verified(self.pin, out_dir, provisioner.load_forbidden_markers()))
+        self.assertEqual(provisioner.main(["--pin", str(self.pin_path), "--output-dir", str(out_dir), "--verify-only"]), 1)
+        rc = provisioner.main(["--pin", str(self.pin_path), "--output-dir", str(out_dir), "--from-portable", str(self.portable_tar)])
+        self.assertEqual(rc, 0)
+        self.assertFalse(rogue.exists())
+
     def test_provision_rejects_gpl_tainted_libmpv_and_hash_mismatch(self):
         bad_mpv = self.mpv_bytes.replace(b"-Dgpl=false", b"-Dgpl=true ")
         with self.assertRaisesRegex(ValueError, "forbidden GPL/nonfree marker"):
@@ -140,9 +149,42 @@ class LinuxLgplScriptsTest(unittest.TestCase):
                 provisioner.load_forbidden_markers(),
             )
 
+        # M-5: second 'List of enabled features:' containing 'gpl' must be rejected even after a clean first match.
+        second_gpl_mpv = self.mpv_bytes + b"List of enabled features: ffmpeg gpl\n"
+        with self.assertRaisesRegex(ValueError, "forbidden mpv 'gpl' feature token"):
+            provisioner.verify_library_bytes(
+                second_gpl_mpv,
+                "libmpv.so.2",
+                len(second_gpl_mpv),
+                _sha256(second_gpl_mpv),
+                provisioner.load_forbidden_markers(),
+            )
+
         out_dir = self.root / "out-bad"
         with self.assertRaisesRegex(ValueError, "Portable tarball SHA-256 mismatch"):
             provisioner.provision_from_portable(self.pin, self.portable_tar, out_dir, expected_archive_sha="0" * 64)
+
+    def test_working_tree_linux_build_recipe_hardening_and_baseline_pin(self):
+        # H-2: build_recipe.sha256 stays pinned to the reviewed v3.6.4 baseline lgpl-sources.zip archive,
+        # while working-tree build_linux_lgpl_mpv.sh enforces HTTPS-only curl, all 7 upstream tarball
+        # SHA-256 checksums from LINUX-NATIVE-INVENTORY.pin.json, and an immutable libplacebo commit SHA.
+        repo_pin = json.loads(provisioner.DEFAULT_PIN_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(
+            repo_pin["build_recipe"]["sha256"],
+            "9bb5c21dfa0bd0b4b82772a543f860026ff478858150089bd3a387a9195365cb",
+        )
+        recipe_text = (SCRIPT_DIR / "build_linux_lgpl_mpv.sh").read_text(encoding="utf-8")
+        self.assertIn("--proto '=https' --proto-redir '=https'", recipe_text)
+        self.assertNotIn("git clone --depth 1 --branch", recipe_text)
+        self.assertIn('LIBPLACEBO_COMMIT="9c4b6bbd7a1e223ffdd61affc4e5d463d42d4345"', recipe_text)
+        for archive in repo_pin["source_archives"]:
+            if "libplacebo" in archive["filename"]:
+                continue
+            self.assertIn(
+                archive["sha256"],
+                recipe_text,
+                f"Missing pinned SHA-256 for {archive['filename']} in build_linux_lgpl_mpv.sh",
+            )
 
     def test_restamp_linux_sources_updates_version_and_passes_verify_sources(self):
         dst_zip = self.root / "DialbirdDesktop-3.9.0-linux-x86_64-lgpl-sources.zip"

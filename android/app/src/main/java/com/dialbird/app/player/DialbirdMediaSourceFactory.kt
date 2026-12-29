@@ -58,8 +58,7 @@ import com.dialbird.app.recording.SmbDataSourceFactory
 import com.dialbird.app.recording.SmbSessionPool
 import com.google.common.collect.ImmutableList
 import com.suyashbelekar.exoplayerhdrutils.exoplayer.source.HdrCompatMediaSourceFactory
-import io.github.peerless2012.ass.media.kt.withAssMkvSupport
-import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
+import io.github.peerless2012.ass.media.extractor.AssMatroskaExtractor
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -745,23 +744,29 @@ internal object DialbirdMediaSourceFactory {
                         .setConstantBitrateSeekingEnabled(true)
                         .setConstantBitrateSeekingAlwaysEnabled(true)
                         .setSubtitleParserFactory(subtitleParserFactory)
-                    val baseExtractors: ExtractorsFactory = if (slotAssHandler != null) {
-                        defaultExtractors.withAssMkvSupport(AssSubtitleParserFactory(slotAssHandler), slotAssHandler)
-                    } else {
-                        defaultExtractors
-                    }
                     val cuelessExtractorsFactory = object : ExtractorsFactory {
                         private fun wrapMkv(list: Array<Extractor>): Array<Extractor> =
-                            list.map { ext -> if (ext is MatroskaExtractor) CuelessMkvExtractor(ext) else ext }.toTypedArray()
+                            list.map { ext ->
+                                if (ext is MatroskaExtractor) {
+                                    val mkv = if (slotAssHandler != null) {
+                                        AssMatroskaExtractor(subtitleParserFactory, slotAssHandler)
+                                    } else {
+                                        ext
+                                    }
+                                    CuelessMkvExtractor(mkv)
+                                } else {
+                                    ext
+                                }
+                            }.toTypedArray()
 
                         override fun createExtractors(): Array<Extractor> =
-                            wrapMkv(baseExtractors.createExtractors())
+                            wrapMkv(defaultExtractors.createExtractors())
 
                         override fun createExtractors(
                             uri: Uri,
                             responseHeaders: Map<String, List<String>>,
                         ): Array<Extractor> =
-                            wrapMkv(baseExtractors.createExtractors(uri, responseHeaders))
+                            wrapMkv(defaultExtractors.createExtractors(uri, responseHeaders))
                     }
                     val progressiveDsFactory = if (shouldWrapProgressiveReadAhead(isLive = isLive, isAnySmb = isAnySmb)) {
                         DataSource.Factory { ReadAheadDataSource(dsFactory.createDataSource()) }

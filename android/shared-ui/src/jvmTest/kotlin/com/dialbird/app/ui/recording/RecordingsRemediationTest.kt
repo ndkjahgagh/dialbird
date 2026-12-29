@@ -944,10 +944,14 @@ class RecordingsRemediationTest {
             onNodeWithContentDescription("Next part (2 of 2)").assertIsDisplayed()
             val play = onNodeWithText("Play")
             play.requestFocus()
+            // UI-11: With controls visible on desktop, Left/Right must not hijack arrow navigation for ±15s seek.
             play.performKeyInput { pressKey(Key.DirectionRight) }
             waitForIdle()
+            assertTrue(fake.seekCalls.isEmpty())
+            play.performKeyInput { pressKey(Key.MediaFastForward) }
+            waitForIdle()
             assertEquals(listOf(0 to 15_000L), fake.seekCalls)
-            play.performKeyInput { pressKey(Key.DirectionLeft) }
+            play.performKeyInput { pressKey(Key.MediaRewind) }
             waitForIdle()
             assertEquals(0 to 0L, fake.seekCalls.last())
             onNodeWithText("Audio").performClick()

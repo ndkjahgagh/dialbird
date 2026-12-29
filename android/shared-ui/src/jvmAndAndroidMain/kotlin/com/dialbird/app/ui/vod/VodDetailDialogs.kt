@@ -38,7 +38,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
@@ -46,10 +51,13 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.VodMetadataCacheEntity
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
@@ -58,13 +66,13 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
-import java.util.Locale
 
 internal fun findCachedTmdbMetadata(
     cache: Map<String, VodMetadataCacheEntity>,
@@ -134,10 +142,33 @@ internal fun JellyfinDetailDialog(
     var confirmMarkWatched by remember(item.id) { mutableStateOf<Pair<JellyfinItem, Boolean>?>(null) }
     var markWatchedBusy by remember(item.id) { mutableStateOf(false) }
     var markWatchedFailed by remember(item.id) { mutableStateOf(false) }
+    var restoreMarkWatchedFocus by remember(item.id) { mutableStateOf(false) }
     val actionScope = rememberCoroutineScope()
+    val isTv = LocalIsTvDevice.current
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val primaryActionFocus = remember(item.id) { FocusRequester() }
+    val markWatchedFocus = remember(item.id) { FocusRequester() }
     val detailListState = rememberLazyListState()
     val seasonRowState = rememberLazyListState()
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = confirmMarkWatched != null,
+        restoreTarget = markWatchedFocus,
+        fallbackTarget = primaryActionFocus,
+        enabled = isTv && !markWatchedBusy,
+    )
+    LaunchedEffect(markWatchedBusy, isTv) {
+        if (!markWatchedBusy && restoreMarkWatchedFocus) {
+            restoreMarkWatchedFocus = false
+            if (isTv) {
+                withFrameNanos { }
+                if (!markWatchedFocus.requestFocusSafely()) {
+                    primaryActionFocus.requestFocusSafely()
+                }
+            }
+        }
+    }
     val effectiveSeasonId = remember(distinctSeasons, selectedSeasonId) {
         selectedSeasonId?.takeIf { id -> distinctSeasons.any { it.id == id } } ?: distinctSeasons.firstOrNull()?.id
     }
@@ -207,7 +238,9 @@ internal fun JellyfinDetailDialog(
                 val tags = buildList {
                     item.productionYear?.let { add(it.toString() to DialbirdAccentText) }
                     item.officialRating.takeIf { it.isNotBlank() }?.let { add(it to DialbirdTextMuted) }
-                    item.communityRating?.let { add(String.format(Locale.US, "★ %.1f", it) to DialbirdAccentText) }
+                    item.communityRating?.let {
+                        add(LocaleFormatters.isolateLtr(String.format(numberLocale, "★ %.1f", it), isRtl) to DialbirdAccentText)
+                    }
                     durationLabel?.let { add(it to DialbirdLiveGreen) }
                 }
                 val hideHeaderOverview = hideUnstartedEpisodeSpoilers &&
@@ -248,11 +281,13 @@ internal fun JellyfinDetailDialog(
                                 selected = item.played,
                                 accentTint = DialbirdLiveGreen,
                                 enabled = !markWatchedBusy,
+                                focusRequester = markWatchedFocus,
                                 onClick = {
                                     markWatchedFailed = false
                                     if (isSeries) {
                                         confirmMarkWatched = item to targetWatched
                                     } else {
+                                        restoreMarkWatchedFocus = true
                                         markWatchedBusy = true
                                         actionScope.launch {
                                             val ok = onToggleWatched(item, targetWatched)
@@ -274,6 +309,7 @@ internal fun JellyfinDetailDialog(
                                 text = stringResource(Res.string.vod_mark_watched_failed),
                                 color = DialbirdRose,
                                 fontSize = 12.sp,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                         }
                     }
@@ -318,7 +354,7 @@ internal fun JellyfinDetailDialog(
                     itemsIndexed(distinctEpisodes, key = { _, ep -> ep.id }, contentType = { _, _ -> "jf_episode" }) { idx, ep ->
                         val nextEp = distinctEpisodes.getOrNull(idx + 1)
                         val epCode = if (ep.seasonNumber != null && ep.episodeNumber != null) {
-                            "S${ep.seasonNumber}E${ep.episodeNumber} · "
+                            "${LocaleFormatters.isolateLtr("S${ep.seasonNumber}E${ep.episodeNumber}", isRtl)} · "
                         } else ""
                         val hasResume = ep.resumePositionMs >= 5_000L
                         val epFrac = if (ep.durationMs > 0L && hasResume) {
@@ -384,6 +420,7 @@ internal fun JellyfinDetailDialog(
             onConfirm = {
                 if (markWatchedBusy) return@DialbirdConfirmDialog
                 confirmMarkWatched = null
+                restoreMarkWatchedFocus = true
                 markWatchedBusy = true
                 actionScope.launch {
                     val ok = onToggleWatched?.invoke(target, watched) == true
@@ -420,6 +457,7 @@ internal fun IptvVodDetailDialog(
 ) {
     val item = detail.item
     val isMovie = item.kind == VodKind.MOVIE
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val sortedSeasons = remember(detail.seasons) { detail.seasons.keys.sorted() }
     // Chosen once per loaded season list, so a progress update never overrides a manual selection.
     var selectedSeason by remember(item.id, sortedSeasons) {
@@ -583,7 +621,7 @@ internal fun IptvVodDetailDialog(
                             (epProg.positionMs.toFloat() / epProg.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
                         VodEpisodeCard(
-                            title = "S${ep.seasonNumber}E${ep.episodeNumber} · ${ep.title}",
+                            title = "${LocaleFormatters.isolateLtr("S${ep.seasonNumber}E${ep.episodeNumber}", isRtl)} · ${ep.title}",
                             durationMinutes = if (ep.durationSec > 0) (ep.durationSec / 60).coerceAtLeast(1) else null,
                             overview = ep.overview,
                             hideOverview = hideUnstartedEpisodeSpoilers && (epProg?.positionMs ?: 0L) <= 0L,
@@ -615,10 +653,12 @@ internal fun VodTmdbMetadataSection(
 ) {
     val directors = remember(meta.directorsJson) { VodMetadataEnricher.directorNames(meta) }
     val cast = remember(meta.castJson) { VodMetadataEnricher.castNames(meta) }
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (meta.ratingVoteAvg > 0.0) {
             DialbirdMetadataTag(
-                text = stringResource(Res.string.vod_tmdb_rating_badge, String.format(Locale.US, "%.1f", meta.ratingVoteAvg)),
+                text = stringResource(Res.string.vod_tmdb_rating_badge, String.format(numberLocale, "%.1f", meta.ratingVoteAvg)),
                 tint = DialbirdGold,
             )
         }

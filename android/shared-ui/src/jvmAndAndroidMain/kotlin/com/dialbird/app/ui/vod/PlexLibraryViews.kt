@@ -36,6 +36,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -95,7 +96,9 @@ import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -120,8 +123,34 @@ fun PlexQuickSignInCard(
     var manualName by rememberSaveable { mutableStateOf(plex.serverName) }
     var manualMachineId by rememberSaveable { mutableStateOf(plex.serverMachineId) }
     val hasPin = plex.pinCode.isNotBlank()
-    val qrMatrix = remember(plex.pinLinkUrl, plex.pinCode, qrMatrixProvider) {
-        if (hasPin) qrMatrixProvider(plex.pinLinkUrl) else null
+    val latestQrProvider by rememberUpdatedState(qrMatrixProvider)
+    var qrMatrix by remember(hasPin, plex.pinLinkUrl) { mutableStateOf<QrMatrix?>(null) }
+    LaunchedEffect(hasPin, plex.pinLinkUrl) {
+        val url = plex.pinLinkUrl
+        qrMatrix = if (hasPin && url.isNotBlank()) {
+            withContext(Dispatchers.Default) { latestQrProvider(url) }
+        } else {
+            null
+        }
+    }
+    val isTv = LocalIsTvDevice.current
+    val getPinFallbackFocus = remember { FocusRequester() }
+    val getPinFocus = primaryFocusRequester ?: getPinFallbackFocus
+    val manualConnectFocus = remember { FocusRequester() }
+    var restoreFocusAfterBusy by remember { mutableStateOf<FocusRequester?>(null) }
+    var wasBusy by remember { mutableStateOf(plex.isBusy) }
+    LaunchedEffect(plex.isBusy, isTv) {
+        if (wasBusy && !plex.isBusy && restoreFocusAfterBusy != null) {
+            val target = restoreFocusAfterBusy
+            restoreFocusAfterBusy = null
+            if (isTv) {
+                withFrameNanos { }
+                if (target?.requestFocusSafely() != true) {
+                    getPinFocus.requestFocusSafely()
+                }
+            }
+        }
+        wasBusy = plex.isBusy
     }
     val palette = LocalDialbirdColors.current
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -262,8 +291,11 @@ fun PlexQuickSignInCard(
                 accentTint = DialbirdGold,
                 enabled = !plex.isBusy,
                 modifier = Modifier.observeLibraryEntry(primaryFocusRequester, enabled = !plex.isBusy),
-                focusRequester = primaryFocusRequester,
-                onClick = onStartPinAuth,
+                focusRequester = getPinFocus,
+                onClick = {
+                    restoreFocusAfterBusy = getPinFocus
+                    onStartPinAuth()
+                },
             )
             if (plex.isSigningIn || plex.pinCode.isNotBlank()) {
                 DialbirdActionPill(
@@ -330,7 +362,9 @@ fun PlexQuickSignInCard(
                     selected = true,
                     accentTint = DialbirdLiveGreen,
                     enabled = manualUrl.isNotBlank() && manualToken.isNotBlank() && !plex.isBusy,
+                    focusRequester = manualConnectFocus,
                     onClick = {
+                        restoreFocusAfterBusy = manualConnectFocus
                         onConfigureManualServer(
                             manualUrl.trim(),
                             manualToken.trim(),
@@ -558,6 +592,7 @@ internal fun PlexLibraryBody(
     }
 
     if (!plex.isConfigured) {
+        val qrProvider = remember(viewModel) { { url: String -> viewModel.generateQrMatrix(url, 220) } }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -566,7 +601,7 @@ internal fun PlexLibraryBody(
         ) {
             PlexQuickSignInCard(
                 plex = plex,
-                qrMatrixProvider = { url -> viewModel.generateQrMatrix(url, 220) },
+                qrMatrixProvider = qrProvider,
                 onStartPinAuth = viewModel::startPlexPinAuth,
                 onCancelPinAuth = viewModel::cancelPlexAuth,
                 onConfigureManualServer = { url, token, name, machineId ->
@@ -906,6 +941,7 @@ internal fun PlexLibraryBody(
                     hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                     onLoadMore = {},
                     onItemClick = ::openItem,
+                    navigationFocusRequester = navigationFocusRequester,
                 )
             }
             route != null -> {
@@ -922,6 +958,7 @@ internal fun PlexLibraryBody(
                         onItemClick = ::openItem,
                         restoreRatingKey = restoreCollection,
                         onRestored = { restoreCollection = null },
+                        navigationFocusRequester = navigationFocusRequester,
                     )
                 }
             }
@@ -1040,6 +1077,7 @@ internal fun PlexItemsGrid(
     onItemClick: (PlexMediaItem) -> Unit,
     restoreRatingKey: String? = null,
     onRestored: () -> Unit = {},
+    navigationFocusRequester: FocusRequester? = null,
 ) {
     val visible = remember(items) { items.distinctBy { it.ratingKey } }
     val gridState = rememberLazyGridState()
@@ -1115,6 +1153,7 @@ internal fun PlexItemsGrid(
         loadMoreSelected = true,
         loadMoreContinuationEnabled = route != null,
         constrainRowEdges = isTv,
+        navigationFocusRequester = navigationFocusRequester,
         contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = if (isTv) 72.dp else 24.dp),
         modifier = Modifier.fillMaxSize(),
     ) { _, item, itemModifier ->

@@ -46,17 +46,18 @@ import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
-import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_active
 import com.dialbird.shared.ui.generated.resources.common_active_title
-import com.dialbird.shared.ui.generated.resources.common_dismiss
+import com.dialbird.shared.ui.generated.resources.common_default
 import com.dialbird.shared.ui.generated.resources.common_off
+import com.dialbird.shared.ui.generated.resources.common_seconds_short
 import com.dialbird.shared.ui.generated.resources.player_catchup_diag_archive_type
 import com.dialbird.shared.ui.generated.resources.player_catchup_diag_loading
 import com.dialbird.shared.ui.generated.resources.player_catchup_diag_no_url
@@ -84,9 +85,11 @@ import com.dialbird.shared.ui.generated.resources.player_stats_rebuffers_line
 import com.dialbird.shared.ui.generated.resources.player_switch_stream_button
 import com.dialbird.shared.ui.generated.resources.settings_channel_diag_30s_run
 import com.dialbird.shared.ui.generated.resources.settings_channel_diag_30s_stop
+import com.dialbird.shared.ui.generated.resources.settings_score_out_of_100_fmt
+import com.dialbird.shared.ui.generated.resources.settings_unit_fps_fmt
+import com.dialbird.shared.ui.generated.resources.settings_unit_kbps_fmt
 import com.dialbird.shared.ui.generated.resources.vod_next_episode
 import org.jetbrains.compose.resources.stringResource
-import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -210,8 +213,9 @@ internal fun CatchupDiagnosticsDialog(
                         rep.probeReachable -> stringResource(Res.string.player_catchup_diag_reachable, rep.httpStatusCode ?: 200)
                         else -> stringResource(Res.string.player_catchup_diag_unreachable)
                     }
+                    val defaultArchiveType = stringResource(Res.string.common_default)
                     Text(
-                        text = stringResource(Res.string.player_catchup_diag_archive_type, rep.catchupType.ifBlank { "default" }),
+                        text = stringResource(Res.string.player_catchup_diag_archive_type, rep.catchupType.ifBlank { defaultArchiveType }),
                         color = PlayerWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -259,6 +263,8 @@ internal fun ChannelDiagnostics30sDialog(
     onDismiss: () -> Unit,
 ) {
     val closeFocus = remember { FocusRequester() }
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
     AdaptiveDialogScaffold(
         title = if (diag.channelTitle.isNotBlank()) {
             "${stringResource(Res.string.settings_channel_diag_30s_run)} · ${diag.channelTitle}"
@@ -269,26 +275,21 @@ internal fun ChannelDiagnostics30sDialog(
         maxWidth = 520.dp,
         closeFocusRequester = closeFocus,
         autoFocusCloseOnTv = true,
-        footer = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            ) {
-                if (diag.isRunning) {
+        footer = if (diag.isRunning) {
+            {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.settings_channel_diag_30s_stop),
                         accentTint = DialbirdRose,
                         onClick = onCancel,
                     )
                 }
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_dismiss),
-                    selected = true,
-                    accentTint = DialbirdGold,
-                    focusRequester = closeFocus,
-                    onClick = onDismiss,
-                )
             }
+        } else {
+            null
         },
     ) {
         Column(
@@ -299,11 +300,16 @@ internal fun ChannelDiagnostics30sDialog(
         ) {
             if (diag.isRunning) {
                 val latest = diag.samples.lastOrNull()
+                val elapsedText = "${diag.elapsedSec}/${stringResource(Res.string.common_seconds_short, diag.totalDurationSec)}"
                 val liveLine = if (latest != null) {
-                    val fpsText = String.format(Locale.ROOT, "%.1f", latest.fps)
-                    "${diag.elapsedSec}/${diag.totalDurationSec}s · ${latest.bitrateKbps} kbps · ${fpsText} fps"
+                    val kbpsText = stringResource(Res.string.settings_unit_kbps_fmt, latest.bitrateKbps.toString())
+                    val fpsText = stringResource(
+                        Res.string.settings_unit_fps_fmt,
+                        String.format(numberLocale, "%.1f", latest.fps),
+                    )
+                    "$elapsedText · $kbpsText · $fpsText"
                 } else {
-                    "${diag.elapsedSec}/${diag.totalDurationSec}s"
+                    elapsedText
                 }
                 Text(
                     text = liveLine,
@@ -321,9 +327,14 @@ internal fun ChannelDiagnostics30sDialog(
                 )
             }
             diag.report?.let { report ->
-                val avgFpsText = String.format(Locale.ROOT, "%.1f", report.avgFps)
+                val avgKbps = stringResource(Res.string.settings_unit_kbps_fmt, report.avgBitrateKbps.toString())
+                val avgFpsText = stringResource(
+                    Res.string.settings_unit_fps_fmt,
+                    String.format(numberLocale, "%.1f", report.avgFps),
+                )
+                val stabilityScore = stringResource(Res.string.settings_score_out_of_100_fmt, report.bufferStabilityScore)
                 Text(
-                    text = "${report.avgBitrateKbps} kbps (${report.minBitrateKbps}–${report.maxBitrateKbps}) · ${avgFpsText} fps · ${report.bufferStabilityScore}/100",
+                    text = "$avgKbps (${report.minBitrateKbps}–${report.maxBitrateKbps}) · $avgFpsText · $stabilityScore",
                     color = DialbirdLiveGreen,
                     style = TabularTextStyle,
                     fontSize = 13.sp,

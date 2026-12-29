@@ -1,7 +1,10 @@
 package com.dialbird.app.family
 
 import android.content.SharedPreferences
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ParentalLockoutPolicy
 import com.dialbird.app.vm.ProfileController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -34,20 +37,60 @@ internal class FamilySession : ViewModel() {
 
 internal enum class PinResult { GRANTED, RETRY, LOCKED, ERROR }
 
-internal class FamilyLock(private val prefs: SharedPreferences) {
+internal class FamilyLock(
+    private val prefs: SharedPreferences,
+    private val elapsed: () -> Long = defaultElapsedMs,
+    private val wall: () -> Long = System::currentTimeMillis,
+    private val bootCount: () -> Int = defaultBootCount,
+) {
     private companion object {
         const val HASH = "family.pin_verifier"
         const val FAILS = "family.pin_failures"
         const val UNTIL = "family.pin_retry"
+        const val UNTIL_ELAPSED = "family.pin_retry_elapsed"
+        const val UNTIL_BOOT = "family.pin_retry_boot"
+        const val LOCKOUT_MS = 60_000L
         val mutex = Mutex()
+        val defaultElapsedMs: () -> Long = {
+            runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+        }
+        val defaultBootCount: () -> Int = {
+            ParentalControls.defaultBootCountProvider?.invoke() ?: -1
+        }
     }
 
     val configured get() = prefs.contains(HASH)
 
     suspend fun check(pin: String, enrolling: Boolean): PinResult = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val now = System.currentTimeMillis()
-            if (prefs.getLong(UNTIL, 0) > now) return@withLock PinResult.LOCKED
+            val now = wall()
+            val uptime = elapsed()
+            val boot = bootCount()
+            val eval = ParentalLockoutPolicy.evaluateLockout(
+                nowMs = now,
+                uptimeMs = uptime,
+                boot = boot,
+                retryEndElapsedMs = prefs.getLong(UNTIL_ELAPSED, 0L),
+                storedRetryBoot = prefs.getInt(UNTIL_BOOT, -2),
+                retryWallMs = prefs.getLong(UNTIL, 0L),
+                activeLockoutMs = LOCKOUT_MS,
+            )
+            if (eval.waitMs > 0L) {
+                if (eval.shouldUpdateElapsedAnchor) {
+                    val boundedEnd = (uptime + eval.waitMs).coerceAtLeast(1L)
+                    prefs.edit()
+                        .putLong(UNTIL_ELAPSED, boundedEnd)
+                        .putInt(UNTIL_BOOT, boot)
+                        .commit()
+                }
+                return@withLock PinResult.LOCKED
+            } else if (eval.shouldClearExpired) {
+                prefs.edit()
+                    .remove(UNTIL)
+                    .remove(UNTIL_ELAPSED)
+                    .putInt(UNTIL_BOOT, boot)
+                    .commit()
+            }
             if (pin.length !in 4..8 || !pin.all { it in '0'..'9' }) return@withLock PinResult.RETRY
             val verifier = prefs.getString(HASH, null)
             if (enrolling != (verifier == null)) return@withLock PinResult.ERROR
@@ -55,14 +98,25 @@ internal class FamilyLock(private val prefs: SharedPreferences) {
             if (verifier == null) {
                 editor.putString(HASH, ProfileController.hashPin(pin))
             } else if (!ProfileController.verifyPinHash(pin, verifier)) {
+                val failWall = wall()
+                val failUptime = elapsed()
+                val failBoot = bootCount()
                 val attempts = prefs.getInt(FAILS, 0) + 1
                 val blocked = attempts >= 5
                 editor.putInt(FAILS, if (blocked) 0 else attempts)
-                if (blocked) editor.putLong(UNTIL, now + 60_000L)
+                if (blocked) {
+                    editor.putLong(UNTIL, failWall + LOCKOUT_MS)
+                    editor.putLong(UNTIL_ELAPSED, (failUptime + LOCKOUT_MS).coerceAtLeast(1L))
+                    editor.putInt(UNTIL_BOOT, failBoot)
+                }
                 editor.commit()
                 return@withLock if (blocked) PinResult.LOCKED else PinResult.RETRY
             }
-            if (editor.remove(FAILS).remove(UNTIL).commit()) PinResult.GRANTED else PinResult.ERROR
+            if (editor.remove(FAILS).remove(UNTIL).remove(UNTIL_ELAPSED).remove(UNTIL_BOOT).commit()) {
+                PinResult.GRANTED
+            } else {
+                PinResult.ERROR
+            }
         }
     }
 }

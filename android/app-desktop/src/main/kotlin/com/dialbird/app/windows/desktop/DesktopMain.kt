@@ -51,8 +51,9 @@ fun main(args: Array<String>) {
         System.getProperties().putIfAbsent("apple.awt.application.appearance", "system")
         System.getProperties().putIfAbsent("apple.awt.enableTemplateImages", "true")
     }
-    // H21: Force LC_NUMERIC=C before AWT/Compose initialization so libmpv mpv_create() succeeds on Linux/macOS.
+    // H21 & DSK-14: Sanitize native CRT locale and loopback proxy bypass before spawning AWT/Compose/worker threads.
     LibMpvNative.ensureCLocaleNumeric()
+    LibMpvNative.ensureLoopbackNoProxy()
     if (args.firstOrNull() == "--dvr-agent") {
         com.dialbird.app.windows.agent.main(args.drop(1).toTypedArray())
         return

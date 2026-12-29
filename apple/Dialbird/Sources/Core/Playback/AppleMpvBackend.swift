@@ -514,7 +514,9 @@ extension ApplePlayerSlotHandle {
         let headerFields = effectiveMpvHeaders
             .filter { $0.key.lowercased() != "user-agent" }
             .map { "\(Self.stripCrlf($0.key)): \(Self.stripCrlf($0.value))" }
-        let userAgentValue = effectiveMpvHeaders["User-Agent"].map { Self.stripCrlf($0) } ?? ""
+        let userAgentValue = effectiveMpvHeaders
+            .first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }
+            .map { Self.stripCrlf($0.value) } ?? ""
         let startPositionMs = overrideStartPositionMs ?? config.startPositionMs?.int64Value
 
         stateLock.lock()
@@ -791,9 +793,10 @@ extension ApplePlayerSlotHandle {
 
     func applyMpvPgsHdrBrightness(_ mpv: OpaquePointer, percent: Int) {
         let clamped = max(30, min(100, percent))
-        // Keep text at reference white. Applying the HDR peak and an RGB multiplier
-        // together also darkens SDR text on subsequent warm opens.
-        _ = mpv_set_property_string(mpv, "sub-color", "1.00/1.00/1.00/1.00")
+        // Preserve the user's configured caption text color (defaults to reference white)
+        // instead of clobbering sub-color; sub-hdr-peak handles HDR subtitle brightness.
+        let subColor = engine?.captionOptions["sub-color"] ?? "#FFFFFFFF"
+        _ = mpv_set_property_string(mpv, "sub-color", subColor)
         // Apply libplacebo HDR subtitle peak nits (203 nits = 100% SDR reference white in HDR)
         // when supported by the linked libmpv build, affecting PGS/VobSub bitmap overlays too.
         let peakNits = clamped >= 100 ? "auto" : "\(max(60, Int((Double(clamped) * 2.03).rounded())))"
@@ -1116,6 +1119,9 @@ extension ApplePlayerSlotHandle {
                                 ) {
                                     return
                                 }
+                                self.stateLock.lock()
+                                let isNonLive = (self.currentConfig?.isLive == false)
+                                self.stateLock.unlock()
                                 self.engine?.emitSlotError(
                                     slotId: self.slotId,
                                     errorCode: .unavailable,
@@ -1125,7 +1131,7 @@ extension ApplePlayerSlotHandle {
                                     transportErrorMessage: nil,
                                     isBehindLiveWindow: false,
                                     isUnrecognizedFormat: errCode == Int32(MPV_ERROR_UNKNOWN_FORMAT.rawValue)
-                                        && httpStatus == nil && self.currentConfig?.isLive == false,
+                                        && httpStatus == nil && isNonLive,
                                     isAudioDecoderError: false,
                                     isDecoderFailure: false,
                                     isCodecResourceExhausted: false,
@@ -1303,14 +1309,21 @@ extension ApplePlayerSlotHandle {
         if drops >= 0 { diag.droppedFrames = Int32(drops) }
 
         var liveBehindMs: Int64? = nil
+        var seekableEndSec: Double? = nil
         if let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
            let seekableEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson) {
+            seekableEndSec = seekableEnd
             var posSec: Double = 0
             if mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &posSec) >= 0, posSec.isFinite {
                 liveBehindMs = max(0, Int64((seekableEnd - posSec) * 1000.0))
             }
         }
-        updateCachedMpvDiagnostics(diag, liveBehindMs: liveBehindMs, generation: generation)
+        updateCachedMpvDiagnostics(
+            diag,
+            liveBehindMs: liveBehindMs,
+            seekableEndSec: seekableEndSec,
+            generation: generation
+        )
     }
 
     /// mpv reports an observed property it cannot read yet without a value. That is not the same as `false`.
@@ -1330,7 +1343,7 @@ extension ApplePlayerSlotHandle {
             let buffering = mpvBuffering
             let loaded = mpvLoadedGeneration == generation
             mpvStateLock.unlock()
-            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: false)
+            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: buffering && !paused)
             engine?.updateSlotPlayWhenReady(
                 slotId: slotId,
                 playWhenReady: !paused,

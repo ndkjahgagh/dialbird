@@ -1244,7 +1244,7 @@ class LibMpvPlaybackEngine(
                         }
                         LibMpvNative.MPV_EVENT_PLAYBACK_RESTART -> {
                             val gen = openGeneration.get()
-                            if (!ownsOutput(gen)) continue
+                            if (!ownsOutput(gen) || positionGen != gen) continue
                             renderPipeline.invalidateReadback()
                             playingGen = gen
                             refreshSelectedVideo(mpv, gen)
@@ -2017,8 +2017,9 @@ class LibMpvPlaybackEngine(
                         is MpvSlotSecurity.PlexSmbPlaybackRoute.WindowsUnc -> {
                             if (uncDirectory != false) {
                                 if (!smbFallbackUrl.isNullOrBlank()) {
-                                    loadTargetUrl = smbFallbackUrl
-                                    verifyHost = null
+                                    val (rewritten, vh) = rewritePlexDirectForMpv(smbFallbackUrl)
+                                    loadTargetUrl = rewritten
+                                    verifyHost = vh
                                     targetVerifiedLocal = false
                                     nextPendingSmbFallbackUrl = null
                                     nextSmbFallbackAttempted = true
@@ -2192,31 +2193,41 @@ class LibMpvPlaybackEngine(
                         unclaimed?.let { (proxy, url) -> proxy.revokeUrl(url) }
                     }
                 } else if (isHttpTarget) {
-                    // M247: Run blocking DNS pinning & macOS Keychain TLS trust setup on Dispatchers.IO.
-                    val proxyReg = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val proxy = getOrCreatePlaybackProxy()
-                            proxy to proxy.registerSession(
-                                targetUrl = loadTargetUrl,
-                                userAgent = resolvedReq.userAgent,
-                                headers = outboundHeaders,
-                                allowPrivateLan = resolvedReq.allowPrivateLan,
-                                verifyHost = verifyHost,
-                            )
+                    // M247 / DSK-5: Run blocking DNS pinning & macOS Keychain TLS trust setup on Dispatchers.IO,
+                    // tracking the registered session so coroutine cancellation across the dispatcher hop cannot leak it.
+                    val unclaimed = AtomicReference<Pair<OriginBoundPlaybackProxy, String>?>(null)
+                    try {
+                        val proxyReg = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val proxy = getOrCreatePlaybackProxy()
+                                val sessionUrl = proxy.registerSession(
+                                    targetUrl = loadTargetUrl,
+                                    userAgent = resolvedReq.userAgent,
+                                    headers = outboundHeaders,
+                                    allowPrivateLan = resolvedReq.allowPrivateLan,
+                                    verifyHost = verifyHost,
+                                )
+                                (proxy to sessionUrl).also { unclaimed.set(it) }
+                            }
+                        }
+                        if (released.get() || openGeneration.get() != gen) return@withLock
+                        val regPair = proxyReg.getOrNull()
+                        if (regPair == null) {
+                            emitOpenError(gen, config.channelId, "Blocked HTTP playback target.")
+                            return@withLock
+                        }
+                        synchronized(openGenerationLock) {
+                            if (released.get() || openGeneration.get() != gen) return@withLock
+                            activeProxyAccount = resolvedReq.quota?.account
+                            activeProxySessionUrl = regPair.second
+                            unclaimed.set(null)
+                        }
+                        effectiveLoadUrl = regPair.second
+                    } finally {
+                        unclaimed.getAndSet(null)?.let { (proxy, sessionUrl) ->
+                            runCatching { proxy.unregisterSession(sessionUrl) }
                         }
                     }
-                    val regPair = proxyReg.getOrNull()
-                    if (regPair == null) {
-                        emitOpenError(gen, config.channelId, "Blocked HTTP playback target.")
-                        return@withLock
-                    }
-                    if (released.get() || openGeneration.get() != gen) {
-                        runCatching { regPair.first.unregisterSession(regPair.second) }
-                        return@withLock
-                    }
-                    activeProxyAccount = resolvedReq.quota?.account
-                    activeProxySessionUrl = regPair.second
-                    effectiveLoadUrl = regPair.second
                 } else if (targetVerifiedLocal && loadTargetUrl.startsWith("file:", ignoreCase = true)) {
                     effectiveLoadUrl = MpvSlotSecurity.resolveVerifiedLocalFilePath(loadTargetUrl) ?: loadTargetUrl
                 } else {

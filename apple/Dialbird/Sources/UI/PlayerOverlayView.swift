@@ -62,7 +62,7 @@ struct DialbirdCaptionText: View {
         let subtitle = Text(text)
             .font(DialbirdTheme.font((isTv ? 22 : 16) * CGFloat(style.textScalePercent) / 100, weight: .semibold))
             .multilineTextAlignment(.center)
-        let ink = subtitle.foregroundStyle(.white)
+        let ink = subtitle.foregroundStyle(DialbirdTheme.color(Int64(UInt32(bitPattern: style.textColorArgb))))
         Group {
             switch style.edgeType {
             case 1:

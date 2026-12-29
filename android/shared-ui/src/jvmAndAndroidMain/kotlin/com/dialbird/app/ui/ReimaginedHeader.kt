@@ -139,6 +139,14 @@ internal fun ReimaginedHeader(
     val layoutDirection = LocalLayoutDirection.current
     val fontScale = LocalDensity.current.fontScale
     var showAppearanceDialog by remember { mutableStateOf(false) }
+    val appearanceFocus = remember { FocusRequester() }
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = showAppearanceDialog,
+        restoreTarget = appearanceFocus,
+        fallbackTarget = requesters[activeTab],
+        enabled = state.isTvDevice,
+    )
 
     val selectedTabBounds = tabBounds[activeTab]
     LaunchedEffect(activeTab, selectedTabBounds, tabViewportWidthPx, tabScrollState.maxValue, layoutDirection, fontScale) {
@@ -316,6 +324,7 @@ internal fun ReimaginedHeader(
                 }
                 HeaderButton(
                     label = stringResource(Res.string.settings_theme_mode),
+                    modifier = Modifier.focusRequester(appearanceFocus),
                     stateDesc = currentModeText,
                     onClick = { showAppearanceDialog = true },
                 ) {

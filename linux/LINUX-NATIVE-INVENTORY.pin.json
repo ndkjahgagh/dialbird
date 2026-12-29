@@ -16,7 +16,8 @@
   },
   "build_recipe": {
     "filename": "build_linux_lgpl_mpv.sh",
-    "sha256": "9bb5c21dfa0bd0b4b82772a543f860026ff478858150089bd3a387a9195365cb"
+    "sha256": "9bb5c21dfa0bd0b4b82772a543f860026ff478858150089bd3a387a9195365cb",
+    "baseline_note": "Matches build_linux_lgpl_mpv.sh inside the reviewed v3.6.4 baseline lgpl-sources.zip archive; working-tree linux/scripts/build_linux_lgpl_mpv.sh carries subsequent HTTPS, SHA-256, and commit-pin hardening."
   },
   "lgpl_configuration": {
     "mpv": {

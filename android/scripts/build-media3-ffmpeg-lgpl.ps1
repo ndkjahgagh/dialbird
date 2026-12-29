@@ -5,7 +5,7 @@ param(
     [string]$NdkVersion = "30.0.16248370",
     [string]$Media3Version = "1.11.1",
     [string]$FfmpegTag = "n9.0.1",
-    [string]$ExpectedAarSha256 = "f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab",
+    [string]$ExpectedAarSha256 = "",
     [string]$ExpectedFfmpegTarSha256 = "195d54bebe1a27f84d77f4b989d193466f305b355da92292766a69f16880b18a",
     [string]$ExpectedJniCcSha256 = "68e6919f91cf810a86ee44ca8d045e60df2e45b31a75ed2985b8100043e4ad4b",
     [string]$ExpectedPatchedJniCcSha256 = "344ef8d34915039a806275989902e09315ff20fd8432bc41cb0d9a0cf464f898",
@@ -37,6 +37,24 @@ function Assert-NoForbiddenGplMarkers {
     }
     if ($found.Count -gt 0) {
         throw "LGPL compliance violation: forbidden GPL/nonfree marker(s) '$($found -join ', ')' found in $Label ($Path)"
+    }
+    foreach ($featMatch in [regex]::Matches($text, 'List of enabled features:\s*([^\x00\r\n]+)')) {
+        if (($featMatch.Groups[1].Value -split '\s+') -contains "gpl") {
+            throw "LGPL compliance violation: prohibited mpv 'gpl' feature token found in $Label ($Path)"
+        }
+    }
+    $leaf = [System.IO.Path]::GetFileName($Path)
+    if ($leaf.StartsWith("libmpv", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $hasLgplCfg = $false
+        foreach ($cfgMatch in [regex]::Matches($text, 'Configuration:\s*([^\x00\r\n]+)')) {
+            if ($cfgMatch.Groups[1].Value.IndexOf("-Dgpl=false", [System.StringComparison]::Ordinal) -ge 0) {
+                $hasLgplCfg = $true
+                break
+            }
+        }
+        if (-not $hasLgplCfg) {
+            throw "LGPL compliance violation: missing positive '-Dgpl=false' evidence in $Label ($Path)"
+        }
     }
 }
 
@@ -75,7 +93,19 @@ function Assert-OptionalSha256 {
 }
 
 $repoAndroid = Resolve-Path (Join-Path $PSScriptRoot "..")
-$aarPath = Join-Path $repoAndroid "app\libs\libmpv-lgpl-0.41.0-3.aar"
+$inventoryPath = Join-Path $repoAndroid "app\src\main\assets\licenses\ANDROID-NATIVE-INVENTORY.json"
+if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
+    throw "Missing Android native inventory: $inventoryPath"
+}
+$androidInventory = Get-Content -LiteralPath $inventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$aarFileName = [string]$androidInventory.aar_artifact.filename
+if ([string]::IsNullOrWhiteSpace($aarFileName) -or $aarFileName -ne [System.IO.Path]::GetFileName($aarFileName) -or $aarFileName -notlike "libmpv-lgpl-*.aar") {
+    throw "Invalid aar_artifact.filename '$aarFileName' in $inventoryPath"
+}
+if ([string]::IsNullOrWhiteSpace($ExpectedAarSha256)) {
+    $ExpectedAarSha256 = [string]$androidInventory.aar_artifact.sha256
+}
+$aarPath = Join-Path $repoAndroid ("app\libs\" + $aarFileName)
 if (-not (Test-Path -LiteralPath $aarPath -PathType Leaf)) {
     throw "Missing LGPL libmpv AAR at $aarPath (run ensureLgplLibmpvAar first)."
 }
@@ -102,9 +132,9 @@ try {
     $jniUrl = "https://raw.githubusercontent.com/androidx/media/$Media3Version/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc"
     $ffTar = Join-Path $work "ffmpeg.tar.gz"
     $jniCc = Join-Path $work "ffmpeg_jni.cc"
-    curl.exe -fsSL $ffUrl -o $ffTar
+    curl.exe --proto '=https' --proto-redir '=https' -fsSL $ffUrl -o $ffTar
     if ($LASTEXITCODE -ne 0) { throw "Failed to download FFmpeg archive from $ffUrl" }
-    curl.exe -fsSL $jniUrl -o $jniCc
+    curl.exe --proto '=https' --proto-redir '=https' -fsSL $jniUrl -o $jniCc
     if ($LASTEXITCODE -ne 0) { throw "Failed to download ffmpeg_jni.cc from $jniUrl" }
 
     [void](Assert-OptionalSha256 -Path $ffTar -Label "FFmpeg-$FfmpegTag.tar.gz" -Expected $ExpectedFfmpegTarSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
@@ -156,28 +186,15 @@ if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
     $jniDestRoot = Join-Path $repoAndroid "app\src\main\jniLibs"
     $strip = Join-Path $ndkBin "llvm-strip.exe"
     $stagedArtifacts = @()
-    $forbiddenGplMarkers = @(
-        "--enable-gpl",
-        "--enable-nonfree",
-        "-Dgpl=true",
-        "libx264",
-        "x264_encoder_open",
-        "libx265",
-        "x265_encoder_open",
-        "librubberband",
-        "rubberband_new",
-        "libfdk_aac",
-        "aacEncoder_Open",
-        "fdk-aac",
-        "libdvdcss",
-        "dvdcss_open",
-        "libvidstab",
-        "libxvid",
-        "libdavs2",
-        "libxavs2",
-        "libfrei0r",
-        "This build of mpv is licensed under the GPL"
-    )
+    $gplMarkersPath = Join-Path $PSScriptRoot "gpl-prohibited-markers.json"
+    if (-not (Test-Path -LiteralPath $gplMarkersPath -PathType Leaf)) {
+        throw "Missing canonical GPL marker configuration: $gplMarkersPath"
+    }
+    $gplMarkersConfig = Get-Content -LiteralPath $gplMarkersPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $forbiddenGplMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
+    if ($forbiddenGplMarkers.Count -eq 0) {
+        throw "Empty forbidden_gpl_markers in $gplMarkersPath"
+    }
 
     try {
         foreach ($t in $targets) {

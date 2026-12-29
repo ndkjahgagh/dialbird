@@ -71,7 +71,7 @@ import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
-private suspend fun LazyListState.revealReorderedRow(index: Int, key: String) {
+internal suspend fun LazyListState.revealReorderedRow(index: Int, key: String) {
     val viewport = layoutInfo
     val row = viewport.visibleItemsInfo.firstOrNull { it.key == key && it.index == index }
     if (row == null || row.offset < viewport.viewportStartOffset ||
@@ -218,6 +218,7 @@ internal fun BrowseGroupsAndOrderDialog(
             }
         },
     ) {
+        val groupList = rememberLazyListState()
         var dialogReorderTarget by remember(activeReorderGroup) { mutableStateOf<ReorderFocusTarget?>(null) }
         val dialogReorderFocus = remember { FocusRequester() }
         if (activeReorderGroup != null) {
@@ -282,7 +283,7 @@ internal fun BrowseGroupsAndOrderDialog(
                             )
                             DialbirdActionPill(
                                 label = "↑",
-                                enabled = canUp,
+                                enabled = canUp && !state.isMutationRestricted,
                                 focusRequester = upReq,
                                 maxLines = 1,
                                 contentDescription = moveUpDesc,
@@ -292,7 +293,7 @@ internal fun BrowseGroupsAndOrderDialog(
                             }
                             DialbirdActionPill(
                                 label = "↓",
-                                enabled = canDown,
+                                enabled = canDown && !state.isMutationRestricted,
                                 focusRequester = downReq,
                                 maxLines = 1,
                                 contentDescription = moveDownDesc,
@@ -305,12 +306,13 @@ internal fun BrowseGroupsAndOrderDialog(
                 }
             }
         } else {
-            val groupList = rememberLazyListState()
             var pendingVisibility by remember(state.activeProfile.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
             LaunchedEffect(pendingVisibility, filteredGroupNames, foldedHiddenGroups, state.buckets) {
                 val (name, hidden) = pendingVisibility ?: return@LaunchedEffect
+                // Wait for the hidden-group projection update; only require bucket absence when hiding,
+                // because unhiding a group whose channels are all filtered out never adds it to state.buckets.
                 if ((CatalogSortPolicy.foldGroupKey(name) in foldedHiddenGroups) != hidden ||
-                    (name in state.buckets) == hidden
+                    (hidden && name in state.buckets)
                 ) return@LaunchedEffect
                 val index = filteredGroupNames.indexOf(name)
                 if (index >= 0) {
@@ -440,6 +442,7 @@ internal fun BrowseGroupsAndOrderDialog(
                                 if (visibleGroupCount > 1) {
                                     DialbirdActionPill(
                                         label = stringResource(Res.string.browse_order),
+                                        enabled = !state.isMutationRestricted,
                                         focusRequester = groupFocusRestore.rememberRequester("grp_$grp"),
                                         contentDescription = reorderDesc,
                                     ) {

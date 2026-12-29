@@ -591,9 +591,7 @@ internal class RecordingRun(
                     service.tasks.remove(id)
                     RecordingService.running.remove(id)
                     if (service.tasks.isEmpty()) {
-                        service.timeoutStopJob?.cancel()
-                        service.timeoutStopJob = null
-                        service.stopForegroundAndSelfOnce(maxOf(service.lastStartId, service.maxTimedOutStartId))
+                        service.stopIfIdle()
                     } else {
                         service.getSystemService(NotificationManager::class.java)
                             .notify(RecordingService.NOTIFICATION, service.buildRecordingNotification())

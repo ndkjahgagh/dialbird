@@ -12,15 +12,18 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.net.URI
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -60,6 +63,10 @@ object WindowsRecordingStorage {
 
     private val activeInProcessLocks = ConcurrentHashMap.newKeySet<String>()
     private val lockCheckMutex = Any()
+    private val companionVaultLocks = ConcurrentHashMap<String, Any>()
+    private val lockTokenRandom = SecureRandom()
+    private const val LOCK_TOKEN_BYTES = 16
+    private const val MAX_POSIX_LOCK_ACQUIRE_ATTEMPTS = 5
     private val companionJson = Json { ignoreUnknownKeys = true }
     private val MEDIA_BYTE_EXTENSIONS = setOf("ts", "mp4", "m4s")
     private val TERMINAL_MEDIA_CACHE_STATUSES = setOf(
@@ -155,41 +162,74 @@ object WindowsRecordingStorage {
             if (!activeInProcessLocks.add(key)) {
                 return RecordingLockAcquireResult.AlreadyHeld
             }
-            var channel: FileChannel? = null
-            return try {
-                channel = FileChannel.open(
-                    lockFile.toPath(),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                )
-                val lock = try {
-                    channel.tryLock()
-                } catch (_: OverlappingFileLockException) {
-                    null
+            val lockPath = lockFile.toPath()
+            val isWindows = com.sun.jna.Platform.isWindows()
+            val maxAttempts = if (isWindows) 1 else MAX_POSIX_LOCK_ACQUIRE_ATTEMPTS
+            var attempt = 0
+            while (attempt < maxAttempts) {
+                attempt++
+                var channel: FileChannel? = null
+                var lock: FileLock? = null
+                try {
+                    channel = FileChannel.open(
+                        lockPath,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                    )
+                    lock = try {
+                        channel.tryLock()
+                    } catch (_: OverlappingFileLockException) {
+                        null
+                    } catch (t: Throwable) {
+                        runCatching { channel.close() }
+                        activeInProcessLocks.remove(key)
+                        return RecordingLockAcquireResult.IoError(
+                            "Failed to acquire file lock ${lockFile.absolutePath}: ${t.message}",
+                            t,
+                        )
+                    }
+                    if (lock == null) {
+                        runCatching { channel.close() }
+                        activeInProcessLocks.remove(key)
+                        return RecordingLockAcquireResult.AlreadyHeld
+                    }
+                    if (!isWindows && !verifyPosixLockPathIdentity(channel, lockPath)) {
+                        // Another process unlinked/replaced the lock inode before tryLock() completed; retry on the new path.
+                        runCatching { lock.release() }
+                        runCatching { channel.close() }
+                        continue
+                    }
+                    return RecordingLockAcquireResult.Acquired(ActiveRecordingLock(channel, lock, key))
                 } catch (t: Throwable) {
-                    runCatching { channel.close() }
+                    runCatching { lock?.release() }
+                    runCatching { channel?.close() }
                     activeInProcessLocks.remove(key)
                     return RecordingLockAcquireResult.IoError(
-                        "Failed to acquire file lock ${lockFile.absolutePath}: ${t.message}",
+                        "Failed to open lock file ${lockFile.absolutePath}: ${t.message}",
                         t,
                     )
                 }
-                if (lock == null) {
-                    runCatching { channel.close() }
-                    activeInProcessLocks.remove(key)
-                    RecordingLockAcquireResult.AlreadyHeld
-                } else {
-                    RecordingLockAcquireResult.Acquired(ActiveRecordingLock(channel, lock, key))
-                }
-            } catch (t: Throwable) {
-                runCatching { channel?.close() }
-                activeInProcessLocks.remove(key)
-                RecordingLockAcquireResult.IoError(
-                    "Failed to open lock file ${lockFile.absolutePath}: ${t.message}",
-                    t,
-                )
             }
+            activeInProcessLocks.remove(key)
+            return RecordingLockAcquireResult.AlreadyHeld
         }
+    }
+
+    /**
+     * On POSIX (Linux/macOS), verifies that our locked [FileChannel] still backs the directory entry at
+     * [lockPath] by writing a unique token to the locked descriptor and reading [lockPath] back from disk.
+     * Prevents split-inode dual-capture races if another process unlinked the old inode between `open()` and `tryLock()`.
+     */
+    private fun verifyPosixLockPathIdentity(channel: FileChannel, lockPath: Path): Boolean {
+        val token = ByteArray(LOCK_TOKEN_BYTES).also { lockTokenRandom.nextBytes(it) }
+        channel.position(0L)
+        val buf = ByteBuffer.wrap(token)
+        while (buf.hasRemaining()) {
+            channel.write(buf)
+        }
+        channel.truncate(token.size.toLong())
+        val onDisk = runCatching { Files.readAllBytes(lockPath) }.getOrNull()
+        return onDisk != null && onDisk.contentEquals(token)
     }
 
     fun tryAcquireRecordingLock(paths: WindowsPlatformPaths, recordingId: String): ActiveRecordingLock? =
@@ -216,6 +256,8 @@ object WindowsRecordingStorage {
                         true
                     }
                 }
+            } catch (_: NoSuchFileException) {
+                false
             } catch (_: Throwable) {
                 // Sharing violation / lock contention on Windows indicates active holder.
                 true
@@ -278,8 +320,33 @@ object WindowsRecordingStorage {
         synchronized(lockCheckMutex) {
             if (key in activeInProcessLocks) return false
             if (!lockFile.isFile) return false
+            val lockPath = lockFile.toPath()
+            if (!com.sun.jna.Platform.isWindows()) {
+                return try {
+                    FileChannel.open(lockPath, StandardOpenOption.WRITE).use { channel ->
+                        val lock = try {
+                            channel.tryLock()
+                        } catch (_: OverlappingFileLockException) {
+                            null
+                        } ?: return false
+                        try {
+                            // Verify our locked inode is still the path entry and unlink while STILL holding
+                            // the flock so no concurrent acquirer can lock an unlinked inode unnoticed.
+                            if (!verifyPosixLockPathIdentity(channel, lockPath)) {
+                                false
+                            } else {
+                                Files.deleteIfExists(lockPath)
+                            }
+                        } finally {
+                            runCatching { lock.release() }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    false
+                }
+            }
             val unlocked = try {
-                FileChannel.open(lockFile.toPath(), StandardOpenOption.WRITE).use { channel ->
+                FileChannel.open(lockPath, StandardOpenOption.WRITE).use { channel ->
                     val lock = try {
                         channel.tryLock()
                     } catch (_: OverlappingFileLockException) {
@@ -347,6 +414,39 @@ object WindowsRecordingStorage {
         return File(File(paths.dvrLogsDir, "companion-streams"), "$recordingId.json")
     }
 
+    /**
+     * Serializes validation, quarantine, and vault I/O on [vaultFile] across threads and OS processes
+     * using a dedicated `.op.lock` sidecar (distinct from `DesktopCredentialStore`'s internal `.lock`
+     * so acquiring this outer lock never triggers `OverlappingFileLockException` inside the same JVM).
+     */
+    private inline fun <T> withCompanionVaultLock(
+        vaultFile: File,
+        createDir: Boolean,
+        block: () -> T,
+    ): T {
+        val parent = vaultFile.parentFile
+        if (createDir && parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val lockKey = runCatching { vaultFile.canonicalPath }.getOrElse { vaultFile.absolutePath }
+        val inProcessLock = companionVaultLocks.computeIfAbsent(lockKey) { Any() }
+        synchronized(inProcessLock) {
+            if (parent == null || !parent.isDirectory) {
+                return block()
+            }
+            val opLockFile = File(parent, ".${vaultFile.name}.op.lock")
+            return FileChannel.open(
+                opLockFile.toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+            ).use { channel ->
+                channel.lock().use {
+                    block()
+                }
+            }
+        }
+    }
+
     private fun isEncryptedVaultFile(file: File): Boolean {
         if (!file.isFile) return false
         val raw = file.readText(Charsets.UTF_8) // An I/O failure must never be mistaken for a corrupt envelope.
@@ -358,14 +458,17 @@ object WindowsRecordingStorage {
     }
 
     private fun quarantineMalformedVault(file: File) {
-        if (!file.exists()) return
+        if (!file.isFile) return
         val backup = File(file.parentFile, ".${file.name}.corrupt.${System.nanoTime()}")
-        java.nio.file.Files.move(file.toPath(), backup.toPath())
+        runCatching {
+            Files.move(file.toPath(), backup.toPath())
+        }
     }
 
     private fun deleteSidecarVaultFiles(file: File) {
         val parent = file.parentFile ?: return
         runCatching { File(parent, ".${file.name}.lock").delete() }
+        runCatching { File(parent, ".${file.name}.op.lock").delete() }
         runCatching { File(parent, ".${file.name}.key").delete() }
     }
 
@@ -389,16 +492,18 @@ object WindowsRecordingStorage {
     ) {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         val vaultFile = sharedCompanionVaultFile(paths, createDir = true)
-        if (vaultFile.isFile && !isEncryptedVaultFile(vaultFile)) {
-            // Remove any corrupted/unencrypted file before writing the encrypted shared vault envelope.
-            quarantineMalformedVault(vaultFile)
-        }
         val payload = CompanionStreamFallback(streamUrl = streamUrl, userAgent = userAgent, sourceId = sourceId)
         val encoded = companionJson.encodeToString(CompanionStreamFallback.serializer(), payload)
-        vaultBackend.write(vaultFile, recordingId, encoded)
-        if (!isEncryptedVaultFile(vaultFile)) {
-            quarantineMalformedVault(vaultFile)
-            throw IllegalStateException("Companion stream fallback was not persisted as an encrypted vault envelope")
+        withCompanionVaultLock(vaultFile, createDir = true) {
+            if (vaultFile.isFile && !isEncryptedVaultFile(vaultFile)) {
+                // Remove any corrupted/unencrypted file before writing the encrypted shared vault envelope.
+                quarantineMalformedVault(vaultFile)
+            }
+            vaultBackend.write(vaultFile, recordingId, encoded)
+            if (!isEncryptedVaultFile(vaultFile)) {
+                quarantineMalformedVault(vaultFile)
+                throw IllegalStateException("Companion stream fallback was not persisted as an encrypted vault envelope")
+            }
         }
         // Clean up any legacy per-recording file superseded by the shared vault entry.
         val legacyFile = legacyCompanionStreamFile(paths, recordingId)
@@ -418,15 +523,19 @@ object WindowsRecordingStorage {
     ): CompanionStreamFallback? {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return null
         val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
-        if (vaultFile.isFile) {
-            if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return null }) {
-                quarantineMalformedVault(vaultFile)
-            } else {
-                val fromShared = runCatching {
-                    val raw = vaultBackend.read(vaultFile, recordingId) ?: return@runCatching null
-                    companionJson.decodeFromString(CompanionStreamFallback.serializer(), raw)
-                }.getOrNull()
-                if (fromShared != null) return fromShared
+        if (vaultFile.parentFile?.isDirectory == true) {
+            withCompanionVaultLock(vaultFile, createDir = false) {
+                if (vaultFile.isFile) {
+                    if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return null }) {
+                        quarantineMalformedVault(vaultFile)
+                    } else {
+                        val fromShared = runCatching {
+                            val raw = vaultBackend.read(vaultFile, recordingId) ?: return@runCatching null
+                            companionJson.decodeFromString(CompanionStreamFallback.serializer(), raw)
+                        }.getOrNull()
+                        if (fromShared != null) return fromShared
+                    }
+                }
             }
         }
         // Backward-compatible read fallback for legacy per-recording `<id>.json` files.
@@ -447,11 +556,15 @@ object WindowsRecordingStorage {
     fun deleteCompanionStreamFallback(paths: WindowsPlatformPaths, recordingId: String) {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return
         val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
-        if (vaultFile.isFile) {
-            if (runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return }) {
-                runCatching { DesktopVaultBackend.delete(vaultFile, recordingId) }
-            } else {
-                quarantineMalformedVault(vaultFile)
+        if (vaultFile.parentFile?.isDirectory == true) {
+            withCompanionVaultLock(vaultFile, createDir = false) {
+                if (vaultFile.isFile) {
+                    if (runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return }) {
+                        runCatching { DesktopVaultBackend.delete(vaultFile, recordingId) }
+                    } else {
+                        quarantineMalformedVault(vaultFile)
+                    }
+                }
             }
         }
         // Also delete any legacy per-recording file and its sidecar lock/key files.
@@ -474,16 +587,18 @@ object WindowsRecordingStorage {
         if (!dir.isDirectory) return 0
         var pruned = 0
         val vaultFile = File(dir, SHARED_COMPANION_VAULT_FILE_NAME)
-        if (vaultFile.isFile) {
-            if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return 0 }) {
-                quarantineMalformedVault(vaultFile)
-            } else {
-                runCatching {
-                    val store = DesktopCredentialStore(vaultFile)
-                    val staleKeys = store.allExtraEpgUrls().keys.filter { it !in activeOrPendingIds }
-                    if (staleKeys.isNotEmpty()) {
-                        store.setExtraEpgUrlsBatch(staleKeys.associateWith { "" })
-                        pruned += staleKeys.size
+        withCompanionVaultLock(vaultFile, createDir = false) {
+            if (vaultFile.isFile) {
+                if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return 0 }) {
+                    quarantineMalformedVault(vaultFile)
+                } else {
+                    runCatching {
+                        val store = DesktopCredentialStore(vaultFile)
+                        val staleKeys = store.allExtraEpgUrls().keys.filter { it !in activeOrPendingIds }
+                        if (staleKeys.isNotEmpty()) {
+                            store.setExtraEpgUrlsBatch(staleKeys.associateWith { "" })
+                            pruned += staleKeys.size
+                        }
                     }
                 }
             }

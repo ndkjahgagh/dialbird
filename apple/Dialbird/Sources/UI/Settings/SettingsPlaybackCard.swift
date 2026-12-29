@@ -321,11 +321,10 @@ extension SettingsView {
                 .font(DialbirdTheme.font(11))
                 .foregroundStyle(theme.textMuted)
             Picker(model.loc("settings_afr_title"), selection: Binding(
-                get: { st.afrMode },
+                get: { st.afrMode == .off ? AfrMode.off : AfrMode.alwaysMatch },
                 set: { model.setAfrMode($0) }
             )) {
                 Text(model.loc("player_afr_off")).tag(AfrMode.off)
-                Text(model.loc("player_afr_seamless_only")).tag(AfrMode.seamlessOnly)
                 Text(model.loc("player_afr_always_match")).tag(AfrMode.alwaysMatch)
             }
             .pickerStyle(.segmented)

@@ -40,6 +40,7 @@ struct TopShelfSnapshot: Codable, Equatable, Sendable {
     var continueWatching: [TopShelfResumeEntry]
     var updatedAtEpochSec: Int64
     var hasFavorites: Bool? = nil
+    var sportsEnabled: Bool? = nil
 }
 
 /// Swift-friendly channel-grouping choice avoiding direct SKIE nested-protocol type spellings in UI code.
@@ -122,6 +123,10 @@ final class AppModel {
         playbackEngine.isMpvBackendActive(slotId: 0)
     }
 
+    var isPictureAdjustmentsAvailableOnPrimarySlot: Bool {
+        playbackEngine.isPictureAdjustmentsAvailable(slotId: 0)
+    }
+
     private var pipRevision: UInt64 = 0
     var isPictureInPictureAvailable: Bool {
         _ = pipRevision
@@ -195,11 +200,24 @@ final class AppModel {
     @ObservationIgnored nonisolated(unsafe) private var companionRefreshTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var toastDismissWork: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var topShelfPersistWork: Task<Void, Never>?
+    private enum PendingVodDeepLink: Equatable {
+        case jellyfin(targetId: String, enqueuedUptime: TimeInterval)
+        case iptvVod(key: String, enqueuedUptime: TimeInterval)
+
+        var enqueuedUptime: TimeInterval {
+            switch self {
+            case .jellyfin(_, let t), .iptvVod(_, let t): return t
+            }
+        }
+    }
+
     private var lastAppliedLanguageTag: String?
     private var lastPlexArtworkAuthSignature: String?
     private var lastTopShelfKey: TopShelfSnapshot?
+    private var lastTopShelfSportsSyncKey: String?
     private var lastJellyfinArtworkSignature: String?
     private var lastShelfChannels: AppleTopShelfChannels?
+    @ObservationIgnored private var pendingVodDeepLink: PendingVodDeepLink?
 
     var store: DialbirdStore { container.store }
 
@@ -221,7 +239,7 @@ final class AppModel {
         self.companionClient = companion
         let engine = ApplePlaybackEngine()
         self.playbackEngine = engine
-        let downloadManager = AppleVodDownloadManager()
+        let downloadManager = AppleVodDownloadManager.shared
         self.vodDownloadManager = downloadManager
         let syncBridge = AppleUserSyncBridge()
         self.userSyncBridge = syncBridge
@@ -519,16 +537,21 @@ final class AppModel {
         let targetId = query["id"] ?? url.pathComponents.dropFirst().first ?? ""
         switch host {
         case "channel":
+            pendingVodDeepLink = nil
             if !targetId.isEmpty { store.handleDeepLinkChannel(channelId: targetId) }
         case "replay":
+            pendingVodDeepLink = nil
             if !targetId.isEmpty { store.handleDeepLinkReplay(replayId: targetId) }
         case "recording":
+            pendingVodDeepLink = nil
             if !targetId.isEmpty { store.handleDeepLinkRecording(recordingId: targetId) }
         case "catchup":
+            pendingVodDeepLink = nil
             if let ch = query["channelId"], let startSec = query["startSec"].flatMap(Int64.init) {
                 store.handleDeepLinkCatchup(channelId: ch, startEpochSec: startSec)
             }
         case "plex":
+            pendingVodDeepLink = nil
             let segments = url.pathComponents.filter { $0 != "/" }
             let machineId = query["serverMachineId"] ?? (segments.count >= 2 ? segments[0] : _latestUiState.plex.serverMachineId)
             let ratingKey = query["ratingKey"] ?? (segments.count >= 2 ? segments[1] : targetId)
@@ -536,47 +559,91 @@ final class AppModel {
                 store.openPlexDeepLink(serverMachineId: machineId, ratingKey: ratingKey)
             }
         case "offline_vod":
+            pendingVodDeepLink = nil
             if !targetId.isEmpty {
                 store.handleDeepLinkOfflineVod(downloadId: targetId)
             }
         case "jellyfin":
             if !targetId.isEmpty {
-                let st = _latestUiState
-                let externalRules = ParentalGate.shared.forExternalLauncher(rules: st.effectiveParentRules)
-                if !st.enabledModules.jellyfin || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
-                    store.selectSection(section: .settings)
-                } else if let cw = st.unifiedContinueWatching.first(where: {
-                    $0.source == .jellyfin && ($0.jellyfinItem?.id == targetId || $0.key == "jellyfin:\(targetId)")
-                }) {
-                    store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
-                } else if let item = st.jellyfin.resumeItems.first(where: { $0.id == targetId }) {
-                    store.openJellyfinPlayback(
-                        item: item,
-                        nextEpisode: nil,
-                        episodeQueue: [],
-                        startOver: false,
-                        forceTranscode: false,
-                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                    )
+                pendingVodDeepLink = .jellyfin(
+                    targetId: targetId,
+                    enqueuedUptime: ProcessInfo.processInfo.systemUptime
+                )
+                if !tryFulfillPendingVodDeepLink(with: _latestUiState) {
+                    _ = store.refreshUnifiedContinueWatching()
+                    if _latestUiState.jellyfin.isConfigured && _latestUiState.jellyfin.resumeItems.isEmpty {
+                        store.loadJellyfinHome(forceRefresh: false)
+                    }
                 }
             }
         case "vod", "iptv_vod":
             let key = query["key"] ?? targetId
             if !key.isEmpty {
-                let st = _latestUiState
-                let externalRules = ParentalGate.shared.forExternalLauncher(rules: st.effectiveParentRules)
-                if !st.enabledModules.iptvVod || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
-                    store.selectSection(section: .settings)
-                } else if let cw = st.unifiedContinueWatching.first(where: {
-                    $0.source == .iptvVod && ($0.key == key || $0.progressEntity?.itemId == key)
-                }) {
-                    store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
+                pendingVodDeepLink = .iptvVod(
+                    key: key,
+                    enqueuedUptime: ProcessInfo.processInfo.systemUptime
+                )
+                if !tryFulfillPendingVodDeepLink(with: _latestUiState) {
+                    _ = store.refreshUnifiedContinueWatching()
                 }
             }
         case "home":
+            pendingVodDeepLink = nil
             store.selectSection(section: .home)
         default:
             break
+        }
+    }
+
+    @discardableResult
+    private func tryFulfillPendingVodDeepLink(with st: MainUiState) -> Bool {
+        guard let pending = pendingVodDeepLink else { return false }
+        if ProcessInfo.processInfo.systemUptime - pending.enqueuedUptime > 30.0 {
+            pendingVodDeepLink = nil
+            return false
+        }
+        let externalRules = ParentalGate.shared.forExternalLauncher(rules: st.effectiveParentRules)
+        switch pending {
+        case .jellyfin(let targetId, _):
+            if !st.enabledModules.jellyfin || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
+                pendingVodDeepLink = nil
+                store.selectSection(section: .settings)
+                return true
+            }
+            if let cw = st.unifiedContinueWatching.first(where: {
+                $0.source == .jellyfin && ($0.jellyfinItem?.id == targetId || $0.key == "jellyfin:\(targetId)")
+            }) {
+                pendingVodDeepLink = nil
+                store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
+                return true
+            }
+            if let item = st.jellyfin.resumeItems.first(where: { $0.id == targetId }) {
+                pendingVodDeepLink = nil
+                store.openJellyfinPlayback(
+                    item: item,
+                    nextEpisode: nil,
+                    episodeQueue: [],
+                    startOver: false,
+                    forceTranscode: false,
+                    overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                )
+                return true
+            }
+            return false
+        case .iptvVod(let key, _):
+            if !st.enabledModules.iptvVod || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
+                pendingVodDeepLink = nil
+                store.selectSection(section: .settings)
+                return true
+            }
+            if let cw = st.unifiedContinueWatching.first(where: {
+                $0.source == .iptvVod && ($0.key == key || $0.progressEntity?.itemId == key)
+            }) {
+                pendingVodDeepLink = nil
+                store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
+                return true
+            }
+            return false
         }
     }
 
@@ -586,6 +653,7 @@ final class AppModel {
         guard let server = companionClient.currentServer else {
             companionStatus = nil
             companionRecordingsRaw = []
+            AppleDvrBridge.pruneOrphanedReceipts(retainingIds: Set(_latestUiState.recordings.map(\.id)))
             return
         }
         let requestedProfileId = _latestUiState.activeProfile.id
@@ -601,6 +669,8 @@ final class AppModel {
                 // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
                 let mapped: [Recording] = recs.map(Self.toRecording(from:))
                 try? await self.container.reconcileCompanionRecordings(items: mapped)
+                let activeIds = Set(recs.map(\.id)).union(self._latestUiState.recordings.map(\.id))
+                AppleDvrBridge.pruneOrphanedReceipts(retainingIds: activeIds)
             }
         }
     }
@@ -987,7 +1057,7 @@ final class AppModel {
     }
 
     func savedGuideSearches() -> [SavedGuideSearch] {
-        container.savedGuideSearches.list(owner: uiState.activeProfile.id)
+        container.savedGuideSearches.list(owner: catalogSlice.activeProfileId)
     }
 
     @discardableResult
@@ -1005,18 +1075,18 @@ final class AppModel {
             time: time,
             excludeRecorded: excludeRecorded
         )
-        return container.savedGuideSearches.save(owner: uiState.activeProfile.id, search: search)
+        return container.savedGuideSearches.save(owner: currentState.activeProfile.id, search: search)
     }
 
     @discardableResult
     func removeGuideSearch(_ search: SavedGuideSearch) -> Bool {
-        container.savedGuideSearches.remove(owner: uiState.activeProfile.id, search: search)
+        container.savedGuideSearches.remove(owner: currentState.activeProfile.id, search: search)
     }
 
     func runSavedGuideSearch(_ search: SavedGuideSearch, limit: Int = 150) async -> [EpgSearchResult] {
         do {
             return try await container.runSavedGuideSearch(
-                owner: uiState.activeProfile.id,
+                owner: currentState.activeProfile.id,
                 search: search,
                 limit: Int32(max(1, limit))
             )
@@ -1267,6 +1337,13 @@ final class AppModel {
                 if nextJellyfin != self.jellyfinSlice { self.jellyfinSlice = nextJellyfin }
                 let nextSettings = AppleSettingsSlice(state: state)
                 if nextSettings != self.settingsSlice { self.settingsSlice = nextSettings }
+                let syncedOfflineCapGb = Int(state.offlineMaxStorageGb)
+                if self.offlineStorageCapGb != syncedOfflineCapGb {
+                    self.offlineStorageCapGb = syncedOfflineCapGb
+                }
+                if self.pendingVodDeepLink != nil {
+                    _ = self.tryFulfillPendingVodDeepLink(with: state)
+                }
                 #if os(tvOS)
                 if state.hasLoadedCatalog && !UserDefaults.standard.bool(forKey: Self.catalogInitializedKey) {
                     UserDefaults.standard.set(true, forKey: Self.catalogInitializedKey)
@@ -1328,6 +1405,12 @@ final class AppModel {
                     previousCatalog.effectiveParentRules != nextCatalog.effectiveParentRules
                 if shelfChanged { self.lastShelfChannels = nil }
                 self.scheduleTopShelfSnapshotUpdate(from: state)
+                let sportsSyncKey = "\(state.enabledModules.effectiveSports)|\(state.effectiveParentRules.enabled)|\(state.effectiveParentRules.restricted)|\(state.scoreAlertsSpoilerSafe)|\(state.appLanguageTag)"
+                if changes.sports || sportsSyncKey != self.lastTopShelfSportsSyncKey {
+                    self.lastTopShelfSportsSyncKey = sportsSyncKey
+                    let liveGames = state.enabledModules.effectiveSports ? state.games.filter { $0.isLive } : []
+                    self.syncTopShelfSports(games: liveGames)
+                }
                 #endif
             }
         }
@@ -1440,7 +1523,8 @@ final class AppModel {
             favoriteChannels: favEntries,
             continueWatching: resumeEntries,
             updatedAtEpochSec: 0,
-            hasFavorites: shelfChannels.hasFavorites
+            hasFavorites: shelfChannels.hasFavorites,
+            sportsEnabled: !restricted && mods.effectiveSports
         )
         guard lastTopShelfKey != content else { return }
         lastTopShelfKey = content

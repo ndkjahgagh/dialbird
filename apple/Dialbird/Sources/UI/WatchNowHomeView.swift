@@ -568,7 +568,7 @@ struct WatchNowHomeView: View {
                     }
                 }
                 Spacer()
-                if !st.isKidsModeRestricted {
+                if !st.isMutationRestricted {
                     Button {
                         model.store.setSimpleTvMode(enabled: false)
                     } label: {

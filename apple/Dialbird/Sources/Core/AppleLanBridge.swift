@@ -121,6 +121,46 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         return content
     }
 
+    private func primaryLanBroadcastInterface() -> (ifIndex: UInt32, directedBroadcast: in_addr_t?)? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+            return nil
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var fallback: (ifIndex: UInt32, directedBroadcast: in_addr_t?)?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            let ifIndex = if_nametoindex(current.pointee.ifa_name)
+            guard ifIndex != 0 else { continue }
+            var directedBroadcast: in_addr_t?
+            if let netmask = current.pointee.ifa_netmask,
+               netmask.pointee.sa_family == UInt8(AF_INET) {
+                let ipRaw = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                let maskRaw = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                if maskRaw != 0 && maskRaw != UInt32.max {
+                    directedBroadcast = (ipRaw & maskRaw) | ~maskRaw
+                }
+            }
+            let name = String(cString: current.pointee.ifa_name)
+            if name == "en0" || name == "en1" {
+                return (ifIndex, directedBroadcast)
+            }
+            if fallback == nil {
+                fallback = (ifIndex, directedBroadcast)
+            }
+        }
+        return fallback
+    }
+
     func discoverSharingTvs() -> [DiscoveredCloneTv] {
         var found: [DiscoveredCompanionCloneKey: DiscoveredCloneTv] = [:]
         let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -130,27 +170,45 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         var broadcast: Int32 = 1
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
 
-        var tv = timeval(tv_sec: 0, tv_usec: 600_000)
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let lanIf = primaryLanBroadcastInterface()
+        if var boundIf = lanIf?.ifIndex, boundIf != 0 {
+            _ = setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &boundIf, socklen_t(MemoryLayout<UInt32>.size))
+        }
 
-        var destAddr = sockaddr_in()
-        destAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        destAddr.sin_family = sa_family_t(AF_INET)
-        destAddr.sin_port = UInt16(LanTvCloneClient.shared.DISCOVERY_PORT).bigEndian
-        destAddr.sin_addr.s_addr = INADDR_BROADCAST
+        var targets: [in_addr_t] = []
+        if let directed = lanIf?.directedBroadcast, directed != INADDR_BROADCAST {
+            targets.append(directed)
+        }
+        targets.append(INADDR_BROADCAST)
 
         let probeBytes = Array(LanTvCloneClient.shared.DISCOVERY_QUERY.utf8)
-        _ = probeBytes.withUnsafeBytes { raw in
-            withUnsafePointer(to: &destAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    sendto(sock, raw.baseAddress, probeBytes.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let discoveryPort = UInt16(LanTvCloneClient.shared.DISCOVERY_PORT).bigEndian
+        for targetAddr in targets {
+            var destAddr = sockaddr_in()
+            destAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            destAddr.sin_family = sa_family_t(AF_INET)
+            destAddr.sin_port = discoveryPort
+            destAddr.sin_addr.s_addr = targetAddr
+            _ = probeBytes.withUnsafeBytes { raw in
+                withUnsafePointer(to: &destAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        sendto(sock, raw.baseAddress, probeBytes.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
             }
         }
 
         let deadline = Date().addingTimeInterval(1.2)
         var buf = [UInt8](repeating: 0, count: 1024)
-        while Date() < deadline {
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            let sliceSec = min(remaining, 0.6)
+            let sec = Int(sliceSec)
+            let usec = Int32(max(1, Int((sliceSec - Double(sec)) * 1_000_000)))
+            var tv = timeval(tv_sec: __darwin_time_t(sec), tv_usec: __darwin_suseconds_t(usec))
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
             var sender = sockaddr_in()
             var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let received = withUnsafeMutablePointer(to: &sender) { ptr in
@@ -158,7 +216,16 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
                     recvfrom(sock, &buf, buf.count, 0, saPtr, &senderLen)
                 }
             }
-            if received <= 0 { break }
+            if received < 0 {
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                    continue
+                }
+                break
+            }
+            if received == 0 {
+                continue
+            }
             let payload = String(bytes: buf.prefix(received), encoding: .utf8) ?? ""
             var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             inet_ntop(AF_INET, &sender.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))

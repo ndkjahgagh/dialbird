@@ -22,6 +22,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.Locale
 
 private const val GROWING_POLL_INTERVAL_MS = 250L
 // Tolerate long upstream provider stalls while capture remains ACTIVE; close() cancels immediately.
@@ -919,26 +920,35 @@ class PlexSmbMedia3DataSource(
             )
         } ?: throw IOException("Plex SMB credentials or LAN host not configured")
 
-        val session = if (sessionPool != null) {
+        val (session, fileLen) = if (sessionPool != null) {
             val routeKey = "${SmbRecordingStorage.computeTargetId(targetCfg).orEmpty()}|${parsed.relativePath}"
             val lease = sessionPool.acquire(routeKey, targetCfg, parsed.relativePath)
-            val fileLen = lease.session.fileLength
-            if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
+            val len = if (lease.reused) {
+                try {
+                    lease.session.refreshFileLength()
+                } catch (failure: Throwable) {
+                    lease.markBroken()
+                    runCatching { lease.close() }
+                    throw failure
+                }
+            } else {
+                lease.session.fileLength
+            }
+            if (dataSpec.position < 0L || (len >= 0L && dataSpec.position > len)) {
                 runCatching { lease.close() }
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
             activeLease = lease
-            lease.session
+            lease.session to len
         } else {
             val openedSession = sessionOpener(targetCfg, parsed.relativePath)
-            val fileLen = openedSession.fileLength
-            if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
+            val len = openedSession.fileLength
+            if (dataSpec.position < 0L || (len >= 0L && dataSpec.position > len)) {
                 runCatching { openedSession.close() }
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
-            openedSession
+            openedSession to len
         }
-        val fileLen = session.fileLength
         readSession = session
         readAhead.reset()
         currentOffset = dataSpec.position
@@ -1051,7 +1061,7 @@ class PlexSmbMedia3DataSource(
             val authorizedPlexHosts = buildSet {
                 plexConfig?.smbHostOverride?.trim()
                     ?.takeIf { it.isNotEmpty() && LanHostAddressPolicy.isAllowedLanHostString(it) }
-                    ?.let { add(it.lowercase()) }
+                    ?.let { add(it.lowercase(Locale.ROOT)) }
                 for (rawUrl in plexConfig?.lanBaseUrls.orEmpty() + plexConfig?.tailscaleBaseUrls.orEmpty()) {
                     val parsedHost = rawUrl.trim().toParsedHttpUrlOrNull()?.host.orEmpty()
                     if (parsedHost.isEmpty()) continue
@@ -1062,7 +1072,7 @@ class PlexSmbMedia3DataSource(
                         parsedHost
                     }
                     if (LanHostAddressPolicy.isAllowedLanHostString(candidate)) {
-                        add(candidate.lowercase())
+                        add(candidate.lowercase(Locale.ROOT))
                     }
                 }
             }
@@ -1074,7 +1084,7 @@ class PlexSmbMedia3DataSource(
             if (cleanUriHost.isNotEmpty()) {
                 if (!LanHostAddressPolicy.isAllowedLanHostString(cleanUriHost)) return null
                 when {
-                    cleanUriHost.lowercase() in authorizedPlexHosts -> {
+                    cleanUriHost.lowercase(Locale.ROOT) in authorizedPlexHosts -> {
                         usePlexTarget = true
                         effectiveHost = cleanUriHost
                     }

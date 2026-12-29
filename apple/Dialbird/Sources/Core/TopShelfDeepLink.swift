@@ -270,6 +270,11 @@ enum TopShelfImageUrlValidator {
         if normalized.contains(":") {
             return true
         }
+        // Reject single-label internal LAN hostnames (e.g., "synology", "dispatcharr")
+        // matching AppleNetworkAddressPolicy.isPrivateOrLanHost.
+        if !normalized.contains(".") {
+            return true
+        }
         return false
     }
 

@@ -25,11 +25,27 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         }
     }
 
-    private static func receiptKey(_ id: String) -> String { "dialbird.dvr.receipt.v1." + id }
+    private static let receiptKeyPrefix = "dialbird.dvr.receipt.v1."
+    private static func receiptKey(_ id: String) -> String { receiptKeyPrefix + id }
 
     private static func remember(_ receipt: Receipt) throws {
         let data = try JSONEncoder().encode(receipt)
         UserDefaults.standard.set(data, forKey: receiptKey(receipt.recordingId))
+    }
+
+    /// Removes orphaned `dialbird.dvr.receipt.v1.<id>` entries whose recording IDs are no longer
+    /// present on the Companion server or in local Room storage.
+    static func pruneOrphanedReceipts(
+        retainingIds: Set<String>,
+        defaults: UserDefaults = .standard
+    ) {
+        let keys = defaults.dictionaryRepresentation().keys
+        for key in keys where key.hasPrefix(receiptKeyPrefix) {
+            let recId = String(key.dropFirst(receiptKeyPrefix.count))
+            if !retainingIds.contains(recId) {
+                defaults.removeObject(forKey: key)
+            }
+        }
     }
 
     static func authorizedOwner(
@@ -123,14 +139,34 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         guard let server = companion.currentServer, !server.serverFingerprint.isEmpty else {
             return AppleResultFactories.shared.dvrScheduleFailed(reason: "Pair a LAN DVR Companion before scheduling.")
         }
+        final class ScheduleCommitGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var timedOut = false
+
+            func markTimedOut() {
+                lock.lock()
+                timedOut = true
+                lock.unlock()
+            }
+
+            func commitIfActive(_ body: () throws -> Void) throws -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !timedOut else { return false }
+                try body()
+                return true
+            }
+        }
         let resultBox = LockedBox<Result<(Recording, [Recording]), Error>>()
+        let commitGate = ScheduleCommitGate()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let originLabel = self.originLabel
         let itemBox = UncheckedSendable(value: item)
-        Task.detached {
+        let scheduleTask = Task.detached {
             defer { semaphore.signal() }
             do {
+                try Task.checkCancellation()
                 let remote = try await companion.scheduleRecording(
                     item: itemBox.value,
                     applyPadding: false,
@@ -138,8 +174,12 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                     originDevice: originLabel,
                     server: server
                 )
+                try Task.checkCancellation()
                 guard companion.currentServer == server else { throw URLError(.cancelled) }
-                try Self.remember(Receipt(remote, server: server))
+                let committed = try commitGate.commitIfActive {
+                    try Self.remember(Receipt(remote, server: server))
+                }
+                guard committed else { throw URLError(.cancelled) }
                 let main = Self.makeRecordingFromCompanion(remote, originDevice: originLabel, localItem: itemBox.value)
                 let appliedTrims = (remote.appliedTrims ?? []).map {
                     Self.makeRecordingFromCompanion($0, originDevice: originLabel)
@@ -152,6 +192,8 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         // Core invokes this on Dispatchers.IO. Wait with a generous bounded ceiling covering
         // both the Companion schedule POST and read-back reconciliation without risking an infinite hang.
         if semaphore.wait(timeout: .now() + 30) == .timedOut {
+            commitGate.markTimedOut()
+            scheduleTask.cancel()
             return AppleResultFactories.shared.dvrScheduleFailed(
                 reason: "Timed out waiting for LAN DVR Companion schedule confirmation.",
                 errorCode: nil
@@ -254,8 +296,9 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             return AppleResultFactories.shared.recordingRemoved()
         }
         let hasSmbPath = !(item.smbRelativePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let isNasSharedOnly = (item.sourceId == Recording.Companion.shared.NAS_SHARED_SOURCE_ID) && hasSmbPath
-        let isExplicitCompanion = (item.originDevice?.localizedCaseInsensitiveContains("Companion") == true)
+        let isNasShared = (item.sourceId == Recording.Companion.shared.NAS_SHARED_SOURCE_ID)
+        let isNasSharedOnly = isNasShared && hasSmbPath
+        let isExplicitCompanion = !isNasShared && (item.originDevice?.localizedCaseInsensitiveContains("Companion") == true)
         // Recordings scheduled from iPhone/iPad/Apple TV store originDevice as the Apple device label
         // ("Apple TV", "iPhone", "iPad"), NOT "Companion". Any non-NAS-shared row (or any row without an
         // SMB path) is managed by the LAN DVR Companion and MUST propagate deletion failures rather than
@@ -374,7 +417,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
            let server = pairedOwner(of: safeId) {
             let companionHasPart0: Bool = {
                 guard smbUrl != nil else { return true }
-                return probeCompanionPart0Exists(recordingId: safeId) == true
+                return probeCompanionPart0Exists(recordingId: safeId, expectedServer: server) == true
             }()
             if companionHasPart0,
                let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0, expectedServer: server) {
@@ -389,7 +432,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                     }
                 } else {
                     let expectedExtra = max(0, min(15, Int(item.failoverCount)))
-                    let extraParts = resolveAdditionalCompanionPartIndices(recordingId: safeId, expectedExtraParts: expectedExtra)
+                    let extraParts = resolveAdditionalCompanionPartIndices(
+                        recordingId: safeId,
+                        expectedExtraParts: expectedExtra,
+                        expectedServer: server
+                    )
                     for idx in extraParts {
                         if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx, expectedServer: server) {
                             uris.append(partUrl)
@@ -406,13 +453,20 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         return uris
     }
 
-    private func probeCompanionPart0Exists(recordingId: String) -> Bool? {
+    private func probeCompanionPart0Exists(
+        recordingId: String,
+        expectedServer: CompanionServerRecord
+    ) -> Bool? {
         let box = LockedBox<Bool>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let task = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
-            if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: 0) {
+            if let exists = await companion.probeRecordingPartExists(
+                id: recordingId,
+                partIndex: 0,
+                expectedServer: expectedServer
+            ) {
                 box.set(exists)
             }
         }
@@ -427,7 +481,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         expectedExtraParts > 0 ? Array(1...expectedExtraParts) : []
     }
 
-    private func resolveAdditionalCompanionPartIndices(recordingId: String, expectedExtraParts: Int) -> [Int] {
+    private func resolveAdditionalCompanionPartIndices(
+        recordingId: String,
+        expectedExtraParts: Int,
+        expectedServer: CompanionServerRecord
+    ) -> [Int] {
         let box = LockedBox<[Int]>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
@@ -436,7 +494,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             var found: [Int] = []
             for idx in 1..<16 {
                 if Task.isCancelled { break }
-                if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: idx) {
+                if let exists = await companion.probeRecordingPartExists(
+                    id: recordingId,
+                    partIndex: idx,
+                    expectedServer: expectedServer
+                ) {
                     if exists {
                         found.append(idx)
                         box.set(found)
@@ -465,7 +527,8 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     func isChasePlayReady(item: Recording) -> Bool {
         if item.sourceId != Recording.Companion.shared.NAS_SHARED_SOURCE_ID,
            !isCompanionReplayLocked(),
-           pairedOwner(of: item.id) != nil &&
+           let safeId = Self.sanitizedRecordingId(item.id),
+           pairedOwner(of: safeId) != nil &&
             (item.status == Recording.Companion.shared.ACTIVE ||
                 item.status == Recording.Companion.shared.COMPLETE ||
                 item.status == Recording.Companion.shared.PARTIAL) {

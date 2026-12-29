@@ -96,8 +96,9 @@ class MdnsCompanionAdvertiser(
                     break
                 }
                 val questions = parseQueryQuestions(pkt.data, pkt.length)
-                if (questions.isEmpty() || !shouldRespondToQuestions(questions)) continue
-                val wantsUnicast = questions.any { it.unicastResponse }
+                val matched = matchingQuestions(questions)
+                if (matched.isEmpty()) continue
+                val wantsUnicast = matched.any { it.unicastResponse }
                 if (wantsUnicast && (pkt.port <= 0 || !DialbirdIpUtils.isAllowedLanAddressBytes(pkt.address.address))) continue
                 val peerKey = pkt.address?.hostAddress.orEmpty()
                 if (!shouldAllowResponse(isUnicast = wantsUnicast, peerKey = peerKey)) continue
@@ -417,12 +418,12 @@ class MdnsCompanionAdvertiser(
         }
     }
 
-    internal fun shouldRespondToQuestions(questions: List<DnsQuestion>): Boolean {
+    internal fun matchingQuestions(questions: List<DnsQuestion>): List<DnsQuestion> {
         val svcLower = serviceFqdn.lowercase(Locale.ROOT)
         val instLower = instanceFqdn.lowercase(Locale.ROOT)
         val hostLower = hostFqdn.lowercase(Locale.ROOT)
-        return questions.any { q ->
-            if (q.qclass != CLASS_IN && q.qclass != CLASS_ANY) return@any false
+        return questions.filter { q ->
+            if (q.qclass != CLASS_IN && q.qclass != CLASS_ANY) return@filter false
             when (q.name.lowercase(Locale.ROOT)) {
                 svcLower, DNS_SD_ENUM_FQDN -> q.qtype == TYPE_PTR || q.qtype == TYPE_ANY
                 instLower -> q.qtype == TYPE_SRV || q.qtype == TYPE_TXT || q.qtype == TYPE_ANY
@@ -431,6 +432,9 @@ class MdnsCompanionAdvertiser(
             }
         }
     }
+
+    internal fun shouldRespondToQuestions(questions: List<DnsQuestion>): Boolean =
+        matchingQuestions(questions).isNotEmpty()
 
     internal data class DnsQuestion(
         val name: String,

@@ -139,6 +139,51 @@ class CiGuardsTest(unittest.TestCase):
             self.assertIn("::error::", untracked.getvalue())
             self.assertNotIn(leaked_tok, untracked.getvalue())
 
+    def test_format_signature_captures_flags_width_precision_length_and_order(self) -> None:
+        # Width/precision/flags/length modifiers must be captured (M-4).
+        self.assertEqual(ci_guards.format_signature("%02d:%.1f %+d %,d %1$lld"), (
+            ci_guards.MIXED_POSITIONAL_MARKER, "%02d", "%.1f", "%+d", "%,d", "%1$lld",
+        ))
+        self.assertEqual(ci_guards.format_signature("%02d:%.1f %+d %,d"), ("%02d", "%.1f", "%+d", "%,d"))
+        # Unnumbered specifiers preserve positional order: swapped types must NOT match.
+        self.assertNotEqual(ci_guards.format_signature("%s %d"), ci_guards.format_signature("%d %s"))
+        # Numbered specifiers allow locale reordering by position index.
+        self.assertEqual(ci_guards.format_signature("%1$d %2$s"), ci_guards.format_signature("%2$s %1$d"))
+        self.assertEqual(ci_guards.format_signature("%1$.1f%%"), ("%1$.1f",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = pathlib.Path(tmp) / "composeResources"
+            self._build_valid_res_tree(res_root)
+            # Swapped unnumbered placeholders in a localized file must fail parity check.
+            for loc in sorted(ci_guards.EXPECTED_LOCALE_DIRS):
+                _write_xml(res_root / loc / "strings.xml", '    <string name="pair">%s %d</string>')
+            _write_xml(res_root / "values-es" / "strings.xml", '    <string name="pair">%d %s</string>')
+            err = ci_guards.check_locale_xml_parity(res_root)
+            self.assertIsNotNone(err)
+            self.assertIn("Format mismatch", err)
+
+            # Mixing numbered and unnumbered specifiers must fail even if both base & locale do it.
+            for loc in sorted(ci_guards.EXPECTED_LOCALE_DIRS):
+                _write_xml(res_root / loc / "strings.xml", '    <string name="pair">%1$s %d</string>')
+            err = ci_guards.check_locale_xml_parity(res_root)
+            self.assertIsNotNone(err)
+            self.assertIn("Mixed numbered and unnumbered", err)
+
+    def test_find_forbidden_markers_checks_all_enabled_features_occurrences(self) -> None:
+        # M-5: a second 'List of enabled features:' containing 'gpl' must be detected even after a clean first one.
+        payload = (
+            b"\x7fELFConfiguration: -Dgpl=false\n"
+            b"List of enabled features: ffmpeg gl\n"
+            b"List of enabled features: ffmpeg gpl\n"
+        )
+        self.assertIn("mpv-feature:gpl", ci_guards.find_forbidden_markers(payload, filename="libmpv.so"))
+
+    def test_resolve_android_libmpv_aar_reads_inventory(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        aar_path = ci_guards.resolve_android_libmpv_aar(repo_root)
+        self.assertEqual(aar_path.parent, repo_root / "android/app/libs")
+        self.assertTrue(aar_path.name.startswith("libmpv-lgpl-") and aar_path.name.endswith(".aar"))
+
 
 if __name__ == "__main__":
     unittest.main()

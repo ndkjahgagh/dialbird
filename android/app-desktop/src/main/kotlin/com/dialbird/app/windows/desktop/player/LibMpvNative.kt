@@ -25,6 +25,7 @@ import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 internal interface MpvRenderUpdateCallback : Callback {
@@ -388,8 +389,7 @@ internal object LibMpvNative {
                 if (read <= 0) break
                 val total = carry + read
                 val text = String(buf, 0, total, Charsets.ISO_8859_1)
-                val match = ENABLED_FEATURES_RE.find(text)
-                if (match != null) {
+                for (match in ENABLED_FEATURES_RE.findAll(text)) {
                     val tokens = match.groupValues[1].trim().split(Regex("\\s+"))
                     if ("gpl" in tokens) return true
                 }
@@ -420,11 +420,18 @@ internal object LibMpvNative {
         fun _putenv_s(name: String, value: String): Int
     }
 
-    private val winCrtEnv: WinCrtEnv? by lazy {
+    private val winUcrtEnv: WinCrtEnv? by lazy {
         if (detectDesktopOs() != DesktopOs.WINDOWS) null
         else runCatching { Native.load("ucrtbase", WinCrtEnv::class.java) }.getOrNull()
-            ?: runCatching { Native.load("msvcrt", WinCrtEnv::class.java) }.getOrNull()
     }
+
+    private val winMsvcrtEnv: WinCrtEnv? by lazy {
+        if (detectDesktopOs() != DesktopOs.WINDOWS) null
+        else runCatching { Native.load("msvcrt", WinCrtEnv::class.java) }.getOrNull()
+    }
+
+    private val defaultEnvGetter: (String) -> String? = System::getenv
+    private val defaultLoopbackNoProxyApplied = AtomicBoolean(false)
 
     /** M189: Pure helper ensuring literal `127.0.0.1`, `localhost`, and `::1` are in `no_proxy`. */
     internal fun mergeLoopbackNoProxy(existing: String?): String {
@@ -445,19 +452,27 @@ internal object LibMpvNative {
     private val LOOPBACK_NO_PROXY_ENTRIES = listOf("127.0.0.1", "localhost", "::1")
 
     /**
-     * M189: FFmpeg's HTTP protocol reads `http_proxy` from the CRT environment and does not treat
-     * `localhost` or CIDR ranges as matching `127.0.0.1`. Patch `no_proxy` (and `NO_PROXY` if set)
-     * in the process CRT environment before `libmpv` initializes whenever `http_proxy`/`HTTP_PROXY` is set.
+     * M189 / DSK-14: FFmpeg's HTTP protocol reads `http_proxy` / `all_proxy` from the CRT environment and
+     * does not treat `localhost` or CIDR ranges as matching `127.0.0.1`. Patch `no_proxy` (and `NO_PROXY`)
+     * once during single-threaded startup (before spawning UI/playback threads so POSIX `setenv` is never
+     * called multi-threaded), updating `ucrtbase`, `msvcrt`, and Win32 `SetEnvironmentVariableW` on Windows.
      */
     fun ensureLoopbackNoProxy(
-        envGetter: (String) -> String? = System::getenv,
+        envGetter: (String) -> String? = defaultEnvGetter,
         envSetter: ((String, String) -> Unit)? = null,
     ) {
-        val hasHttpProxy = !envGetter("http_proxy").isNullOrBlank() || !envGetter("HTTP_PROXY").isNullOrBlank()
-        if (!hasHttpProxy) return
+        val isDefaultEnv = envSetter == null && envGetter === defaultEnvGetter
+        if (isDefaultEnv && !defaultLoopbackNoProxyApplied.compareAndSet(false, true)) return
+        val hasProxy = !envGetter("http_proxy").isNullOrBlank() ||
+            !envGetter("HTTP_PROXY").isNullOrBlank() ||
+            !envGetter("all_proxy").isNullOrBlank() ||
+            !envGetter("ALL_PROXY").isNullOrBlank()
+        if (!hasProxy) return
         val setter = envSetter ?: { name, value ->
             if (detectDesktopOs() == DesktopOs.WINDOWS) {
-                runCatching { winCrtEnv?._putenv_s(name, value) }
+                runCatching { winUcrtEnv?._putenv_s(name, value) }
+                runCatching { winMsvcrtEnv?._putenv_s(name, value) }
+                runCatching { com.sun.jna.platform.win32.Kernel32.INSTANCE.SetEnvironmentVariable(name, value) }
             } else {
                 runCatching { cLibrary?.setenv(name, value, 1) }
             }
@@ -468,9 +483,10 @@ internal object LibMpvNative {
             setter("no_proxy", mergedLower)
         }
         val curUpper = envGetter("NO_PROXY")
-        if (curUpper != null) {
+        val hasUpperProxy = !envGetter("HTTP_PROXY").isNullOrBlank() || !envGetter("ALL_PROXY").isNullOrBlank()
+        if (curUpper != null || hasUpperProxy) {
             val mergedUpper = mergeLoopbackNoProxy(curUpper)
-            if (mergedUpper != curUpper.trim()) {
+            if (mergedUpper != curUpper?.trim()) {
                 setter("NO_PROXY", mergedUpper)
             }
         }
@@ -1164,6 +1180,8 @@ internal object LibMpvNative {
         "swscale", "libswscale",
         "postproc", "libpostproc",
         "avfilter", "libavfilter",
+        "libplacebo",
+        "libass",
     )
 
     internal fun stripCrlfAndControl(raw: String): String =

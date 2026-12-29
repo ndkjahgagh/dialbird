@@ -99,8 +99,9 @@ internal class RetainedVideoPeer private constructor(
                     it.resize()
                     user32.ShowWindow(child, 4) // SW_SHOWNOACTIVATE
                 }
-            } catch (_: Exception) {
-                parking.dispose()
+            } catch (t: Throwable) {
+                runCatching { parking.dispose() }
+                if (t is Error) throw t
                 null
             }
         }

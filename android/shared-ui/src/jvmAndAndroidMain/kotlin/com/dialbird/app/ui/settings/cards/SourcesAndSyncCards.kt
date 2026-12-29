@@ -900,8 +900,13 @@ internal fun AddExtraEpgDialog(
     var url by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     val nameFocus = remember { FocusRequester() }
+    val submit = {
+        val err = onAdd(name, url)
+        if (err == null) onDismiss() else error = err
+    }
 
     AdaptiveDialogScaffold(
+        secure = true,
         title = stringResource(Res.string.settings_add_epg_title),
         onDismissRequest = onDismiss,
         maxWidth = 540.dp,
@@ -913,10 +918,12 @@ internal fun AddExtraEpgDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 DialbirdActionPill(stringResource(Res.string.common_cancel), onClick = onDismiss)
-                DialbirdActionPill(stringResource(Res.string.settings_add_epg_confirm), selected = true, accentTint = DialbirdGold) {
-                    val err = onAdd(name, url)
-                    if (err == null) onDismiss() else error = err
-                }
+                DialbirdActionPill(
+                    stringResource(Res.string.settings_add_epg_confirm),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                    onClick = submit,
+                )
             }
         },
     ) {
@@ -936,7 +943,12 @@ internal fun AddExtraEpgDialog(
                 value = url,
                 onValueChange = { url = it; error = null },
                 label = { Text(stringResource(Res.string.settings_add_epg_url_label)) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done,
+                ),
+                onDone = submit,
                 singleLine = true,
                 forceLtr = true,
                 isError = error != null,

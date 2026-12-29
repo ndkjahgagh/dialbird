@@ -432,9 +432,19 @@ internal class AndroidMpvLifecycleDelegate(
             return
         }
 
+        val normalizedEngineCfg = config.engineConfig.normalized()
+        val initialLoudness = when {
+            config.loudnessMode != BroadcastLoudnessMode.OFF -> config.loudnessMode
+            normalizedEngineCfg.broadcastLoudnessMode != BroadcastLoudnessMode.OFF -> normalizedEngineCfg.broadcastLoudnessMode
+            else -> globalLoudnessModeProvider()
+        }
         val envSnapshot = withContext(Dispatchers.IO) {
             AndroidMpvOpenEnvSnapshot(
-                audioProbe = MpvOptionsBuilder.probeDirectAudioCapabilities(appContext, config.engineConfig),
+                audioProbe = MpvOptionsBuilder.probeDirectAudioCapabilities(
+                    context = appContext,
+                    config = normalizedEngineCfg,
+                    loudnessModeOverride = initialLoudness,
+                ),
                 memoryTier = DeviceProfile.tier(appContext),
                 hwdecCodecs = MpvOptionsBuilder.probeDeviceHwdecCodecs(appContext),
                 allowGpuNext = allowGpuNext,
@@ -444,12 +454,12 @@ internal class AndroidMpvLifecycleDelegate(
         withContext(Dispatchers.Main.immediate) {
             if (!synchronized(stateLock) { lifecycleCoordinator.isOpenStillCurrent(slotId, openToken) }) return@withContext
 
-            val normalizedEngineCfg = config.engineConfig.normalized()
             val initialStage = MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = normalizedEngineCfg,
                 bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
                 supportsIec192k8ch = envSnapshot.audioProbe.supportsIec192k8ch,
                 supportsRawDirectBitstream = envSnapshot.audioProbe.supportsRawDirectBitstream,
+                loudnessMode = initialLoudness,
             )
             val initialVo = if (envSnapshot.allowGpuNext &&
                 normalizedEngineCfg.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
@@ -460,11 +470,6 @@ internal class AndroidMpvLifecycleDelegate(
                 "gpu"
             }
             val initialPicture = globalPictureControlsProvider().clamped()
-            val initialLoudness = when {
-                config.loudnessMode != BroadcastLoudnessMode.OFF -> config.loudnessMode
-                normalizedEngineCfg.broadcastLoudnessMode != BroadcastLoudnessMode.OFF -> normalizedEngineCfg.broadcastLoudnessMode
-                else -> globalLoudnessModeProvider()
-            }
             val requestedDecoder = config.videoDecoderOverride ?: normalizedEngineCfg.videoDecoderMode
             val preInitOptions = MpvOptionsBuilder.buildRuntimeMpvOptions(
                 request = request,

@@ -264,11 +264,14 @@ private fun GuideContent(
     }
     val canQueryPreviewSlot = previewVisible && !state.singlePlayer.isSinglePlayerOpen && state.guidePreviewChannelId != null
     val playingPreviewChannelId = if (canQueryPreviewSlot) {
+        val initialPreviewChannelId = remember(viewModel.playbackEngine) {
+            mapGuidePreviewSlotVisualState(viewModel.playbackEngine.slots.value[0]).renderedChannelId
+        }
         remember(viewModel.playbackEngine) {
             viewModel.playbackEngine.slots
                 .map { slots -> mapGuidePreviewSlotVisualState(slots[0]).renderedChannelId }
                 .distinctUntilChanged()
-        }.collectAsStateMultiplatform(initial = null).value
+        }.collectAsStateMultiplatform(initial = initialPreviewChannelId).value
     } else null
     val currentlyPlayingChannelId = when {
         state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
@@ -318,6 +321,7 @@ private fun GuideContent(
     RestoreFocusOnOverlayDismiss(
         overlayOpen = contextChannel != null || detailTarget != null || recordingTarget != null || replayChannelId != null,
         restoreTargetProvider = { detailReturnFocus ?: if (targetChannelId != null) targetFocusRequester else filterBarEntryFocusRequester },
+        fallbackTarget = filterBarEntryFocusRequester,
         enabled = state.isTvDevice && !(state.tvGuideGridMode && modalRestoreTarget != null),
     )
 
@@ -354,6 +358,10 @@ private fun GuideContent(
         }
         prevGuideRestricted = restrictedNow
         prevGuideProfileId = profileNow
+        if (state.isMutationRestricted) {
+            showGroupsDialog = false
+            groupsReorderName = null
+        }
         if ((!state.enabledModules.effectiveDvr || state.isMutationRestricted) && recordingTarget != null) {
             recordingTarget = null
         }
@@ -691,8 +699,8 @@ private fun GuideContent(
                                 replayChannelId = ch.channelId
                             }
                         },
-                        onOpenChannelContext = { ch ->
-                            detailReturnFocus = null
+                        onOpenChannelContext = { ch, focus ->
+                            detailReturnFocus = focus
                             hasOpenedChannelOptions = true
                             contextChannel = ch
                         },
@@ -746,7 +754,7 @@ private fun GuideContent(
         )
     }
 
-    if (showGroupsDialog) {
+    if (showGroupsDialog && !state.isMutationRestricted) {
         BrowseGroupsAndOrderDialog(
             state = state,
             viewModel = viewModel,
@@ -769,7 +777,7 @@ private fun GuideContent(
             onCloseSearch = { showGuideSearch = false },
             onClearReturnFocus = { detailReturnFocus = null },
             onClearModalRestore = { modalRestoreTarget = null },
-            onResetWindowStep = { windowStep.intValue = 0 },
+            onResetWindowStep = { jumpToStep(0) },
             onOpenDetailFromSearch = { ch, prog ->
                 detailReturnFocus = searchBtnFocusRequester
                 modalRestoreTarget = null

@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +57,7 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.LeagueMeta
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -71,6 +73,7 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -365,7 +368,20 @@ internal fun BoxScoreDialog(
     val eventId = game.espnEventId.ifBlank { game.gameId }
     val boxScore = sportsState.boxScoresByEventId[eventId]
         ?: sportsState.activeBoxScore?.takeIf { it.espnEventId == eventId || it.gameId == game.gameId }
+    val isTv = LocalIsTvDevice.current
     val closeFocus = remember { FocusRequester() }
+    val refreshFocus = remember { FocusRequester() }
+    var wasLoading by remember { mutableStateOf(sportsState.isLoadingBoxScore) }
+    var restoreRefreshFocus by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sportsState.isLoadingBoxScore, isTv) {
+        if (wasLoading && !sportsState.isLoadingBoxScore && restoreRefreshFocus && isTv) {
+            restoreRefreshFocus = false
+            withFrameNanos { }
+            if (!refreshFocus.requestFocusSafely()) closeFocus.requestFocusSafely()
+        }
+        wasLoading = sportsState.isLoadingBoxScore
+    }
 
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.sports_box_score_title),
@@ -378,7 +394,11 @@ internal fun BoxScoreDialog(
                 label = stringResource(Res.string.common_refresh),
                 accentTint = DialbirdGold,
                 enabled = !sportsState.isLoadingBoxScore,
-                onClick = onRefresh,
+                focusRequester = refreshFocus,
+                onClick = {
+                    restoreRefreshFocus = true
+                    onRefresh()
+                },
             )
         },
     ) {

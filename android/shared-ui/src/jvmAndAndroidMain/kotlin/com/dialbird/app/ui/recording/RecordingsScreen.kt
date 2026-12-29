@@ -1,9 +1,11 @@
 package com.dialbird.app.ui.recording
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -50,9 +52,12 @@ import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformLifecycleObserver
 import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.ReminderAlarmNotice
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
+import com.dialbird.app.ui.dialbirdPlatformBackDispatch
 import com.dialbird.app.ui.rememberPlatformExactAlarmSettingsLauncher
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
@@ -816,18 +821,27 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismissRequest = { playingServer = null },
             properties = adaptiveDialogProperties(secure = state.parent.enabled && state.parent.unlocked),
         ) {
-            key(syntheticItem.id, state.activeProfile.id) {
-                SavedPlayer(
-                    item = syntheticItem,
-                    viewModel = viewModel,
-                    profileId = state.activeProfile.id,
-                    restart = session.restart,
-                    overrideUris = listOf(uri),
-                    serverSession = session,
-                    httpHeaders = headers,
-                    allowedHttpOriginBaseUrl = originBase,
-                    onClose = { playingServer = null },
-                )
+            ProvidePlatformBackHost {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .dialbirdPlatformBackDispatch()
+                        .desktopTvDpadFocusFallback(state.isTvDevice),
+                ) {
+                    key(syntheticItem.id, state.activeProfile.id) {
+                        SavedPlayer(
+                            item = syntheticItem,
+                            viewModel = viewModel,
+                            profileId = state.activeProfile.id,
+                            restart = session.restart,
+                            overrideUris = listOf(uri),
+                            serverSession = session,
+                            httpHeaders = headers,
+                            allowedHttpOriginBaseUrl = originBase,
+                            onClose = { playingServer = null },
+                        )
+                    }
+                }
             }
         }
     }
@@ -836,14 +850,23 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismissRequest = { playing = null; playFromStart = false },
             properties = adaptiveDialogProperties(secure = state.parent.enabled && state.parent.unlocked),
         ) {
-            key(current.id, state.activeProfile.id) {
-                SavedPlayer(
-                    item = current,
-                    viewModel = viewModel,
-                    profileId = state.activeProfile.id,
-                    restart = playFromStart,
-                    onClose = { playing = null; playFromStart = false },
-                )
+            ProvidePlatformBackHost {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .dialbirdPlatformBackDispatch()
+                        .desktopTvDpadFocusFallback(state.isTvDevice),
+                ) {
+                    key(current.id, state.activeProfile.id) {
+                        SavedPlayer(
+                            item = current,
+                            viewModel = viewModel,
+                            profileId = state.activeProfile.id,
+                            restart = playFromStart,
+                            onClose = { playing = null; playFromStart = false },
+                        )
+                    }
+                }
             }
         }
     }

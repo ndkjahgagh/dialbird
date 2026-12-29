@@ -297,8 +297,8 @@ internal fun DemoPlaybackFrame(
                     if (error) return@drawBehind
                     val snapshot = ticker?.value
                     val width = size.width * (snapshot.demoPosition.toFloat() / snapshot.demoDuration)
-                    val left = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
-                    drawRect(tint, Offset(left, 0f), Size(width, size.height))
+                    // Playback progress fills left-to-right across locales to match PlayerTimeline and preview banners.
+                    drawRect(tint, Offset.Zero, Size(width, size.height))
                 },
             )
             Spacer(Modifier.height(7.dp))

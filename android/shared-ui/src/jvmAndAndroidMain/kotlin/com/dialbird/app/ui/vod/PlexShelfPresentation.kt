@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.vod
 
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
 import com.dialbird.app.plex.PLEX_WATCH_HISTORY_HUB_ID
 import com.dialbird.app.plex.PlexHub
@@ -135,13 +136,14 @@ internal fun shouldAdvancePlexGrid(
 ): Boolean = visibleCount == 0 && hasMore && nextOffset > 0 && !loading && !failed && autoPages < 2
 
 /** Put the coordinates before the episode name so they survive single-line truncation. */
-internal fun PlexMediaItem.episodeCaption(): PlexEpisodeCaption? {
+internal fun PlexMediaItem.episodeCaption(isRtl: Boolean = false): PlexEpisodeCaption? {
     if (!type.equals("episode", ignoreCase = true)) return null
     val series = grandparentTitle.trim()
-    val label = buildString {
+    val rawLabel = buildString {
         parentIndex?.let { append('S').append(it) }
         index?.let { append('E').append(it) }
     }
+    val label = LocaleFormatters.isolateLtr(rawLabel, isRtl)
     val episode = title.takeIf { series.isNotEmpty() && it.isNotBlank() && it != series }
     return PlexEpisodeCaption(
         title = series.ifBlank { title },

@@ -67,6 +67,7 @@ import java.awt.GraphicsEnvironment
 import java.awt.Rectangle
 import java.awt.SystemTray
 import java.io.File
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
@@ -169,7 +170,7 @@ internal class DeferredCompanionPairingState(
     private val secretLock = Any()
     @Volatile private var commandResolved = false
     @Volatile private var cachedCommand: Pair<String, List<String>>? = null
-    private val loadInFlight = AtomicBoolean(false)
+    private val inFlightLoad = AtomicReference<CompletableFuture<Snapshot>?>(null)
 
     val snapshot: Snapshot get() = snapshotRef.get()
     val companionPairingSecret: String? get() = snapshotRef.get().pairingSecret
@@ -191,42 +192,68 @@ internal class DeferredCompanionPairingState(
 
     /**
      * Resolves pairing secret and native agent availability off-EDT.
-     * Single-flight guarded; if a prior attempt returned a `null` secret (e.g. keyring temporarily
-     * unavailable), a later explicit call (such as enabling DVR) may retry.
+     * Single-flight guarded so concurrent callers await the shared in-flight resolution rather than
+     * observing a stale unloaded snapshot; if a prior attempt returned a `null` secret (e.g. keyring
+     * temporarily unavailable), a later explicit call (such as enabling DVR) may retry.
      */
     fun ensureLoaded(): Snapshot {
-        val current = snapshotRef.get()
-        if (current.secretResolved && current.pairingSecret != null) {
-            return current
-        }
-        if (!loadInFlight.compareAndSet(false, true)) {
-            return snapshotRef.get()
-        }
-        return try {
-            val agentCmd = resolveDvrAgentCommand()
-            val available = isPackaged || agentCmd != null
-            val next = synchronized(secretLock) {
-                Snapshot(
-                    pairingSecret = snapshotRef.get().pairingSecret ?: secretLoader(),
-                    dvrAgentAvailable = available,
-                    secretResolved = true,
-                ).also(snapshotRef::set)
+        while (true) {
+            val current = snapshotRef.get()
+            if (current.secretResolved && current.pairingSecret != null) {
+                return current
             }
-            onResolved()
-            next
-        } finally {
-            loadInFlight.set(false)
+            val existing = inFlightLoad.get()
+            if (existing != null) {
+                return try {
+                    existing.get()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    snapshotRef.get()
+                } catch (_: Throwable) {
+                    snapshotRef.get()
+                }
+            }
+            val mine = CompletableFuture<Snapshot>()
+            if (!inFlightLoad.compareAndSet(null, mine)) continue
+            return try {
+                val agentCmd = resolveDvrAgentCommand()
+                val available = isPackaged || agentCmd != null
+                val next = synchronized(secretLock) {
+                    Snapshot(
+                        pairingSecret = snapshotRef.get().pairingSecret ?: secretLoader(),
+                        dvrAgentAvailable = available,
+                        secretResolved = true,
+                    ).also(snapshotRef::set)
+                }
+                onResolved()
+                mine.complete(next)
+                next
+            } catch (t: Throwable) {
+                mine.completeExceptionally(t)
+                throw t
+            } finally {
+                inFlightLoad.compareAndSet(mine, null)
+            }
         }
     }
 
     /**
      * Replaces the pairing secret and revokes every paired device. Blocking; call off-EDT. The cached secret is dropped
-     * first, so the old one can never be copied afterwards. If rotation fails, whatever the vault still holds is reloaded
-     * (`null` when it cannot be read) and this returns false.
+     * first, so the old one can never be copied afterwards. Also refreshes agent availability and resolution flags so
+     * resetting before [ensureLoaded] still produces a copy-ready snapshot. If rotation fails, whatever the vault still
+     * holds is reloaded (`null` when it cannot be read) and this returns false.
      */
     fun resetPairing(): Boolean {
+        val agentCmd = resolveDvrAgentCommand()
+        val available = isPackaged || agentCmd != null
         val rotated = synchronized(secretLock) {
-            snapshotRef.updateAndGet { it.copy(pairingSecret = null) }
+            snapshotRef.updateAndGet {
+                it.copy(
+                    pairingSecret = null,
+                    dvrAgentAvailable = available,
+                    secretResolved = true,
+                )
+            }
             val fresh = try {
                 secretRotator().takeIf { it.isNotBlank() }
             } catch (e: CancellationException) {
@@ -237,7 +264,13 @@ internal class DeferredCompanionPairingState(
                 null
             }
             val current = fresh ?: secretLoader()
-            snapshotRef.updateAndGet { it.copy(pairingSecret = current) }
+            snapshotRef.updateAndGet {
+                it.copy(
+                    pairingSecret = current,
+                    dvrAgentAvailable = available,
+                    secretResolved = true,
+                )
+            }
             fresh != null
         }
         onResolved()

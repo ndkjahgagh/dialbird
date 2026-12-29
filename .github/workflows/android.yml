@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: ./.github/actions/setup-dialbird-jdk
@@ -74,12 +76,21 @@ jobs:
       - name: Provision pinned Linux LGPL libmpv
         id: linux-mpv
         working-directory: .
+        env:
+          REQUIRE_PROVISION: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
         run: |
-          if python3 -B linux/scripts/provision_pinned_linux_libmpv.py; then
+          set +e
+          python3 -B linux/scripts/provision_pinned_linux_libmpv.py
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Could not provision pinned Linux LGPL libmpv.so.2; native Linux exit gate will be skipped."
+          elif [ "$rc" -eq 3 ] && [ "$REQUIRE_PROVISION" != "true" ]; then
+            echo "::warning::Transient network error provisioning pinned Linux LGPL libmpv.so.2 on non-main ref; native Linux exit gate will be skipped."
             echo "available=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Pinned Linux LGPL libmpv.so.2 provisioning/verification failed (exit $rc). Refusing to silently skip :app-desktop:linuxDesktopExitGate."
+            exit "$rc"
           fi
 
       - name: Install Linux desktop & Xvfb runtime dependencies
@@ -124,7 +135,8 @@ jobs:
         working-directory: .
         run: |
           python3 -B android/scripts/ci_guards.py post-build
-          python3 -B android/scripts/verify-release-media.py android/app/libs/libmpv-lgpl-0.41.0-3.aar android/app/build/outputs/apk/debug/*.apk
+          AAR_FILE="$(python3 -B -c "import json, pathlib; print(json.loads(pathlib.Path('android/app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json').read_text(encoding='utf-8'))['aar_artifact']['filename'])")"
+          python3 -B android/scripts/verify-release-media.py "android/app/libs/${AAR_FILE}" android/app/build/outputs/apk/debug/*.apk
 
       - name: Upload test and lint reports
         if: failure()
@@ -144,7 +156,12 @@ jobs:
           python3 -B - <<'PY'
           import pathlib, re, shutil
           out = pathlib.Path("android/build/crash-logs")
-          secret_re = re.compile(r"(X-Plex-Token|X-Emby-Token|api_key|Authorization|password|pass=)[=: ]+[^\s,\"']{4,}", re.I)
+          secret_re = re.compile(
+              r"(?:(?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|api_key|Authorization|Cookie|Set-Cookie|password|pass|token)\s*[=:]\s*[^\s,\"']{4,}"
+              r"|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"
+              r"|https?://[^/\s:@]+:[^/\s@]+@)",
+              re.I,
+          )
           copied = 0
           for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
               text = p.read_text(encoding="utf-8", errors="replace")
@@ -152,7 +169,8 @@ jobs:
                   print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
                   continue
               out.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(p, out / f"{p.parent.name}-{p.name}")
+              rel_name = "__".join(p.relative_to(".").parts)
+              shutil.copy2(p, out / rel_name)
               copied += 1
           print(f"Crash logs cleared for upload: {copied}")
           PY
@@ -177,6 +195,8 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Android release publication regression (PowerShell 7)
         run: ./scripts/Test-PublishVerifiedRelease.ps1
@@ -264,7 +284,12 @@ jobs:
           @'
           import pathlib, re, shutil
           out = pathlib.Path("android/build/crash-logs")
-          secret_re = re.compile(r"(X-Plex-Token|X-Emby-Token|api_key|Authorization|password|pass=)[=: ]+[^\s,\"']{4,}", re.I)
+          secret_re = re.compile(
+              r"(?:(?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|api_key|Authorization|Cookie|Set-Cookie|password|pass|token)\s*[=:]\s*[^\s,\"']{4,}"
+              r"|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"
+              r"|https?://[^/\s:@]+:[^/\s@]+@)",
+              re.I,
+          )
           copied = 0
           for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
               text = p.read_text(encoding="utf-8", errors="replace")
@@ -272,7 +297,8 @@ jobs:
                   print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
                   continue
               out.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(p, out / f"{p.parent.name}-{p.name}")
+              rel_name = "__".join(p.relative_to(".").parts)
+              shutil.copy2(p, out / rel_name)
               copied += 1
           print(f"Crash logs cleared for upload: {copied}")
           '@ | python -B -
@@ -296,6 +322,8 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: ./.github/actions/setup-dialbird-jdk
@@ -360,6 +388,8 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: ./.github/actions/setup-dialbird-jdk

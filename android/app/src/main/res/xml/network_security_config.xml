@@ -16,5 +16,6 @@
         <domain includeSubdomains="true">github.com</domain>
         <domain includeSubdomains="false">api.github.com</domain>
         <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="false">dialbird.pages.dev</domain>
     </domain-config>
 </network-security-config>

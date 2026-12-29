@@ -40,6 +40,7 @@ extension ApplePlaybackEngine {
             audioSessionLock.unlock()
             for (id, handle) in current where slotState(slotId: id)?.playWhenReady == true {
                 interruptedSlots[id] = (handle, handle.currentOpenGeneration())
+                notifyExternalPlaybackCommand(slotId: id, wantPlay: false)
                 handle.pause()
             }
         case .ended:
@@ -54,6 +55,7 @@ extension ApplePlaybackEngine {
             if shouldResume && !resume.isEmpty {
                 activateAudioSessionIfNeeded()
                 for (id, entry) in resume where current[id] === entry.handle && entry.handle.isCurrentGeneration(entry.generation) {
+                    notifyExternalPlaybackCommand(slotId: id, wantPlay: true)
                     entry.handle.play()
                 }
             }
@@ -73,7 +75,12 @@ extension ApplePlaybackEngine {
         if reason == .oldDeviceUnavailable {
             // Pause playback when headphones / AirPods / Bluetooth audio disconnect (Apple HIG).
             interruptedSlots.removeAll()
-            allHandles.forEach { $0.pause() }
+            for handle in allHandles {
+                if slotState(slotId: handle.slotId)?.playWhenReady == true {
+                    notifyExternalPlaybackCommand(slotId: handle.slotId, wantPlay: false)
+                }
+                handle.pause()
+            }
         }
 
         let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
@@ -285,6 +292,12 @@ extension ApplePlayerSlotHandle {
                 cc.playCommand.removeTarget(playTarget)
                 cc.pauseCommand.removeTarget(pauseTarget)
                 cc.togglePlayPauseCommand.removeTarget(toggleTarget)
+                cc.playCommand.isEnabled = false
+                cc.pauseCommand.isEnabled = false
+                cc.togglePlayPauseCommand.isEnabled = false
+                cc.skipBackwardCommand.isEnabled = false
+                cc.skipForwardCommand.isEnabled = false
+                cc.changePlaybackPositionCommand.isEnabled = false
             }
             self.stateLock.unlock()
         }
@@ -307,12 +320,28 @@ extension ApplePlayerSlotHandle {
         stateLock.unlock()
 
         guard playTarget != nil || pauseTarget != nil || toggleTarget != nil else { return }
-        Self.runOnMainAsync {
+        Self.runOnMainAsync { [weak self] in
             let cc = MPRemoteCommandCenter.shared()
             removeSeekTargets?()
             if let playTarget { cc.playCommand.removeTarget(playTarget) }
             if let pauseTarget { cc.pauseCommand.removeTarget(pauseTarget) }
             if let toggleTarget { cc.togglePlayPauseCommand.removeTarget(toggleTarget) }
+            let stillWanted: Bool
+            if let self {
+                self.stateLock.lock()
+                stillWanted = self.remoteCommandsWanted
+                self.stateLock.unlock()
+            } else {
+                stillWanted = false
+            }
+            if !stillWanted {
+                cc.playCommand.isEnabled = false
+                cc.pauseCommand.isEnabled = false
+                cc.togglePlayPauseCommand.isEnabled = false
+                cc.skipBackwardCommand.isEnabled = false
+                cc.skipForwardCommand.isEnabled = false
+                cc.changePlaybackPositionCommand.isEnabled = false
+            }
         }
         #endif
     }

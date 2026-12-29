@@ -269,6 +269,10 @@ class PlayerCompactRenderingTest {
         waitForIdle()
         assertEquals(15_000L, seeks.last())
         assertEquals(2, seeks.size)
+        // UI-12: Released touch/mouse scrub holds its target briefly instead of snapping back on the next frame.
+        assertEquals(1f, fraction(), 0.0001f)
+        mainClock.advanceTimeBy(1_600L)
+        waitForIdle()
 
         runOnIdle { tv = true }
         waitForIdle()

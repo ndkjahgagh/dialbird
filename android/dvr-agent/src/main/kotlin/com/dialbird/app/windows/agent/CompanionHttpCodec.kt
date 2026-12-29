@@ -93,12 +93,23 @@ internal object CompanionHttpCodec {
         val target = requestLine[1]
         val pathOnly = target.substringBefore('?')
         val headers = HashMap<String, String>()
+        var contentLengthHeaderCount = 0
         for (i in 1 until lines.size) {
             val line = lines[i]
             if (line.isBlank()) continue
             val idx = line.indexOf(':')
             if (idx > 0) {
-                headers[line.substring(0, idx).trim().lowercase(Locale.ROOT)] = line.substring(idx + 1).trim()
+                val name = line.substring(0, idx).trim().lowercase(Locale.ROOT)
+                val value = line.substring(idx + 1).trim()
+                if (name == "content-length") {
+                    contentLengthHeaderCount++
+                    if (contentLengthHeaderCount > 1) {
+                        return CompanionParseResult.Error(400, "Duplicate Content-Length header")
+                    }
+                } else if (name == "transfer-encoding" && value.isNotEmpty()) {
+                    return CompanionParseResult.Error(501, "Transfer-Encoding is not supported")
+                }
+                headers[name] = value
             }
         }
         val rawLengthHeader = headers["content-length"]
@@ -197,6 +208,7 @@ internal object CompanionHttpCodec {
             429 -> "Too Many Requests"
             431 -> "Request Header Fields Too Large"
             500 -> "Internal Server Error"
+            501 -> "Not Implemented"
             502 -> "Bad Gateway"
             503 -> "Service Unavailable"
             else -> "Error"

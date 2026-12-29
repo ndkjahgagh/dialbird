@@ -449,7 +449,8 @@ class ComposeResourceStrings(
             templateCache.putIfAbsent(cacheKey, resolved) ?: resolved
         }
         if (args.isEmpty()) return template
-        ComposeTemplateFormatter.formatIfSimple(template, args)?.let { return it }
+        val locale = DialbirdLocales.resolveLocaleForTag(tag)
+        ComposeTemplateFormatter.formatIfSimple(template, args, locale)?.let { return it }
         return runBlocking {
             if (env != null) getString(env, res, *args) else getString(res, *args)
         }
@@ -476,7 +477,8 @@ class ComposeResourceStrings(
             val resolved = runBlocking { fetchPluralTemplate(env, res, count) }
             pluralTemplateCache.putIfAbsent(cacheKey, resolved) ?: resolved
         }
-        ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs)?.let { return it }
+        val locale = DialbirdLocales.resolveLocaleForTag(tag)
+        ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs, locale)?.let { return it }
         return runBlocking {
             if (env != null) getPluralString(env, res, count, *effectiveArgs) else getPluralString(res, count, *effectiveArgs)
         }
@@ -544,18 +546,97 @@ class ComposeResourceStrings(
 }
 
 internal object ComposeTemplateFormatter {
-    private val SIMPLE_SPEC_RE = Regex("""%(\d+)\$[sd]""")
-    private val ANY_PRINTF_RE = Regex("""%(?:\d+\$)?[#0\-+,]*\d*(?:\.\d+)?[a-zA-Z%]""")
+    private val PRINTF_SPEC_RE = Regex("""%(?:(\d+)\$)?([#0\-+,]*)(\d*)(?:\.(\d+))?([a-zA-Z%])""")
 
-    fun formatIfSimple(template: String, args: Array<out Any>): String? {
+    fun formatIfSimple(
+        template: String,
+        args: Array<out Any>,
+        locale: Locale = Locale.ROOT,
+    ): String? {
         if (args.isEmpty()) return template
-        val matches = ANY_PRINTF_RE.findAll(template).toList()
+        val matches = PRINTF_SPEC_RE.findAll(template).toList()
         if (matches.isEmpty()) return template
-        if (matches.any { !SIMPLE_SPEC_RE.matches(it.value) }) return null
-        return SIMPLE_SPEC_RE.replace(template) { match ->
-            val idx = match.groupValues[1].toIntOrNull()?.minus(1) ?: return@replace match.value
-            if (idx in args.indices) args[idx].toString() else match.value
+        val sb = StringBuilder(template.length + 16)
+        var lastEnd = 0
+        var nextSequentialIdx = 0
+        for (match in matches) {
+            sb.append(template, lastEnd, match.range.first)
+            lastEnd = match.range.last + 1
+            val posStr = match.groupValues[1]
+            val flags = match.groupValues[2]
+            val width = match.groupValues[3]
+            val precision = match.groupValues[4]
+            val conv = match.groupValues[5]
+            val hasModifiers = flags.isNotEmpty() || width.isNotEmpty() || precision.isNotEmpty()
+            when (conv) {
+                "%" -> {
+                    if (posStr.isNotEmpty() || hasModifiers) return null
+                    sb.append('%')
+                }
+                "n" -> {
+                    if (posStr.isNotEmpty() || hasModifiers) return null
+                    sb.append('\n')
+                }
+                "s", "d" -> {
+                    val idx = if (posStr.isNotEmpty()) {
+                        posStr.toIntOrNull()?.minus(1) ?: return null
+                    } else {
+                        nextSequentialIdx++
+                    }
+                    if (idx !in args.indices) {
+                        sb.append(match.value)
+                    } else if (!hasModifiers) {
+                        sb.append(args[idx].toString())
+                    } else {
+                        val singleSpec = buildSingleSpec(flags, width, precision, conv)
+                        val formatted = formatSingleArg(locale, singleSpec, conv, args[idx]) ?: return null
+                        sb.append(formatted)
+                    }
+                }
+                "S", "f", "F", "e", "E", "g", "G", "x", "X", "o", "c", "C", "b", "B" -> {
+                    val idx = if (posStr.isNotEmpty()) {
+                        posStr.toIntOrNull()?.minus(1) ?: return null
+                    } else {
+                        nextSequentialIdx++
+                    }
+                    if (idx !in args.indices) {
+                        sb.append(match.value)
+                    } else {
+                        val singleSpec = buildSingleSpec(flags, width, precision, conv)
+                        val formatted = formatSingleArg(locale, singleSpec, conv, args[idx]) ?: return null
+                        sb.append(formatted)
+                    }
+                }
+                else -> return null
+            }
         }
+        sb.append(template, lastEnd, template.length)
+        return sb.toString()
+    }
+
+    private fun buildSingleSpec(flags: String, width: String, precision: String, conv: String): String =
+        buildString {
+            append('%')
+            append(flags)
+            append(width)
+            if (precision.isNotEmpty()) {
+                append('.')
+                append(precision)
+            }
+            append(conv)
+        }
+
+    private fun formatSingleArg(locale: Locale, singleSpec: String, conv: String, arg: Any): String? {
+        val coerced: Any = when (conv) {
+            "f", "F", "e", "E", "g", "G" -> (arg as? Number)?.toDouble() ?: return null
+            "d", "x", "X", "o" -> when (arg) {
+                is Byte, is Short, is Int, is Long -> arg
+                is Number -> arg.toLong()
+                else -> return null
+            }
+            else -> arg
+        }
+        return runCatching { String.format(locale, singleSpec, coerced) }.getOrNull()
     }
 
     fun sampleCounts(tag: String): IntArray = when (tag) {

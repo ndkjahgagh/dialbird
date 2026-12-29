@@ -953,7 +953,7 @@
     <string name="settings_licenses_loading">جارٍ التحميل…</string>
     <string name="settings_licenses_unavailable">نص الترخيص غير متاح.</string>
     <string name="settings_licenses_scroll_hint">استخدم أعلى/أسفل للتمرير. اضغط رجوع للعودة إلى القائمة.</string>
-    <string name="settings_privacy_effective">سارية اعتبارًا من 25 نوفمبر 2026</string>
+    <string name="settings_privacy_effective">سارية اعتبارًا من 26 ديسمبر 2026</string>
     <string name="settings_privacy_h1">البيانات المخزّنة على جهازك</string>
     <string name="settings_privacy_b1">يخزّن Dialbird على جهازك المصادر التي تضيفها، وبيانات القنوات والدليل، والفرق والقنوات المفضلة، والتذكيرات، والقنوات الأخيرة، وتفضيلات التشغيل. تُحفَظ التسجيلات في مساحة التخزين أو خادم DVR الذي تختاره. ويخزّن Dialbird أيضًا الجداول وقواعد الرقابة الأبوية ومُتحقّق رمز PIN المملّح محليًا. يمكنك حذف التسجيلات الفردية من قسم التسجيلات. تُستخدم بيانات اعتماد المزوّد وتفاصيل البث الخاصة للاتصال بالخدمات التي تختارها. لا يتطلب التطبيق إنشاء حساب في Dialbird.</string>
     <string name="settings_privacy_h2">الاتصالات بالمزوّدين وESPN</string>
@@ -1049,7 +1049,7 @@
     <string name="source_saving">جارٍ الحفظ…</string>
     <string name="source_save_and_sync">حفظ ومزامنة المصدر</string>
     <string name="source_err_enter_name">أدخل اسمًا للمصدر.</string>
-    <string name="source_err_xtream_fields">أدخل رابط خادم HTTPS واسم المستخدم وكلمة المرور.</string>
+    <string name="source_err_xtream_fields">أدخل رابط الخادم واسم المستخدم وكلمة المرور.</string>
     <string name="source_err_xtream_backup">أدخل رابط خادم احتياطي عبر HTTPS.</string>
     <string name="source_err_stalker_fields">أدخل رابط بوابة HTTPS وعنوان MAC المكوّن من 6 أزواج المسجّل لدى المزوّد.</string>
     <string name="source_err_stalker_optional">تحقق من بيانات الدخول الاختيارية ورابط XMLTV (استخدم HTTPS للروابط التي تتضمن بيانات اعتماد).</string>

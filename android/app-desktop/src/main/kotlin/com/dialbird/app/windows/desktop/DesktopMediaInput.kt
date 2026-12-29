@@ -12,9 +12,23 @@ internal class DesktopMediaInput(
     private val enqueue: (() -> Unit) -> Unit,
 ) {
     @Volatile private var session: Any? = Any()
+    @Volatile private var windowVisibleMirror: Boolean = true
+    @Volatile private var windowMinimizedMirror: Boolean = false
 
     fun lock() { session = null }
     fun unlock() { session = Any() }
+
+    /**
+     * Mirrors Compose window visibility/minimized state into volatile fields so native hook / SMTC /
+     * MPRIS callbacks can evaluate [isWindowVisibleAndUnminimized] off-EDT without reading Compose snapshots.
+     */
+    fun updateWindowVisibility(visible: Boolean, minimized: Boolean) {
+        windowVisibleMirror = visible
+        windowMinimizedMirror = minimized
+    }
+
+    val isWindowVisibleAndUnminimized: Boolean
+        get() = windowVisibleMirror && !windowMinimizedMirror
 
     fun acceptsInput(state: MainUiState): Boolean =
         session != null && !state.showProfilePicker &&

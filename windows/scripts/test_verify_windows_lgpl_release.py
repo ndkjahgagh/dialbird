@@ -608,15 +608,42 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "openal-soft"):
             verify_dll_bytes(dll.read_bytes(), inventory)
 
-    def test_verify_msix_scans_all_non_runtime_dlls_case_insensitively(self):
+    def test_verify_msix_scans_all_dlls_including_runtime_and_validates_runtime_layout(self):
         inventory, _, notices_path, dll_path = self.make_fixture()
 
-        msix_runtime_dll = self.make_msix(
+        # Clean OpenJDK JRE DLL under runtime/bin/ passes without being listed in companion_dlls.
+        msix_clean_runtime_dll = self.make_msix(
             notices_path.parent,
             dll_path,
-            extra_members={"runtime/bin/awt.dll": b"ignored --enable-gpl marker inside runtime"},
+            extra_members={"runtime/bin/awt.dll": b"MZ\x90\x00clean-openjdk-jre-dll"},
         )
-        verify_msix(msix_runtime_dll, inventory)
+        verify_msix(msix_clean_runtime_dll, inventory)
+
+        # M-5: GPL marker inside runtime/bin/*.dll must be rejected (no blind runtime/ skip).
+        msix_gpl_runtime_dll = self.make_msix(
+            notices_path.parent,
+            dll_path,
+            extra_members={"runtime/bin/awt.dll": b"MZ\x90\x00--enable-gpl marker inside runtime"},
+        )
+        with self.assertRaisesRegex(ValueError, r"runtime/bin/awt\.dll: forbidden GPL/nonfree marker"):
+            verify_msix(msix_gpl_runtime_dll, inventory)
+
+        # M-5: unexpected DLL outside runtime/bin/ or media DLL smuggled into runtime/bin/ must be rejected.
+        msix_rogue_runtime_path = self.make_msix(
+            notices_path.parent,
+            dll_path,
+            extra_members={"runtime/evil.dll": b"MZ\x90\x00clean"},
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected DLL outside runtime/bin/"):
+            verify_msix(msix_rogue_runtime_path, inventory)
+
+        msix_media_in_runtime = self.make_msix(
+            notices_path.parent,
+            dll_path,
+            extra_members={"runtime/bin/libx264-164.dll": b"MZ\x90\x00clean"},
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected media/prohibited DLL inside runtime/"):
+            verify_msix(msix_media_in_runtime, inventory)
 
         msix_bad_companion = self.make_msix(
             notices_path.parent,
@@ -722,6 +749,11 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             inst_path = manifest["instructions"]["path"]
             instructions = zf.read(inst_path).decode("utf-8")
             self.assertEqual(manifest["instructions"]["sha256"], hashlib.sha256(instructions.encode("utf-8")).hexdigest())
+            # L-5: appended openal-soft archive must use ZIP_DEFLATED and preserve archive date_time.
+            openal_member = manifest["sources"]["openal-soft"]["path"]
+            openal_info = zf.getinfo(openal_member)
+            self.assertEqual(openal_info.compress_type, 8)
+            self.assertEqual(openal_info.date_time, zf.getinfo("MANIFEST.json").date_time)
 
         new_url = "https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.7/DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip"
         offer = verify_materials(
@@ -762,6 +794,13 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         gpl_feat_inv["binary_artifact"]["sha256"] = hashlib.sha256(tainted).hexdigest()
         with self.assertRaisesRegex(ValueError, "forbidden mpv 'gpl' feature token"):
             verify_dll_bytes(tainted, gpl_feat_inv)
+
+        # L223 + M-5: standalone 'gpl' token in a SECOND 'List of enabled features:' is also rejected.
+        second_gpl_inv, _, _, second_gpl_dll = self.make_fixture(
+            extra_dll_bytes=b"\x00List of enabled features: ffmpeg gpl\n\x00"
+        )
+        with self.assertRaisesRegex(ValueError, "forbidden mpv 'gpl' feature token"):
+            verify_dll_bytes(second_gpl_dll.read_bytes(), second_gpl_inv)
 
         # L223: missing positive '-Dgpl=false' configuration string is rejected.
         no_cfg_inv, _, _, no_cfg_dll = self.make_fixture()
@@ -812,6 +851,31 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 materials_path=bad_cfg_zip,
                 inventory=inventory,
                 expected_sha=bad_cfg_sha,
+                source_url=SOURCE_URL,
+                app_version="3.4.0",
+            )
+
+        # M-5: corrupt (non-tar) overlay archive raises ValueError instead of uncaught tarfile.TarError.
+        clean_zip, _ = self.make_materials_zip(inventory)
+        corrupt_zip = self.root / "DialbirdDesktop-3.4.0-corrupt-overlay.zip"
+        with ZipFile(clean_zip, "r") as zin, ZipFile(corrupt_zip, "w") as zout:
+            manifest = json.loads(zin.read("MANIFEST.json").decode("utf-8"))
+            bad_overlay = b"not a valid tar archive at all"
+            overlay_path = manifest["sources"]["zhongfly-mpv-winbuild-lgpl"]["path"]
+            manifest["sources"]["zhongfly-mpv-winbuild-lgpl"]["sha256"] = hashlib.sha256(bad_overlay).hexdigest()
+            for item in zin.infolist():
+                if item.filename == "MANIFEST.json":
+                    zout.writestr(item.filename, json.dumps(manifest, indent=2))
+                elif item.filename == overlay_path:
+                    zout.writestr(item.filename, bad_overlay)
+                else:
+                    zout.writestr(item.filename, zin.read(item.filename))
+        corrupt_sha = hashlib.sha256(corrupt_zip.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "invalid or unreadable LGPL build recipe archive"):
+            verify_materials(
+                materials_path=corrupt_zip,
+                inventory=inventory,
+                expected_sha=corrupt_sha,
                 source_url=SOURCE_URL,
                 app_version="3.4.0",
             )

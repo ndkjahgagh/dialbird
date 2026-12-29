@@ -2,6 +2,7 @@ package com.dialbird.app.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -63,6 +65,7 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberPlatformOpenDocumentUriLauncher
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -201,7 +204,21 @@ fun SourceEditorDialog(
         val isTvEditor = LocalIsTvDevice.current
         val windowInfo = LocalWindowInfo.current
         val fieldsEnabled = !form.saving && !form.preparing && form.pendingImport == null
+        val cancelFocus = remember { FocusRequester() }
+        val expirySectionFocus = remember { FocusRequester() }
         var pendingFocus by remember(existingId, presetType) { mutableStateOf<FocusRequester?>(focus.selectedTypeFocus) }
+        RestoreFocusOnOverlayDismiss(
+            overlayOpen = form.showDiscardConfirm,
+            restoreTarget = cancelFocus,
+            fallbackTarget = focus.saveActionFocus,
+            enabled = isTvEditor,
+        )
+        RestoreFocusOnOverlayDismiss(
+            overlayOpen = form.showExpiryDatePicker,
+            restoreTarget = expirySectionFocus,
+            fallbackTarget = focus.saveActionFocus,
+            enabled = isTvEditor,
+        )
         // Disabling the form drops TV focus. Restore the initiating action after validation or picker dismissal.
         LaunchedEffect(isTvEditor, windowInfo.isWindowFocused, fieldsEnabled, pendingFocus) {
             val targetFocus = pendingFocus ?: return@LaunchedEffect
@@ -532,22 +549,24 @@ fun SourceEditorDialog(
                     fieldsEnabled = fieldsEnabled,
                 )
 
-                SourceExpirySection(
-                    existing = existing,
-                    sourceType = form.sourceType,
-                    manualExpiryDate = form.manualExpiryDate,
-                    enabled = fieldsEnabled,
-                    onManualExpiryDateChange = {
-                        form.manualExpiryDate = it
-                        form.validationError = null
-                    },
-                    onOpenDatePicker = { form.showExpiryDatePicker = true },
-                    activeZoneId = activeZoneId,
-                    activeLocale = activeLocale,
-                    isTvEditor = isTvEditor,
-                    viewportWidth = viewportWidth,
-                    viewportHeight = viewportHeight,
-                )
+                Box(Modifier.fillMaxWidth().focusRequester(expirySectionFocus).focusGroup()) {
+                    SourceExpirySection(
+                        existing = existing,
+                        sourceType = form.sourceType,
+                        manualExpiryDate = form.manualExpiryDate,
+                        enabled = fieldsEnabled,
+                        onManualExpiryDateChange = {
+                            form.manualExpiryDate = it
+                            form.validationError = null
+                        },
+                        onOpenDatePicker = { form.showExpiryDatePicker = true },
+                        activeZoneId = activeZoneId,
+                        activeLocale = activeLocale,
+                        isTvEditor = isTvEditor,
+                        viewportWidth = viewportWidth,
+                        viewportHeight = viewportHeight,
+                    )
+                }
 
                 if (groupsInBody) groupAction()
                 DialbirdActionPill(
@@ -585,6 +604,7 @@ fun SourceEditorDialog(
                         stringResource(Res.string.common_cancel),
                         modifier = if (compactRow) Modifier.weight(1f, fill = false) else Modifier,
                         enabled = fieldsEnabled,
+                        focusRequester = cancelFocus,
                         onClick = requestClose,
                     )
                     if (!groupsInBody) groupAction()

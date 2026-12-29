@@ -400,10 +400,27 @@ extension ApplePlayerSlotHandle {
         }
 
         if let startMs = config.startPositionMs?.int64Value, startMs > 0 {
-            let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
-            player.seek(to: t)
+            if item.status == .readyToPlay {
+                let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
+                beginSeek(generation: expectedGeneration)
+                player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Self.runOnMainAsync {
+                        guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                        self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+                    }
+                }
+            } else {
+                // Defer initial seek until AVPlayerItem reaches .readyToPlay so HLS VOD assets never drop it.
+                stateLock.lock()
+                if openGeneration == expectedGeneration {
+                    pendingAvStartPositionMs = (expectedGeneration, startMs)
+                }
+                stateLock.unlock()
+                applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+            }
+        } else {
+            applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
         }
-        applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
     }
 
     // Proxy registration and queued transport commands can outlive the original play/pause intent.
@@ -416,14 +433,18 @@ extension ApplePlayerSlotHandle {
             return
         }
         let speed = currentSpeed
+        let waitingForInitialSeek = (pendingAvStartPositionMs?.generation == expectedGeneration)
         stateLock.unlock()
-        if shouldPlay {
+        player.defaultRate = speed
+        if waitingForInitialSeek {
+            player.pause()
+        } else if shouldPlay {
             player.playImmediately(atRate: speed)
         } else {
             player.pause()
         }
         guard isCurrentGeneration(expectedGeneration) else { return }
-        updateNowPlayingInfo(isPlaying: shouldPlay)
+        updateNowPlayingInfo(isPlaying: shouldPlay && !waitingForInitialSeek)
     }
 
     func observeDisplayReadiness(_ layer: AVPlayerLayer, generation: UInt64) {
@@ -482,12 +503,28 @@ extension ApplePlayerSlotHandle {
             stateLock.lock()
             let audio = selectedAudioOverride
             let subtitle = selectedSubtitleOverride
+            let pendingStartMs = (pendingAvStartPositionMs?.generation == expectedGeneration)
+                ? pendingAvStartPositionMs?.positionMs
+                : nil
+            if pendingAvStartPositionMs?.generation == expectedGeneration {
+                pendingAvStartPositionMs = nil
+            }
             stateLock.unlock()
             if let audio, audio == "no" || audio.hasPrefix("av:audio:") {
                 selectAvPlayerTrack(type: .audio, trackId: audio)
             }
             if let subtitle, subtitle == "no" || subtitle.hasPrefix("av:sub:") {
                 selectAvPlayerTrack(type: .text, trackId: subtitle)
+            }
+            if let startMs = pendingStartMs, startMs > 0, let player = currentAvPlayerRef() {
+                let target = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
+                beginSeek(generation: expectedGeneration)
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Self.runOnMainAsync {
+                        guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                        self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+                    }
+                }
             }
             let control = currentAvPlayerRef()?.timeControlStatus
             let waiting = control == .waitingToPlayAtSpecifiedRate
@@ -762,7 +799,45 @@ extension ApplePlayerSlotHandle {
             if let audioGroup = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
                 guard self.isCurrentGeneration(expectedGeneration) else { return }
                 let selected = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
+                let assetAudioTracks = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
+                var trackChannelsByIndex: [Int: Int32] = [:]
+                var trackChannelsByLang: [String: Int32] = [:]
+                for (tIdx, aTrack) in assetAudioTracks.enumerated() {
+                    if let descs = try? await aTrack.load(.formatDescriptions),
+                       let desc = descs.first,
+                       let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+                       asbd.mChannelsPerFrame > 0 {
+                        let ch = Int32(asbd.mChannelsPerFrame)
+                        trackChannelsByIndex[tIdx] = ch
+                        if let lang = (try? await aTrack.load(.languageCode))?.lowercased(), !lang.isEmpty,
+                           trackChannelsByLang[lang] == nil {
+                            trackChannelsByLang[lang] = ch
+                        }
+                    }
+                }
+                var selectedItemChannels: Int32 = 0
+                if let enabledAudio = item.tracks.first(where: { $0.isEnabled && $0.assetTrack?.mediaType == .audio }),
+                   let aTrack = enabledAudio.assetTrack,
+                   let descs = try? await aTrack.load(.formatDescriptions),
+                   let desc = descs.first,
+                   let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+                   asbd.mChannelsPerFrame > 0 {
+                    selectedItemChannels = Int32(asbd.mChannelsPerFrame)
+                }
+                guard self.isCurrentGeneration(expectedGeneration) else { return }
                 for (idx, opt) in audioGroup.options.enumerated() {
+                    let optLang = (opt.extendedLanguageTag ?? opt.locale?.language.languageCode?.identifier ?? "").lowercased()
+                    let baseLang = optLang.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+                    let resolvedChannels: Int32
+                    if assetAudioTracks.count == audioGroup.options.count, let byIdx = trackChannelsByIndex[idx] {
+                        resolvedChannels = byIdx
+                    } else if !optLang.isEmpty, let byLang = trackChannelsByLang[optLang] ?? trackChannelsByLang[baseLang] {
+                        resolvedChannels = byLang
+                    } else if opt == selected, selectedItemChannels > 0 {
+                        resolvedChannels = selectedItemChannels
+                    } else {
+                        resolvedChannels = 0
+                    }
                     audioOpts.append(
                         AppleModelBuilders.shared.makeMediaTrackOption(
                             groupIndex: 0,
@@ -772,7 +847,7 @@ extension ApplePlayerSlotHandle {
                             isSelected: opt == selected,
                             trackType: 1,
                             rawLabel: opt.displayName,
-                            channelCount: 2,
+                            channelCount: resolvedChannels,
                             mimeType: "",
                             isDefault: opt == audioGroup.defaultOption,
                             trackId: "av:audio:\(idx)"
@@ -816,7 +891,7 @@ extension ApplePlayerSlotHandle {
         let char: AVMediaCharacteristic = type == .audio ? .audible : .legible
         Task { @MainActor [weak self] in
             guard let self, self.isCurrentGeneration(gen),
-                  let item = self.avPlayer?.currentItem,
+                  let item = self.currentAvPlayerRef()?.currentItem,
                   let group = try? await item.asset.loadMediaSelectionGroup(for: char),
                   self.isCurrentGeneration(gen) else { return }
             guard let trackId, !trackId.isEmpty,
@@ -847,6 +922,8 @@ extension ApplePlayerSlotHandle {
         stateLock.unlock()
         guard isCurrentGeneration(expectedGeneration) else { return }
         let scope = engine?.afrScopeProvider?()
+        // tvOS AVDisplayManager delegates QMS/seamless switching policy to the OS itself;
+        // both `.seamlessOnly` (synced from Android TV) and `.alwaysMatch` enable Match Frame Rate.
         guard let cfg, cfg.engineConfig.afrMode != .off, !cfg.isMultiView,
               !(scope == .vodOnly && cfg.isLive), !(scope == .liveOnly && !cfg.isLive),
               fps.isFinite, fps > 1.0, fps < 1000 else {

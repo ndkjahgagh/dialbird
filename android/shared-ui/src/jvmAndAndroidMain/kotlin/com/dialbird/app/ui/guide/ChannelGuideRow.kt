@@ -255,7 +255,6 @@ fun ChannelGuideRow(
                             timeRangeLabel = timeRangeLabel,
                             nowSecState = nowSecState,
                             fallbackNowSec = effectiveNowSec,
-                            isRtl = isRtl,
                             spacing = 8.dp,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -309,7 +308,6 @@ fun ChannelGuideRow(
                                 timeRangeLabel = timeRangeLabel,
                                 nowSecState = nowSecState,
                                 fallbackNowSec = effectiveNowSec,
-                                isRtl = isRtl,
                                 spacing = 10.dp,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -417,7 +415,6 @@ private fun ProgramProgress(
     timeRangeLabel: String,
     nowSecState: State<Long>?,
     fallbackNowSec: Long,
-    isRtl: Boolean,
     spacing: Dp,
     modifier: Modifier,
 ) {
@@ -440,8 +437,8 @@ private fun ProgramProgress(
                     drawRoundRect(trackColor, cornerRadius = r)
                     val fw = size.width * frac
                     if (fw > 0f) {
-                        val left = if (isRtl) size.width - fw else 0f
-                        drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
+                        // Airing progress fills left-to-right across locales to match PlayerTimeline and preview banners.
+                        drawRoundRect(fillColor, Offset.Zero, Size(fw, size.height), r)
                     }
                 },
         )

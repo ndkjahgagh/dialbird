@@ -130,8 +130,9 @@ actual fun PlatformDialogWindowEffect(
     val darkIcons = !immersiveBars && !LocalVideoOverlaySurface.current && !LocalDialbirdColors.current.isDark
     // On Android the dialog can compose before the system hands it control of
     // the bars. Retry at window focus, without fighting a transient swipe.
-    val immersiveFocus = immersiveBars && LocalWindowInfo.current.isWindowFocused
-    DisposableEffect(controller, darkIcons, immersiveBars, immersiveFocus) {
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val immersiveFocus = immersiveBars && windowFocused
+    DisposableEffect(controller, darkIcons, immersiveBars, windowFocused) {
         controller.isAppearanceLightStatusBars = darkIcons
         controller.isAppearanceLightNavigationBars = darkIcons
         if (immersiveBars) {

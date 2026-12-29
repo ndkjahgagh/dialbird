@@ -46013,7 +46013,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "الاثنين إلى الجمعة من ٦ مساءً"
+            "value": "الاثنين إلى الجمعة من 6 مساءً"
           }
         },
         "de": {
@@ -62972,119 +62972,6 @@
         }
       }
     },
-    "player_afr_seamless_only": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Seamless Only"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Solo sin cortes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅无缝切换"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "केवल सहज"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "سلس فقط"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Somente contínuo"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fluide uniquement"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nur nahtlos"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Solo senza interruzioni"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alleen naadloos"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tylko płynne"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Yalnızca Kesintisiz"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "シームレスのみ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "끊김 없음만"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Лише безшовно"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Endast sömlöst"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Μόνο απρόσκοπτα"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Только бесшовно"
-          }
-        }
-      }
-    },
     "player_aspect_16_9": {
       "extractionState": "manual",
       "localizations": {
@@ -64356,109 +64243,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Brightness %1$lld%"
+            "value": "Brightness %1$lld%%"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Brillo %1$lld%"
+            "value": "Brillo %1$lld%%"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "亮度 %1$lld%"
+            "value": "亮度 %1$lld%%"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "चमक %1$lld%"
+            "value": "चमक %1$lld%%"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "السطوع %1$lld%"
+            "value": "السطوع %1$lld%%"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Brilho %1$lld%"
+            "value": "Brilho %1$lld%%"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Luminosité %1$lld%"
+            "value": "Luminosité %1$lld%%"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Helligkeit %1$lld%"
+            "value": "Helligkeit %1$lld%%"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Luminosità %1$lld%"
+            "value": "Luminosità %1$lld%%"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Helderheid %1$lld%"
+            "value": "Helderheid %1$lld%%"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jasność %1$lld%"
+            "value": "Jasność %1$lld%%"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Parlaklık %1$lld%"
+            "value": "Parlaklık %1$lld%%"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "明るさ %1$lld%"
+            "value": "明るさ %1$lld%%"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "밝기 %1$lld%"
+            "value": "밝기 %1$lld%%"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Яскравість %1$lld%"
+            "value": "Яскравість %1$lld%%"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ljusstyrka %1$lld%"
+            "value": "Ljusstyrka %1$lld%%"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Φωτεινότητα %1$lld%"
+            "value": "Φωτεινότητα %1$lld%%"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Яркость %1$lld%"
+            "value": "Яркость %1$lld%%"
           }
         }
       }
@@ -70910,109 +70797,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume %1$lld%"
+            "value": "Volume %1$lld%%"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volumen %1$lld%"
+            "value": "Volumen %1$lld%%"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "音量 %1$lld%"
+            "value": "音量 %1$lld%%"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "वॉल्यूम %1$lld%"
+            "value": "वॉल्यूम %1$lld%%"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "الصوت %1$lld%"
+            "value": "الصوت %1$lld%%"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume %1$lld%"
+            "value": "Volume %1$lld%%"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume %1$lld%"
+            "value": "Volume %1$lld%%"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lautstärke %1$lld%"
+            "value": "Lautstärke %1$lld%%"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume %1$lld%"
+            "value": "Volume %1$lld%%"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volume %1$lld%"
+            "value": "Volume %1$lld%%"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Głośność %1$lld%"
+            "value": "Głośność %1$lld%%"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ses %1$lld%"
+            "value": "Ses %1$lld%%"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "音量 %1$lld%"
+            "value": "音量 %1$lld%%"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "음량 %1$lld%"
+            "value": "음량 %1$lld%%"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Гучність %1$lld%"
+            "value": "Гучність %1$lld%%"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Volym %1$lld%"
+            "value": "Volym %1$lld%%"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ένταση %1$lld%"
+            "value": "Ένταση %1$lld%%"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Громкость %1$lld%"
+            "value": "Громкость %1$lld%%"
           }
         }
       }
@@ -126920,109 +126807,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter an HTTPS server URL, username, and password."
+            "value": "Enter a server URL, username, and password."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ingresa una URL de servidor HTTPS, usuario y contraseña."
+            "value": "Ingresa una URL de servidor, usuario y contraseña."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请输入 HTTPS 服务器地址、用户名和密码。"
+            "value": "请输入服务器地址、用户名和密码。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "HTTPS सर्वर URL, उपयोगकर्ता नाम और पासवर्ड दर्ज करें।"
+            "value": "सर्वर URL, उपयोगकर्ता नाम और पासवर्ड दर्ज करें।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "أدخل رابط خادم HTTPS واسم المستخدم وكلمة المرور."
+            "value": "أدخل رابط الخادم واسم المستخدم وكلمة المرور."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Informe uma URL HTTPS do servidor, usuário e senha."
+            "value": "Informe uma URL do servidor, usuário e senha."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saisissez une URL de serveur HTTPS, un nom d'utilisateur et un mot de passe."
+            "value": "Saisissez une URL de serveur, un nom d'utilisateur et un mot de passe."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gib eine HTTPS-Server-URL, einen Benutzernamen und ein Passwort ein."
+            "value": "Gib eine Server-URL, einen Benutzernamen und ein Passwort ein."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Inserisci URL del server HTTPS, nome utente e password."
+            "value": "Inserisci URL del server, nome utente e password."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voer een HTTPS-server-URL, gebruikersnaam en wachtwoord in."
+            "value": "Voer een server-URL, gebruikersnaam en wachtwoord in."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wpisz adres URL serwera HTTPS, nazwę użytkownika i hasło."
+            "value": "Wpisz adres URL serwera, nazwę użytkownika i hasło."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bir HTTPS sunucu URL'si, kullanıcı adı ve parola girin."
+            "value": "Bir sunucu URL'si, kullanıcı adı ve parola girin."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "HTTPSサーバーURL、ユーザー名、パスワードを入力してください。"
+            "value": "サーバーURL、ユーザー名、パスワードを入力してください。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "HTTPS 서버 URL, 사용자 이름 및 비밀번호를 입력하세요."
+            "value": "서버 URL, 사용자 이름 및 비밀번호를 입력하세요."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Введіть HTTPS URL сервера, ім'я користувача та пароль."
+            "value": "Введіть URL сервера, ім'я користувача та пароль."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ange en HTTPS-server-URL, användarnamn och lösenord."
+            "value": "Ange en server-URL, användarnamn och lösenord."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Εισαγάγετε URL διακομιστή HTTPS, όνομα χρήστη και κωδικό πρόσβασης."
+            "value": "Εισαγάγετε URL διακομιστή, όνομα χρήστη και κωδικό πρόσβασης."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Введите HTTPS URL сервера, имя пользователя и пароль."
+            "value": "Введите URL сервера, имя пользователя и пароль."
           }
         }
       }

@@ -20,6 +20,7 @@ import java.awt.Toolkit
 import java.awt.TrayIcon
 import java.awt.Window
 import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -34,6 +35,7 @@ import java.nio.channels.OverlappingFileLockException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -47,8 +49,13 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.EnumSet
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 
 /**
@@ -73,6 +80,14 @@ class DesktopSingleInstanceCoordinator private constructor(
 
     fun beginShutdown() { shuttingDown.set(true) }
     private val activeClients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val clientExecutor = ThreadPoolExecutor(
+        4,
+        4,
+        10L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(4),
+        { task -> Thread(task, "dialbird-single-instance-client").apply { isDaemon = true } },
+    ).apply { allowCoreThreadTimeOut(true) }
     private val acceptThread: Thread
 
     val wakeupPort: Int get() = serverSocket.localPort
@@ -111,31 +126,40 @@ class DesktopSingleInstanceCoordinator private constructor(
                     break
                 }
                 try {
-                    client.use { sock ->
-                        sock.soTimeout = 1_000
-                        val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
-                        val line = readBoundedLine(reader, maxChars = 256) ?: return@use
-                        val expected = "RAISE $nonce"
-                        val matched = MessageDigest.isEqual(
-                            line.toByteArray(StandardCharsets.UTF_8),
-                            expected.toByteArray(StandardCharsets.UTF_8),
-                        )
-                        if (matched && shuttingDown.get()) {
-                            sock.getOutputStream().write("SHUTTING_DOWN\n".toByteArray(StandardCharsets.UTF_8))
-                        } else if (matched) {
-                            sock.getOutputStream().write("OK\n".toByteArray(StandardCharsets.UTF_8))
-                            sock.getOutputStream().flush()
-                            dispatchRaiseRequested()
-                        }
-                    }
-                } catch (_: Throwable) {
-                } finally {
+                    clientExecutor.execute { handleWakeupClient(client) }
+                } catch (_: RejectedExecutionException) {
                     activeClients.remove(client)
+                    runCatching { client.close() }
                 }
             }
         }, "dialbird-single-instance-wakeup").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun handleWakeupClient(client: Socket) {
+        try {
+            client.use { sock ->
+                val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAKEUP_READ_DEADLINE_MS)
+                val line = readBoundedLine(sock, maxBytes = 256, deadlineNs = deadlineNs) ?: return@use
+                val expected = "RAISE $nonce"
+                val matched = MessageDigest.isEqual(
+                    line.toByteArray(StandardCharsets.UTF_8),
+                    expected.toByteArray(StandardCharsets.UTF_8),
+                )
+                if (matched && shuttingDown.get()) {
+                    sock.getOutputStream().write("SHUTTING_DOWN\n".toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                } else if (matched) {
+                    sock.getOutputStream().write("OK\n".toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                    dispatchRaiseRequested()
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            activeClients.remove(client)
         }
     }
 
@@ -155,6 +179,7 @@ class DesktopSingleInstanceCoordinator private constructor(
             activeClients.remove(sock)
             runCatching { sock.close() }
         }
+        runCatching { clientExecutor.shutdownNow() }
         runCatching { wakeupFile.delete() }
         runCatching { lock.release() }
         runCatching { channel.close() }
@@ -171,10 +196,14 @@ class DesktopSingleInstanceCoordinator private constructor(
         private const val LOCK_FILE_NAME = com.dialbird.app.windows.agent.DesktopUiPresence.LOCK_FILE_NAME
         private const val WAKEUP_FILE_NAME = "desktop-ui.wakeup"
         private const val STARTUP_SIGNAL_RETRY_BUDGET_MS = 1_500L
+        private const val SHUTDOWN_SIGNAL_RETRY_BUDGET_MS = 6_500L
         private const val STARTUP_SIGNAL_RETRY_INTERVAL_MS = 60L
+        private const val WAKEUP_READ_DEADLINE_MS = 1_000L
         private const val ACCEPT_RETRY_BASE_MS = 50L
         private const val ACCEPT_RETRY_MAX_MS = 200L
         private val secureRandom = SecureRandom()
+
+        private enum class SignalOutcome { RAISED, SHUTTING_DOWN, NO_ANSWER }
 
         fun acquireOrSignalExistingResult(
             rootDir: File,
@@ -194,7 +223,11 @@ class DesktopSingleInstanceCoordinator private constructor(
             lockAttemptFn: (FileChannel) -> Pair<FileLock?, Throwable?> = ::tryLockWithError,
             fallbackDirProvider: (File) -> File = ::resolveFallbackLockDir,
         ): AcquireResult {
-            if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
+            if (isFallbackAttempt) {
+                if (!ensureSafeFallbackLockDirectory(rootDir)) {
+                    return AcquireResult.Failed("Unsafe or inaccessible fallback single-instance directory ${rootDir.absolutePath}.")
+                }
+            } else if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
                 return AcquireResult.Failed("Failed to create single-instance directory ${rootDir.absolutePath}.")
             }
             val lockFile = File(rootDir, LOCK_FILE_NAME)
@@ -241,12 +274,20 @@ class DesktopSingleInstanceCoordinator private constructor(
             }
             if (lock == null) {
                 var contended = lastLockError == null
-                val deadlineMs = System.currentTimeMillis() + STARTUP_SIGNAL_RETRY_BUDGET_MS
+                val startMs = System.currentTimeMillis()
+                var deadlineMs = startMs + STARTUP_SIGNAL_RETRY_BUDGET_MS
                 var signaled = false
                 while (true) {
-                    if (signalExistingInstance(wakeupFile, wakeupTimeoutMs)) {
-                        signaled = true
-                        break
+                    when (probeExistingInstance(wakeupFile, wakeupTimeoutMs)) {
+                        SignalOutcome.RAISED -> {
+                            signaled = true
+                            break
+                        }
+                        SignalOutcome.SHUTTING_DOWN -> {
+                            // Extend retry window past performShutdown() so quick relaunches acquire the lock cleanly.
+                            deadlineMs = maxOf(deadlineMs, startMs + SHUTDOWN_SIGNAL_RETRY_BUDGET_MS)
+                        }
+                        SignalOutcome.NO_ANSWER -> Unit
                     }
                     val attempt = lockAttemptFn(ch)
                     lock = attempt.first
@@ -381,33 +422,102 @@ class DesktopSingleInstanceCoordinator private constructor(
             return null to lastError
         }
 
+        internal fun ensureSafeFallbackLockDirectory(lockDir: File): Boolean {
+            val baseDir = lockDir.parentFile
+            val dirsToValidate = buildList {
+                if (baseDir != null && baseDir.name.startsWith("dialbird")) {
+                    add(baseDir)
+                }
+                add(lockDir)
+            }
+            val ownerOnlyDirPerms = PosixFilePermissions.fromString("rwx------")
+            val expectedUser = System.getProperty("user.name")?.trim()?.takeIf { it.isNotEmpty() }
+            for (dir in dirsToValidate) {
+                val path = dir.toPath()
+                val parentPath = path.parent
+                if (parentPath != null && !Files.exists(parentPath)) {
+                    if (runCatching { Files.createDirectories(parentPath) }.isFailure) return false
+                }
+                val supportsPosix = runCatching {
+                    val probeTarget = if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) path else parentPath ?: path
+                    Files.getFileStore(probeTarget).supportsFileAttributeView(PosixFileAttributeView::class.java)
+                }.getOrDefault(false)
+                if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                    val created = runCatching {
+                        if (supportsPosix) {
+                            Files.createDirectory(path, PosixFilePermissions.asFileAttribute(ownerOnlyDirPerms))
+                        } else {
+                            Files.createDirectory(path)
+                        }
+                        true
+                    }.getOrElse { it is java.nio.file.FileAlreadyExistsException }
+                    if (!created) return false
+                }
+                if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    return false
+                }
+                if (supportsPosix) {
+                    val ownerOk = runCatching {
+                        val actualOwner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS)
+                        if (expectedUser != null) {
+                            val expectedPrincipal = path.fileSystem.userPrincipalLookupService.lookupPrincipalByName(expectedUser)
+                            if (actualOwner != expectedPrincipal) return@runCatching false
+                        }
+                        // Enforcing 0700 also verifies kernel-level ownership (non-owners receive EPERM).
+                        Files.setPosixFilePermissions(path, ownerOnlyDirPerms)
+                        !Files.isSymbolicLink(path) &&
+                            Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) &&
+                            Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS) == ownerOnlyDirPerms
+                    }.getOrDefault(false)
+                    if (!ownerOk) return false
+                }
+            }
+            return true
+        }
+
         internal fun writeWakeupFileAtomically(wakeupFile: File, payload: String) {
             val parent = wakeupFile.parentFile ?: File(".")
             if (!parent.exists()) parent.mkdirs()
-            val tmpPath = parent.toPath().resolve("$WAKEUP_FILE_NAME.${ProcessHandle.current().pid()}.tmp")
+            val parentPath = parent.toPath()
             val targetPath = wakeupFile.toPath()
             val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
             val supportsPosix = runCatching {
-                Files.getFileStore(parent.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java)
+                Files.getFileStore(parentPath).supportsFileAttributeView(PosixFileAttributeView::class.java)
             }.getOrDefault(false)
+            var tmpPath: Path? = null
             val moved = runCatching {
-                Files.deleteIfExists(tmpPath)
-                writeOwnerOnlyFile(tmpPath, payloadBytes, supportsPosix)
+                val createdTmp = if (supportsPosix) {
+                    val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+                    Files.createTempFile(parentPath, "$WAKEUP_FILE_NAME.", ".tmp", attrs)
+                } else {
+                    Files.createTempFile(parentPath, "$WAKEUP_FILE_NAME.", ".tmp").also {
+                        restrictOwnerOnlyAclBestEffort(it)
+                    }
+                }
+                tmpPath = createdTmp
+                Files.newByteChannel(
+                    createdTmp,
+                    setOf(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING),
+                ).use { ch ->
+                    val buf = ByteBuffer.wrap(payloadBytes)
+                    while (buf.hasRemaining()) ch.write(buf)
+                }
+                enforceOwnerOnlyPermissions(createdTmp, supportsPosix)
                 try {
                     Files.move(
-                        tmpPath,
+                        createdTmp,
                         targetPath,
                         StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE,
                     )
                 } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(tmpPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                    Files.move(createdTmp, targetPath, StandardCopyOption.REPLACE_EXISTING)
                 }
                 enforceOwnerOnlyPermissions(targetPath, supportsPosix)
                 true
             }.getOrDefault(false)
             if (!moved) {
-                runCatching { Files.deleteIfExists(tmpPath) }
+                tmpPath?.let { runCatching { Files.deleteIfExists(it) } }
                 runCatching {
                     Files.deleteIfExists(targetPath)
                     writeOwnerOnlyFile(targetPath, payloadBytes, supportsPosix)
@@ -465,14 +575,18 @@ class DesktopSingleInstanceCoordinator private constructor(
             }
         }
 
-        internal fun signalExistingInstance(wakeupFile: File, timeoutMs: Int = 800): Boolean {
-            if (!wakeupFile.isFile) return false
-            val raw = runCatching { wakeupFile.readText(StandardCharsets.UTF_8).trim() }.getOrNull() ?: return false
+        internal fun signalExistingInstance(wakeupFile: File, timeoutMs: Int = 800): Boolean =
+            probeExistingInstance(wakeupFile, timeoutMs) == SignalOutcome.RAISED
+
+        private fun probeExistingInstance(wakeupFile: File, timeoutMs: Int = 800): SignalOutcome {
+            if (!wakeupFile.isFile) return SignalOutcome.NO_ANSWER
+            val raw = runCatching { wakeupFile.readText(StandardCharsets.UTF_8).trim() }.getOrNull()
+                ?: return SignalOutcome.NO_ANSWER
             val sep = raw.indexOf(':')
-            if (sep <= 0) return false
-            val port = raw.substring(0, sep).toIntOrNull() ?: return false
+            if (sep <= 0) return SignalOutcome.NO_ANSWER
+            val port = raw.substring(0, sep).toIntOrNull() ?: return SignalOutcome.NO_ANSWER
             val nonce = raw.substring(sep + 1).trim()
-            if (port !in 1..65535 || nonce.isEmpty()) return false
+            if (port !in 1..65535 || nonce.isEmpty()) return SignalOutcome.NO_ANSWER
 
             return runCatching {
                 val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
@@ -482,21 +596,28 @@ class DesktopSingleInstanceCoordinator private constructor(
                     val out = sock.getOutputStream()
                     out.write("RAISE $nonce\n".toByteArray(StandardCharsets.UTF_8))
                     out.flush()
-                    val resp = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8).readLine()
-                    resp == "OK"
+                    when (sock.getInputStream().bufferedReader(StandardCharsets.UTF_8).readLine()) {
+                        "OK" -> SignalOutcome.RAISED
+                        "SHUTTING_DOWN" -> SignalOutcome.SHUTTING_DOWN
+                        else -> SignalOutcome.NO_ANSWER
+                    }
                 }
-            }.getOrDefault(false)
+            }.getOrDefault(SignalOutcome.NO_ANSWER)
         }
 
-        private fun readBoundedLine(reader: java.io.BufferedReader, maxChars: Int): String? {
-            val sb = StringBuilder(64)
-            while (sb.length < maxChars) {
-                val ch = reader.read()
-                if (ch == -1) return if (sb.isEmpty()) null else sb.toString()
-                if (ch == '\n'.code) break
-                if (ch != '\r'.code) sb.append(ch.toChar())
+        private fun readBoundedLine(sock: Socket, maxBytes: Int, deadlineNs: Long): String? {
+            val input = sock.getInputStream()
+            val out = ByteArrayOutputStream(64)
+            while (out.size() < maxBytes) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) return null
+                sock.soTimeout = remainingMs.coerceAtMost(WAKEUP_READ_DEADLINE_MS).toInt().coerceAtLeast(1)
+                val b = input.read()
+                if (b == -1) return if (out.size() == 0) null else out.toString(StandardCharsets.UTF_8.name())
+                if (b == '\n'.code) break
+                if (b != '\r'.code) out.write(b)
             }
-            return sb.toString()
+            return out.toString(StandardCharsets.UTF_8.name())
         }
 
         fun raiseAwtWindow(window: Window?) {
@@ -585,9 +706,13 @@ class DesktopTrayManager(
     @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
+    private data class PendingNotification(
+        val action: () -> Unit,
+        val postedAtMs: Long,
+    )
+
     @Volatile private var quitItemRef: MenuItem? = null
-    @Volatile private var pendingNotificationAction: (() -> Unit)? = null
-    @Volatile private var pendingNotificationAtMs: Long = 0L
+    private val pendingNotification = AtomicReference<PendingNotification?>(null)
 
     @Volatile private var currentLanguageTag: String = Locale.getDefault().toLanguageTag()
     @Volatile private var lastPlayerOpen: Boolean = false
@@ -777,8 +902,7 @@ class DesktopTrayManager(
     fun showNotification(caption: String, text: String, onClick: (() -> Unit)? = null): Boolean {
         val icon = trayIcon ?: return false
         if (!isInstalled) return false
-        pendingNotificationAction = onClick
-        pendingNotificationAtMs = monotonicNowMs()
+        pendingNotification.set(onClick?.let { PendingNotification(it, monotonicNowMs()) })
         SwingUtilities.invokeLater {
             runCatching { icon.displayMessage(caption, text, TrayIcon.MessageType.INFO) }
         }
@@ -786,21 +910,16 @@ class DesktopTrayManager(
     }
 
     fun clearPendingNotificationAction() {
-        pendingNotificationAction = null
-        pendingNotificationAtMs = 0L
+        pendingNotification.set(null)
     }
 
     internal fun setPendingNotificationActionForTest(action: (() -> Unit)?, timestampMs: Long = monotonicNowMs()) {
-        pendingNotificationAction = action
-        pendingNotificationAtMs = timestampMs
+        pendingNotification.set(action?.let { PendingNotification(it, timestampMs) })
     }
 
     internal fun takePendingNotificationAction(nowMs: Long = monotonicNowMs()): (() -> Unit)? {
-        val action = pendingNotificationAction ?: return null
-        val postedAtMs = pendingNotificationAtMs
-        pendingNotificationAction = null
-        pendingNotificationAtMs = 0L
-        return action.takeIf { nowMs - postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
+        val pending = pendingNotification.getAndSet(null) ?: return null
+        return pending.action.takeIf { nowMs - pending.postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
     }
 
     fun updateLocale(languageTag: String) {
@@ -934,8 +1053,7 @@ class DesktopTrayManager(
             runCatching { SystemTray.getSystemTray().remove(icon) }
         }
         trayIcon = null
-        pendingNotificationAction = null
-        pendingNotificationAtMs = 0L
+        pendingNotification.set(null)
         copyPairingSecretActionRef = null
         resetPairingActionRef = null
         openItemRef = null

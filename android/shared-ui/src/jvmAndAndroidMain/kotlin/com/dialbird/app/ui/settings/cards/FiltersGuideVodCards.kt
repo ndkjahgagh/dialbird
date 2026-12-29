@@ -64,6 +64,7 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.vod.jellyfinPresetLabel
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.pluralStringResource
@@ -100,8 +101,9 @@ internal fun ChannelFiltersSettingsCard(
     onOpenCountryFilter: () -> Unit,
     onOpenTitleOptimizerWords: () -> Unit,
 ) {
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val activeCountriesSorted = remember(state.allowedCountries) { state.allowedCountries.sorted() }
-    val countryCodes = LocaleFormatters.isolateLtr(activeCountriesSorted.joinToString(", "), LocalLayoutDirection.current == LayoutDirection.Rtl)
+    val countryCodes = LocaleFormatters.isolateLtr(activeCountriesSorted.joinToString(", "), isRtl)
     val countrySummary = when {
         activeCountriesSorted.isEmpty() -> stringResource(Res.string.settings_country_filter_all)
         state.countryFilterMode == CountryFilterMode.EXCLUDE_SELECTED -> stringResource(
@@ -208,7 +210,11 @@ internal fun ChannelFiltersSettingsCard(
         )
         if (state.titleOptimizerEnabled) {
             Text(
-                text = stringResource(Res.string.settings_title_optimizer_preview, sampleRaw, sampleCleaned),
+                text = stringResource(
+                    Res.string.settings_title_optimizer_preview,
+                    LocaleFormatters.isolateLtr(sampleRaw, isRtl),
+                    LocaleFormatters.isolateLtr(sampleCleaned, isRtl),
+                ),
                 color = DialbirdLiveGreen,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -517,6 +523,8 @@ internal fun OnDemandSettingsCard(
 
         // M222: Offline download storage cap (0 = Unlimited, synced with plex_offline_max_storage_gb).
         if (state.enabledModules.hasAnyVod || state.vodDownloads.isNotEmpty()) {
+            val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val activeLocale = rememberActiveDialbirdLocale()
             OptionChipGroup(
                 title = stringResource(Res.string.settings_offline_max_storage_title),
             ) {
@@ -525,7 +533,8 @@ internal fun OnDemandSettingsCard(
                     val label = if (gb == 0) {
                         stringResource(Res.string.settings_offline_max_storage_unlimited)
                     } else {
-                        "$gb GB"
+                        val formattedGb = String.format(LocaleFormatters.westernDigitLocale(activeLocale), "%d", gb)
+                        LocaleFormatters.isolateLtr("$formattedGb GB", isRtl)
                     }
                     DialbirdActionPill(
                         label = label,

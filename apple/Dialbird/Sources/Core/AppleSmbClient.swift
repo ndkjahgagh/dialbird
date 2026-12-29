@@ -1246,80 +1246,99 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
         var headersSent = false
         do {
             let (client, share) = try smbClient.makeClient(config: config, timeoutSeconds: 15.0)
-            _ = try await AppleSmbClient.connectShareEncryptedFirst(
-                client: client,
-                share: share,
-                allowFallback: config.allowUnencryptedSmb2Fallback
-            )
-            let attrs = try await client.attributesOfItem(atPath: cleanPath)
-            let fileSize = UInt64(max(0, (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0))
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                _ = try await AppleSmbClient.connectShareEncryptedFirst(
+                    client: client,
+                    share: share,
+                    allowFallback: config.allowUnencryptedSmb2Fallback
+                )
+                try Task.checkCancellation()
+                let attrs = try await client.attributesOfItem(atPath: cleanPath)
+                let fileSize = UInt64(max(0, (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0))
 
-            var startOffset: UInt64 = 0
-            var endInclusive: UInt64 = fileSize > 0 ? (fileSize - 1) : 0
-            var isPartial = false
+                var startOffset: UInt64 = 0
+                var endInclusive: UInt64 = fileSize > 0 ? (fileSize - 1) : 0
+                var isPartial = false
 
-            if let rangeHeader, let parsed = ApplePlexSmbPathHelper.parseHttpByteRange(rangeHeader, fileSize: fileSize) {
-                if parsed.start >= fileSize && fileSize > 0 {
-                    headersSent = true
-                    let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                    return
-                }
-                startOffset = parsed.start
-                endInclusive = parsed.endInclusive
-                isPartial = true
-            }
-
-            let contentLength: UInt64 = fileSize == 0 ? 0 : (endInclusive - startOffset + 1)
-            let contentType = ApplePlexSmbPathHelper.contentType(forPath: cleanPath)
-            var hdr = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-            hdr += "Content-Type: \(contentType)\r\n"
-            hdr += "Accept-Ranges: bytes\r\n"
-            hdr += "Content-Length: \(contentLength)\r\n"
-            if isPartial && fileSize > 0 {
-                hdr += "Content-Range: bytes \(startOffset)-\(endInclusive)/\(fileSize)\r\n"
-            }
-            hdr += "Connection: close\r\n\r\n"
-
-            headersSent = true
-            try await Self.sendAsync(conn: conn, data: Data(hdr.utf8))
-            if method == "HEAD" || contentLength == 0 {
-                conn.cancel()
-                return
-            }
-
-            // Bounded 1 MiB sequential SMB read windows + staging buffer prevent unbounded client pipelining.
-            var staging = SmbProxyChunkBuffer(flushThresholdBytes: 256 * 1024, maxBufferBytes: 1024 * 1024)
-            var cursor = startOffset
-            let rangeEnd = endInclusive + 1
-            while cursor < rangeEnd {
-                if Task.isCancelled || Self.isConnectionClosed(conn) { break }
-                let windowEnd = min(rangeEnd, cursor + AppleSmbClient.smbReadWindowBytes)
-                var bytesReadInWindow: UInt64 = 0
-                for try await chunk in client.contents(atPath: cleanPath, range: cursor..<windowEnd) {
-                    if Task.isCancelled || Self.isConnectionClosed(conn) { break }
-                    if !chunk.isEmpty {
-                        bytesReadInWindow += UInt64(chunk.count)
-                        try await staging.append(chunk) { toSend in
-                            try await Self.sendAsync(conn: conn, data: toSend)
+                if let rangeHeader {
+                    let trimmedRange = rangeHeader.lowercased().trimmingCharacters(in: .whitespaces)
+                    if fileSize == 0 && trimmedRange.hasPrefix("bytes=") {
+                        headersSent = true
+                        let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nConnection: close\r\n\r\n"
+                        try await Self.sendFinalAsync(conn: conn, data: Data(hdr.utf8))
+                        conn.cancel()
+                        return
+                    }
+                    if let parsed = ApplePlexSmbPathHelper.parseHttpByteRange(rangeHeader, fileSize: fileSize) {
+                        if parsed.start >= fileSize {
+                            headersSent = true
+                            let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nConnection: close\r\n\r\n"
+                            try await Self.sendFinalAsync(conn: conn, data: Data(hdr.utf8))
+                            conn.cancel()
+                            return
                         }
+                        startOffset = parsed.start
+                        endInclusive = parsed.endInclusive
+                        isPartial = true
                     }
                 }
-                if bytesReadInWindow == 0 {
-                    break
+
+                let contentLength: UInt64 = fileSize == 0 ? 0 : (endInclusive - startOffset + 1)
+                let contentType = ApplePlexSmbPathHelper.contentType(forPath: cleanPath)
+                var hdr = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+                hdr += "Content-Type: \(contentType)\r\n"
+                hdr += "Accept-Ranges: bytes\r\n"
+                hdr += "Content-Length: \(contentLength)\r\n"
+                if isPartial && fileSize > 0 {
+                    hdr += "Content-Range: bytes \(startOffset)-\(endInclusive)/\(fileSize)\r\n"
                 }
-                cursor += bytesReadInWindow
-            }
-            if !Task.isCancelled && !Self.isConnectionClosed(conn) {
-                try await staging.drain { toSend in
-                    try await Self.sendAsync(conn: conn, data: toSend)
+                hdr += "Connection: close\r\n\r\n"
+
+                headersSent = true
+                if method == "HEAD" || contentLength == 0 {
+                    try await Self.sendFinalAsync(conn: conn, data: Data(hdr.utf8))
+                    conn.cancel()
+                    return
                 }
+                try await Self.sendAsync(conn: conn, data: Data(hdr.utf8))
+
+                // Bounded 1 MiB sequential SMB read windows + staging buffer prevent unbounded client pipelining.
+                var staging = SmbProxyChunkBuffer(flushThresholdBytes: 256 * 1024, maxBufferBytes: 1024 * 1024)
+                var cursor = startOffset
+                let rangeEnd = endInclusive + 1
+                while cursor < rangeEnd {
+                    if Task.isCancelled || Self.isConnectionClosed(conn) { break }
+                    let windowEnd = min(rangeEnd, cursor + AppleSmbClient.smbReadWindowBytes)
+                    var bytesReadInWindow: UInt64 = 0
+                    for try await chunk in client.contents(atPath: cleanPath, range: cursor..<windowEnd) {
+                        if Task.isCancelled || Self.isConnectionClosed(conn) { break }
+                        if !chunk.isEmpty {
+                            bytesReadInWindow += UInt64(chunk.count)
+                            try await staging.append(chunk) { toSend in
+                                try await Self.sendAsync(conn: conn, data: toSend)
+                            }
+                        }
+                    }
+                    if bytesReadInWindow == 0 {
+                        break
+                    }
+                    cursor += bytesReadInWindow
+                }
+                if !Task.isCancelled && !Self.isConnectionClosed(conn) {
+                    try await staging.drain { toSend in
+                        try await Self.sendAsync(conn: conn, data: toSend)
+                    }
+                    try await Self.sendFinalAsync(conn: conn, data: nil)
+                }
+                conn.cancel()
+            } onCancel: {
+                client.disconnectShare(gracefully: false, completionHandler: nil)
             }
-            conn.cancel()
         } catch {
             if !headersSent {
                 let errHdr = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(errHdr.utf8), completion: .contentProcessed { _ in
+                conn.send(content: Data(errHdr.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                     conn.cancel()
                 })
             } else {
@@ -1332,6 +1351,18 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
     private static func sendAsync(conn: NWConnection, data: Data) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.send(content: data, completion: .contentProcessed { err in
+                if let err {
+                    cont.resume(throwing: err)
+                } else {
+                    cont.resume()
+                }
+            })
+        }
+    }
+
+    private static func sendFinalAsync(conn: NWConnection, data: Data?) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { err in
                 if let err {
                     cont.resume(throwing: err)
                 } else {

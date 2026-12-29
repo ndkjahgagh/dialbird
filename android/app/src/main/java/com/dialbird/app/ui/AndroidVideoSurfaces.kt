@@ -1008,6 +1008,8 @@ class AndroidSavedRecordingPlayer(
     override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
     private val availableTracks = MutableStateFlow(SavedRecordingTracks())
     override val tracks: StateFlow<SavedRecordingTracks> = availableTracks.asStateFlow()
+    private val _videoAspectRatio = MutableStateFlow<Float?>(null)
+    internal val videoAspectRatioFlow: StateFlow<Float?> = _videoAspectRatio.asStateFlow()
     private var released = false
     override val displayAspectRatio: Float?
         get() = if (isPlayerReleased) null else exoPlayer.videoSize.displayRatio()
@@ -1084,9 +1086,15 @@ class AndroidSavedRecordingPlayer(
         override fun onPlaybackStateChanged(playbackState: Int) {
             publishState()
         }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (isPlayerReleased) return
+            _videoAspectRatio.value = videoSize.displayRatio()
+        }
     }
 
     init {
+        _videoAspectRatio.value = if (isPlayerReleased) null else exoPlayer.videoSize.displayRatio()
         exoPlayer.addListener(listener)
     }
 

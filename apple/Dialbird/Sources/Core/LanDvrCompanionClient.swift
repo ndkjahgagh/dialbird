@@ -679,8 +679,15 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
 
     /// Probes whether a specific Companion recording part index exists (`200`/`206` -> `true`, `404` -> `false`,
     /// unreachable/network failure -> `nil`) using a short bounded `HEAD` request.
-    func probeRecordingPartExists(id: String, partIndex: Int) async -> Bool? {
-        guard partIndex >= 0, let server = currentServer, let encId = Self.encodedPathId(id) else { return nil }
+    func probeRecordingPartExists(
+        id: String,
+        partIndex: Int,
+        expectedServer: CompanionServerRecord? = nil
+    ) async -> Bool? {
+        guard partIndex >= 0,
+              let server = currentServer,
+              expectedServer == nil || expectedServer == server,
+              let encId = Self.encodedPathId(id) else { return nil }
         do {
             _ = try await authorizedRequest(
                 server: server,
@@ -1266,6 +1273,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = method
         req.setValue("Bearer \(server.bearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let rangeHeader {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
@@ -1434,17 +1442,34 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         let isPlaylist206 = http.statusCode == 206 && looksLikePlaylist
         if isPlaylist200 || isPlaylist206 {
             let isFull206 = isPlaylist206 && Self.isFullContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-            if isPlaylist206 && !isFull206, let retryReq = makeUnrangedPlaylistRetryRequest() {
-                let retryTask = session.dataTask(with: retryReq)
-                stateLock.lock()
-                let cancelled = isCancelled
-                if !cancelled {
-                    self.task = retryTask
+            if isPlaylist206 && !isFull206 {
+                if let retryReq = makeUnrangedPlaylistRetryRequest() {
+                    let retryTask = session.dataTask(with: retryReq)
+                    stateLock.lock()
+                    let cancelled = isCancelled
+                    if !cancelled {
+                        self.task = retryTask
+                    }
+                    stateLock.unlock()
+                    completionHandler(.cancel)
+                    if !cancelled {
+                        retryTask.resume()
+                    }
+                    return
                 }
+                // Second partial 206 after unranged retry: fail closed instead of serving truncated slice as 200 OK.
+                stateLock.lock()
+                let alreadyHandled = headersSent || isCancelled
+                headersSent = true
                 stateLock.unlock()
                 completionHandler(.cancel)
-                if !cancelled {
-                    retryTask.resume()
+                if !alreadyHandled {
+                    sendQueue.async { [conn = self.conn] in
+                        let errHdr = Data("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".utf8)
+                        conn.send(content: errHdr, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                    }
                 }
                 return
             }

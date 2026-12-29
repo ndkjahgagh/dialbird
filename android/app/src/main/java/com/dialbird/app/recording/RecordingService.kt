@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +50,7 @@ class RecordingService : Service() {
 
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     internal val tasks = mutableMapOf<String, Task>()
+    internal val pendingAdjacentHandoffs = mutableMapOf<String, Job>()
     internal var lastStartId: Int = -1
     internal var maxTimedOutStartId: Int = -1
     internal var timeoutStopJob: Job? = null
@@ -56,6 +58,30 @@ class RecordingService : Service() {
     private val stopFinalized = AtomicBoolean(false)
     @Volatile
     internal var cachedParentalRestricted: Boolean = true
+
+    internal fun clearPendingAdjacentHandoffs() {
+        pendingAdjacentHandoffs.values.forEach { it.cancel() }
+        pendingAdjacentHandoffs.clear()
+    }
+
+    internal fun hasActiveOrPendingWork(): Boolean =
+        tasks.isNotEmpty() || (!isTimeoutShutdown.get() && pendingAdjacentHandoffs.isNotEmpty())
+
+    internal fun registerPendingAdjacentHandoff(id: String) {
+        pendingAdjacentHandoffs.remove(id)?.cancel()
+        pendingAdjacentHandoffs[id] = scope.launch {
+            delay(ADJACENT_HANDOFF_GRACE_MS)
+            pendingAdjacentHandoffs.remove(id)
+            stopIfIdle()
+        }
+    }
+
+    internal fun stopIfIdle() {
+        if (hasActiveOrPendingWork()) return
+        timeoutStopJob?.cancel()
+        timeoutStopJob = null
+        stopForegroundAndSelfOnce(maxOf(lastStartId, maxTimedOutStartId))
+    }
 
     internal fun stopForegroundAndSelfOnce(targetStartId: Int) {
         tryFinalizeStopOnce(
@@ -94,6 +120,9 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         val id = intent?.getStringExtra("id")
+        if (!id.isNullOrBlank() && (intent?.action == RecordingScheduler.START || intent?.action == RecordingScheduler.STOP)) {
+            pendingAdjacentHandoffs.remove(id)?.cancel()
+        }
         if (intent?.action == RecordingScheduler.STOP) {
             val task = tasks[id]
             if (task != null) {
@@ -106,17 +135,19 @@ class RecordingService : Service() {
                     }
                 }
             }
-            if (tasks.isEmpty()) stopSelfResult(lastStartId)
+            if (!hasActiveOrPendingWork()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
         if (id.isNullOrBlank() || intent?.action != RecordingScheduler.START) {
-            if (tasks.isEmpty()) stopSelfResult(lastStartId)
+            if (!hasActiveOrPendingWork()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
         RecordingScheduler.traceStart(this, id, "service")
+        val isRedelivery = flags and START_FLAG_REDELIVERY != 0
         val hasBridge = intent?.getBooleanExtra(RecordingScheduler.EXTRA_START_BRIDGE, false) == true &&
-            flags and START_FLAG_REDELIVERY == 0
+            !isRedelivery
         val fromBootRecovery = intent?.getBooleanExtra(RecordingScheduler.EXTRA_BOOT_RECOVERY, false) == true
+        val isAdjacentHandoff = !isRedelivery && intent?.hasExtra(EXTRA_ADJACENT_START) == true
         // Android 12-15 requires every startForegroundService() delivery to promote via startForeground()
         // within 5 seconds, even if another overlapping recording task is already active.
         try {
@@ -127,6 +158,18 @@ class RecordingService : Service() {
             }
         } catch (_: RuntimeException) {
             if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
+            if (isAdjacentHandoff) {
+                // A rejected adjacent handoff must leave the armed exact alarm and SCHEDULED row untouched.
+                RecordingScheduler.traceStart(this, id, "handoff_fgs_denied")
+                if (!hasActiveOrPendingWork()) {
+                    if (!stopFinalized.get()) {
+                        stopForegroundAndSelfOnce(maxOf(lastStartId, maxTimedOutStartId))
+                    } else {
+                        runCatching { stopSelfResult(startId) }
+                    }
+                }
+                return START_NOT_STICKY
+            }
             // A scheduled/boot alarm can create this service even when FGS promotion is denied.
             if (!tasks.containsKey(id)) {
                 val app = applicationContext
@@ -143,17 +186,17 @@ class RecordingService : Service() {
                             )
                         }
                     } finally {
-                        if (tasks.isEmpty()) stopSelfResult(startId)
+                        if (!hasActiveOrPendingWork()) stopSelfResult(startId)
                     }
                 }
-            } else if (tasks.isEmpty()) {
+            } else if (!hasActiveOrPendingWork()) {
                 stopSelfResult(startId)
             }
             return START_NOT_STICKY
         }
         stopFinalized.set(false)
         isTimeoutShutdown.set(false)
-        val adjacentStart = if (flags and START_FLAG_REDELIVERY == 0) {
+        val adjacentStart = if (!isRedelivery) {
             intent?.getLongExtra(EXTRA_ADJACENT_START, -1L)?.takeIf { it >= 0L }
         } else null // Redelivery can resume the ACTIVE row after an interrupted handoff.
         beginTask(id, hasBridge, adjacentStart)
@@ -185,10 +228,13 @@ class RecordingService : Service() {
             if (item.endMs <= System.currentTimeMillis() || RecordingScheduler.isAfterBoot(item) || isRunning(item.id)) continue
             RecordingScheduler.traceStart(this, item.id, "handoff", boundary)
             // A separate start ID lets Android redeliver this booking after process
-            // death. A rejected handoff must leave the alarm and row untouched.
+            // death. Keep foreground alive briefly until AMS delivers the adjacent intent;
+            // any rejected handoff leaves the armed alarm and SCHEDULED row untouched.
             val next = RecordingScheduler.service(this, RecordingScheduler.START, item.id)
                 .putExtra(EXTRA_ADJACENT_START, boundary)
+            registerPendingAdjacentHandoff(item.id)
             runCatching { startService(next) }.onFailure {
+                pendingAdjacentHandoffs.remove(item.id)?.cancel()
                 RecordingScheduler.traceStart(this, item.id, "handoff_denied", boundary)
             }
         }
@@ -203,6 +249,7 @@ class RecordingService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         isTimeoutShutdown.set(true)
+        clearPendingAdjacentHandoffs()
         maxTimedOutStartId = maxOf(maxTimedOutStartId, startId)
         val msg = locStr(R.string.recordings_detail_android_timeout)
         tasks.values.forEach {
@@ -233,13 +280,15 @@ class RecordingService : Service() {
             if (it.interruption.isEmpty()) it.interruption = msg
             it.stopNetwork()
         }
+        clearPendingAdjacentHandoffs()
         scope.cancel()
         super.onDestroy()
     }
 
     companion object {
         const val OPEN_LIBRARY = "com.dialbird.app.OPEN_RECORDINGS"
-        private const val EXTRA_ADJACENT_START = "dialbird.extra.ADJACENT_START"
+        internal const val EXTRA_ADJACENT_START = "dialbird.extra.ADJACENT_START"
+        internal const val ADJACENT_HANDOFF_GRACE_MS = 3_000L
         internal const val EXTRA_NOTIFICATION_STOP = "notification_stop"
         internal const val NOTIFICATION = 2801
         internal const val CHANNEL = "dialbird_recordings"

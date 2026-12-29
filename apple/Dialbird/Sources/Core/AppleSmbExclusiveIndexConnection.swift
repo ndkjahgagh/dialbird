@@ -27,13 +27,28 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private static let workQueueKey = DispatchSpecificKey<ObjectIdentifier>()
+    private let workQueue = DispatchQueue(
+        label: "com.dialbird.smb.exclusive-index-conn",
+        qos: .userInitiated
+    )
     private let mutex = NSLock()
+    private let fdLock = NSLock()
     private var rawContext: UnsafeMutableRawPointer?
     private var lockHandle: OpaquePointer?
+    private var activeFd: Int32 = -1
+    private var activeOpsCount = 0
+    private var isClosed = false
 
     static func formatHostForConnect(_ host: String) -> String {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed.filter { $0 == ":" }.count > 1 && !trimmed.hasPrefix("[")) ? "[\(trimmed)]" : trimmed
+    }
+
+    /// Guest SMB sessions have no session key per MS-SMB2 and cannot satisfy mandatory signing.
+    static func requiresMandatorySigning(forUser user: String) -> Bool {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.caseInsensitiveCompare("guest") != .orderedSame
     }
 
     /// This request intentionally matches SMBJ's FILE_OPEN_IF and denies
@@ -89,6 +104,8 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
 
     private init(context: UnsafeMutablePointer<smb2_context>) {
         self.rawContext = UnsafeMutableRawPointer(context)
+        self.activeFd = smb2_get_fd(context)
+        self.workQueue.setSpecific(key: Self.workQueueKey, value: ObjectIdentifier(self))
     }
 
     static func open(
@@ -104,8 +121,9 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         // Offload blocking libsmb2 socket connect + mkdir off Swift's cooperative thread pool.
         let connected: AppleSmbExclusiveIndexConnection? = await withCheckedContinuation { cont in
             Self.ioQueue.async {
-                // M07: Always try SMB3 encryption first; only retry seal=0 (with mandatory signing for auth users) when fallback is enabled.
+                // M07: Always try SMB3 encryption first; only retry seal=0 (with mandatory signing for non-guest auth users) when fallback is enabled.
                 let formattedHost = Self.formatHostForConnect(host)
+                let requireSigning = Self.requiresMandatorySigning(forUser: user)
                 let attemptConnect: (Bool, Bool) -> UnsafeMutablePointer<smb2_context>? = { seal, requireSigning in
                     guard let context = smb2_init_context() else { return nil }
                     smb2_set_timeout(context, operationTimeout)
@@ -125,7 +143,7 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
                     }
                     return context
                 }
-                guard let context = attemptConnect(true, false) ?? (requireEncryption ? nil : attemptConnect(false, !user.isEmpty)) else {
+                guard let context = attemptConnect(true, false) ?? (requireEncryption ? nil : attemptConnect(false, requireSigning)) else {
                     cont.resume(returning: nil)
                     return
                 }
@@ -149,7 +167,7 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
                 return nil
             }
             let outcome: LockOpen = await withCheckedContinuation { cont in
-                Self.ioQueue.async {
+                connection.workQueue.async {
                     guard let ctx = connection.context else {
                         cont.resume(returning: .failed)
                         return
@@ -247,11 +265,57 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         return .acquired
     }
 
-    private func withLock<T>(_ body: (UnsafeMutablePointer<smb2_context>) throws -> T) throws -> T {
-        mutex.lock()
-        defer { mutex.unlock() }
-        guard let context, lockHandle != nil, smb2_get_fd(context) >= 0 else { throw POSIXError(.ENOTCONN) }
-        return try body(context)
+    private func abortSocketIfOpen() {
+        fdLock.lock()
+        let fd = activeFd
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        fdLock.unlock()
+    }
+
+    private func runOnWorkQueue<T: Sendable>(
+        _ body: @escaping @Sendable (UnsafeMutablePointer<smb2_context>) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                workQueue.async { [self] in
+                    self.mutex.lock()
+                    let closed = self.isClosed
+                    let ctx = self.context
+                    let hasLock = (self.lockHandle != nil)
+                    if !closed, let ctx {
+                        self.activeOpsCount += 1
+                        self.mutex.unlock()
+                        self.fdLock.lock()
+                        self.activeFd = smb2_get_fd(ctx)
+                        self.fdLock.unlock()
+                    } else {
+                        self.mutex.unlock()
+                        cont.resume(throwing: POSIXError(.ENOTCONN))
+                        return
+                    }
+                    defer {
+                        self.mutex.lock()
+                        self.activeOpsCount = max(0, self.activeOpsCount - 1)
+                        self.mutex.unlock()
+                    }
+                    guard hasLock, smb2_get_fd(ctx) >= 0 else {
+                        cont.resume(throwing: POSIXError(.ENOTCONN))
+                        return
+                    }
+                    do {
+                        let value = try body(ctx)
+                        cont.resume(returning: value)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.abortSocketIfOpen()
+        }
     }
 
     private static func ensureDirectory(_ context: UnsafeMutablePointer<smb2_context>, path: String) throws {
@@ -274,7 +338,7 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
     func makeFileOps() -> AppleSmbClient.SmbAtomicFileOps {
         AppleSmbClient.SmbAtomicFileOps(
             fileExists: { [self] path in
-                try withLock { context in
+                try await runOnWorkQueue { context in
                     var attributes = smb2_stat_64()
                     let status = smb2_stat(context, path, &attributes)
                     if status == -ENOENT { return false }
@@ -282,16 +346,16 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
                     return true
                 }
             },
-            readData: { [self] path, limit in try read(path, limit: limit) },
-            writeData: { [self] data, path in try write(data, to: path) },
+            readData: { [self] path, limit in try await read(path, limit: limit) },
+            writeData: { [self] data, path in try await write(data, to: path) },
             moveItem: { [self] source, destination in
-                try withLock { context in
+                try await runOnWorkQueue { context in
                     let result = smb2_rename(context, source, destination)
                     guard result == 0 else { throw Self.error(result) }
                 }
             },
             removeItem: { [self] path in
-                try withLock { context in
+                try await runOnWorkQueue { context in
                     let result = smb2_unlink(context, path)
                     guard result == 0 else { throw Self.error(result) }
                 }
@@ -299,8 +363,8 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         )
     }
 
-    private func read(_ path: String, limit: UInt64) throws -> Data {
-        try withLock { context in
+    private func read(_ path: String, limit: UInt64) async throws -> Data {
+        try await runOnWorkQueue { context in
             var attributes = smb2_stat_64()
             let stat = smb2_stat(context, path, &attributes)
             guard stat == 0 else { throw Self.error(stat) }
@@ -323,8 +387,8 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         }
     }
 
-    private func write(_ data: Data, to path: String) throws {
-        try withLock { context in
+    private func write(_ data: Data, to path: String) async throws {
+        try await runOnWorkQueue { context in
             guard let file = smb2_open(context, path, O_WRONLY | O_CREAT | O_EXCL) else {
                 throw POSIXError(.EIO)
             }
@@ -351,24 +415,64 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         }
     }
 
-    func close() {
+    private func destroyContextOnWorkQueue(graceful: Bool) {
         mutex.lock()
-        defer { mutex.unlock() }
-        guard let raw = context else { return }
+        let raw = context
+        let handle = lockHandle
         context = nil
-        if let lockHandle, smb2_get_fd(raw) >= 0 {
-            _ = smb2_close(raw, lockHandle)
-        }
         lockHandle = nil
+        isClosed = true
+        mutex.unlock()
+        guard let raw else { return }
+        if graceful, let handle, smb2_get_fd(raw) >= 0 {
+            _ = smb2_close(raw, handle)
+        }
+        fdLock.lock()
+        activeFd = -1
+        fdLock.unlock()
         // Closing the SMB session also releases the server's exclusive lock
         // after a broken connection. The lock file itself is left in place.
         smb2_destroy_context(raw)
+    }
+
+    func close() {
+        mutex.lock()
+        if isClosed {
+            mutex.unlock()
+            return
+        }
+        isClosed = true
+        let hasInFlight = (activeOpsCount > 0)
+        mutex.unlock()
+
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) == ObjectIdentifier(self) {
+            destroyContextOnWorkQueue(graceful: !hasInFlight)
+            return
+        }
+        if hasInFlight {
+            // Wake any stuck libsmb2 syscall without blocking the caller on a stalled socket.
+            abortSocketIfOpen()
+            workQueue.async { [self] in
+                self.destroyContextOnWorkQueue(graceful: false)
+            }
+            return
+        }
+        let done = DispatchSemaphore(value: 0)
+        workQueue.async { [self] in
+            self.destroyContextOnWorkQueue(graceful: true)
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 2.0) == .timedOut {
+            abortSocketIfOpen()
+        }
     }
     #else
     func close() {}
     #endif
 
     deinit {
-        close()
+        #if canImport(AMSMB2)
+        destroyContextOnWorkQueue(graceful: false)
+        #endif
     }
 }

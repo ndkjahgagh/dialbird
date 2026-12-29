@@ -32,8 +32,9 @@ import org.jetbrains.compose.resources.getString
  * provider connection limits are enforced between live viewing and DVR captures and
  * `DialbirdStore.recordingWillInterruptViewing` sees the viewers.
  *
- * [StreamCapacity] is owned by one thread (the Swing EDT on Desktop, where the store and multi-view controller
- * already touch it), so every lease mutation is funnelled through [ownerDispatcher].
+ * Although [StreamCapacity] itself is thread-safe (internally synchronized), lease mutations and preemption
+ * callbacks are still funneled through [ownerDispatcher] (the Swing EDT on Desktop) to keep slot-lifecycle
+ * transitions ordered with the store and multi-view controller UI callbacks.
  */
 class DesktopViewerCapacityLeases(
     private val capacity: StreamCapacity = StreamCapacity.device,

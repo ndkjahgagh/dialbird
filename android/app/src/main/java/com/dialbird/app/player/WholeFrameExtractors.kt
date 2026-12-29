@@ -128,7 +128,7 @@ internal class AvcAccessUnitOutput(output: TrackOutput) : ForwardingTrackOutput(
                 val header = start + 3
                 // Match H264Reader's treatment of the optional leading zero,
                 // including a three-byte prefix carried over from a prior packet.
-                val boundary = if (start > 0 && data.data[start - 1] == 0.toByte()) start - 1 else start
+                val boundary = if (start > from && data.data[start - 1] == 0.toByte()) start - 1 else start
                 positions[cursor] = written + (boundary - from)
                 types[cursor] = data.data[header].toInt() and 0x1f
                 cursor = (cursor + 1) % positions.size

@@ -59,6 +59,7 @@ import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.CompositionLocalProvider
@@ -81,6 +82,7 @@ import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
@@ -130,6 +132,7 @@ internal fun PlexDetailDialog(
     }
     val episodes = remember(visibleChildren) { visibleChildren.filter { it.isPlayableEpisode() } }
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val activeLocale = rememberActiveDialbirdLocale()
     var refreshed by remember(originalTarget?.ratingKey, plex.sessionRevision) { mutableStateOf<PlexMediaItem?>(null) }
     var refreshedAtWatchedState by remember(originalTarget?.ratingKey, plex.sessionRevision) {
         mutableStateOf<Triple<Int, Long, Int>?>(null)
@@ -182,10 +185,29 @@ internal fun PlexDetailDialog(
     var confirmMarkWatchedTarget by remember(item.ratingKey) { mutableStateOf<Pair<PlexMediaItem, Boolean>?>(null) }
     var markWatchedBusy by remember(item.ratingKey) { mutableStateOf(false) }
     var markWatchedFailed by remember(item.ratingKey) { mutableStateOf(false) }
+    var restoreMarkWatchedFocus by remember(item.ratingKey) { mutableStateOf(false) }
     val actionScope = rememberCoroutineScope()
     val primaryActionFocus = remember { FocusRequester() }
+    val markWatchedFocus = remember(item.ratingKey) { FocusRequester() }
     val listState = rememberLazyListState()
     val drillFocus = remember { FocusRequester() }
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = confirmMarkWatchedTarget != null,
+        restoreTarget = markWatchedFocus,
+        fallbackTarget = primaryActionFocus,
+        enabled = state.isTvDevice && !markWatchedBusy,
+    )
+    LaunchedEffect(markWatchedBusy, state.isTvDevice) {
+        if (!markWatchedBusy && restoreMarkWatchedFocus) {
+            restoreMarkWatchedFocus = false
+            if (state.isTvDevice) {
+                withFrameNanos { }
+                if (!markWatchedFocus.requestFocusSafely()) {
+                    primaryActionFocus.requestFocusSafely()
+                }
+            }
+        }
+    }
     val inSeason = item.type.equals("show", ignoreCase = true) &&
         visibleChildren.isNotEmpty() &&
         visibleChildren.first().isPlayableEpisode()
@@ -229,7 +251,9 @@ internal fun PlexDetailDialog(
         )
     }
 
-    val badges = remember(playableTarget) { playableTarget?.let(::plexFormatBadges).orEmpty() }
+    val badges = remember(playableTarget, activeLocale) {
+        playableTarget?.let { plexFormatBadges(it, activeLocale) }.orEmpty()
+    }
     val seriesKey = when {
         item.type.equals("show", ignoreCase = true) -> item.ratingKey
         item.grandparentRatingKey.isNotBlank() -> item.grandparentRatingKey
@@ -376,7 +400,7 @@ internal fun PlexDetailDialog(
                         Text(stringResource(Res.string.plex_split_incomplete), color = DialbirdTextMuted, fontSize = 13.sp)
                     }
                     val resumeMs = playableTarget.detailResumeMs(threshold).takeUnless { incomplete }
-                    val episode = playableTarget.episodeCaption()
+                    val episode = playableTarget.episodeCaption(isRtl = isRtl)
                     if (episode != null) {
                         Text(
                             text = if (isShowOrSeason && playableTarget.grandparentTitle.isNotBlank()) {
@@ -607,12 +631,14 @@ internal fun PlexDetailDialog(
                                 selected = currentItem.isWatched,
                                 accentTint = DialbirdLiveGreen,
                                 enabled = !markWatchedBusy,
+                                focusRequester = markWatchedFocus,
                                 onClick = {
                                     markWatchedFailed = false
                                     val hasAutoDeleteRule = existingRule?.enabled == true && existingRule.autoDeleteWatchedAndSynced
                                     if (isShowOrSeason || (targetWatched && hasAutoDeleteRule)) {
                                         confirmMarkWatchedTarget = currentItem to targetWatched
                                     } else {
+                                        restoreMarkWatchedFocus = true
                                         markWatchedBusy = true
                                         actionScope.launch {
                                             val ok = onToggleWatched.invoke(currentItem, targetWatched)
@@ -634,6 +660,7 @@ internal fun PlexDetailDialog(
                                 text = stringResource(Res.string.vod_mark_watched_failed),
                                 color = DialbirdRose,
                                 fontSize = 12.sp,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                         }
                     }
@@ -721,7 +748,7 @@ internal fun PlexDetailDialog(
                                             stringResource(
                                                 Res.string.plex_download_estimated_size,
                                                 baseLabel,
-                                                formatBytesHumanReadable(estBytes),
+                                                formatBytesHumanReadable(estBytes, activeLocale, isRtl),
                                             )
                                         } else {
                                             baseLabel
@@ -933,6 +960,7 @@ internal fun PlexDetailDialog(
             onConfirm = {
                 if (markWatchedBusy) return@DialbirdConfirmDialog
                 confirmMarkWatchedTarget = null
+                restoreMarkWatchedFocus = true
                 markWatchedBusy = true
                 actionScope.launch {
                     val ok = onToggleWatched?.invoke(target, watched) == true
@@ -952,13 +980,15 @@ private fun plexDownloadModeLabelRes(mode: PlexDownloadMode) = when (mode) {
     PlexDownloadMode.TRANSCODED_480P_2M -> Res.string.plex_download_480p
 }
 
-private fun formatBytesHumanReadable(bytes: Long): String {
+private fun formatBytesHumanReadable(bytes: Long, locale: Locale, isRtl: Boolean): String {
+    val numberLocale = LocaleFormatters.westernDigitLocale(locale)
     val mb = bytes / (1024.0 * 1024.0)
-    return if (mb >= 1024.0) {
-        String.format(Locale.US, "%.1f GB", mb / 1024.0)
+    val formatted = if (mb >= 1024.0) {
+        String.format(numberLocale, "%.1f GB", mb / 1024.0)
     } else {
-        String.format(Locale.US, "%.0f MB", mb.coerceAtLeast(1.0))
+        String.format(numberLocale, "%.0f MB", mb.coerceAtLeast(1.0))
     }
+    return LocaleFormatters.isolateLtr(formatted, isRtl)
 }
 
 private fun formatPlexStreamLabel(stream: PlexMediaStream, fallbackTrackLabel: String): String {

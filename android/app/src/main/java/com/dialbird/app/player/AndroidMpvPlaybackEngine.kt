@@ -525,8 +525,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val holders = synchronized(stateLock) { slotHolders.values.toList() }
             for (holder in holders) {
                 if (holder.isDisposedOrDestroying()) continue
+                val prevDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
                 holder.loudnessMode = mode
-                audioDelegate.applyAudioFiltersAndVolume(holder)
+                reconcileAudioDspRouting(holder, prevDspPcm)
             }
         }
     }
@@ -552,6 +553,68 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
+    private fun dispatchAudioRoutingUpdate(holder: AndroidMpvSlotHolder) {
+        val slotId = holder.slotId
+        val normalized = holder.engineConfig
+        holder.audioRoutingUpdateJob?.cancel()
+        holder.audioRoutingUpdateJob = null
+        if (shouldReprobeAudioCapabilitiesOnLiveRoutingChange(
+                config = normalized,
+                currentProbe = holder.audioProbe,
+                currentBluetoothActive = holder.bluetoothAudioActive,
+            )
+        ) {
+            val expectedPrepGen = holder.prepGen
+            holder.audioRoutingUpdateJob = launchAudioRoutingReprobe(
+                scope = scope,
+                probe = { probeDirectAudioCapabilities(appContext, normalized) },
+                canApply = {
+                    synchronized(stateLock) {
+                        canApplyAudioRoutingReprobe(
+                            slotHolderMatches = slotHolders[slotId] === holder,
+                            prepGenMatches = holder.prepGen == expectedPrepGen,
+                            isDisposedOrDestroying = holder.isDisposedOrDestroying(),
+                            stoppingIntentionally = holder.stoppingIntentionally,
+                            hasMediaItem = holder.hasMediaItem,
+                            desiredPlayWhenReady = holder.desiredPlayWhenReady && holder.playWhenReady,
+                        )
+                    }
+                },
+                onApply = { freshProbe ->
+                    holder.pendingAudioRouting = false
+                    holder.audioProbe = freshProbe
+                    holder.bluetoothAudioActive = freshProbe.bluetoothAudioActive
+                    audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, holder.engineConfig, freshProbe)
+                },
+            )
+        } else {
+            holder.pendingAudioRouting = false
+            audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, normalized, holder.audioProbe)
+        }
+    }
+
+    private fun reconcileAudioDspRouting(holder: AndroidMpvSlotHolder, prevDspPcm: Boolean) {
+        val nextDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
+        holder.engineConfig = holder.engineConfig.copy(
+            broadcastLoudnessMode = holder.loudnessMode,
+            audioGainPercent = holder.audioGainPercent,
+        )
+        val currentStage = synchronized(holder.aoFallbackLock) { holder.audioStage }
+        val crossedBoundary = prevDspPcm != nextDspPcm ||
+            (nextDspPcm && currentStage != AudioPassthroughStage.LPCM_7_1_FALLBACK)
+        if (!crossedBoundary) {
+            audioDelegate.applyAudioFiltersAndVolume(holder)
+            return
+        }
+        holder.structuralReuseKey = null
+        holder.pendingAudioRouting = true
+        if (holder.desiredPlayWhenReady && holder.playWhenReady) {
+            dispatchAudioRoutingUpdate(holder)
+        } else {
+            audioDelegate.applyAudioFiltersAndVolume(holder)
+        }
+    }
+
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
         runOnMain {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
@@ -559,7 +622,15 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val prevConfig = holder.engineConfig
             val normalized = config.normalized()
             val delta = computeLiveMpvConfigDelta(prevConfig, normalized)
-            if (delta.videoDecoderChanged || delta.doviModeChanged || delta.audioRoutingChanged) {
+            val prevDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
+            val nextDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(
+                normalized.broadcastLoudnessMode,
+                normalized.clampedAudioGainPercent,
+            )
+            val audioRoutingChanged = delta.audioRoutingChanged ||
+                prevDspPcm != nextDspPcm ||
+                (nextDspPcm && synchronized(holder.aoFallbackLock) { holder.audioStage != AudioPassthroughStage.LPCM_7_1_FALLBACK })
+            if (delta.videoDecoderChanged || delta.doviModeChanged || audioRoutingChanged) {
                 holder.structuralReuseKey = null
             }
             holder.engineConfig = normalized
@@ -572,43 +643,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             surfaceCoordinator.applyAspectMode(holder)
             subtitleDelegate.applyPictureControlsNativeAsync(holder)
             subtitleDelegate.applyVideoFiltersNativeAsync(holder)
-            if (delta.audioRoutingChanged) holder.pendingAudioRouting = true
+            if (audioRoutingChanged) holder.pendingAudioRouting = true
             if (holder.pendingAudioRouting && holder.desiredPlayWhenReady && holder.playWhenReady) {
-                holder.audioRoutingUpdateJob?.cancel()
-                holder.audioRoutingUpdateJob = null
-                if (shouldReprobeAudioCapabilitiesOnLiveRoutingChange(
-                        config = normalized,
-                        currentProbe = holder.audioProbe,
-                        currentBluetoothActive = holder.bluetoothAudioActive,
-                    )
-                ) {
-                    val expectedPrepGen = holder.prepGen
-                    holder.audioRoutingUpdateJob = launchAudioRoutingReprobe(
-                        scope = scope,
-                        probe = { probeDirectAudioCapabilities(appContext, normalized) },
-                        canApply = {
-                            synchronized(stateLock) {
-                                canApplyAudioRoutingReprobe(
-                                    slotHolderMatches = slotHolders[slotId] === holder,
-                                    prepGenMatches = holder.prepGen == expectedPrepGen,
-                                    isDisposedOrDestroying = holder.isDisposedOrDestroying(),
-                                    stoppingIntentionally = holder.stoppingIntentionally,
-                                    hasMediaItem = holder.hasMediaItem,
-                                    desiredPlayWhenReady = holder.desiredPlayWhenReady && holder.playWhenReady,
-                                )
-                            }
-                        },
-                        onApply = { freshProbe ->
-                            holder.pendingAudioRouting = false
-                            holder.audioProbe = freshProbe
-                            holder.bluetoothAudioActive = freshProbe.bluetoothAudioActive
-                            audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, holder.engineConfig, freshProbe)
-                        },
-                    )
-                } else {
-                    holder.pendingAudioRouting = false
-                    audioDelegate.applyResolvedAudioRoutingNativeAsync(holder, normalized, holder.audioProbe)
-                }
+                dispatchAudioRoutingUpdate(holder)
             } else {
                 audioDelegate.applyAudioFiltersAndVolume(holder)
             }
@@ -899,8 +936,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             runOnMain {
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
+                val prevDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
                 holder.loudnessMode = mode
-                audioDelegate.applyAudioFiltersAndVolume(holder)
+                reconcileAudioDspRouting(holder, prevDspPcm)
             }
         }
 
@@ -909,8 +947,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             runOnMain {
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
+                val prevDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
                 holder.audioGainPercent = clamped
-                audioDelegate.applyAudioFiltersAndVolume(holder)
+                reconcileAudioDspRouting(holder, prevDspPcm)
                 publishSlotState(holder)
             }
         }
@@ -1160,11 +1199,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             bluetoothAudioActive: Boolean,
             supportsIec192k8ch: Boolean,
             supportsRawDirectBitstream: Boolean,
+            loudnessMode: BroadcastLoudnessMode = config.broadcastLoudnessMode,
         ): AudioPassthroughStage = MpvOptionsBuilder.selectInitialAudioPassthroughStage(
             config = config,
             bluetoothAudioActive = bluetoothAudioActive,
             supportsIec192k8ch = supportsIec192k8ch,
             supportsRawDirectBitstream = supportsRawDirectBitstream,
+            loudnessMode = loudnessMode,
         )
 
         @JvmOverloads
@@ -1252,6 +1293,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         ): Boolean {
             val wantsPassthrough = config.audioOutputMode != AudioOutputMode.SOFTWARE_PCM &&
                 !config.stereoDownmix &&
+                !MpvOptionsBuilder.requiresLocalPcmForDsp(config.broadcastLoudnessMode, config.clampedAudioGainPercent) &&
                 (config.plexAudioPassthroughCodecs.isNotEmpty() || config.forceTrueHdPassthrough)
             return wantsPassthrough || currentBluetoothActive || currentProbe.bluetoothAudioActive
         }
@@ -1288,14 +1330,19 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         internal fun computeLiveMpvConfigDelta(
             prev: PlayerEngineConfig,
             next: PlayerEngineConfig,
-        ): LiveMpvConfigDelta = LiveMpvConfigDelta(
-            videoDecoderChanged = prev.videoDecoderMode != next.videoDecoderMode,
-            doviModeChanged = prev.doviProfile7Mode != next.doviProfile7Mode,
-            audioRoutingChanged = prev.audioOutputMode != next.audioOutputMode ||
-                prev.stereoDownmix != next.stereoDownmix ||
-                prev.plexAudioPassthroughCodecs != next.plexAudioPassthroughCodecs ||
-                prev.forceTrueHdPassthrough != next.forceTrueHdPassthrough,
-        )
+        ): LiveMpvConfigDelta {
+            val prevDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(prev.broadcastLoudnessMode, prev.clampedAudioGainPercent)
+            val nextDspPcm = MpvOptionsBuilder.requiresLocalPcmForDsp(next.broadcastLoudnessMode, next.clampedAudioGainPercent)
+            return LiveMpvConfigDelta(
+                videoDecoderChanged = prev.videoDecoderMode != next.videoDecoderMode,
+                doviModeChanged = prev.doviProfile7Mode != next.doviProfile7Mode,
+                audioRoutingChanged = prev.audioOutputMode != next.audioOutputMode ||
+                    prev.stereoDownmix != next.stereoDownmix ||
+                    prev.plexAudioPassthroughCodecs != next.plexAudioPassthroughCodecs ||
+                    prev.forceTrueHdPassthrough != next.forceTrueHdPassthrough ||
+                    prevDspPcm != nextDspPcm,
+            )
+        }
 
         fun buildRuntimeMpvOptions(
             request: ResolvedPlaybackRequest,

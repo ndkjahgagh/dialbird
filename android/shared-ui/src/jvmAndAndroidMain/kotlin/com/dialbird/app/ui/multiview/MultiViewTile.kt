@@ -5,6 +5,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.isDpadUpKey
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -386,6 +387,11 @@ internal fun MultiViewGridTile(
                     // Keep a single entry point inside a small tile. Neither action is constrained
                     // by a 108 x 61 dp inset or the narrow rail of a portrait 1+3 layout.
                     var expanded by remember(channel.channelId, errorMessage) { mutableStateOf(false) }
+                    RestoreFocusOnOverlayDismiss(
+                        overlayOpen = expanded,
+                        restoreTarget = tileFocusRequester,
+                        enabled = LocalIsTvDevice.current,
+                    )
                     Box(
                         Modifier.fillMaxSize()
                             .background(CinemaGlassDarkPalette.overlayPanel)
@@ -425,7 +431,6 @@ internal fun MultiViewGridTile(
                                     expanded = false
                                     onSwap()
                                 })
-                                DialbirdActionPill(stringResource(Res.string.common_close), onClick = { expanded = false })
                             }
                         }
                     }

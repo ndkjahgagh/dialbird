@@ -227,6 +227,7 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
     config: PlayerEngineConfig,
     isLiveContent: Boolean,
     aspectMode: VideoAspectMode? = null,
+    channelId: String? = null,
 ): ManagedSlot {
     synchronized(lifecycleLock) {
         slotLifecycleCoordinator.beginOpen(slotIndex)
@@ -287,6 +288,16 @@ internal fun IptvPlayerPool.ext_getOrCreateSlot(
         )
     } else {
         0
+    }
+    val existingForChannelCheck = slots[slotIndex]
+    if (channelId != null &&
+        existingForChannelCheck != null &&
+        existingForChannelCheck.currentChannelId.isNotBlank() &&
+        channelId != existingForChannelCheck.currentChannelId
+    ) {
+        slotHdrFallbackAttempted.remove(slotIndex)
+        slotHdrForceMode.remove(slotIndex)
+        slotStripHdr10Plus.remove(slotIndex)
     }
     val effectiveDoviMode = slotHdrForceMode[slotIndex] ?: config.doviProfile7Mode
     val stripHdr10Plus = slotStripHdr10Plus[slotIndex] == true

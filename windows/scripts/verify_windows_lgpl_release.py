@@ -146,6 +146,23 @@ HEX_SHA256_ANYCASE = re.compile(r"[0-9a-fA-F]{64}")
 TODO_MARKER_RE = re.compile(r"\btodo\b|todo\s*[:(]|release\s+blocker", re.IGNORECASE)
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 MSIX_FOUR_PART_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+)\.\d+$")
+FORBIDDEN_RUNTIME_DLL_SUBSTRINGS = (
+    "libvlc",
+    "libmpv",
+    "avcodec",
+    "avformat",
+    "avfilter",
+    "avutil",
+    "avdevice",
+    "swresample",
+    "swscale",
+    "x264",
+    "x265",
+    "rubberband",
+    "fdk-aac",
+    "fdk_aac",
+    "dvdcss",
+)
 
 
 def require(condition, message):
@@ -337,8 +354,7 @@ def verify_no_forbidden_gpl_markers(data, label="libmpv-2.dll"):
             marker.lower() not in lower,
             f"{label}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}",
         )
-    feat_match = ENABLED_FEATURES_RE.search(data)
-    if feat_match:
+    for feat_match in ENABLED_FEATURES_RE.finditer(data):
         tokens = feat_match.group(1).decode("latin1", "ignore").split()
         require(
             "gpl" not in tokens,
@@ -355,9 +371,8 @@ def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None):
     require(actual_sha == expected_sha, f"{label}: DLL SHA-256 mismatch ({actual_sha} != {expected_sha})")
 
     # L223: require positive LGPL build evidence (-Dgpl=false) in mpv Configuration string.
-    cfg_match = MPV_CONFIGURATION_RE.search(data)
     require(
-        cfg_match is not None and b"-Dgpl=false" in cfg_match.group(1),
+        any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)),
         f"{label}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')",
     )
     # H48: if inventory pins the exact mpv Configuration string, require byte-for-byte match in DLL.
@@ -387,8 +402,7 @@ def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None):
     # C02: when notices_text is supplied, verify all enabled mpv features and external codec libraries are covered.
     if notices_text is not None:
         lower_notices = notices_text.lower()
-        feat_match = ENABLED_FEATURES_RE.search(data)
-        if feat_match:
+        for feat_match in ENABLED_FEATURES_RE.finditer(data):
             for token in feat_match.group(1).decode("latin1", "ignore").split():
                 if token in FEATURE_TOKEN_NOTICE_MAP:
                     notice_term = FEATURE_TOKEN_NOTICE_MAP[token]
@@ -467,11 +481,22 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
         for member in sorted(members):
             normalized = member[len(prefix):]
             lower_member = normalized.casefold()
-            if lower_member.endswith(".dll") and not lower_member.startswith("runtime/"):
+            if lower_member.endswith(".dll"):
                 if member == dll_member:
                     continue
                 data = archive.read(member)
                 verify_no_forbidden_gpl_markers(data, label=f"{msix_path.name}!/{member}")
+                if lower_member.startswith("runtime/"):
+                    require(
+                        lower_member.startswith("runtime/bin/"),
+                        f"{msix_path.name}!/{member}: unexpected DLL outside runtime/bin/",
+                    )
+                    leaf_name = PurePosixPath(lower_member).name
+                    require(
+                        not any(bad in leaf_name for bad in FORBIDDEN_RUNTIME_DLL_SUBSTRINGS),
+                        f"{msix_path.name}!/{member}: unexpected media/prohibited DLL inside runtime/",
+                    )
+                    continue
                 if lower_member in allowed_launchers:
                     continue
                 require(lower_member in companions, f"{msix_path.name}!/{member}: unlisted DLL")
@@ -692,22 +717,27 @@ def verify_materials(
             has_dgpl_false = False
             removes_enable_gpl = False
             has_active_enable_gpl = False
-            with tarfile.open(fileobj=io.BytesIO(overlay_bytes), mode="r:*") as tf:
-                for tmember in tf.getmembers():
-                    if not tmember.isfile():
-                        continue
-                    extracted = tf.extractfile(tmember)
-                    if extracted is None:
-                        continue
-                    text = extracted.read().decode("utf-8", "ignore")
-                    if "-Dgpl=false" in text:
-                        has_dgpl_false = True
-                    if tmember.name.endswith(".patch"):
-                        if re.search(r"^-\s*--enable-gpl\b", text, re.M):
-                            removes_enable_gpl = True
-                    elif tmember.name.endswith("ffmpeg.cmake"):
-                        if re.search(r"^\s*--enable-gpl\b", text, re.M):
-                            has_active_enable_gpl = True
+            try:
+                with tarfile.open(fileobj=io.BytesIO(overlay_bytes), mode="r:*") as tf:
+                    for tmember in tf.getmembers():
+                        if not tmember.isfile():
+                            continue
+                        extracted = tf.extractfile(tmember)
+                        if extracted is None:
+                            continue
+                        text = extracted.read().decode("utf-8", "ignore")
+                        if "-Dgpl=false" in text:
+                            has_dgpl_false = True
+                        if tmember.name.endswith(".patch"):
+                            if re.search(r"^-\s*--enable-gpl\b", text, re.M):
+                                removes_enable_gpl = True
+                        elif tmember.name.endswith("ffmpeg.cmake"):
+                            if re.search(r"^\s*--enable-gpl\b", text, re.M):
+                                has_active_enable_gpl = True
+            except (tarfile.TarError, OSError) as exc:
+                raise ValueError(
+                    f"{lgpl_overlay_entry['path']}: invalid or unreadable LGPL build recipe archive: {exc}"
+                ) from exc
             require(
                 has_dgpl_false,
                 f"{lgpl_overlay_entry['path']}: LGPL build recipe/overlay does not configure '-Dgpl=false'",
@@ -794,7 +824,7 @@ def main(argv=None):
                 f"Windows LGPL companion materials verified: {args.verify_materials.name} "
                 f"(SHA-256 {args.expected_sha256.lower()})"
             )
-    except (ValueError, KeyError, OSError, BadZipFile, json.JSONDecodeError) as error:
+    except (ValueError, KeyError, OSError, BadZipFile, tarfile.TarError, json.JSONDecodeError) as error:
         parser.exit(1, f"Windows LGPL release verification failed: {error}\n")
     return 0
 

@@ -10,14 +10,15 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.ingest.ExtraEpgInput
-import com.dialbird.app.data.ingest.FileLocalDocumentOpener
 import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.LocalDocumentOpener
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.Recording
 import kotlinx.coroutines.CancellationException
+import okio.BufferedSource
 import java.io.Closeable
 import java.io.File
 import java.nio.channels.FileChannel
@@ -57,7 +58,7 @@ class DaemonEpgRefresher(
             db = db,
             secretProvider = secretProvider,
             httpClient = httpClient,
-            localDocumentOpener = FileLocalDocumentOpener(),
+            localDocumentOpener = REJECTING_LOCAL_DOCUMENT_OPENER,
             // Same guide-health and extra-EPG cache files the GUI uses, so its Guide health view stays accurate.
             guideHealthStore = GuideHealthStore(File(paths.rootDir, GuideHealthStore.FILE_NAME)),
             extraEpgScopePrefs = WindowsPreferencesStore(File(paths.rootDir, EXTRA_EPG_SCOPE_PREFS_FILE)),
@@ -199,6 +200,13 @@ class DaemonEpgRefresher(
 
         /** Desktop GUI's persisted extra-EPG cache scope file (DesktopMain `EXTRA_EPG_SCOPE_PREFS_FILE`). */
         const val EXTRA_EPG_SCOPE_PREFS_FILE = "extra-epg-scope.json"
+
+        /** Daemon EPG refresh is HTTP(S)-only and must never open arbitrary local files or UNC shares. */
+        private val REJECTING_LOCAL_DOCUMENT_OPENER = object : LocalDocumentOpener {
+            override fun handles(uriString: String): Boolean = false
+            override fun hasPersistedReadPermission(uriString: String): Boolean = false
+            override fun openBufferedSource(uriString: String): BufferedSource? = null
+        }
     }
 }
 

@@ -394,10 +394,16 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
 
     func setCaptionStyle(_ style: CaptionStylePrefs) {
         let caption = AppleCaptionStyle(
-            scale: Int(style.textScalePercent), background: Int(style.bgAlphaPercent), edge: Int(style.edgeType)
+            scale: Int(style.textScalePercent),
+            background: Int(style.bgAlphaPercent),
+            edge: Int(style.edgeType),
+            textColorArgb: style.textColorArgb
         )
         let options = AppleMpvOptionBuilder.captionOptions(
-            scale: caption.scale, background: caption.background, edge: caption.edge
+            scale: caption.scale,
+            background: caption.background,
+            edge: caption.edge,
+            textColorArgb: caption.textColorArgb
         )
         telemetryLock.lock()
         let changed = caption != avCaptionStyle
@@ -513,6 +519,22 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         let handle = handles[slotId]
         handlesLock.unlock()
         return handle?.isMpvBackendActive() ?? false
+    }
+
+    /// Picture adjustments work on libmpv and automatically hand off AVPlayer -> libmpv
+    /// whenever libmpv is linked and neither PiP nor AirPlay is active.
+    func isPictureAdjustmentsAvailable(slotId: Int32 = 0) -> Bool {
+        #if canImport(Libmpv) || canImport(MPVKit)
+        handlesLock.lock()
+        let handle = handles[slotId]
+        handlesLock.unlock()
+        guard let handle else { return true }
+        if handle.isMpvBackendActive() { return true }
+        return !handle.isPictureInPictureActive() && handle.currentAvPlayerRef()?.isExternalPlaybackActive != true
+        #else
+        _ = slotId
+        return false
+        #endif
     }
 
     func setSlotVolume(_ volume: Float, slotId: Int32 = 0) {
@@ -690,14 +712,18 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             firstMpvOutputGeneration = nil
             cachedMpvDiagnostics = MpvCachedDiagnostics()
             cachedMpvLiveBehindMs = nil
+            cachedMpvSeekableEndSec = nil
             lastMpvDiagSampleUptime = 0
+            pendingAvStartPositionMs = nil
         }
     }
     /// mpv unloads a file before it reports the end, so its last times stay readable until the next open.
     private var lastMpvTimes: [String: Int64] = [:]
     private var cachedMpvDiagnostics = MpvCachedDiagnostics()
     private var cachedMpvLiveBehindMs: Int64? = nil
+    private var cachedMpvSeekableEndSec: Double? = nil
     var lastMpvDiagSampleUptime: TimeInterval = 0
+    var pendingAvStartPositionMs: (generation: UInt64, positionMs: Int64)? = nil
     private var openAccount: String?
     private var stallTimer: DispatchSourceTimer?
     private var stallKey: String?
@@ -1601,6 +1627,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let generation = openGeneration
         let activeBackend = backend
         let lifecycle = mpvLifecycle
+        pendingAvStartPositionMs = nil
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
@@ -1684,6 +1711,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     func handoffToMpvForAudioProcessing() {
         #if canImport(Libmpv) || canImport(MPVKit)
+        // Never tear down AVPlayer while Picture-in-Picture or AirPlay external playback is active.
+        guard !isPictureInPictureActive(), currentAvPlayerRef()?.isExternalPlaybackActive != true else {
+            return
+        }
         let snapshotPosMs = currentPositionMs()?.int64Value
         stateLock.lock()
         var mpvHandoff: (url: URL, headers: [String: String], config: SlotPlaybackConfig, gen: UInt64, resumeMs: Int64?)?
@@ -1732,7 +1763,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         case .avPlayer:
             let scaled = Self.computeAvPlayerVolume(baseVolume: vol, audioGainPercent: gain)
             Self.runOnMainAsync { [weak self] in
-                guard let self, let player = self.avPlayer else { return }
+                guard let self, let player = self.currentAvPlayerRef() else { return }
                 player.volume = scaled
             }
         case .mpv:
@@ -1748,21 +1779,25 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     override func setPlaybackSpeed(speed: Float) {
+        let clamped = (speed.isFinite && speed > 0) ? speed : 1.0
         stateLock.lock()
-        currentSpeed = speed
+        currentSpeed = clamped
         let activeBackend = backend
         let lifecycle = mpvLifecycle
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
             Self.runOnMainAsync { [weak self] in
-                guard let self, let player = self.avPlayer, player.rate != 0 else { return }
-                player.rate = speed
+                guard let self, let player = self.currentAvPlayerRef() else { return }
+                player.defaultRate = clamped
+                if player.timeControlStatus != .paused {
+                    player.rate = clamped
+                }
             }
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
             updateMpv(lifecycle) { mpv in
-                var sp = Double(speed)
+                var sp = Double(clamped)
                 mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &sp)
             }
             #endif
@@ -2042,6 +2077,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     func updateCachedMpvDiagnostics(
         _ snapshot: MpvCachedDiagnostics,
         liveBehindMs: Int64?,
+        seekableEndSec: Double? = nil,
         generation: UInt64
     ) {
         stateLock.lock()
@@ -2049,6 +2085,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if openGeneration == generation {
             cachedMpvDiagnostics = snapshot
             cachedMpvLiveBehindMs = liveBehindMs
+            if let seekableEndSec, seekableEndSec.isFinite, seekableEndSec > 0 {
+                cachedMpvSeekableEndSec = seekableEndSec
+            }
         }
     }
 
@@ -2134,18 +2173,31 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
                 seekTo(positionMs: max(0, dur - 1500))
                 return true
             }
-            // M137: Seek to demuxer-cache seekable end when duration is unknown; return false if unavailable
-            // so the store reloads the live stream instead of silently succeeding on a rejected percent seek.
-            return lifecycle?.withActiveHandle { mpv -> Bool in
-                guard let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
-                      let seekableEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson),
-                      seekableEnd.isFinite, seekableEnd > 0 else {
-                    return false
+            // M137 / A-BUG-1: Never block @MainActor with synchronous mpv_get_property_string.
+            // Use the cached seekable end (populated by the mpv event thread) to decide availability,
+            // then dispatch the fresh demuxer-cache-state query + seek off-main via updateMpv.
+            stateLock.lock()
+            let cachedEnd = (openGeneration == generation)
+                ? (cachedMpvSeekableEndSec ?? lastMpvTimes["demuxer-cache-time"].map { Double($0) / 1000.0 })
+                : nil
+            stateLock.unlock()
+            guard let fallbackEnd = cachedEnd, fallbackEnd.isFinite, fallbackEnd > 0, lifecycle != nil else {
+                return false
+            }
+            updateMpv(lifecycle, generation: generation) { [weak self] mpv in
+                guard let self else { return }
+                let liveEnd: Double
+                if let cacheJson = self.mpvGetString(mpv, "demuxer-cache-state"),
+                   let freshEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson),
+                   freshEnd.isFinite, freshEnd > 0 {
+                    liveEnd = freshEnd
+                } else {
+                    liveEnd = fallbackEnd
                 }
-                let targetSec = max(0, seekableEnd - 1.5)
-                mpvCommand(mpv, args: ["seek", String(format: "%.3f", targetSec), "absolute"])
-                return true
-            } ?? false
+                let targetSec = max(0, liveEnd - 1.5)
+                self.mpvCommand(mpv, args: ["seek", String(format: "%.3f", targetSec), "absolute"])
+            }
+            return true
             #else
             return false
             #endif
@@ -2296,6 +2348,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
         let statusObsToInvalidate = statusObserver
         statusObserver = nil
+        pendingAvStartPositionMs = nil
         let presentationSizeObsToInvalidate = presentationSizeObserver
         presentationSizeObserver = nil
         let tracksObsToInvalidate = tracksObserver
@@ -2366,7 +2419,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             }
             #if !os(tvOS)
             pipAvailabilityToClear?.invalidate()
-            pipControllerToClear?.delegate = nil
+            if let pipControllerToClear {
+                pipControllerToClear.canStartPictureInPictureAutomaticallyFromInline = false
+                if pipControllerToClear.isPictureInPictureActive {
+                    pipControllerToClear.stopPictureInPicture()
+                }
+                pipControllerToClear.delegate = nil
+            }
             _ = pipDelegateToClear
             #endif
         }

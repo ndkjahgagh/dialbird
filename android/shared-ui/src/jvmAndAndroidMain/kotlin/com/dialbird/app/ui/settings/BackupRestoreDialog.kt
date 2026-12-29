@@ -15,12 +15,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,8 +50,10 @@ import com.dialbird.app.ui.DocumentOpenResult
 import com.dialbird.app.ui.DocumentSaveOutcome
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberPlatformOpenTextDocumentResultLauncher
 import com.dialbird.app.ui.rememberPlatformSaveTextDocumentLauncher
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
@@ -57,6 +61,7 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +74,23 @@ import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 
 internal const val MAX_BACKUP_FILE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
+
+internal suspend fun localizeBackupValidationError(
+    err: BackupValidationException,
+    fallbackRes: StringResource = Res.string.settings_backup_unsupported,
+): String = when (err.code) {
+    BackupValidationError.TOO_LARGE -> getString(Res.string.err_backup_too_large)
+    BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED -> getString(Res.string.err_backup_plaintext_creds_blocked)
+    BackupValidationError.INVALID_SOURCE_ID -> getString(Res.string.err_backup_invalid_source_id)
+    BackupValidationError.INVALID_PRESET_ID -> getString(Res.string.err_backup_invalid_preset_id)
+    BackupValidationError.INVALID_EXTRA_EPG_ID -> getString(Res.string.err_backup_invalid_extra_epg_id)
+    BackupValidationError.INVALID_RULE_ID -> getString(Res.string.err_backup_invalid_autodvr)
+    BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID -> getString(Res.string.err_backup_id_collision)
+    BackupValidationError.INVALID_FORMAT,
+    BackupValidationError.UNSUPPORTED_VERSION,
+    BackupValidationError.INCOMPLETE,
+    -> getString(fallbackRes)
+}
 
 @Composable
 internal fun BackupRestoreDialog(
@@ -136,8 +158,33 @@ internal fun BackupRestoreDialog(
     val initialStatus = stringResource(Res.string.settings_backup_initial_status)
     val clipLabel = stringResource(Res.string.settings_backup_clip_label)
     val shareChooserTitle = stringResource(Res.string.settings_backup_share_chooser)
+    val isTv = LocalIsTvDevice.current
     var statusText by remember { mutableStateOf(initialStatus) }
     val firstFocus = remember { FocusRequester() }
+    val exportCredsFocus = remember { FocusRequester() }
+    val previewRestoreFocus = remember { FocusRequester() }
+    var pendingBusyFocus by remember { mutableStateOf<FocusRequester?>(null) }
+    var wasBusy by remember { mutableStateOf(busy) }
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = preview != null,
+        restoreTarget = previewRestoreFocus,
+        fallbackTarget = firstFocus,
+        enabled = isTv && !restoring,
+    )
+    LaunchedEffect(busy, preview != null, isTv) {
+        if (preview != null) {
+            pendingBusyFocus = null
+        } else if (wasBusy && !busy && isTv) {
+            val target = pendingBusyFocus
+            pendingBusyFocus = null
+            if (target != null) {
+                withFrameNanos { }
+                if (!target.requestFocusSafely()) firstFocus.requestFocusSafely()
+            }
+        }
+        wasBusy = busy
+    }
 
     fun updateStatus(res: StringResource, vararg args: Any) {
         scope.launch {
@@ -282,6 +329,7 @@ internal fun BackupRestoreDialog(
                     selected = true,
                     accentTint = DialbirdGold,
                     enabled = !busy && jsonText.isNotBlank(),
+                    focusRequester = previewRestoreFocus,
                 ) {
                     if (busy) return@DialbirdActionPill
                     val payload = jsonText.trim()
@@ -289,6 +337,7 @@ internal fun BackupRestoreDialog(
                         updateStatus(Res.string.settings_backup_paste_first)
                     } else {
                         val pass = backupPassphrase.takeIf { it.isNotEmpty() }
+                        pendingBusyFocus = previewRestoreFocus
                         previewing = true
                         scope.launch {
                             try {
@@ -326,12 +375,7 @@ internal fun BackupRestoreDialog(
                                                 getString(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
                                             is InvalidBackupPassphraseException ->
                                                 getString(Res.string.settings_backup_passphrase_invalid)
-                                            is BackupValidationException -> when (err.code) {
-                                                BackupValidationError.TOO_LARGE -> getString(Res.string.err_backup_too_large)
-                                                BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED -> getString(Res.string.err_backup_plaintext_creds_blocked)
-                                                BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID -> getString(Res.string.err_backup_id_collision)
-                                                else -> getString(Res.string.settings_backup_unsupported)
-                                            }
+                                            is BackupValidationException -> localizeBackupValidationError(err)
                                             else -> getString(Res.string.settings_backup_unsupported)
                                         }
                                     }
@@ -381,6 +425,7 @@ internal fun BackupRestoreDialog(
                     focusRequester = firstFocus,
                 ) {
                     if (busy) return@DialbirdActionPill
+                    pendingBusyFocus = firstFocus
                     exporting = true
                     scope.launch {
                         try {
@@ -412,6 +457,7 @@ internal fun BackupRestoreDialog(
                     stringResource(Res.string.settings_backup_export_creds),
                     selected = includesCreds && jsonText.isNotBlank(),
                     enabled = !busy,
+                    focusRequester = exportCredsFocus,
                 ) {
                     if (busy) return@DialbirdActionPill
                     val pass = backupPassphrase
@@ -419,6 +465,7 @@ internal fun BackupRestoreDialog(
                         updateStatus(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
                         return@DialbirdActionPill
                     }
+                    pendingBusyFocus = exportCredsFocus
                     exporting = true
                     scope.launch {
                         try {
@@ -507,6 +554,7 @@ internal fun BackupRestoreDialog(
             destructive = false,
             onConfirm = {
                 val cachedDecoded = previewDecoded
+                pendingBusyFocus = previewRestoreFocus
                 preview = null
                 previewDecoded = null
                 restoring = true

@@ -477,7 +477,8 @@ internal object MpvStreamSecurity {
             ) {
                 return RedirectResolutionResult.Blocked("Blocked redirect to restricted or private LAN host")
             }
-            val nextIsPrivateLanHost = StreamUrlResolver.isPrivateLanHostString(nextUrl.host)
+            val nextIsPrivateLanHost = StreamUrlResolver.isPrivateLanHostString(nextUrl.host) ||
+                LanHostAddressPolicy.parsePlexDirectIpBytes(nextUrl.host) != null
             if (nextIsPrivateLanHost) {
                 if (initialStartedPublic) {
                     return RedirectResolutionResult.Blocked("Blocked cross-zone redirect from public host to private LAN")

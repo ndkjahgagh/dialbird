@@ -67,7 +67,20 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
     val palette = LocalDialbirdColors.current
     val context = LocalContext.current.applicationContext
     val prefs = remember { context.getSharedPreferences("family_access", Context.MODE_PRIVATE) }
-    val lock = remember { FamilyLock(prefs) }
+    val lock = remember(context) {
+        FamilyLock(
+            prefs = prefs,
+            bootCount = {
+                runCatching {
+                    android.provider.Settings.Global.getInt(
+                        context.contentResolver,
+                        android.provider.Settings.Global.BOOT_COUNT,
+                        -1,
+                    )
+                }.getOrDefault(-1)
+            },
+        )
+    }
     // Store only the preferred offline experience. Never retain the entered year.
     var familyOnly by remember { mutableStateOf(prefs.getBoolean("offline_library", false)) }
     var page by remember { mutableStateOf(if (startInLibrary || (familyOnly && !lock.configured)) Page.LIBRARY else Page.START) }

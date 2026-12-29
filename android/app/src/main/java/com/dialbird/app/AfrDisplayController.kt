@@ -179,7 +179,7 @@ internal class AfrDisplayController(
             switchAttemptGuard.onTargetModeReached(displayId, curDisplay.mode.modeId)
         ) {
             onCompleteResyncPauseNow()
-            return
+            if (!topologyChanged) return
         }
         if (topologyChanged) {
             switchAttemptGuard.resetAll()
@@ -192,7 +192,7 @@ internal class AfrDisplayController(
             // an infinite mode-switch/resync-pause loop (APP-P1-1).
             return
         }
-        if (curDisplay == null || curDisplay.displayId == displayId || baselineDisplayId == displayId) {
+        if (topologyChanged || curDisplay == null || curDisplay.displayId == displayId || baselineDisplayId == displayId) {
             revalidateDisplayState(curDisplay, resetAppliedIfMismatched = true)
             onDisplayRevalidateRequested()
         }

@@ -29,12 +29,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import kotlin.math.abs
 import kotlin.math.roundToLong
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -258,19 +260,30 @@ internal fun PlayerTimelineSection(
     val canScrubLiveTimeshift = canSeek && isLiveStream
     if (canScrubVod) {
         val positionMs = progressState.positionMs
-        val liveFraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
         val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
         var scrubFraction by remember(activeChannelId) { mutableStateOf<Float?>(null) }
+        var pendingSeekMs by remember(activeChannelId) { mutableStateOf<Long?>(null) }
+        val reachedTarget = pendingSeekMs?.let { abs(positionMs - it) <= 750L } == true
+        LaunchedEffect(pendingSeekMs, reachedTarget, coalescedSeekTargetMs != null) {
+            if (pendingSeekMs == null) return@LaunchedEffect
+            if (coalescedSeekTargetMs != null) {
+                pendingSeekMs = null
+                return@LaunchedEffect
+            }
+            if (!reachedTarget) delay(1_500L)
+            pendingSeekMs = null
+        }
         val effectiveCoalescedMs = coalescedSeekTargetMs?.coerceIn(0L, durationMs)
+        val effectivePendingMs = pendingSeekMs?.coerceIn(0L, durationMs)
+        val displayPosMs = when {
+            scrubFraction != null -> (scrubFraction!! * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+            effectiveCoalescedMs != null -> effectiveCoalescedMs
+            effectivePendingMs != null -> effectivePendingMs
+            else -> positionMs
+        }
         val displayFraction = when {
             scrubFraction != null -> scrubFraction!!
-            effectiveCoalescedMs != null -> (effectiveCoalescedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-            else -> liveFraction
-        }
-        val displayPosMs = when {
-            scrubFraction != null -> (displayFraction * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
-            effectiveCoalescedMs != null -> effectiveCoalescedMs
-            else -> positionMs
+            else -> (displayPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
         }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -313,13 +326,15 @@ internal fun PlayerTimelineSection(
                             if (scrubFraction == null) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
+                            pendingSeekMs = null
                             scrubFraction = next.coerceIn(0f, 1f)
                             onInteraction()
                         },
                         onValueChangeFinished = {
                             val finalFrac = scrubFraction ?: return@PlayerTouchSlider
-                            scrubFraction = null
                             val targetMs = (finalFrac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+                            pendingSeekMs = targetMs
+                            scrubFraction = null
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSeekTo(targetMs)
                         },
@@ -368,9 +383,24 @@ internal fun PlayerTimelineSection(
     } else if (canScrubLiveTimeshift) {
         val maxWindowMs = (liveTimeshiftSec.coerceAtLeast(1) * 1_000L)
         var scrubFraction by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Float?>(null) }
+        var pendingBehindMs by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Long?>(null) }
+        val reachedTarget = pendingBehindMs?.let { abs(progressState.liveBehindMs - it) <= 1_500L } == true
+        LaunchedEffect(pendingBehindMs, reachedTarget, coalescedSeekTargetMs != null) {
+            if (pendingBehindMs == null) return@LaunchedEffect
+            if (coalescedSeekTargetMs != null) {
+                pendingBehindMs = null
+                return@LaunchedEffect
+            }
+            if (!reachedTarget) delay(1_500L)
+            pendingBehindMs = null
+        }
         val liveBehindMs = scrubFraction?.let { -liveSeekDeltaMs(0L, maxWindowMs, it) }
-            ?: previewBehindLiveMs(progressState.liveBehindMs, maxWindowMs, coalescedSeekTargetMs ?: 0L)
-        val liveEdgeFraction = 1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()
+            ?: if (coalescedSeekTargetMs != null) {
+                previewBehindLiveMs(progressState.liveBehindMs, maxWindowMs, coalescedSeekTargetMs)
+            } else {
+                pendingBehindMs?.coerceIn(0L, maxWindowMs) ?: progressState.liveBehindMs.coerceIn(0L, maxWindowMs)
+            }
+        val liveEdgeFraction = (1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()).coerceIn(0f, 1f)
         val commitFraction: (Float) -> Unit = { target ->
             val delta = liveSeekDeltaMs(progressState.liveBehindMs, maxWindowMs, target)
             if (delta != 0L) onSeekRelative(delta, "")
@@ -409,12 +439,15 @@ internal fun PlayerTimelineSection(
                     PlayerTouchSlider(
                         value = scrubFraction ?: liveEdgeFraction,
                         onValueChange = { next ->
+                            pendingBehindMs = null
                             scrubFraction = next.coerceIn(0f, 1f)
                             onInteraction()
                         },
                         onValueChangeFinished = {
-                            scrubFraction?.let(commitFraction)
+                            val target = scrubFraction ?: return@PlayerTouchSlider
+                            pendingBehindMs = (-liveSeekDeltaMs(0L, maxWindowMs, target)).coerceIn(0L, maxWindowMs)
                             scrubFraction = null
+                            commitFraction(target)
                         },
                         timelineA11y = timelineA11y,
                     )
@@ -454,7 +487,11 @@ private fun PlayerTouchSlider(
         inactiveTrackColor = Color(0x44FFFFFF),
     )
     val slider = rememberSliderState(value)
-    slider.value = value
+    SideEffect {
+        if (slider.value != value) {
+            slider.value = value
+        }
+    }
     Slider(
         state = slider,
         onValueChange = onValueChange,
@@ -662,11 +699,14 @@ internal fun PlayerPlaybackNotice(
     focusRequesters: PlayerFocusRequesters,
     showUpNextCard: Boolean,
     localOsdInteractive: Boolean,
+    dismissedSkipSegmentId: String? = null,
+    onVisibleSkipSegmentChanged: (String?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // Mount a single owner of the corner. An outgoing animated action must
     // never remain focusable or clickable under its replacement.
     if (showUpNextCard) {
+        LaunchedEffect(Unit) { onVisibleSkipSegmentChanged(null) }
         PlayerUpNextCountdownCard(
             visible = true,
             isCatchup = sp.upNextIsCatchup,
@@ -714,6 +754,8 @@ internal fun PlayerPlaybackNotice(
             }
         },
         modifier = modifier,
+        dismissedSegmentId = dismissedSkipSegmentId,
+        onVisibleSegmentChanged = onVisibleSkipSegmentChanged,
         onFocusChanged = { sessionState.isSkipSegmentFocused = it },
     )
 }
@@ -727,38 +769,46 @@ internal fun PlayerSkipSegmentOverlay(
     restoreSurfaceFocus: FocusRequester?,
     onSkipSegment: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissedSegmentId: String? = null,
+    onVisibleSegmentChanged: (String?) -> Unit = {},
     onFocusChanged: (Boolean) -> Unit = {},
 ) {
     var autoHiddenId by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
+    var autoFocused by remember { mutableStateOf(false) }
     val skipFocus = remember { FocusRequester() }
     val latestOnFocusChanged by rememberUpdatedState(onFocusChanged)
+    val latestOnVisibleSegmentChanged by rememberUpdatedState(onVisibleSegmentChanged)
 
     LaunchedEffect(segment?.id, showOsd) {
         if (segment != null) {
             autoHiddenId = null
         }
     }
-    LaunchedEffect(segment?.id, focused, showOsd) {
-        if (segment != null && !focused && !showOsd) {
+    LaunchedEffect(segment?.id, focused, autoFocused, showOsd) {
+        if (segment != null && !showOsd && (!focused || autoFocused)) {
             delay(12_000L)
-            if (!focused) {
+            if (!showOsd && (!focused || autoFocused)) {
                 autoHiddenId = segment.id
             }
         }
     }
 
-    val visible = segment != null && segment.id != autoHiddenId
-    LaunchedEffect(visible) {
+    val visible = segment != null && segment.id != autoHiddenId && segment.id != dismissedSegmentId
+    LaunchedEffect(visible, segment?.id) {
+        latestOnVisibleSegmentChanged(if (visible) segment?.id else null)
         if (!visible && focused) {
             focused = false
+            autoFocused = false
             latestOnFocusChanged(false)
         }
     }
     DisposableEffect(Unit) {
         onDispose {
+            latestOnVisibleSegmentChanged(null)
             if (focused) {
                 focused = false
+                autoFocused = false
                 latestOnFocusChanged(false)
             }
         }
@@ -770,8 +820,10 @@ internal fun PlayerSkipSegmentOverlay(
     LaunchedEffect(visible, canAutoFocus, isTvDevice, localOsdInteractive) {
         if (canAutoFocus && !wasAutoFocusable) {
             delay(50L)
-            runCatching { skipFocus.requestFocus() }
-        } else if (!visible && wasVisible && isTvDevice && !localOsdInteractive) {
+            if (runCatching { skipFocus.requestFocus() }.getOrDefault(false)) {
+                autoFocused = true
+            }
+        } else if (!visible && wasVisible && !localOsdInteractive) {
             runCatching { restoreSurfaceFocus?.requestFocus() }
         }
         wasAutoFocusable = canAutoFocus
@@ -812,7 +864,10 @@ internal fun PlayerSkipSegmentOverlay(
             focusRequester = skipFocus,
             onPillFocusChanged = { nowFocused ->
                 focused = nowFocused
-                if (!nowFocused) confirmArmed[0] = false
+                if (!nowFocused) {
+                    autoFocused = false
+                    confirmArmed[0] = false
+                }
                 latestOnFocusChanged(nowFocused)
             },
             onClick = onSkipSegment,

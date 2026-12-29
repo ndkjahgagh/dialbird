@@ -44,7 +44,7 @@ NON_LATIN_LOCALES = {"ar", "el", "hi", "ja", "ko", "ru", "uk", "zh-Hans"}
 XML_ENTITY_RE = re.compile(r"&#x?[0-9a-fA-F]+;")
 FMT_TOKEN_RE = re.compile(r"%\d+\$[@a-zA-Z]+|%[@a-zA-Z]")
 SWIFT_LOC_KEY_RE = re.compile(
-    r'(?:\bloc|\bplural|\bformatString|\bappleString|\bstringResource|\bNSLocalizedString|\blocalized)\(\s*"([a-z][a-z0-9_]+)"'
+    r'(?:\bloc|\bpluralLoc|\bplural|\bformatString|\bappleString|\bstringResource|\bNSLocalizedString|\blocalized)\(\s*"([a-z][a-z0-9_]+)"'
     r'|String\(localized:\s*"([a-z][a-z0-9_]+)"'
 )
 TOPSHELF_MAX_XCSTRINGS_BYTES = 65536
@@ -511,14 +511,14 @@ def verify_static(apple_root):
             )
 
     # M216: App Store Guideline 5.1.1(i) — privacy_policy_url must be referenced in Apple Swift UI sources.
-    if (apple_root / "Dialbird/Sources").is_dir() and "privacy_policy_url" in strings:
+    if (root / "Dialbird/Sources").is_dir() and "privacy_policy_url" in strings:
         require(
             "privacy_policy_url" in used_keys,
             "Apple Swift UI sources must reference 'privacy_policy_url' (App Store Guideline 5.1.1(i))",
         )
 
     # M265: Every VmStringKey / VmPluralKey from core-vm Strings.kt must exist in Localizable.xcstrings.
-    strings_kt = apple_root.parent / "android/core-vm/src/commonMain/kotlin/com/dialbird/app/vm/core/Strings.kt"
+    strings_kt = root.parent / "android/core-vm/src/commonMain/kotlin/com/dialbird/app/vm/core/Strings.kt"
     if strings_kt.is_file():
         sk_text = strings_kt.read_text(encoding="utf-8")
         missing_vm_keys = []
@@ -541,18 +541,18 @@ def verify_static(apple_root):
     )
 
     # H46: Validate PrivacyInfo.xcprivacy manifests for app, TopShelf extension, and DialbirdCore framework.
-    if (apple_root / "Dialbird/Sources").is_dir() and (apple_root / "project.yml").is_file():
+    if (root / "Dialbird/Sources").is_dir() and (root / "project.yml").is_file():
         privacy_specs = [
             (
-                apple_root / "Dialbird/Resources/PrivacyInfo.xcprivacy",
+                root / "Dialbird/Resources/PrivacyInfo.xcprivacy",
                 {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPICategoryDiskSpace"},
             ),
             (
-                apple_root / "DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy",
+                root / "DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy",
                 {"NSPrivacyAccessedAPICategoryUserDefaults"},
             ),
             (
-                apple_root / "DialbirdCore/PrivacyInfo.xcprivacy",
+                root / "DialbirdCore/PrivacyInfo.xcprivacy",
                 {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPICategoryDiskSpace"},
             ),
         ]

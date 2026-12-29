@@ -108,26 +108,32 @@ internal fun GameReplaysTab(
     var replayTarget by rememberSaveable { mutableStateOf<String?>(null) }
     val restoreReplay = replayTarget.takeIf { state.pendingContentFocusRestore }
     val replayListState = rememberLazyListState()
-    // Compose keys are hashed on each keystroke. Keep the collection snapshot out of that path.
-    val snapshot = remember(state.activeProfile.id, state.effectiveParentRules, state.sportsReplays, catchup, state.continueWatching) { Any() }
-    val matches = key(snapshot) {
-        val index by produceState<Pair<Set<String>, List<SportsReplayEntity>>?>(null) {
+    // Compose keys are hashed on each keystroke. Keep the collection snapshots out of that path,
+    // and key teardown strictly on profile/parental rules so catchup or continueWatching refreshes
+    // update rows in place without flashing a spinner or dropping TV focus and scroll position.
+    val replaysSnapshot = remember(state.sportsReplays) { Any() }
+    val feedSnapshot = remember(catchup, state.continueWatching) { Any() }
+    val matches = key(state.activeProfile.id, state.effectiveParentRules) {
+        val index by produceState<Pair<Set<String>, List<SportsReplayEntity>>?>(null, replaysSnapshot) {
+            val rawReplays = state.sportsReplays
             value = withContext(Dispatchers.Default) {
-                val items = state.sportsReplays.distinctBy { it.replayId }
+                val items = rawReplays.distinctBy { it.replayId }
                 items.mapTo(HashSet<String>()) { it.replayId } to items
             }
         }
-        val rows by produceState<ReplayRows?>(null, query, index) {
+        val rows by produceState<ReplayRows?>(null, query, index, feedSnapshot) {
             val (available, items) = index ?: return@produceState
             val q = query.trim()
+            val currentContinueWatching = state.continueWatching
+            val currentCatchup = catchup
             if (q.isNotEmpty()) delay(140L)
             value = withContext(Dispatchers.Default) {
-                val progress = state.continueWatching.filter {
+                val progress = currentContinueWatching.filter {
                     val type = it.itemType.lowercase(Locale.ROOT)
                     (type == "catchup" || (type == "vod" || type == "replay") && it.itemId in available) &&
                         (q.isEmpty() || it.title.contains(q, true))
                 }.distinctBy { it.itemKey }
-                val games = catchup.filter {
+                val games = currentCatchup.filter {
                     ensureActive()
                     q.isEmpty() || it.title.contains(q, true) || it.leagueLabel.contains(q, true) ||
                         it.catchupProgram?.title?.contains(q, true) == true

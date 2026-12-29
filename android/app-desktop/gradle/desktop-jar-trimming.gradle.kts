@@ -30,7 +30,7 @@ val computeFileSha256HexFn = extra["computeFileSha256Hex"] as (File) -> String
 val trimmedDesktopJarModules = listOf("skiko-awt-runtime-all", "sqlite-bundled-jvm", "jna", "bcprov-jdk18on")
 
 fun trimmedDesktopJarModule(fileName: String): String? = trimmedDesktopJarModules.firstOrNull { module ->
-    fileName.startsWith("$module-") && fileName.endsWith(".jar") && fileName[module.length + 1].isDigit()
+    fileName.startsWith("$module-") && fileName.endsWith(".jar") && fileName.getOrNull(module.length + 1)?.isDigit() == true
 }
 
 class DesktopNativeEntries(val pattern: Regex, val host: Set<String>)
@@ -277,7 +277,7 @@ val desktopJarsWithAllClasses =
     listOf("jna", "jna-platform", "skiko-awt", "skiko-awt-runtime-all", "sqlite-jvm", "sqlite-bundled-jvm", "jbr-api")
 
 fun keepsAllDesktopClasses(fileName: String): Boolean = desktopJarsWithAllClasses.any { module ->
-    fileName.startsWith("$module-") && fileName[module.length + 1].isDigit()
+    fileName.startsWith("$module-") && fileName.getOrNull(module.length + 1)?.isDigit() == true
 }
 
 val keptDesktopClasses = setOf("org/bouncycastle/LICENSE")

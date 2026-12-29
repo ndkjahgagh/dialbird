@@ -21,22 +21,43 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class UnattendedMediaTracker(
     private val expectedHash: String,
     private val expectedNonce: String = "",
+    alreadyLoaded: Boolean = false,
+    private val initialLoadGraceMs: Long = DEFAULT_INITIAL_LOAD_GRACE_MS,
+    private val clockMs: () -> Long = defaultClockMs,
 ) {
-    private var seenPlaying = false
+    private var seenPlaying = alreadyLoaded
+    private val startedAtMs = clockMs()
 
     fun isOurs(playerState: Int, remoteHash: String, remoteNonce: String = ""): Boolean =
         playerState != MediaStatus.PLAYER_STATE_IDLE &&
             (expectedHash.isEmpty() || remoteHash.isEmpty() || remoteHash == expectedHash) &&
             (expectedNonce.isEmpty() || remoteNonce.isEmpty() || remoteNonce == expectedNonce)
 
-    /** A status from before our load arrived must not count as the end of it. */
+    /**
+     * A brief pre-load status from before our load arrived must not count as the end of it,
+     * unless the media was already loaded before observation started or the initial grace window elapsed.
+     */
     fun isFinished(playerState: Int, remoteHash: String, remoteNonce: String = ""): Boolean {
         if (playerState == MediaStatus.PLAYER_STATE_UNKNOWN) return false
         if (isOurs(playerState, remoteHash, remoteNonce)) {
             seenPlaying = true
             return false
         }
-        return seenPlaying
+        if (seenPlaying) return true
+        return initialLoadGraceMs <= 0L || (clockMs() - startedAtMs) >= initialLoadGraceMs
+    }
+
+    /** Remaining ms in the initial load grace window before a non-matching status counts as finished. */
+    fun remainingGraceMs(): Long {
+        if (seenPlaying) return 0L
+        return (initialLoadGraceMs - (clockMs() - startedAtMs)).coerceAtLeast(0L)
+    }
+
+    companion object {
+        internal const val DEFAULT_INITIAL_LOAD_GRACE_MS = 10_000L
+        private val defaultClockMs: () -> Long = {
+            runCatching { android.os.SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+        }
     }
 }
 
@@ -57,12 +78,19 @@ internal class GmsUnattendedCastSession(
     session: CastSession,
     ref: CastTargetRef,
     private val onFinished: (sessionEnded: Boolean) -> Unit,
+    alreadyLoaded: Boolean = false,
 ) : UnattendedCastSession {
-    private val tracker = UnattendedMediaTracker(ref.contentHash, ref.loadNonce)
+    private val tracker = UnattendedMediaTracker(ref.contentHash, ref.loadNonce, alreadyLoaded = alreadyLoaded)
     private val sessionId = session.sessionId
     private var observedSession: CastSession? = session
     private var closed = false
     private var client: RemoteMediaClient? = null
+    private var mainHandler: Handler? = null
+    private var graceCheckScheduled = false
+    private val graceCheckRunnable = Runnable {
+        graceCheckScheduled = false
+        checkStatus()
+    }
 
     private val mediaCallback = object : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() = checkStatus()
@@ -91,12 +119,23 @@ internal class GmsUnattendedCastSession(
     }
 
     init {
-        try {
-            sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
-            observe(session)
-        } catch (failure: Exception) {
-            close()
-            throw failure
+        val main = Looper.getMainLooper()
+        if (main == null || Looper.myLooper() == main) {
+            try {
+                sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
+                observe(session)
+            } catch (failure: Exception) {
+                close()
+                throw failure
+            }
+        } else {
+            Handler(main).post {
+                if (closed) return@post
+                runCatching {
+                    sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
+                    observe(session)
+                }.onFailure { close() }
+            }
         }
     }
 
@@ -111,7 +150,33 @@ internal class GmsUnattendedCastSession(
     private fun checkStatus() {
         if (closed) return
         val status = client?.mediaStatus ?: return
-        if (tracker.isFinished(status.playerState, status.contentHash(), status.loadNonce())) onFinished(false)
+        val hash = status.contentHash()
+        val nonce = status.loadNonce()
+        if (tracker.isFinished(status.playerState, hash, nonce)) {
+            cancelGraceCheck()
+            onFinished(false)
+        } else if (status.playerState != MediaStatus.PLAYER_STATE_UNKNOWN &&
+            !tracker.isOurs(status.playerState, hash, nonce)
+        ) {
+            scheduleGraceCheckIfNeeded()
+        } else {
+            cancelGraceCheck()
+        }
+    }
+
+    private fun scheduleGraceCheckIfNeeded() {
+        if (closed || graceCheckScheduled) return
+        val remaining = tracker.remainingGraceMs()
+        if (remaining <= 0L) return
+        val handler = mainHandler ?: Looper.getMainLooper()?.let(::Handler)?.also { mainHandler = it } ?: return
+        graceCheckScheduled = true
+        handler.postDelayed(graceCheckRunnable, remaining)
+    }
+
+    private fun cancelGraceCheck() {
+        if (!graceCheckScheduled) return
+        graceCheckScheduled = false
+        mainHandler?.removeCallbacks(graceCheckRunnable)
     }
 
     override fun end() = onMain {
@@ -128,6 +193,7 @@ internal class GmsUnattendedCastSession(
     override fun close() = onMain {
         if (closed) return@onMain
         closed = true
+        cancelGraceCheck()
         runCatching { sessions.removeSessionManagerListener(sessionListener, CastSession::class.java) }
         runCatching { client?.unregisterCallback(mediaCallback) }
         client = null
@@ -169,7 +235,9 @@ internal suspend fun connectPersistedCastSession(
             return@runSuspendCatching null
         }
         val watcher: CastSessionWatcher = { onFinished ->
-            runCatching { GmsUnattendedCastSession(sessions, session, ref, onFinished) }.getOrNull()
+            runCatching {
+                GmsUnattendedCastSession(sessions, session, ref, onFinished, alreadyLoaded = true)
+            }.getOrNull()
         }
         watcher
     }.getOrNull()

@@ -448,6 +448,7 @@ struct PlexHomePinSheet: View {
     @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     let user: PlexHomeUser
 
     @State private var pin = ""
@@ -477,6 +478,9 @@ struct PlexHomePinSheet: View {
                     .disabled(busy || pin.count != 4)
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { pin = "" }
+            }
             .navigationTitle(model.loc("plex_home_pin_title"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -491,6 +495,7 @@ struct PlexHomePinSheet: View {
         errorMessage = ""
         Task {
             let ok = await model.switchPlexHomeUser(userUuid: user.uuid, pin: pin)
+            pin = ""
             busy = false
             if ok {
                 dismiss()

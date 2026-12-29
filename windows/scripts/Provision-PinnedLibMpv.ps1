@@ -67,7 +67,7 @@ New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 try {
     $archivePath = Join-Path $tmpDir $bin.upstream_archive
     Write-Host "Downloading pinned LGPL libmpv archive: $url"
-    curl.exe -fsSL --retry 3 --retry-delay 5 -o $archivePath $url
+    curl.exe --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 5 -o $archivePath $url
     if ($LASTEXITCODE -ne 0) { throw "Failed to download $url" }
 
     $extractDir = Join-Path $tmpDir "extracted"

@@ -214,11 +214,18 @@ internal fun handleSavedPlayerPreviewKeyEvent(
     onStepCoalescedSeek: (deltaMs: Long, isRepeat: Boolean) -> Unit,
     onFlushCoalescedSeek: () -> Unit,
     desktopSeekKeys: Boolean = false,
+    showSpeedPicker: Boolean = false,
+    hasTrackMenu: Boolean = false,
+    coalescedSeekActive: Boolean = false,
+    isSurfaceFocused: Boolean = false,
+    spacePressArmed: BooleanArray? = null,
 ): Boolean {
     val isDown = ev.type == KeyEventType.KeyDown
     val isUp = ev.type == KeyEventType.KeyUp
     val repeatCount = ev.dialbirdRepeatCount
     val isCanceled = ev.dialbirdIsCanceled
+    val allowDesktopSeek = desktopSeekKeys && !showSpeedPicker && !hasTrackMenu &&
+        (!controlsVisible || coalescedSeekActive)
     if (activeAdBreak != null && !playbackError && isDown && repeatCount == 0 &&
         (ev.isMediaFastForwardKey() || (isConfirmKey(ev.key) && !controlsVisible))
     ) {
@@ -242,7 +249,31 @@ internal fun handleSavedPlayerPreviewKeyEvent(
             }
             true
         }
-        ev.isSpaceKey() || ev.isMediaPlayPauseKey() -> {
+        ev.isSpaceKey() -> {
+            // UI-10: Only intercept Spacebar when the video surface holds focus; yield to focused controls/menus.
+            val canToggleBySpace = isSurfaceFocused && !controlsVisible && !showSpeedPicker &&
+                !hasTrackMenu && activeAdBreak == null && !playbackError
+            if (!canToggleBySpace) {
+                spacePressArmed?.set(0, false)
+                false
+            } else {
+                when (ev.type) {
+                    KeyEventType.KeyDown -> {
+                        if (repeatCount == 0) spacePressArmed?.set(0, true)
+                    }
+                    KeyEventType.KeyUp -> {
+                        val armed = spacePressArmed?.get(0) ?: true
+                        spacePressArmed?.set(0, false)
+                        if (armed && !isCanceled) {
+                            player.setPlayWhenReady(!player.state.value.playWhenReady)
+                            onBumpOsd()
+                        }
+                    }
+                }
+                true
+            }
+        }
+        ev.isMediaPlayPauseKey() -> {
             if (isUp && !isCanceled && !playbackError) {
                 player.setPlayWhenReady(!player.state.value.playWhenReady)
                 onBumpOsd()
@@ -263,7 +294,7 @@ internal fun handleSavedPlayerPreviewKeyEvent(
             }
             true
         }
-        ev.isMediaFastForwardKey() || (desktopSeekKeys && ev.isDpadRightKey()) -> {
+        ev.isMediaFastForwardKey() || (allowDesktopSeek && ev.isDpadRightKey()) -> {
             if (!playbackError) {
                 when {
                     isDown -> onStepCoalescedSeek(15_000L, repeatCount > 0)
@@ -272,7 +303,7 @@ internal fun handleSavedPlayerPreviewKeyEvent(
             }
             true
         }
-        ev.isMediaRewindKey() || (desktopSeekKeys && ev.isDpadLeftKey()) -> {
+        ev.isMediaRewindKey() || (allowDesktopSeek && ev.isDpadLeftKey()) -> {
             if (!playbackError) {
                 when {
                     isDown -> onStepCoalescedSeek(-15_000L, repeatCount > 0)
@@ -510,10 +541,10 @@ internal fun SavedPlayerTvFocusEffects(
     val latestIsTvDevice = rememberUpdatedState(isTvDevice)
 
     LaunchedEffect(controlsVisible, isTvDevice, playbackError) {
-        if (!isTvDevice || playbackError) return@LaunchedEffect
+        if (playbackError) return@LaunchedEffect
         delay(40L)
         if (controlsVisible) {
-            if (!latestTopBarFocused.value && !latestBottomControlsFocused.value) {
+            if (isTvDevice && !latestTopBarFocused.value && !latestBottomControlsFocused.value) {
                 repeat(4) {
                     if (runCatching { playPauseFocus.requestFocus() }.getOrDefault(false)) {
                         return@LaunchedEffect

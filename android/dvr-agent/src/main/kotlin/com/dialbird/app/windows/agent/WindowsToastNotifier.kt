@@ -4,7 +4,11 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.sun.jna.Platform
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Fires desktop notifications from `dialbird-dvr-agent` or `DialbirdDesktop` when DVR captures
@@ -89,14 +93,29 @@ object WindowsToastNotifier {
     private const val MACOS_APPLESCRIPT =
         "display notification (system attribute \"DIALBIRD_TOAST_BODY\") with title (system attribute \"DIALBIRD_TOAST_TITLE\")"
 
+    internal fun sanitizeToastText(raw: String, maxLen: Int): String {
+        val out = StringBuilder(minOf(raw.length, maxLen))
+        for (ch in raw) {
+            if (out.length >= maxLen) break
+            val code = ch.code
+            when {
+                ch == '\u0000' -> out.append(' ')
+                code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r' -> continue
+                code == 0x7F || code == 0xFFFE || code == 0xFFFF -> continue
+                else -> out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
     internal fun buildNotificationCommand(
         os: DesktopToastOs,
         title: String,
         body: String,
         aumid: String = appUserModelId,
     ): NotificationCommand? {
-        val cleanTitle = title.replace('\u0000', ' ').take(MAX_TITLE_LEN)
-        val cleanBody = body.replace('\u0000', ' ').take(MAX_BODY_LEN)
+        val cleanTitle = sanitizeToastText(title, MAX_TITLE_LEN)
+        val cleanBody = sanitizeToastText(body, MAX_BODY_LEN)
         return when (os) {
             DesktopToastOs.WINDOWS -> NotificationCommand(
                 args = listOf(
@@ -177,15 +196,26 @@ object WindowsToastNotifier {
         }.getOrDefault(false)
     }
 
+    private val asyncThreadSeq = AtomicInteger(1)
+    private val asyncExecutor = ThreadPoolExecutor(
+        2,
+        2,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(16),
+        ThreadFactory { r ->
+            Thread(r, "dialbird-desktop-toast-${asyncThreadSeq.getAndIncrement()}").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
+
     fun notifyAsync(title: String, body: String) {
         if (!enabled) return
         if (currentOs() == DesktopToastOs.OTHER) return
-        val thread = Thread {
-            notifyAndAwait(title, body, DEFAULT_TOAST_TIMEOUT_MS)
-        }.apply {
-            isDaemon = true
-            name = "dialbird-desktop-toast"
+        runCatching {
+            asyncExecutor.execute {
+                notifyAndAwait(title, body, DEFAULT_TOAST_TIMEOUT_MS)
+            }
         }
-        thread.start()
     }
 }

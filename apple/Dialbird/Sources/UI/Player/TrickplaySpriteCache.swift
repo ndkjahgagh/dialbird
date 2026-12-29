@@ -90,7 +90,7 @@ final class TrickplaySpriteCache: @unchecked Sendable {
         allowPrivateLan: Bool,
         timeoutInterval: TimeInterval = 8,
         resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
-            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+            ApplePinnedHttpFetcher.defaultResolveUpstream(host: host, allowPrivateLan: allowLan)
         }
     ) async -> Data? {
         guard let url = request.url,

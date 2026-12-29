@@ -36,10 +36,14 @@ class DesktopLocalDocumentGrants(private val prefs: PreferencesStore) {
         val grantedSnapshot = synchronized(LOCK) { prefs.getStringSet(PREF_KEY).toSet() }
         if (key in grantedSnapshot) return true
         if (LocalPlaylistReference.isRemoteShare(key)) return false
-        val targetCanon = FileLocalDocumentOpener.resolveReadableFile(key)?.canonicalFile ?: return false
+        val targetCanon = runCatching {
+            FileLocalDocumentOpener.resolveReadableFile(key)?.canonicalFile
+        }.getOrNull() ?: return false
         return grantedSnapshot.any { granted ->
             !LocalPlaylistReference.isRemoteShare(granted) &&
-                FileLocalDocumentOpener.resolveFile(granted)?.canonicalFile == targetCanon
+                runCatching {
+                    FileLocalDocumentOpener.resolveFile(granted)?.canonicalFile
+                }.getOrNull() == targetCanon
         }
     }
 

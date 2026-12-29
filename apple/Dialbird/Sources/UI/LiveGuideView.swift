@@ -444,6 +444,17 @@ struct LiveGuideView: View {
                 hasComputedChannels = true
             }
         }
+        .onChange(of: currentInspection == nil) { _, isEmpty in
+            if isEmpty {
+                showCompactInspector = false
+                showChannelOptions = false
+            }
+        }
+        .onChange(of: st.isMutationRestricted) { _, restricted in
+            if restricted {
+                showChannelOptions = false
+            }
+        }
         .sheet(isPresented: $showCompactInspector) {
             if let ch = currentInspection {
                 NavigationStack {
@@ -455,11 +466,15 @@ struct LiveGuideView: View {
                             }
                         }
                 }
+            } else {
+                Color.clear.onAppear { showCompactInspector = false }
             }
         }
         .sheet(isPresented: $showChannelOptions) {
             if !st.isMutationRestricted, let ch = currentInspection {
                 channelOptionsSheet(channel: ch, state: st)
+            } else {
+                Color.clear.onAppear { showChannelOptions = false }
             }
         }
     }

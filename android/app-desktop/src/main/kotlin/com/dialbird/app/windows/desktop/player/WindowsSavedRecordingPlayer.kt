@@ -156,6 +156,9 @@ class WindowsSavedRecordingPlayer(
     @Volatile
     internal var teardownDoneLatchForTest: CountDownLatch? = null
 
+    @Volatile
+    internal var leaseAcquirerForTest: ((File) -> LocalRecordingLease?)? = null
+
     private val listener = object : PlaybackEngineListener {
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
             if (slotId != SAVED_SLOT_ID || released.get()) return
@@ -666,14 +669,17 @@ class WindowsSavedRecordingPlayer(
             openPartObserverForTest?.invoke(partIndex, resolved.url, effectiveAllowPrivateLan)
             // Recheck the open file, even if capture has since completed or the user has paused.
             val local = if (tracked || isGrowingProvider()) verifiedLocalPart(rawUri) else null
-            val lease = local?.let(LocalRecordingLease::acquire)
+            val leaseAcquirer = leaseAcquirerForTest ?: LocalRecordingLease::acquire
+            val lease = local?.let(leaseAcquirer)
             val (effectiveStartPos, effectivePlayWhenReady) = synchronized(jobLock) {
                 if (released.get() || openSeq != mySeq) {
                     lease?.close()
                     return@launch
                 }
-                if (tracked && (previous == null || lease?.snapshot?.continues(previous) != true)) {
-                    // A larger file at the same path need not belong to the same recording.
+                val invalidIdentity = (tracked && (previous == null || lease?.snapshot?.continues(previous) != true)) ||
+                    (local != null && lease == null)
+                if (invalidIdentity) {
+                    // Reject missing/replaced/reparse local recording identities immediately and on reopen.
                     lease?.close()
                     partEnded = true
                     wantPlay = false
@@ -682,7 +688,7 @@ class WindowsSavedRecordingPlayer(
                     }
                     return@launch
                 }
-                if (local != null) localParts[partIndex] = lease?.snapshot
+                if (local != null && lease != null) localParts[partIndex] = lease.snapshot
                 openingFile.getAndSet(lease)?.close()
                 val start = pendingSeekMs ?: startPosMs
                 pendingSeekMs = null

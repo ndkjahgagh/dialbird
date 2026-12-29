@@ -36,12 +36,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
@@ -49,6 +51,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.JellyfinQualityPreset
 import com.dialbird.app.data.db.VodMetadataCacheEntity
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
@@ -60,12 +63,12 @@ import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
 import com.dialbird.shared.ui.generated.resources.*
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import org.jetbrains.compose.resources.stringResource
-import java.util.Locale
 
 internal fun matchesPersonFilter(
     kind: VodKind,
@@ -298,6 +301,7 @@ internal fun JellyfinLibraryBody(
                         FocusRequester.Default
                     }
                 },
+                fieldStart = navigationFocusRequester ?: FocusRequester.Cancel,
             )
         }
 
@@ -320,7 +324,7 @@ internal fun JellyfinLibraryBody(
                 DialbirdActionPill(
                     stringResource(Res.string.common_retry),
                     modifier = Modifier.focusProperties {
-                        start = FocusRequester.Cancel
+                        start = navigationFocusRequester ?: FocusRequester.Cancel
                         end = FocusRequester.Cancel
                     },
                     onClick = {
@@ -399,6 +403,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_resume",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
+                            navigationFocusRequester = navigationFocusRequester,
                             isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
@@ -424,6 +429,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_nextup",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
+                            navigationFocusRequester = navigationFocusRequester,
                             isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
@@ -449,6 +455,7 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_latest",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
+                            navigationFocusRequester = navigationFocusRequester,
                             isInWatchlist = isJellyfinInWatchlist,
                             onToggleWatchlist = { item ->
                                 viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
@@ -518,6 +525,7 @@ internal fun JellyfinLibraryBody(
                     onLoadMore = { viewModel.loadMoreJellyfinBrowseItems() },
                     focusRestore = focusRestore,
                     entryFocusRequester = bodyContentEntryRequester,
+                    navigationFocusRequester = navigationFocusRequester,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { _, item, itemModifier ->
                     JellyfinPosterCard(
@@ -559,6 +567,7 @@ private fun JellyfinShelfRow(
     focusRestore: TvFocusRestoreScope,
     shelfKeyPrefix: String,
     rowEntryFocusRequester: FocusRequester? = null,
+    navigationFocusRequester: FocusRequester? = null,
     isInWatchlist: (JellyfinItem) -> Boolean = { false },
     onToggleWatchlist: ((JellyfinItem) -> Unit)? = null,
     onPosterTerminalResult: ((String, Boolean, String?, String?) -> Unit)? = null,
@@ -607,7 +616,7 @@ private fun JellyfinShelfRow(
                         .width(cardWidth)
                         .focusRequester(focusRestore.rememberRequester("${shelfKeyPrefix}_${item.id}"))
                         .focusProperties {
-                            start = if (isFirst) FocusRequester.Cancel else FocusRequester.Default
+                            start = if (isFirst) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                             end = if (isLast) FocusRequester.Cancel else FocusRequester.Default
                         },
                     onClick = { onClickItem(item) },
@@ -689,9 +698,16 @@ fun JellyfinPosterCard(
     val progressFrac = if (item.durationMs > 0L && item.resumePositionMs > 0L) {
         (item.resumePositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val subtitle = when {
         item.type.equals("Episode", true) && item.seriesName.isNotBlank() -> {
-            val se = if (item.seasonNumber != null && item.episodeNumber != null) "S${item.seasonNumber}E${item.episodeNumber} · " else ""
+            val se = if (item.seasonNumber != null && item.episodeNumber != null) {
+                "${LocaleFormatters.isolateLtr("S${item.seasonNumber}E${item.episodeNumber}", isRtl)} · "
+            } else {
+                ""
+            }
             "$se${item.seriesName}"
         }
         item.productionYear != null -> item.productionYear.toString()
@@ -707,7 +723,7 @@ fun JellyfinPosterCard(
     VodPosterCardBase(
         title = item.name,
         subtitle = subtitle,
-        rating = item.communityRating?.let { String.format(Locale.US, "%.1f", it) }.orEmpty(),
+        rating = item.communityRating?.let { String.format(numberLocale, "%.1f", it) }.orEmpty(),
         posterUrl = if (hasLoader) imageUrl else "",
         rawOriginalUrlProvider = rawOriginalUrlProvider,
         forceJpgUrlProvider = forceJpgUrlProvider,

@@ -85,7 +85,8 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
 
         let nowSec = Int64(Date().timeIntervalSince1970)
         let sportsFresh = sportsSnapshot.map { !$0.expired(at: nowSec) } ?? false
-        let sportsAllowed = (sportsSnapshot?.sportsEnabled ?? snapshot?.sportsEnabled ?? false)
+        let sportsAllowed = (snapshot?.sportsEnabled ?? true)
+            && (sportsSnapshot?.sportsEnabled ?? false)
             && !(sportsSnapshot?.parentalRestricted ?? false)
             && !(snapshot?.parentalRestricted ?? false)
             && sportsFresh

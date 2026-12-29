@@ -7,13 +7,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -34,6 +37,8 @@ import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.normalizedPinOrNull
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -109,7 +114,11 @@ internal fun UserSyncSettingsCard(
     val isTv = LocalIsTvDevice.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val saveBtnFocus = remember { FocusRequester() }
+    val testBtnFocus = remember { FocusRequester() }
+    val syncNowBtnFocus = remember { FocusRequester() }
     val clearBtnFocus = remember { FocusRequester() }
+    val pinFieldFocus = remember { FocusRequester() }
+    var pendingBusyFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var isSaving by drafts.isSaving
     var confirmClearSync by remember { mutableStateOf(false) }
     var selectedBackend by drafts.selectedBackend
@@ -121,6 +130,19 @@ internal fun UserSyncSettingsCard(
     var passphraseDraft by drafts.passphrase
     val busy = isSaving || syncStatus.isSyncing || syncStatus.isTesting
     val dirty = drafts.hasChanges(syncConfig)
+    var wasBusy by remember { mutableStateOf(busy) }
+
+    LaunchedEffect(busy, isTv) {
+        if (wasBusy && !busy && isTv) {
+            val target = pendingBusyFocus
+            pendingBusyFocus = null
+            if (target != null) {
+                withFrameNanos { }
+                if (!target.requestFocusSafely()) saveBtnFocus.requestFocusSafely()
+            }
+        }
+        wasBusy = busy
+    }
 
     RestoreFocusOnOverlayDismiss(
         overlayOpen = confirmClearSync,
@@ -280,6 +302,7 @@ internal fun UserSyncSettingsCard(
                 onClick = {
                     // Synchronous guard prevents concurrent saves on rapid double-taps (P1-24).
                     if (isSaving || syncStatus.isSyncing || syncStatus.isTesting) return@DialbirdActionPill
+                    pendingBusyFocus = saveBtnFocus
                     isSaving = true
                     val candidate = syncConfig.copy(
                         enabled = selectedBackend != UserSyncBackend.NONE,
@@ -308,13 +331,21 @@ internal fun UserSyncSettingsCard(
                 label = stringResource(if (syncStatus.isTesting) Res.string.source_dispatcharr_testing else Res.string.settings_user_sync_test_btn),
                 enabled = syncStatus.isConfigured && !busy && !dirty,
                 accentTint = DialbirdAccentText,
-                onClick = onTestConnection,
+                focusRequester = testBtnFocus,
+                onClick = {
+                    pendingBusyFocus = testBtnFocus
+                    onTestConnection()
+                },
             )
             DialbirdActionPill(
                 label = stringResource(if (syncStatus.isSyncing) Res.string.common_syncing else Res.string.settings_user_sync_now_btn),
                 enabled = syncStatus.isConfigured && !busy && !dirty,
                 accentTint = DialbirdLiveGreen,
-                onClick = onSyncNow,
+                focusRequester = syncNowBtnFocus,
+                onClick = {
+                    pendingBusyFocus = syncNowBtnFocus
+                    onSyncNow()
+                },
             )
             if (syncStatus.isConfigured || syncConfig.backend != UserSyncBackend.NONE) {
                 DialbirdActionPill(
@@ -332,7 +363,8 @@ internal fun UserSyncSettingsCard(
             var pin by remember(reviewId) { mutableStateOf("") }
             val approvalError = drafts.approvalErrorFor(reviewId)
             val canApprove = hasParentOrAdminPin || syncPinOwner != null
-            val canSubmit = !busy && reviewId > 0L && pin.length in 4..8 && pin.all { it in '0'..'9' }
+            val normalizedPin = pin.normalizedPinOrNull(8)
+            val canSubmit = !busy && reviewId > 0L && normalizedPin != null && normalizedPin.length >= 4
             Text(
                 text = stringResource(Res.string.sync_review_title),
                 color = DialbirdGold,
@@ -377,7 +409,7 @@ internal fun UserSyncSettingsCard(
                     forceLtr = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                     visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(pinFieldFocus),
                 )
                 approvalError?.let {
                     Text(
@@ -395,9 +427,10 @@ internal fun UserSyncSettingsCard(
                         enabled = canSubmit,
                         accentTint = DialbirdGold,
                         onClick = {
-                            if (isSaving || !canSubmit) return@DialbirdActionPill
+                            val submitted = normalizedPin
+                            if (isSaving || !canSubmit || submitted == null) return@DialbirdActionPill
+                            pendingBusyFocus = pinFieldFocus
                             isSaving = true
-                            val submitted = pin
                             pin = ""
                             drafts.setApprovalErrorFor(reviewId, null)
                             scope.launch {

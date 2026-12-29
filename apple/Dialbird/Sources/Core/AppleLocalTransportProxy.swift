@@ -1464,6 +1464,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             qos: .userInitiated,
             maxHeaderBytes: 64 * 1024,
             headerReadTimeoutSec: Self.headerReadTimeoutSec,
+            maxConcurrentConnections: 64,
             onConnectionClosed: { [weak delegate = self.delegate] id in
                 delegate?.cancelStream(forConnection: id)
             }
@@ -2113,17 +2114,21 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             sendSimpleErrorAndClose(conn: conn, status: "404 Not Found")
             return
         }
-        if entry.originZonePending && !originZoneChecked {
-            dnsQueue.async { [weak self] in
-                guard let self else {
-                    conn.cancel()
-                    return
+        if entry.originZonePending {
+            if !originZoneChecked {
+                dnsQueue.async { [weak self] in
+                    guard let self else {
+                        conn.cancel()
+                        return
+                    }
+                    self.resolveOriginZoneIfPending(routeId: routeId)
+                    self.queue.async {
+                        self.dispatchParsedRequest(conn: conn, headerData: headerData, originZoneChecked: true)
+                    }
                 }
-                self.resolveOriginZoneIfPending(routeId: routeId)
-                self.queue.async {
-                    self.dispatchParsedRequest(conn: conn, headerData: headerData, originZoneChecked: true)
-                }
+                return
             }
+            sendSimpleErrorAndClose(conn: conn, status: "502 Bad Gateway")
             return
         }
 

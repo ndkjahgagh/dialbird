@@ -801,7 +801,7 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         maxBytes: Int,
         timeoutInterval: TimeInterval = 12,
         resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
-            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+            ApplePinnedHttpFetcher.defaultResolveUpstream(host: host, allowPrivateLan: allowLan)
         }
     ) async -> Data? {
         guard let url = request.url,

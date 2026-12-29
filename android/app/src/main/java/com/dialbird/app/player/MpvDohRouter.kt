@@ -8,6 +8,7 @@ import com.dialbird.app.player.api.ExternalSubtitleConfig
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.Closeable
+import java.util.Locale
 
 /**
  * Native FFmpeg does its own DNS and follows redirects without a zone check, so a single check before
@@ -97,7 +98,7 @@ internal class MpvDohRouter(
                 // Host, framing and proxy headers must be generated for each individual hop.
                 val sanitized = req.headers.filterKeys {
                     !it.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) &&
-                        it.trim().lowercase() !in reservedHeaders
+                        it.trim().lowercase(Locale.ROOT) !in reservedHeaders
                 }.mapKeys { (name, _) -> if (name.trim().equals("Referrer", ignoreCase = true)) "Referer" else name }
                 return ua to sanitized
             }

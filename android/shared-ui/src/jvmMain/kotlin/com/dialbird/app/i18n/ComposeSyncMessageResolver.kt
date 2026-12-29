@@ -103,7 +103,8 @@ class ComposeSyncMessageResolver(
             if (args.isEmpty()) {
                 template
             } else {
-                ComposeTemplateFormatter.formatIfSimple(template, args) ?: runBlocking {
+                val locale = DialbirdLocales.resolveLocaleForTag(tag)
+                ComposeTemplateFormatter.formatIfSimple(template, args, locale) ?: runBlocking {
                     if (env != null) getString(env, res, *args) else getString(res, *args)
                 }
             }
@@ -122,7 +123,8 @@ class ComposeSyncMessageResolver(
                 val resolved = runBlocking { ComposeResourceStrings.fetchPluralTemplate(env, res, count) }
                 pluralTemplateCache.putIfAbsent(cacheKey, resolved) ?: resolved
             }
-            ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs) ?: runBlocking {
+            val locale = DialbirdLocales.resolveLocaleForTag(tag)
+            ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs, locale) ?: runBlocking {
                 if (env != null) getPluralString(env, res, count, *effectiveArgs) else getPluralString(res, count, *effectiveArgs)
             }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback

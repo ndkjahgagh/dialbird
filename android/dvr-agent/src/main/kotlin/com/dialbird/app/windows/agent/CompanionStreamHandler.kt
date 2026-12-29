@@ -28,18 +28,41 @@ internal class CompanionStreamHandler(
     private val getDatabase: () -> DialbirdDatabase,
     private val canAccessRecording: (DialbirdDatabase, Recording, Boolean, OutputStream) -> Boolean,
 ) {
-    /** recording id + NAS path -> (probe time, leading NAS part); avoids an SMB size probe per range/segment request. */
-    private val nasLeadCache = ConcurrentHashMap<String, Pair<Long, String?>>()
+    private data class NasLeadCacheKey(
+        val recordingId: String,
+        val status: String,
+        val smbRelativePath: String,
+        val smbTargetId: String?,
+        val activeTargetId: String?,
+    )
+
+    /** recording metadata + NAS target -> (probe time, leading NAS part); avoids an SMB size probe per range/segment request. */
+    private val nasLeadCache = ConcurrentHashMap<NasLeadCacheKey, Pair<Long, String?>>()
+
+    internal fun invalidateNasLeadCache(recordingId: String? = null) {
+        if (recordingId == null) {
+            nasLeadCache.clear()
+        } else {
+            nasLeadCache.keys.removeIf { it.recordingId == recordingId }
+        }
+    }
 
     /** D-24: the NAS part that plays before [localFiles] (see [WindowsRecordingStorage.leadingNasPartRelativePath]). */
     private fun leadingNasPart(rec: Recording, localFiles: List<File>): String? {
         val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
         if (localFiles.isEmpty() || rel == null) return null
-        val key = "${rec.id}|$rel"
+        val smbConfig = creds.getSmbDvrConfig()
+        val key = NasLeadCacheKey(
+            recordingId = rec.id,
+            status = rec.status,
+            smbRelativePath = rel,
+            smbTargetId = rec.smbTargetId,
+            activeTargetId = SmbRecordingStorage.computeTargetId(smbConfig),
+        )
         val now = System.currentTimeMillis()
         nasLeadCache[key]?.let { (probedAt, lead) -> if (now - probedAt in 0 until NAS_LEAD_CACHE_MS) return lead }
         val lead = runCatching {
-            WindowsRecordingStorage.leadingNasPartRelativePath(rec, localFiles, creds.getSmbDvrConfig())
+            WindowsRecordingStorage.leadingNasPartRelativePath(rec, localFiles, smbConfig)
         }.getOrNull()
         if (nasLeadCache.size > 256) nasLeadCache.clear()
         nasLeadCache[key] = now to lead
@@ -70,7 +93,8 @@ internal class CompanionStreamHandler(
             CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording part not found")
             return
         }
-        val rawRelPath = if (suffix == "file" && !query["path"].isNullOrBlank()) {
+        val fromQueryParam = suffix == "file" && !query["path"].isNullOrBlank()
+        val rawRelPath = if (fromQueryParam) {
             query["path"]!!
         } else {
             suffix
@@ -79,6 +103,7 @@ internal class CompanionStreamHandler(
             id = id,
             partIndex = partIdx,
             rawRelativePath = rawRelPath,
+            alreadyDecoded = fromQueryParam,
             rangeHeader = headers["range"],
             headOnly = method == "HEAD",
             output = output,
@@ -209,6 +234,7 @@ internal class CompanionStreamHandler(
         id: String,
         partIndex: Int,
         rawRelativePath: String,
+        alreadyDecoded: Boolean,
         rangeHeader: String?,
         headOnly: Boolean,
         output: OutputStream,
@@ -241,6 +267,7 @@ internal class CompanionStreamHandler(
             baseDir = baseDir,
             currentDirRel = "",
             rawRelativeUri = rawRelativePath,
+            alreadyDecoded = alreadyDecoded,
         )
         if (resolved == null) {
             CompanionHttpCodec.writeErrorJson(json, output, 403, "Invalid or forbidden HLS sibling path")
@@ -414,6 +441,7 @@ internal class CompanionStreamHandler(
             baseDir: File,
             currentDirRel: String,
             rawRelativeUri: String,
+            alreadyDecoded: Boolean = false,
         ): Pair<File, String>? {
             val baseCanonical = runCatching { baseDir.canonicalFile }.getOrNull() ?: return null
             val basePath = baseCanonical.toPath().normalize()
@@ -423,6 +451,7 @@ internal class CompanionStreamHandler(
                 currentDirRel = currentDirRel,
                 rawRelativeUri = rawRelativeUri,
                 allowPlainFilenameFastPath = false,
+                alreadyDecoded = alreadyDecoded,
             )
         }
 
@@ -432,6 +461,7 @@ internal class CompanionStreamHandler(
             currentDirRel: String,
             rawRelativeUri: String,
             allowPlainFilenameFastPath: Boolean,
+            alreadyDecoded: Boolean = false,
         ): Pair<File, String>? {
             val cleanQueryless = rawRelativeUri.trim().substringBefore('?').substringBefore('#')
             if (cleanQueryless.isEmpty()) return null
@@ -456,7 +486,12 @@ internal class CompanionStreamHandler(
                 }
                 return null
             }
-            val decoded = decodePercentPathStrict(cleanQueryless) ?: return null
+            val decoded = if (alreadyDecoded) {
+                cleanQueryless
+            } else {
+                decodePercentPathStrict(cleanQueryless) ?: return null
+            }
+            if (decoded.any { it.code < 0x20 || it == '\u007F' }) return null
             if (decoded.isEmpty() || decoded.startsWith("/") || '\\' in decoded) return null
             if (DRIVE_PREFIX_RE.matches(decoded)) return null
 

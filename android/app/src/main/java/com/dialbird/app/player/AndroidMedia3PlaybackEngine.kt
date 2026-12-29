@@ -665,6 +665,7 @@ class AndroidMedia3PlaybackEngine(
                     videoDecoderMode = decoderOverride ?: config.engineConfig.videoDecoderMode,
                     broadcastLoudnessMode = config.loudnessMode,
                 )
+                val channelId = config.channelId.ifBlank { "slot-$slotId" }
                 val managed = pool.getOrCreateSlot(
                     slotIndex = slotId,
                     isMultiView = config.isMultiView,
@@ -673,11 +674,12 @@ class AndroidMedia3PlaybackEngine(
                     config = effectiveEngineConfig,
                     isLiveContent = config.isLive,
                     aspectMode = config.aspectMode,
+                    channelId = channelId,
                 )
                 synchronized(stateLock) { tracksDirty.add(slotId) }
                 pool.playStream(
                     slot = managed,
-                    channelId = config.channelId.ifBlank { "slot-$slotId" },
+                    channelId = channelId,
                     request = request,
                     isLive = config.isLive,
                     forcedFormat = config.forcedFormat,
@@ -866,6 +868,7 @@ class AndroidMedia3PlaybackEngine(
                     videoDecoderMode = mode ?: effectiveCfg.engineConfig.videoDecoderMode,
                     broadcastLoudnessMode = effectiveCfg.loudnessMode,
                 )
+                val effectiveChannelId = effectiveCfg.channelId.ifBlank { "slot-$slotId" }
                 val managed = pool.getOrCreateSlot(
                     slotIndex = slotId,
                     isMultiView = effectiveCfg.isMultiView,
@@ -874,12 +877,13 @@ class AndroidMedia3PlaybackEngine(
                     config = effective,
                     isLiveContent = effectiveCfg.isLive,
                     aspectMode = effectiveCfg.aspectMode,
+                    channelId = effectiveChannelId,
                 )
                 if (effectiveReq != null) {
                     synchronized(stateLock) { tracksDirty.add(slotId) }
                     pool.playStream(
                         slot = managed,
-                        channelId = effectiveCfg.channelId.ifBlank { "slot-$slotId" },
+                        channelId = effectiveChannelId,
                         request = effectiveReq,
                         isLive = effectiveCfg.isLive,
                         forcedFormat = effectiveCfg.forcedFormat,

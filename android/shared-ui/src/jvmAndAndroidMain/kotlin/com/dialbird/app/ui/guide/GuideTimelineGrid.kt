@@ -175,6 +175,7 @@ internal fun VirtualizedTimelineEpgView(
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     // Keep time labels readable as the navigation rail and window width change.
     var windowStepOffset by windowStep
+    val currentOnTimeJump by rememberUpdatedState(onTimeJump)
     val previewEnabled = state.previewInGuide && !compactGuide && !state.singlePlayer.isSinglePlayerOpen
     // D-58: slots align to local :00/:30 in the guide's active zone (not UTC half-hours).
     val guideZoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
@@ -275,7 +276,7 @@ internal fun VirtualizedTimelineEpgView(
     }
     LaunchedEffect(state.tvGuideReplaysOnly) {
         if (state.tvGuideReplaysOnly && windowStepOffset >= 0 && state.lastReturnedProgramStartSec == null) {
-            windowStepOffset = (-2).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
+            currentOnTimeJump((-2).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET))
         }
     }
     val guideSources = remember(state.sources) {
@@ -537,7 +538,7 @@ internal fun VirtualizedTimelineEpgView(
                                         horizontalWheelAccum -= steps
                                         val next = (windowStep.intValue + steps).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
                                         if (next != windowStep.intValue) {
-                                            windowStep.intValue = next
+                                            currentOnTimeJump(next)
                                         }
                                     }
                                 }
@@ -627,7 +628,7 @@ internal fun VirtualizedTimelineEpgView(
                                 true
                             }
                             ev.isMediaFastForwardKey() -> {
-                                windowStepOffset = (windowStepOffset + 2).coerceAtMost(MAX_GUIDE_STEP_OFFSET)
+                                onTimeJump((windowStepOffset + 2).coerceAtMost(MAX_GUIDE_STEP_OFFSET))
                                 spotlightState.focusedChannelId?.let {
                                     edgeRestoreState.pending = PendingEdgeRestore(
                                         channelId = it,
@@ -637,7 +638,7 @@ internal fun VirtualizedTimelineEpgView(
                                 true
                             }
                             ev.isMediaRewindKey() -> {
-                                windowStepOffset = (windowStepOffset - 2).coerceAtLeast(MIN_GUIDE_STEP_OFFSET)
+                                onTimeJump((windowStepOffset - 2).coerceAtLeast(MIN_GUIDE_STEP_OFFSET))
                                 spotlightState.focusedChannelId?.let {
                                     edgeRestoreState.pending = PendingEdgeRestore(
                                         channelId = it,
@@ -683,8 +684,12 @@ internal fun VirtualizedTimelineEpgView(
                     val rowLoadStatus = remember(sliceCache, ch.channelId) { sliceCache.loadStatusSlot(ch.channelId) }.value
                     val isRowSliceLoading = !isSliceCovered && rowLoadStatus.isPendingFor(windowStartSec, windowEndSec)
                     val isRowSliceUnavailable = !isSliceCovered && rowLoadStatus.isFailedFor(windowStartSec, windowEndSec)
-                    val edgeRestoreTargetForRow = edgeRestoreState.pending?.takeIf { it.channelId == ch.channelId }?.target
-                    val rowJumpTarget = rowJumpState.pending?.takeIf { it.rowIdx == rowIdx }
+                    val edgeRestoreTargetForRow by remember(edgeRestoreState, ch.channelId) {
+                        derivedStateOf { edgeRestoreState.pending?.takeIf { it.channelId == ch.channelId }?.target }
+                    }
+                    val rowJumpTarget by remember(rowJumpState, ch.channelId, rowIdx) {
+                        derivedStateOf { rowJumpState.pending?.takeIf { it.rowIdx == rowIdx } }
+                    }
                     val isRowJumpTarget = rowJumpTarget != null
                     val rowJumpInChannelColumn = rowJumpTarget?.inChannelColumn == true
                     val rowModalRestore = activeModalRestore?.takeIf { it.channelId == ch.channelId }
@@ -757,7 +762,7 @@ internal fun VirtualizedTimelineEpgView(
                         onPageTimeWindow = { delta, fromChannelColumn ->
                             val next = (windowStepOffset + delta).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
                             if (next != windowStepOffset) {
-                                windowStepOffset = next
+                                onTimeJump(next)
                                 edgeRestoreState.pending = PendingEdgeRestore(
                                     channelId = ch.channelId,
                                     target = resolveEdgeRestoreTarget(delta = delta, fromChannelColumn = fromChannelColumn),

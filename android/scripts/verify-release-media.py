@@ -90,14 +90,12 @@ def check_native(data, filename, location, metadata):
     for marker in FORBIDDEN:
         if marker.lower() in lower:
             raise ValueError(f"{location}: prohibited media build marker {marker.decode()}")
-    feat_match = ENABLED_FEATURES_RE.search(data)
-    if feat_match:
+    for feat_match in ENABLED_FEATURES_RE.finditer(data):
         tokens = feat_match.group(1).decode("latin1", "ignore").split()
         if "gpl" in tokens:
             raise ValueError(f"{location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'")
     if filename.lower().startswith("libmpv"):
-        cfg_match = MPV_CONFIGURATION_RE.search(data)
-        if cfg_match is None or b"-Dgpl=false" not in cfg_match.group(1):
+        if not any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)):
             raise ValueError(f"{location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
     check_text(data, location)
     allowed = REVIEWED.get(filename, set())

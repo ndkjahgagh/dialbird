@@ -279,8 +279,9 @@ class LanDvrCompanionServer(
 
     @Volatile
     private var servedPublicKey: ByteArray? = null
-    private var checkedTlsKeysStamp: Pair<Long, Long>? = null
-    private var unreadableTlsKeysStamp: Pair<Long, Long>? = null
+    private val tlsKeysStamper = AgentConfiguredSecretsRegistrar.CachedVaultFileStamper(desktopPaths.tlsKeysFile)
+    private var checkedTlsKeysStamp: AgentConfiguredSecretsRegistrar.FileContentStamp? = null
+    private var unreadableTlsKeysStamp: AgentConfiguredSecretsRegistrar.FileContentStamp? = null
     private var unreadableTlsKeysRetryNs = 0L
 
     internal val authLimiter = CompanionAuthLimiter(
@@ -288,6 +289,16 @@ class LanDvrCompanionServer(
         json = json,
         nowMsProvider = nowMsProvider,
         serverFingerprintProvider = { fingerprint },
+    )
+
+    private val streamHandler = CompanionStreamHandler(
+        paths = paths,
+        prefs = prefs,
+        creds = creds,
+        json = json,
+        allowLoopback = allowLoopback,
+        getDatabase = ::getDatabase,
+        canAccessRecording = ::canAccessRecording,
     )
 
     private val scheduleHandler = CompanionScheduleHandler(
@@ -305,16 +316,7 @@ class LanDvrCompanionServer(
         canAccessRecording = ::canAccessRecording,
         outOfProcessRecordingLauncher = outOfProcessRecordingLauncher,
         dueStartGraceMs = dueStartGraceMs,
-    )
-
-    private val streamHandler = CompanionStreamHandler(
-        paths = paths,
-        prefs = prefs,
-        creds = creds,
-        json = json,
-        allowLoopback = allowLoopback,
-        getDatabase = ::getDatabase,
-        canAccessRecording = ::canAccessRecording,
+        onRecordingMutated = streamHandler::invalidateNasLeadCache,
     )
 
     private fun getDatabase(): DialbirdDatabase = synchronized(dbLock) {
@@ -443,8 +445,8 @@ class LanDvrCompanionServer(
         return port
     }
 
-    private fun tlsKeysStamp(): Pair<Long, Long> =
-        desktopPaths.tlsKeysFile.let { it.lastModified() to it.length() }
+    private fun tlsKeysStamp(): AgentConfiguredSecretsRegistrar.FileContentStamp? =
+        tlsKeysStamper.currentStamp()
 
     /**
      * False once the key store holds another identity than the one served, because pairing was reset. New devices would
@@ -644,7 +646,7 @@ class LanDvrCompanionServer(
                 }
                 else -> {
                     // Recheck: pairing may have been reset while the request body was still arriving.
-                    if (!req.authorized || !isAuthorized(req.headers, peerCertFingerprint)) {
+                    if (!req.authorized || (req.body.isNotEmpty() && !isAuthorized(req.headers, peerCertFingerprint))) {
                         CompanionHttpCodec.writeErrorJson(json, output, 401, "Unauthorized companion client")
                         return
                     }

@@ -297,6 +297,7 @@ internal fun IptvVodLibraryBody(
                     fieldFocusRequester = searchFieldFocusRequester,
                     up = { resolvedKindRequester },
                     down = bodyEntry,
+                    fieldStart = navigationFocusRequester ?: FocusRequester.Cancel,
                 )
             }
         }
@@ -325,7 +326,7 @@ internal fun IptvVodLibraryBody(
                         role = Role.Tab,
                         accentTint = DialbirdGold,
                         modifier = Modifier.focusProperties {
-                            start = if (isFirstCat) FocusRequester.Cancel else FocusRequester.Default
+                            start = if (isFirstCat) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                             end = if (isLastCat) FocusRequester.Cancel else FocusRequester.Default
                             up = searchFieldFocusRequester
                             down = if (vod.errorMessage == null && hasGridItems) {
@@ -356,7 +357,7 @@ internal fun IptvVodLibraryBody(
                 DialbirdActionPill(
                     stringResource(Res.string.common_retry),
                     modifier = Modifier.focusProperties {
-                        start = FocusRequester.Cancel
+                        start = navigationFocusRequester ?: FocusRequester.Cancel
                         end = FocusRequester.Cancel
                     },
                     onClick = { viewModel.refreshActiveOnDemand() },
@@ -398,6 +399,7 @@ internal fun IptvVodLibraryBody(
                 focusRestore = focusRestore,
                 entryFocusRequester = gridEntryFocusRequester,
                 leadingItemsCount = leadingShelfItems,
+                navigationFocusRequester = navigationFocusRequester,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 leadingContent = {
                     if (showContinueShelf) {

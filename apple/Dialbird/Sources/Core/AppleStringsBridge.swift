@@ -112,10 +112,10 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
     }
 
     func string(forKey resourceKey: String, fallback: String? = nil, args: [Any] = []) -> String {
-        let (bundle, langTag, locale) = currentSnapshot()
+        let (bundle, langTag, locale, expectedGen) = currentSnapshot()
 
         // 1. Primary path: compiled Localizable.loctable (from Localizable.xcstrings) with exact runtime locale.
-        if let (loctable, localeKeys) = loadLoctableSnapshot(for: langTag) {
+        if let (loctable, localeKeys) = loadLoctableSnapshot(for: langTag, expectedGen: expectedGen) {
             for locKey in localeKeys {
                 if let raw = loctable[locKey]?[resourceKey] as? String {
                     return dialbirdFormatString(raw, args: args)
@@ -143,13 +143,14 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
     }
 
     func pluralString(forKey resourceKey: String, count: Int, args: [Any] = []) -> String {
-        let (bundle, langTag, locale) = currentSnapshot()
+        let (bundle, langTag, locale, expectedGen) = currentSnapshot()
         let template = resolvePluralTemplate(
             bundle: bundle,
             resourceKey: resourceKey,
             count: count,
             languageTag: langTag,
-            locale: locale
+            locale: locale,
+            expectedGen: expectedGen
         )
         return Self.formatPluralTemplate(template, count: count, args: args)
     }
@@ -184,29 +185,36 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         pluralString(forKey: key.name.lowercased(), count: Int(count), args: args)
     }
 
-    private func currentSnapshot() -> (Bundle, String, Locale) {
+    private func currentSnapshot() -> (Bundle, String, Locale, UInt64) {
         lock.lock()
         defer { lock.unlock() }
-        return (activeBundle, activeLanguageTag, activeLocale)
+        return (activeBundle, activeLanguageTag, activeLocale, loctableGeneration)
     }
 
-    private func loadLoctableSnapshot(for languageTag: String) -> ([String: [String: Any]], [String])? {
+    private func loadLoctableSnapshot(for languageTag: String, expectedGen: UInt64) -> ([String: [String: Any]], [String])? {
         lock.lock()
         if loctableLoaded {
             let cached = cachedLoctable
             let cachedTagMatch = (cachedLocaleKeysTag == languageTag)
             let cachedKeys = cachedResolvedLocaleKeys
             let available = cachedLoctableKeys
+            let isOverride = usingLoctableOverride
             lock.unlock()
-            guard let cached else { return nil }
-            if cachedTagMatch && !cachedKeys.isEmpty {
-                return (cached, cachedKeys)
+            if let cached {
+                if cachedTagMatch && !cachedKeys.isEmpty {
+                    return (cached, cachedKeys)
+                }
+                let resolved = resolvedLocaleKeys(for: languageTag, availableKeys: available)
+                let allPresent = isOverride || resolved.allSatisfy { cached[$0] != nil || !available.contains($0) }
+                if allPresent {
+                    return (cached, resolved)
+                }
+            } else {
+                return nil
             }
-            let resolved = resolvedLocaleKeys(for: languageTag, availableKeys: available)
-            return (cached, resolved)
+        } else {
+            lock.unlock()
         }
-        let expectedGen = loctableGeneration
-        lock.unlock()
 
         let preferred = languageTag.isEmpty ? Locale.preferredLanguages : []
         var loaded: [String: [String: Any]]? = nil
@@ -243,7 +251,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         }
 
         lock.lock()
-        if loctableGeneration == expectedGen && !loctableLoaded {
+        // Only commit a partial .loctable load if both the generation AND languageTag captured atomically
+        // in currentSnapshot() still match the active locale state.
+        if !usingLoctableOverride &&
+            loctableGeneration == expectedGen &&
+            activeLanguageTag == languageTag &&
+            !loctableLoaded {
             cachedLoctable = loaded
             cachedLoctableKeys = loadedAvailable
             cachedLocaleKeysTag = languageTag
@@ -275,12 +288,14 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         )
 
         lock.lock()
-        if cachedLoctableKeys.isEmpty {
-            cachedLoctableKeys = available
+        if activeLanguageTag == languageTag {
+            if cachedLoctableKeys.isEmpty {
+                cachedLoctableKeys = available
+            }
+            cachedLocaleKeysTag = languageTag
+            cachedLocaleKeysPreferred = preferred
+            cachedResolvedLocaleKeys = resolved
         }
-        cachedLocaleKeysTag = languageTag
-        cachedLocaleKeysPreferred = preferred
-        cachedResolvedLocaleKeys = resolved
         lock.unlock()
         return resolved
     }
@@ -450,10 +465,11 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         resourceKey: String,
         count: Int,
         languageTag: String,
-        locale: Locale
+        locale: Locale,
+        expectedGen: UInt64
     ) -> String {
         // 1. Primary path: compiled Localizable.loctable from Localizable.xcstrings.
-        if let (loctable, localeKeys) = loadLoctableSnapshot(for: languageTag) {
+        if let (loctable, localeKeys) = loadLoctableSnapshot(for: languageTag, expectedGen: expectedGen) {
             for locKey in localeKeys {
                 guard let value = loctable[locKey]?[resourceKey] else { continue }
                 // A key absent in the selected language follows the source table's plural rules.

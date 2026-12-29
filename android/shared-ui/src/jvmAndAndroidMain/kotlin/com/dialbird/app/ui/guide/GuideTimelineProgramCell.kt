@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.DialbirdReplayGlyph
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdIsLongPress
@@ -108,13 +109,16 @@ internal fun CompactGuideFocusedSummaryBar(
         activeId?.let { id -> rowIndexById[id]?.let(channels::getOrNull) }
     } ?: return
     val lazyProgs = remember(lazySliceSlot, ch.channelId) { lazySliceSlot(ch.channelId) }.value?.programs
-    val prog by remember(ch.channelId, progStart, gapStart, lazyProgs, epgByChannelId[ch.channelId]) {
+    val prog by remember(ch.channelId, progStart, gapStart, gapEnd, lazyProgs, epgByChannelId[ch.channelId], nowSecState) {
         derivedStateOf {
             if (gapStart != null && gapEnd != null) return@derivedStateOf null
             val list = epgByChannelId[ch.channelId].orEmpty()
-            progStart?.let { st ->
+            val selected = progStart?.let { st ->
                 lazyProgs?.firstOrNull { it.startEpochSec == st } ?: list.firstOrNull { it.startEpochSec == st }
             }
+            selected
+                ?: EpgSelectionPolicy.selectCurrentAndNext(list, nowSecState.value).first
+                ?: lazyProgs?.let { EpgSelectionPolicy.selectCurrentAndNext(it, nowSecState.value).first }
         }
     }
     val title = when {
@@ -322,8 +326,8 @@ internal fun TimelineProgramCell(
                         if (frac != null) {
                             drawRect(liveTrackColor, Offset(barStart, barY), Size(barW, barH))
                             val fw = barW * frac
-                            val fillX = if (isRtl) barStart + (barW - fw) else barStart
-                            drawRect(liveRailColor, Offset(fillX, barY), Size(fw, barH))
+                            // Airing progress fills left-to-right across locales to match PlayerTimeline and preview banners.
+                            drawRect(liveRailColor, Offset(barStart, barY), Size(fw, barH))
                         }
                     }
                     if (borderColor != Color.Transparent) {

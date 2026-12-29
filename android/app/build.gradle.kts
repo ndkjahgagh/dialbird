@@ -87,7 +87,7 @@ abstract class GenerateSharedStrings : DefaultTask() {
     /** Compose only replaces `%1$d` and `%1$s`. Android also needs quotes escaped and, in formatted text, a doubled `%`. */
     private fun toAndroidText(text: String): String {
         val argument = Regex("""%\d+\$[ds]""")
-        val percentSafe = if (argument.containsMatchIn(text)) text.replace(Regex("""%(?!\d+\$[ds])"""), "%%") else text
+        val percentSafe = if (argument.containsMatchIn(text)) text.replace(Regex("""%%|%(?!\d+\$[ds])"""), "%%") else text
         val escaped = percentSafe.replace("'", "\\'").replace("\"", "\\\"")
         val leadingSafe = if (escaped.startsWith("@") || escaped.startsWith("?")) "\\$escaped" else escaped
         return leadingSafe.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

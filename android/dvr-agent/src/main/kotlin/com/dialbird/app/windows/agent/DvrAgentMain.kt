@@ -76,6 +76,7 @@ object DvrAgentRunner {
     private const val FINALIZE_GRACE_MS = 2_000L
     // Companion.close can also wait two seconds for each of its two worker pools.
     private const val HOOK_WAIT_MS = STOP_GRACE_MS + FINALIZE_GRACE_MS + 4_000L + 1_000L
+    private const val DAEMON_EXIT_FINALIZE_WAIT_MS = 15_000L
     private val probeJson = Json {
         prettyPrint = false
         encodeDefaults = true
@@ -318,7 +319,14 @@ object DvrAgentRunner {
                     return 0
                 }
                 val executor = WindowsDvrExecutor(paths = paths, allowLoopbackStreams = parsed.allowLoopback)
-                runBlocking { executor.recoverInterruptedAndReschedule(showToast = !parsed.noToasts) }
+                val finalizationLatch = CountDownLatch(1)
+                WindowsDvrExecutor.registerRecordFinalizationLatch(finalizationLatch)
+                try {
+                    runBlocking { executor.recoverInterruptedAndReschedule(showToast = !parsed.noToasts) }
+                } finally {
+                    finalizationLatch.countDown()
+                    WindowsDvrExecutor.clearRecordFinalizationLatch(finalizationLatch)
+                }
                 0
             }
             AgentCliMode.DAEMON -> {
@@ -748,6 +756,12 @@ object DvrAgentRunner {
                 DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
                 runCatching { daemonLock.close() }
                 mainCleanedUpLatch.countDown()
+            }
+            // When exiting via DVR-disable (not the JVM shutdown hook) while NonCancellable finalizers
+            // are still running on Dispatchers.IO daemon threads, keep main() alive until finalizers and
+            // daemonDb.close() finish so the JVM does not exit early and kill in-flight DB/playlist writes.
+            if (!fromShutdownHook && unfinished.isNotEmpty()) {
+                runCatching { mainCleanedUpLatch.await(DAEMON_EXIT_FINALIZE_WAIT_MS, TimeUnit.MILLISECONDS) }
             }
         }
     }

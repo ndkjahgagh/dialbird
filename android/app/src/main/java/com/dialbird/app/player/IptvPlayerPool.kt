@@ -561,6 +561,7 @@ class IptvPlayerPool(
         config: PlayerEngineConfig = PlayerEngineConfig(),
         isLiveContent: Boolean = true,
         aspectMode: VideoAspectMode? = null,
+        channelId: String? = null,
     ): ManagedSlot = ext_getOrCreateSlot(
         slotIndex = slotIndex,
         isMultiView = isMultiView,
@@ -569,6 +570,7 @@ class IptvPlayerPool(
         config = config,
         isLiveContent = isLiveContent,
         aspectMode = aspectMode,
+        channelId = channelId,
     )
 
     internal fun attachSlotListeners(slotIndex: Int, managed: ManagedSlot, player: ExoPlayer) =

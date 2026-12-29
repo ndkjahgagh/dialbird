@@ -3,6 +3,7 @@ package com.dialbird.app.windows.desktop
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Level
 import java.util.logging.Logger
 
@@ -11,6 +12,7 @@ internal class DesktopPreferenceWriter : AutoCloseable {
     private data class PendingWrite(
         val future: ScheduledFuture<*>,
         val action: () -> Unit,
+        val claimed: AtomicBoolean = AtomicBoolean(false),
     )
 
     private val executor = ScheduledThreadPoolExecutor(1) { task ->
@@ -26,22 +28,24 @@ internal class DesktopPreferenceWriter : AutoCloseable {
     @Synchronized
     fun queue(key: String, delayMs: Long = 0, write: () -> Unit) {
         if (closed || executor.isShutdown) return
-        pending.remove(key)?.future?.cancel(false)
+        pending.remove(key)?.let { previous ->
+            previous.claimed.set(true)
+            previous.future.cancel(false)
+        }
+        val claimed = AtomicBoolean(false)
         lateinit var entry: PendingWrite
         val future = executor.schedule({
             val shouldRun = synchronized(this@DesktopPreferenceWriter) {
                 if (pending[key] === entry) {
                     pending.remove(key)
-                    true
-                } else {
-                    false
                 }
+                claimed.compareAndSet(false, true)
             }
             if (shouldRun) {
                 executeWriteSafely(write)
             }
         }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
-        entry = PendingWrite(future, write)
+        entry = PendingWrite(future, write, claimed)
         pending[key] = entry
     }
 
@@ -50,12 +54,17 @@ internal class DesktopPreferenceWriter : AutoCloseable {
      * queued writes immediately in order instead of waiting for their scheduled delays to elapse.
      */
     override fun close() {
-        val toFlush: List<() -> Unit>
         synchronized(this) {
             if (closed) return
             closed = true
-            toFlush = pending.values.mapNotNull { entry ->
-                if (entry.future.cancel(false)) entry.action else null
+            val toFlush = pending.values.mapNotNull { entry ->
+                // Only flush entries whose scheduled timer has not already started; any in-flight
+                // task still claims its AtomicBoolean and runs before awaitTermination returns.
+                if (entry.future.cancel(false) && entry.claimed.compareAndSet(false, true)) {
+                    entry.action
+                } else {
+                    null
+                }
             }
             pending.clear()
             for (action in toFlush) {

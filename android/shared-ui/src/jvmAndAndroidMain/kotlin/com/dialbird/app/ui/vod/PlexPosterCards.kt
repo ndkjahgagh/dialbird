@@ -3,13 +3,17 @@ package com.dialbird.app.ui.vod
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import coil3.ImageLoader
 import com.dialbird.app.PlexOwnership
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
@@ -32,7 +36,7 @@ fun plexPlaybackModeLabelRes(mode: PlexPlaybackMode): StringResource = when (mod
 }
 
 /** Extracts concise media capability badges (`4K`, `DV`, `HDR10`, `TrueHD`, `DTS-HD`, `PGS`, `ASS`, bitrate). */
-fun plexFormatBadges(item: PlexMediaItem): List<String> {
+fun plexFormatBadges(item: PlexMediaItem, locale: Locale = Locale.getDefault()): List<String> {
     val badges = LinkedHashSet<String>()
     val ver = item.primaryMedia
     val part = item.primaryPart
@@ -62,8 +66,13 @@ fun plexFormatBadges(item: PlexMediaItem): List<String> {
         if (streams.any { it.isSubtitle && it.isImageSubtitle }) badges.add("PGS")
         if (streams.any { it.isSubtitle && it.isAssSubtitle }) badges.add("ASS")
         if (ver.bitrateKbps >= 1_000) {
+            val numberLocale = LocaleFormatters.westernDigitLocale(locale)
             val mbps = (ver.bitrateKbps / 1_000.0)
-            val formatted = if (mbps >= 10.0) "${mbps.toInt()} Mbps" else String.format(Locale.US, "%.1f Mbps", mbps)
+            val formatted = if (mbps >= 10.0) {
+                String.format(numberLocale, "%d Mbps", mbps.toInt())
+            } else {
+                String.format(numberLocale, "%.1f Mbps", mbps)
+            }
             badges.add(formatted)
         }
     }
@@ -173,13 +182,16 @@ fun PlexPosterCard(
     onClick: () -> Unit,
 ) {
     val wide = landscape
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val (posterUrl, artworkKey) = rememberPlexShelfArtwork(plex, item, wide, hideUnstartedEpisodeSpoilers)
-    val episode = if (seriesFirst) item.episodeCaption() else null
-    val subtitle = episode?.subtitle ?: remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index) {
+    val episode = if (seriesFirst) item.episodeCaption(isRtl = isRtl) else null
+    val subtitle = episode?.subtitle ?: remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index, isRtl) {
         when {
             item.type.equals("episode", ignoreCase = true) -> {
                 val epTag = if (item.parentIndex != null && item.index != null) {
-                    "S${item.parentIndex}E${item.index}"
+                    LocaleFormatters.isolateLtr("S${item.parentIndex}E${item.index}", isRtl)
                 } else ""
                 listOfNotNull(item.grandparentTitle.takeIf { it.isNotBlank() }, epTag.takeIf { it.isNotBlank() })
                     .joinToString(" · ")
@@ -203,9 +215,9 @@ fun PlexPosterCard(
             else -> 0f
         }
     }
-    val ratingText = remember(item.audienceRating, item.rating) {
+    val ratingText = remember(item.audienceRating, item.rating, numberLocale) {
         val r = item.audienceRating ?: item.rating
-        r?.let { String.format(Locale.US, "%.1f", it) }.orEmpty()
+        r?.let { String.format(numberLocale, "%.1f", it) }.orEmpty()
     }
     VodPosterCardBase(
         title = episode?.title ?: item.title,

@@ -301,8 +301,25 @@ internal fun MultiViewPickerOverlay(
         }
     }
     var query by remember { mutableStateOf("") }
+    val hasQuery = query.isNotBlank()
+    val bucketResources = remember(channels, hasQuery) {
+        if (!hasQuery) emptyMap()
+        else channels.asSequence()
+            .map { it.bucket }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .associateWith(DialbirdStringMappers::bucketLabelRes)
+    }
+    val distinctBucketResources = remember(bucketResources) {
+        bucketResources.values.filterNotNull().distinct()
+    }
+    val translatedBuckets = distinctBucketResources.map { stringResource(it) }
+    val localizedBuckets = remember(bucketResources, translatedBuckets) {
+        val byResource = distinctBucketResources.zip(translatedBuckets).toMap()
+        bucketResources.mapValues { (raw, resource) -> resource?.let(byResource::get) ?: raw }
+    }
     // UI-P0-09: Debounce & offload O(20k) playlist filtering to Dispatchers.Default.
-    val filtered by produceState(initialValue = channels, channels, query) {
+    val filtered by produceState(initialValue = channels, channels, query, localizedBuckets) {
         val q = query.trim()
         if (q.isEmpty()) {
             value = channels
@@ -310,7 +327,11 @@ internal fun MultiViewPickerOverlay(
         }
         delay(120L)
         value = withContext(Dispatchers.Default) {
-            channels.filter { it.title.contains(q, true) || it.bucket.contains(q, true) }
+            channels.filter {
+                it.title.contains(q, true) ||
+                    it.bucket.contains(q, true) ||
+                    localizedBuckets[it.bucket]?.contains(q, true) == true
+            }
         }
     }
 

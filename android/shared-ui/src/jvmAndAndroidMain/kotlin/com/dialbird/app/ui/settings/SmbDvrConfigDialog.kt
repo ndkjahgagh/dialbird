@@ -108,7 +108,10 @@ internal fun SmbDvrConfigDialog(
     val clearFocus = remember { FocusRequester() }
     val testFocus = remember { FocusRequester() }
     val isTv = LocalIsTvDevice.current
+    val saveFocus = remember { FocusRequester() }
     var wasTesting by remember { mutableStateOf(smbState.testing) }
+    var wasSaving by remember { mutableStateOf(saving) }
+    var wasClearing by remember { mutableStateOf(clearing) }
     val busy = saving || clearing || smbState.testing
 
     val targetOrFallbackChanged = !host.trim().equals(smbState.host.trim(), ignoreCase = true) ||
@@ -121,7 +124,7 @@ internal fun SmbDvrConfigDialog(
         overlayOpen = confirmClearSmb,
         restoreTarget = clearFocus,
         fallbackTarget = firstFocus,
-        enabled = isTv,
+        enabled = isTv && !clearing,
     )
     LaunchedEffect(smbState.testing, isTv) {
         if (wasTesting && !smbState.testing && isTv) {
@@ -129,6 +132,20 @@ internal fun SmbDvrConfigDialog(
             if (!testFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
         }
         wasTesting = smbState.testing
+    }
+    LaunchedEffect(saving, isTv) {
+        if (wasSaving && !saving && isTv) {
+            withFrameNanos { }
+            if (!saveFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
+        }
+        wasSaving = saving
+    }
+    LaunchedEffect(clearing, isTv) {
+        if (wasClearing && !clearing && isTv) {
+            withFrameNanos { }
+            if (!clearFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
+        }
+        wasClearing = clearing
     }
 
     val errHostShare = stringResource(Res.string.settings_dvr_smb_err_host_share)
@@ -214,6 +231,7 @@ internal fun SmbDvrConfigDialog(
                         selected = true,
                         accentTint = DialbirdGold,
                         enabled = !busy,
+                        focusRequester = saveFocus,
                     ) {
                         if (busy) return@DialbirdActionPill
                         val cleanHost = host.trim()

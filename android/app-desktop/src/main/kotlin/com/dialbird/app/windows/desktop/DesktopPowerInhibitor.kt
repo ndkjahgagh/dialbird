@@ -152,6 +152,12 @@ class DesktopPowerInhibitor(
             return
         }
         val ok = runCatching { backend.acquire(targetLevel) }.getOrDefault(false)
+        if (closed.get()) {
+            if (ok) runCatching { backend.release() }
+            inhibitionLevel = InhibitionLevel.NONE
+            isInhibited = false
+            return
+        }
         if (ok) {
             inhibitionLevel = targetLevel
             isInhibited = true
@@ -170,7 +176,9 @@ class DesktopPowerInhibitor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        val cleanupRan = AtomicBoolean(false)
         val cleanup = Runnable {
+            if (!cleanupRan.compareAndSet(false, true)) return@Runnable
             if (inhibitionLevel != InhibitionLevel.NONE) {
                 runCatching { backend.release() }
                 inhibitionLevel = InhibitionLevel.NONE
@@ -189,6 +197,11 @@ class DesktopPowerInhibitor(
             }
         }
         ownerExecutor.shutdownNow()
+        if (cleanupRan.compareAndSet(false, true)) {
+            inhibitionLevel = InhibitionLevel.NONE
+            isInhibited = false
+            runCatching { backend.close() }
+        }
         runCatching { ownerDispatcher.close() }
     }
 
@@ -259,6 +272,7 @@ class DesktopPowerInhibitor(
         private val shutdownTimeoutMs: Long = 500L,
     ) : PowerInhibitorBackend {
         private val lock = Any()
+        @Volatile private var closed = false
         private var process: Process? = null
         private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
@@ -272,6 +286,7 @@ class DesktopPowerInhibitor(
             }
             var procToReplace: Process? = null
             synchronized(lock) {
+                if (closed) return false
                 if (process?.isAlive == true && activeLevel == level) return true
                 procToReplace = process
                 process = null
@@ -280,17 +295,32 @@ class DesktopPowerInhibitor(
             if (procToReplace != null) {
                 destroyBoundedProcess(procToReplace, shutdownTimeoutMs)
             }
-            synchronized(lock) {
-                val pid = pidProvider().coerceAtLeast(1L)
-                val flags = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "-disu" else "-is"
-                val cmd = listOf("caffeinate", flags, "-w", pid.toString())
-                val proc = runCatching { processStarter(cmd) }.getOrNull() ?: return false
-                runCatching { proc.outputStream.close() }
-                process = proc
-                activeLevel = level
-                registerShutdownHookLocked()
-                return true
+            val pid = pidProvider().coerceAtLeast(1L)
+            val flags = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "-disu" else "-is"
+            val cmd = listOf("caffeinate", flags, "-w", pid.toString())
+            if (closed || Thread.currentThread().isInterrupted) return false
+            val proc = runCatching { processStarter(cmd) }.getOrNull() ?: return false
+            runCatching { proc.outputStream.close() }
+            val rejected = synchronized(lock) {
+                if (closed || Thread.currentThread().isInterrupted) {
+                    true
+                } else {
+                    process = proc
+                    activeLevel = level
+                    registerShutdownHookLocked()
+                    false
+                }
             }
+            if (rejected) {
+                destroyBoundedProcess(proc, shutdownTimeoutMs)
+                return false
+            }
+            return true
+        }
+
+        override fun close() {
+            synchronized(lock) { closed = true }
+            release()
         }
 
         override fun release() {
@@ -346,6 +376,7 @@ class DesktopPowerInhibitor(
         private val shutdownTimeoutMs: Long = 500L,
     ) : PowerInhibitorBackend {
         private val lock = Any()
+        @Volatile private var closed = false
         private var activeProcesses: MutableList<Process> = mutableListOf()
         private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
@@ -359,6 +390,7 @@ class DesktopPowerInhibitor(
             }
             val oldProcs: List<Process>
             synchronized(lock) {
+                if (closed) return false
                 if (activeProcesses.isNotEmpty() && activeProcesses.all { it.isAlive } && activeLevel == level) {
                     return true
                 }
@@ -370,41 +402,57 @@ class DesktopPowerInhibitor(
                 stopInhibitorProcess(oldProc)
             }
 
-            synchronized(lock) {
-                val started = mutableListOf<Process>()
-                // Primary: long-lived systemd-inhibit with explicit stdout READY handshake and stdin-EOF exit.
-                val what = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "idle:sleep" else "sleep"
-                val systemdCmd = listOf(
-                    "systemd-inhibit",
-                    "--what=$what",
-                    "--who=Dialbird",
-                    "--why=Media playback",
-                    "--mode=block",
-                    "sh",
-                    "-c",
-                    "printf 'READY\\n'; exec cat",
-                )
+            // Spawn & await READY outside `lock` so concurrent close() cannot block or miss live children.
+            val started = mutableListOf<Process>()
+            val what = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "idle:sleep" else "sleep"
+            val systemdCmd = listOf(
+                "systemd-inhibit",
+                "--what=$what",
+                "--who=Dialbird",
+                "--why=Media playback",
+                "--mode=block",
+                "sh",
+                "-c",
+                "printf 'READY\\n'; exec cat",
+            )
+            if (!closed && !Thread.currentThread().isInterrupted) {
                 startAndAwaitReady(systemdCmd)?.let { proc ->
                     started.add(proc)
                 }
+            }
 
-                // H39: For DISPLAY_AND_SYSTEM, ALSO start the session-bus ScreenSaver/GNOME SessionManager
-                // inhibitor even when systemd-inhibit succeeds, because GNOME Shell / gsd-power ignore
-                // logind idle inhibitors and require a session-bus inhibitor to keep the display awake.
-                if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) {
-                    val pythonCmd = listOf("python3", "-u", "-c", PYTHON_SCREENSAVER_INHIBIT_SCRIPT)
-                    startAndAwaitReady(pythonCmd)?.let { proc ->
-                        started.add(proc)
-                    }
+            // H39: For DISPLAY_AND_SYSTEM, ALSO start the session-bus ScreenSaver/GNOME SessionManager
+            // inhibitor even when systemd-inhibit succeeds, because GNOME Shell / gsd-power ignore
+            // logind idle inhibitors and require a session-bus inhibitor to keep the display awake.
+            if (level == InhibitionLevel.DISPLAY_AND_SYSTEM && !closed && !Thread.currentThread().isInterrupted) {
+                val pythonCmd = listOf("python3", "-u", "-c", PYTHON_SCREENSAVER_INHIBIT_SCRIPT)
+                startAndAwaitReady(pythonCmd)?.let { proc ->
+                    started.add(proc)
                 }
-                if (started.isNotEmpty()) {
+            }
+
+            val rejected = synchronized(lock) {
+                if (closed || Thread.currentThread().isInterrupted || started.isEmpty()) {
+                    true
+                } else {
                     activeProcesses.addAll(started)
                     activeLevel = level
                     registerShutdownHookLocked()
-                    return true
+                    false
+                }
+            }
+            if (rejected) {
+                for (proc in started) {
+                    stopInhibitorProcess(proc)
                 }
                 return false
             }
+            return true
+        }
+
+        override fun close() {
+            synchronized(lock) { closed = true }
+            release()
         }
 
         private fun startAndAwaitReady(cmd: List<String>): Process? {

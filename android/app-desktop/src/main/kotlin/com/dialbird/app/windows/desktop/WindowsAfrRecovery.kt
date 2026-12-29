@@ -3,6 +3,7 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.windows.desktop.WindowsDisplayAfrManager.DisplayModeSpec
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -24,13 +25,18 @@ internal class WindowsAfrRecovery(private val file: File) {
 
     fun save(entry: Entry) {
         val target = file.toPath().toAbsolutePath()
+        target.parent?.let { Files.createDirectories(it) }
         val staging = Files.createTempFile(target.parent, "afr-", ".tmp")
         try {
             Files.write(staging, listOf(
                 "Dialbird AFR 1", entry.device, entry.monitor,
                 encode(entry.baseline), encode(entry.applied),
             ))
-            Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            try {
+                Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING)
+            }
         } finally {
             Files.deleteIfExists(staging)
         }

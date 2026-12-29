@@ -787,8 +787,8 @@ internal fun TimelineChannelRowVirtualized(
                             showTimeLeft = designedGrid && !compactGuide && rowHeight >= 52.dp,
                             inspectorFocus = inspectorFocus,
                             title = if (isContinuedFromEarlier) {
-                                if (isRtl) "\u200F▸\uFE0E " + LocaleFormatters.bidiWrap(cell.title, true)
-                                else "\u200E◂\uFE0E \u2068${cell.title}\u2069"
+                                if (isRtl) "\u200F▸\uFE0E\u00A0" + LocaleFormatters.bidiWrap(cell.title, true)
+                                else "\u200E◂\uFE0E\u00A0\u2068${cell.title}\u2069"
                             } else {
                                 cell.title
                             },

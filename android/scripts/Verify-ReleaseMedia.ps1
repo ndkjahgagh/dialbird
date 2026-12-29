@@ -26,28 +26,15 @@ function Test-ReleaseArchiveMedia {
     )
     $maxNeedleOverlap = 11
 
-    $forbiddenMarkers = @(
-        "--enable-gpl",
-        "--enable-nonfree",
-        "-Dgpl=true",
-        "libx264",
-        "x264_encoder_open",
-        "libx265",
-        "x265_encoder_open",
-        "librubberband",
-        "rubberband_new",
-        "libfdk_aac",
-        "aacEncoder_Open",
-        "fdk-aac",
-        "libdvdcss",
-        "dvdcss_open",
-        "libvidstab",
-        "libxvid",
-        "libdavs2",
-        "libxavs2",
-        "libfrei0r",
-        "This build of mpv is licensed under the GPL"
-    )
+    $gplMarkersPath = Join-Path $PSScriptRoot "gpl-prohibited-markers.json"
+    if (-not (Test-Path -LiteralPath $gplMarkersPath -PathType Leaf)) {
+        throw "Missing canonical GPL marker configuration: $gplMarkersPath"
+    }
+    $gplMarkersConfig = Get-Content -LiteralPath $gplMarkersPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $forbiddenMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
+    if ($forbiddenMarkers.Count -eq 0) {
+        throw "Empty forbidden_gpl_markers in $gplMarkersPath"
+    }
     # Accept a missing body only at the window boundary. The scanner rechecks
     # the label after appending more data, including split whitespace.
     $enabledFeaturesRegex = [regex]::new('List of enabled features:\s*([^\x00\r\n]+|\z)')
@@ -227,7 +214,6 @@ function Test-ReleaseArchiveMedia {
         $used = $PrefixCount
         $firstCodec = 0
         $needConfig = $FileName.StartsWith("libmpv", [StringComparison]::OrdinalIgnoreCase)
-        $needFeatures = $true
         $eof = $false
         while (-not $eof) {
             # A compressed stream may return short reads even before EOF.
@@ -263,29 +249,25 @@ function Test-ReleaseArchiveMedia {
 
             # Never approve a partial configuration or feature line. Carry the
             # entire unfinished line, including the label, into the next read.
-            if ($needFeatures) {
-                $feat = $enabledFeaturesRegex.Match($text)
-                if ($feat.Success) {
-                    if (-not $eof -and $feat.Index + $feat.Length -eq $used) {
-                        $advance = [Math]::Min($advance, $feat.Index)
-                    } elseif ($feat.Groups[1].Length -gt 0) {
-                        $needFeatures = $false
-                        if (($feat.Groups[1].Value -split '\s+') -contains "gpl") {
-                            throw "${Location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'"
-                        }
+            # Scan EVERY occurrence of 'List of enabled features:' (not just the first).
+            foreach ($feat in $enabledFeaturesRegex.Matches($text)) {
+                if (-not $eof -and $feat.Index + $feat.Length -eq $used) {
+                    $advance = [Math]::Min($advance, $feat.Index)
+                } elseif ($feat.Groups[1].Length -gt 0) {
+                    if (($feat.Groups[1].Value -split '\s+') -contains "gpl") {
+                        throw "${Location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'"
                     }
                 }
             }
             if ($needConfig) {
-                $cfg = $mpvConfigRegex.Match($text)
-                if ($cfg.Success) {
+                foreach ($cfg in $mpvConfigRegex.Matches($text)) {
                     if (-not $eof -and $cfg.Index + $cfg.Length -eq $used) {
                         $advance = [Math]::Min($advance, $cfg.Index)
                     } elseif ($cfg.Groups[1].Length -gt 0) {
-                        if ($cfg.Groups[1].Value.IndexOf("-Dgpl=false", [StringComparison]::Ordinal) -lt 0) {
-                            throw "${Location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')"
+                        if ($cfg.Groups[1].Value.IndexOf("-Dgpl=false", [StringComparison]::Ordinal) -ge 0) {
+                            $needConfig = $false
+                            break
                         }
-                        $needConfig = $false
                     }
                 }
             }

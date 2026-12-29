@@ -50,48 +50,87 @@ export LD_LIBRARY_PATH="${PREFIX}/lib:${PREFIX}/lib64:${LD_LIBRARY_PATH:-}"
 export PATH="${PREFIX}/bin:${PATH}"
 
 DAV1D_VER="1.5.1"
+DAV1D_SHA256="fa635e2bdb25147b1384007c83e15de44c589582bb3b9a53fc1579cb9d74b695"
 MBEDTLS_VER="3.6.2"
+MBEDTLS_SHA256="8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca"
 FRIBIDI_VER="1.0.16"
+FRIBIDI_SHA256="1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c"
 HARFBUZZ_VER="10.1.0"
+HARFBUZZ_SHA256="6ce3520f2d089a33cef0fc48321334b8e0b72141f6a763719aaaecd2779ecb82"
 LIBASS_VER="0.17.3"
+LIBASS_SHA256="eae425da50f0015c21f7b3a9c7262a910f0218af469e22e2931462fed3c50959"
 LIBPLACEBO_TAG="v7.349.0"
+LIBPLACEBO_COMMIT="9c4b6bbd7a1e223ffdd61affc4e5d463d42d4345"
 FFMPEG_TAG="n7.1.1"
+FFMPEG_SHA256="f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d"
 MPV_VER="0.41.0"
 MPV_COMMIT="41f6a645068483470267271e1d09966ca3b9f413"
 MPV_SHORT="41f6a6450684"
+MPV_SHA256="ecc4ab14c4cac50fd5bd01c6451fdd40841804a55f8e2a445738c41f06b85698"
+
+verify_sha256() {
+    local file="$1"
+    local expected="$2"
+    local actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "${file}" | awk '{print tolower($1)}')"
+    else
+        actual="$(shasum -a 256 "${file}" | awk '{print tolower($1)}')"
+    fi
+    if [[ "${actual}" != "${expected}" ]]; then
+        echo "ERROR: SHA-256 mismatch for ${file}: expected ${expected}, got ${actual}" >&2
+        return 1
+    fi
+}
 
 fetch_archive() {
     local url="$1"
     local dest="$2"
+    local expected_sha256="$3"
     if [[ ! -f "${dest}" ]]; then
         echo "Downloading ${url} -> ${dest}"
-        curl -fsSL --retry 3 --retry-delay 5 -o "${dest}.tmp" "${url}"
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 5 -o "${dest}.tmp" "${url}"
+        verify_sha256 "${dest}.tmp" "${expected_sha256}" || { rm -f "${dest}.tmp"; exit 1; }
         mv -f "${dest}.tmp" "${dest}"
+    else
+        verify_sha256 "${dest}" "${expected_sha256}"
     fi
 }
 
-echo "=== 1/9 Fetching pinned upstream source archives ==="
+echo "=== 1/9 Fetching and verifying pinned upstream source archives ==="
 fetch_archive "https://code.videolan.org/videolan/dav1d/-/archive/${DAV1D_VER}/dav1d-${DAV1D_VER}.tar.gz" \
-    "${ARCHIVES_DIR}/dav1d-${DAV1D_VER}.tar.gz"
+    "${ARCHIVES_DIR}/dav1d-${DAV1D_VER}.tar.gz" "${DAV1D_SHA256}"
 fetch_archive "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VER}/mbedtls-${MBEDTLS_VER}.tar.bz2" \
-    "${ARCHIVES_DIR}/mbedtls-${MBEDTLS_VER}.tar.bz2"
+    "${ARCHIVES_DIR}/mbedtls-${MBEDTLS_VER}.tar.bz2" "${MBEDTLS_SHA256}"
 fetch_archive "https://github.com/fribidi/fribidi/releases/download/v${FRIBIDI_VER}/fribidi-${FRIBIDI_VER}.tar.xz" \
-    "${ARCHIVES_DIR}/fribidi-${FRIBIDI_VER}.tar.xz"
+    "${ARCHIVES_DIR}/fribidi-${FRIBIDI_VER}.tar.xz" "${FRIBIDI_SHA256}"
 fetch_archive "https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VER}/harfbuzz-${HARFBUZZ_VER}.tar.xz" \
-    "${ARCHIVES_DIR}/harfbuzz-${HARFBUZZ_VER}.tar.xz"
+    "${ARCHIVES_DIR}/harfbuzz-${HARFBUZZ_VER}.tar.xz" "${HARFBUZZ_SHA256}"
 fetch_archive "https://github.com/libass/libass/releases/download/${LIBASS_VER}/libass-${LIBASS_VER}.tar.xz" \
-    "${ARCHIVES_DIR}/libass-${LIBASS_VER}.tar.xz"
+    "${ARCHIVES_DIR}/libass-${LIBASS_VER}.tar.xz" "${LIBASS_SHA256}"
 fetch_archive "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/${FFMPEG_TAG}.tar.gz" \
-    "${ARCHIVES_DIR}/ffmpeg-${FFMPEG_TAG}.tar.gz"
+    "${ARCHIVES_DIR}/ffmpeg-${FFMPEG_TAG}.tar.gz" "${FFMPEG_SHA256}"
 fetch_archive "https://github.com/mpv-player/mpv/archive/${MPV_COMMIT}.tar.gz" \
-    "${ARCHIVES_DIR}/mpv-${MPV_VER}-${MPV_SHORT}.tar.gz"
+    "${ARCHIVES_DIR}/mpv-${MPV_VER}-${MPV_SHORT}.tar.gz" "${MPV_SHA256}"
 
 LIBPLACEBO_TAR="${ARCHIVES_DIR}/libplacebo-${LIBPLACEBO_TAG}-with-submodules.tar.gz"
 if [[ ! -f "${LIBPLACEBO_TAR}" ]]; then
-    echo "Cloning libplacebo ${LIBPLACEBO_TAG} with submodules..."
+    echo "Fetching libplacebo ${LIBPLACEBO_TAG} at pinned commit ${LIBPLACEBO_COMMIT} with submodules..."
     rm -rf "${SRC_DIR}/libplacebo-clone"
-    git clone --depth 1 --branch "${LIBPLACEBO_TAG}" --recurse-submodules --shallow-submodules \
-        https://code.videolan.org/videolan/libplacebo.git "${SRC_DIR}/libplacebo-clone"
+    git init -q "${SRC_DIR}/libplacebo-clone"
+    git -C "${SRC_DIR}/libplacebo-clone" fetch --no-tags --depth 1 \
+        https://code.videolan.org/videolan/libplacebo.git "${LIBPLACEBO_COMMIT}"
+    ACTUAL_PLACEBO_COMMIT="$(git -C "${SRC_DIR}/libplacebo-clone" rev-parse 'FETCH_HEAD^{commit}')"
+    if [[ "${ACTUAL_PLACEBO_COMMIT}" != "${LIBPLACEBO_COMMIT}" ]]; then
+        echo "ERROR: libplacebo commit mismatch: expected ${LIBPLACEBO_COMMIT}, got ${ACTUAL_PLACEBO_COMMIT}" >&2
+        exit 1
+    fi
+    git -C "${SRC_DIR}/libplacebo-clone" -c advice.detachedHead=false checkout -q --detach "${LIBPLACEBO_COMMIT}"
+    git -C "${SRC_DIR}/libplacebo-clone" submodule update --init --recursive --depth 1
+    if git -C "${SRC_DIR}/libplacebo-clone" submodule status --recursive | grep -Eq '^[+U-]'; then
+        echo "ERROR: libplacebo submodule checkout is uninitialized or mismatched" >&2
+        exit 1
+    fi
     tar --exclude-vcs -czf "${LIBPLACEBO_TAR}.tmp" -C "${SRC_DIR}" libplacebo-clone
     mv -f "${LIBPLACEBO_TAR}.tmp" "${LIBPLACEBO_TAR}"
 fi
@@ -248,11 +287,10 @@ for lib in sorted(out_dir.glob("*.so*")):
         if m.lower() in lower:
             raise SystemExit(f"FORBIDDEN GPL marker {m.decode()} found in {lib}")
     if lib.name.startswith("libmpv"):
-        fm = feat_re.search(data)
-        if fm and "gpl" in fm.group(1).decode("latin1", "ignore").split():
-            raise SystemExit(f"FORBIDDEN mpv 'gpl' feature token in {lib}")
-        cm = cfg_re.search(data)
-        if not cm or b"-Dgpl=false" not in cm.group(1):
+        for fm in feat_re.finditer(data):
+            if "gpl" in fm.group(1).decode("latin1", "ignore").split():
+                raise SystemExit(f"FORBIDDEN mpv 'gpl' feature token in {lib}")
+        if not any(b"-Dgpl=false" in cm.group(1) for cm in cfg_re.finditer(data)):
             raise SystemExit(f"Missing positive -Dgpl=false in {lib}")
 print(f"Verified LGPL-only build across {len(list(out_dir.glob('*.so*')))} Linux shared libraries.")
 PY

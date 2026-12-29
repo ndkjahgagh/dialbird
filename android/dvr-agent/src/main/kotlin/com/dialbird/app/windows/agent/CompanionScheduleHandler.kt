@@ -62,6 +62,7 @@ internal class CompanionScheduleHandler(
         SmbRecordingStorage.recordingByteSize(cfg, rel)
     },
     private val nasLeadCacheTtlMs: Long = DEFAULT_NAS_LEAD_CACHE_TTL_MS,
+    private val onRecordingMutated: (String?) -> Unit = {},
 ) {
     private val deletingIds = ConcurrentHashMap.newKeySet<String>()
 
@@ -86,6 +87,7 @@ internal class CompanionScheduleHandler(
         } else {
             nasLeadCache.keys.removeIf { it.recordingId == recordingId }
         }
+        onRecordingMutated(recordingId)
     }
 
     private fun hasCachedLeadingNasPart(
@@ -525,11 +527,15 @@ internal class CompanionScheduleHandler(
                 CompanionHttpCodec.writeJsonResponse(output, 200, json.encodeToString(CompanionRecordingDto.serializer(), dto))
             }
             is ScheduleOutcome.Updated -> {
+                invalidateNasLeadCache(outcome.recording.id)
+                for (trim in outcome.appliedTrims) invalidateNasLeadCache(trim.updated.id)
                 val trimDtos = outcome.appliedTrims.map { toCompanionDto(it.updated) }
                 val dto = toCompanionDto(outcome.recording, appliedTrims = trimDtos)
                 CompanionHttpCodec.writeJsonResponse(output, 200, json.encodeToString(CompanionRecordingDto.serializer(), dto))
             }
             is ScheduleOutcome.Created -> {
+                invalidateNasLeadCache(outcome.recording.id)
+                for (trim in outcome.appliedTrims) invalidateNasLeadCache(trim.updated.id)
                 val trimDtos = outcome.appliedTrims.map { toCompanionDto(it.updated) }
                 val dto = toCompanionDto(outcome.recording, appliedTrims = trimDtos)
                 CompanionHttpCodec.writeJsonResponse(output, 201, json.encodeToString(CompanionRecordingDto.serializer(), dto))
@@ -1472,130 +1478,134 @@ internal class CompanionScheduleHandler(
                     CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording capture is still stopping")
                     return
                 }
-                // If no executor finalized the row (e.g. test/orphaned ACTIVE row), transition before claiming DELETING.
-                runBlocking {
-                    val postLock = dao.find(id)
-                    if (postLock != null && postLock.status == Recording.ACTIVE) {
-                        dao.transitionWithCode(
-                            id = id,
-                            expected = Recording.ACTIVE,
-                            next = Recording.PARTIAL,
-                            detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
-                            detailCode = RecordingDetailCodes.STOPPED_BY_USER,
-                        )
-                    }
-                }
             }
 
-            var priorStatus: String? = null
-            var claimedRow: Recording? = null
-            val claimed = runBlocking {
-                db.runInWriteTransaction {
-                    val fresh = dao.find(id) ?: return@runInWriteTransaction 0
-                    priorStatus = fresh.status
-                    claimedRow = fresh
-                    when {
-                        fresh.status == Recording.DELETING -> 1
-                        fresh.sourceId == Recording.NAS_SHARED_SOURCE_ID && fresh.status == Recording.ACTIVE &&
-                            fresh.endMs in 1L until expiryCutoff -> dao.claimDeletingExpiredSharedNas(id)
-                        else -> dao.claimDeleting(id)
-                    }
-                }
-            }
-            if (claimed == 0 || claimedRow == null) {
-                val stillExists = runBlocking { dao.find(id) } != null
-                if (!stillExists) {
-                    CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording not found")
-                } else {
-                    CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording busy")
-                }
+            // Acquire the cross-process recording lock so GUI and daemon deletes are strictly mutually exclusive
+            // and never race an active capture or crash-recovery pass.
+            val recordingLock = WindowsRecordingStorage.tryAcquireRecordingLock(paths, id) ?: run {
+                CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording is currently active or being deleted")
                 return
             }
-
-            val current = claimedRow!!
-            val restoreStatus = priorStatus
             try {
-                val smbRel = current.smbRelativePath?.takeIf { it.isNotBlank() }
-                if (smbRel != null && !rowOnly) {
-                    val smbCfg: SmbDvrConfig = creds.getSmbDvrConfig()
-                    if (!smbCfg.isConfigured) {
-                        if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                            runBlocking { dao.releaseDeleting(id, restoreStatus) }
+                if (!shared && existing.status == Recording.ACTIVE) {
+                    // If no executor finalized the row (e.g. test/orphaned ACTIVE row), transition before claiming DELETING.
+                    runBlocking {
+                        val postLock = dao.find(id)
+                        if (postLock != null && postLock.status == Recording.ACTIVE) {
+                            dao.transitionWithCode(
+                                id = id,
+                                expected = Recording.ACTIVE,
+                                next = Recording.PARTIAL,
+                                detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
+                                detailCode = RecordingDetailCodes.STOPPED_BY_USER,
+                            )
                         }
-                        CompanionHttpCodec.writeErrorJson(json, output, 409, "SMB NAS storage is not configured")
-                        return
                     }
-                    val currentTarget = SmbRecordingStorage.computeTargetId(smbCfg)
-                    if (!current.smbTargetId.isNullOrBlank() && current.smbTargetId != currentTarget) {
-                        if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                            runBlocking { dao.releaseDeleting(id, restoreStatus) }
+                }
+
+                var priorStatus: String? = null
+                var claimedRow: Recording? = null
+                val claimed = runBlocking {
+                    db.runInWriteTransaction {
+                        val fresh = dao.find(id) ?: return@runInWriteTransaction 0
+                        priorStatus = fresh.status
+                        claimedRow = fresh
+                        when {
+                            // Holding the OS recording lock proves no other process is deleting or capturing
+                            // this recording, so an existing DELETING row is a crashed prior delete safe to finish.
+                            fresh.status == Recording.DELETING -> 1
+                            fresh.sourceId == Recording.NAS_SHARED_SOURCE_ID && fresh.status == Recording.ACTIVE &&
+                                fresh.endMs in 1L until expiryCutoff -> dao.claimDeletingExpiredSharedNas(id)
+                            else -> dao.claimDeleting(id)
                         }
-                        CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording belongs to a different NAS share")
-                        return
                     }
-                    when (val delRes = SmbRecordingStorage.deleteRecordingResult(smbCfg, smbRel)) {
-                        is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
-                            if (!SmbSharedDvrIndex.removeRecording(smbCfg, id)) {
-                                val entry = PendingNasManifestRemoval(currentTarget.orEmpty(), smbCfg.subdir, id)
-                                paths.updatePendingNasRemovals { lines -> (lines + entry.encode()).distinct() }
+                }
+                if (claimed == 0 || claimedRow == null) {
+                    val stillExists = runBlocking { dao.find(id) } != null
+                    if (!stillExists) {
+                        CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording not found")
+                    } else {
+                        CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording busy")
+                    }
+                    return
+                }
+
+                val current = claimedRow!!
+                val restoreStatus = priorStatus
+                val rollbackStatus = restoreStatus?.takeUnless { it == Recording.DELETING } ?: Recording.PARTIAL
+                try {
+                    val smbRel = current.smbRelativePath?.takeIf { it.isNotBlank() }
+                    if (smbRel != null && !rowOnly) {
+                        val smbCfg: SmbDvrConfig = creds.getSmbDvrConfig()
+                        if (!smbCfg.isConfigured) {
+                            runBlocking { dao.releaseDeleting(id, rollbackStatus) }
+                            CompanionHttpCodec.writeErrorJson(json, output, 409, "SMB NAS storage is not configured")
+                            return
+                        }
+                        val currentTarget = SmbRecordingStorage.computeTargetId(smbCfg)
+                        if (!current.smbTargetId.isNullOrBlank() && current.smbTargetId != currentTarget) {
+                            runBlocking { dao.releaseDeleting(id, rollbackStatus) }
+                            CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording belongs to a different NAS share")
+                            return
+                        }
+                        when (val delRes = SmbRecordingStorage.deleteRecordingResult(smbCfg, smbRel)) {
+                            is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
+                                if (!SmbSharedDvrIndex.removeRecording(smbCfg, id)) {
+                                    val entry = PendingNasManifestRemoval(currentTarget.orEmpty(), smbCfg.subdir, id)
+                                    paths.updatePendingNasRemovals { lines -> (lines + entry.encode()).distinct() }
+                                }
+                            }
+                            is SmbDeleteResult.Failed -> {
+                                runBlocking { dao.releaseDeleting(id, rollbackStatus) }
+                                CompanionHttpCodec.writeErrorJson(json, output, 502, "Failed to delete SMB recording: ${delRes.reason}")
+                                return
                             }
                         }
-                        is SmbDeleteResult.Failed -> {
-                            if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                                runBlocking { dao.releaseDeleting(id, restoreStatus) }
-                            }
-                            CompanionHttpCodec.writeErrorJson(json, output, 502, "Failed to delete SMB recording: ${delRes.reason}")
+                    }
+
+                    if (!rowOnly) {
+                        val localDeleted = WindowsRecordingStorage.deleteLocalMediaResult(current, paths, prefs)
+                        if (!localDeleted) {
+                            runBlocking { dao.releaseDeleting(id, rollbackStatus) }
+                            CompanionHttpCodec.writeErrorJson(json, output, 500, "Failed to delete local recording media")
                             return
                         }
                     }
-                }
-
-                if (!rowOnly) {
-                    val localDeleted = WindowsRecordingStorage.deleteLocalMediaResult(current, paths, prefs)
-                    if (!localDeleted) {
-                        if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                            runBlocking { dao.releaseDeleting(id, restoreStatus) }
+                    if (scheduleWindowsTasks) {
+                        runCatching { scheduler.deleteRecordingTask(id) }
+                    }
+                    WindowsRecordingStorage.deleteCompanionStreamFallback(paths, id)
+                    WindowsRecordingStorage.invalidateCachedLocalMediaBytes(id)
+                    invalidateNasLeadCache(id)
+                    val shouldDismiss = (restoreStatus == Recording.SCHEDULED ||
+                        (restoreStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
+                        current.endMs > nowMsProvider()
+                    val deletedRows = runBlocking {
+                        if (shared) {
+                            dao.deleteClaimedSharedIndexRow(id)
+                        } else if (shouldDismiss) {
+                            dao.dismissClaimedScheduled(id)
+                        } else {
+                            dao.deleteIdle(id)
                         }
-                        CompanionHttpCodec.writeErrorJson(json, output, 500, "Failed to delete local recording media")
+                    }
+                    if (deletedRows == 0 && runBlocking { dao.find(id) } != null) {
+                        runCatching { runBlocking { dao.releaseDeleting(id, rollbackStatus) } }
+                        CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording became active during delete")
                         return
                     }
+                    CompanionHttpCodec.writeJsonResponse(
+                        output,
+                        200,
+                        json.encodeToString(CompanionActionDto.serializer(), CompanionActionDto(ok = true, id = id)),
+                    )
+                } catch (t: Throwable) {
+                    runCatching { runBlocking { dao.releaseDeleting(id, rollbackStatus) } }
+                    throw t
                 }
-                if (scheduleWindowsTasks) {
-                    runCatching { scheduler.deleteRecordingTask(id) }
-                }
-                WindowsRecordingStorage.deleteCompanionStreamFallback(paths, id)
-                WindowsRecordingStorage.invalidateCachedLocalMediaBytes(id)
-                invalidateNasLeadCache(id)
+            } finally {
+                runCatching { recordingLock.close() }
                 WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, id)
-                val shouldDismiss = (restoreStatus == Recording.SCHEDULED ||
-                    (restoreStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
-                    current.endMs > nowMsProvider()
-                val deletedRows = runBlocking {
-                    if (shared) {
-                        dao.deleteClaimedSharedIndexRow(id)
-                    } else if (shouldDismiss) {
-                        dao.dismissClaimedScheduled(id)
-                    } else {
-                        dao.deleteIdle(id)
-                    }
-                }
-                if (deletedRows == 0 && runBlocking { dao.find(id) } != null) {
-                    if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                        runCatching { runBlocking { dao.releaseDeleting(id, restoreStatus) } }
-                    }
-                    CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording became active during delete")
-                    return
-                }
-                CompanionHttpCodec.writeJsonResponse(
-                    output,
-                    200,
-                    json.encodeToString(CompanionActionDto.serializer(), CompanionActionDto(ok = true, id = id)),
-                )
-            } catch (t: Throwable) {
-                if (restoreStatus != null && restoreStatus != Recording.DELETING) {
-                    runCatching { runBlocking { dao.releaseDeleting(id, restoreStatus) } }
-                }
-                throw t
             }
         } finally {
             deletingIds.remove(id)

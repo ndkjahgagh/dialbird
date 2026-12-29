@@ -105,20 +105,20 @@ internal class MpvSurfaceCoordinator(
             if (holder.surfaceAttachedToMpv && holder.attachedSurfaceView !== view) {
                 detachSurfaceFromHolder(holder)
             }
-            owner = holder
-            holder.attachedSurfaceView = view
-            holder.surfaceAttachedToMpv = true
             val state = holder.nativeSurface
-            val lease = state.acquire { released ->
+            val (lease, isNewLease) = state.acquireIfActive { released ->
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     leases.remove(released)
                     if (leases.isEmpty()) owner = null
                     removeCallbackIfIdle()
                 }
-            }
+            } ?: return
+            owner = holder
+            holder.attachedSurfaceView = view
+            holder.surfaceAttachedToMpv = true
             leases.add(lease)
             val targetVo = holder.activeVo
-            holder.nativeExecutor.submit {
+            val submitted = holder.nativeExecutor.submit {
                 state.attachOrResize(
                     lease,
                     isValid = { surface.isValid },
@@ -132,6 +132,14 @@ internal class MpvSurfaceCoordinator(
                         if (!isBackgroundAudioOnly()) holder.mpv.setPropertyString("vo", targetVo)
                     },
                 )
+            }
+            if (!submitted && isNewLease) {
+                holder.surfaceAttachedToMpv = false
+                holder.attachedSurfaceView = null
+                leases.remove(lease)
+                if (leases.isEmpty()) owner = null
+                state.abortAcquire(lease)
+                removeCallbackIfIdle()
             }
         }
 

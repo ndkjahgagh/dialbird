@@ -207,7 +207,7 @@ struct ParentalSheet: View {
                 } else {
                     pin = ""
                     confirmation = ""
-                    dismiss()
+                    errorMsg = ""
                 }
             } catch {
                 errorMsg = error.localizedDescription

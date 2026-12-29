@@ -191,7 +191,10 @@ $argsXml
     ): Result<String> {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         validateLabel(taskName)
-        require(!taskName.equals(RECOVERY_LABEL, ignoreCase = true)) {
+        require(
+            !taskName.equals(RECOVERY_LABEL, ignoreCase = true) &&
+                !taskName.equals(logonRecoveryTaskName(), ignoreCase = true),
+        ) {
             "Recording label cannot collide with recovery label: $taskName"
         }
         val resolved = resolveAgentCommand()
@@ -351,7 +354,9 @@ $argsXml
     }
 
     private fun deleteLaunchdLogs(label: String) {
-        if (label.equals(RECOVERY_LABEL, ignoreCase = true)) return
+        if (label.equals(RECOVERY_LABEL, ignoreCase = true) ||
+            label.equals(logonRecoveryTaskName(), ignoreCase = true)
+        ) return
         runCatching { File(paths.dvrLogsDir, "$label.out.log").delete() }
         runCatching { File(paths.dvrLogsDir, "$label.err.log").delete() }
     }

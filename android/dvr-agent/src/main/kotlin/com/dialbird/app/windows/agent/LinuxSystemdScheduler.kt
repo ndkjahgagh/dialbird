@@ -156,7 +156,10 @@ class LinuxSystemdScheduler(
     ): Result<String> {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         validateUnitName(taskName)
-        require(!taskName.equals(RECOVERY_UNIT_NAME, ignoreCase = true)) {
+        require(
+            !taskName.equals(RECOVERY_UNIT_NAME, ignoreCase = true) &&
+                !taskName.equals(logonRecoveryTaskName(), ignoreCase = true),
+        ) {
             "Recording unit name cannot collide with recovery unit: $taskName"
         }
         val resolved = resolveAgentCommand()
@@ -241,6 +244,14 @@ class LinuxSystemdScheduler(
         }
     }
 
+    private class BatchUnitSnapshot(
+        val taskName: String,
+        val serviceFile: File,
+        val timerFile: File,
+        val prevServiceBytes: ByteArray?,
+        val prevTimerBytes: ByteArray?,
+    )
+
     /** P58: Writes all changed unit files first and issues a single `daemon-reload` + `enable` call. */
     override fun scheduleRecordingBatch(
         tasks: List<DesktopDvrScheduler.ScheduledTaskRequest>,
@@ -254,12 +265,17 @@ class LinuxSystemdScheduler(
         val updated = ArrayList<String>(tasks.size)
         val failed = ArrayList<String>()
         val writtenTimers = ArrayList<String>(tasks.size)
+        val writtenSnapshots = ArrayList<BatchUnitSnapshot>(tasks.size)
         val recoveryUnit = logonRecoveryTaskName()
         for (req in tasks) {
-            if (!WindowsTaskScheduler.isValidRecordingId(req.recordingId) || req.taskName.equals(recoveryUnit, ignoreCase = true)) {
+            if (!WindowsTaskScheduler.isValidRecordingId(req.recordingId) ||
+                req.taskName.equals(RECOVERY_UNIT_NAME, ignoreCase = true) ||
+                req.taskName.equals(recoveryUnit, ignoreCase = true)
+            ) {
                 failed.add(req.recordingId)
                 continue
             }
+            var snapshot: BatchUnitSnapshot? = null
             val res = runCatching {
                 validateUnitName(req.taskName)
                 val execArgs = resolved.recordingArguments(req.recordingId, allowLoopback)
@@ -274,28 +290,79 @@ class LinuxSystemdScheduler(
                 )
                 val serviceFile = serviceUnitFile(req.taskName)
                 val timerFile = timerUnitFile(req.taskName)
+                val snap = BatchUnitSnapshot(
+                    taskName = req.taskName,
+                    serviceFile = serviceFile,
+                    timerFile = timerFile,
+                    prevServiceBytes = if (serviceFile.isFile) runCatching { serviceFile.readBytes() }.getOrNull() else null,
+                    prevTimerBytes = if (timerFile.isFile) runCatching { timerFile.readBytes() }.getOrNull() else null,
+                )
+                snapshot = snap
                 DesktopSchedulerProcessRunner.writeBytesAtomic(dir, serviceFile, serviceFile.name, serviceContent.toByteArray(StandardCharsets.UTF_8))
                 DesktopSchedulerProcessRunner.writeBytesAtomic(dir, timerFile, timerFile.name, timerContent.toByteArray(StandardCharsets.UTF_8))
+                snap
             }
-            if (res.isSuccess) {
+            val committedSnap = res.getOrNull()
+            if (committedSnap != null) {
                 updated.add(req.recordingId)
                 writtenTimers.add("${req.taskName}.timer")
+                writtenSnapshots.add(committedSnap)
             } else {
+                // Roll back any partial service/timer write for this failed item.
+                snapshot?.let { snap ->
+                    if (snap.prevServiceBytes != null) {
+                        runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, snap.serviceFile, snap.serviceFile.name, snap.prevServiceBytes) }
+                    } else {
+                        runCatching { snap.serviceFile.delete() }
+                    }
+                    if (snap.prevTimerBytes != null) {
+                        runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, snap.timerFile, snap.timerFile.name, snap.prevTimerBytes) }
+                    } else {
+                        runCatching { snap.timerFile.delete() }
+                    }
+                }
                 failed.add(req.recordingId)
             }
         }
         if (writtenTimers.isNotEmpty()) {
             val reloadRes = runSystemctl("systemctl", "--user", "daemon-reload")
-            if (reloadRes.isFailure) {
+            val enableRes = if (reloadRes.isSuccess) {
+                val enableCmd = arrayOf("systemctl", "--user", "enable", "--now", "--no-block") + writtenTimers.toTypedArray()
+                runSystemctl(*enableCmd)
+            } else {
+                null
+            }
+            if (reloadRes.isFailure || enableRes?.isFailure == true) {
+                // Roll back all newly written or overwritten unit files so failed batches leave no orphan units.
+                val newTimers = writtenSnapshots
+                    .filter { it.prevTimerBytes == null }
+                    .map { "${it.taskName}.timer" }
+                if (enableRes != null && newTimers.isNotEmpty()) {
+                    val disableCmd = arrayOf("systemctl", "--user", "disable") + newTimers.toTypedArray()
+                    runCatching { runSystemctl(*disableCmd) }
+                }
+                for (snap in writtenSnapshots) {
+                    if (snap.prevServiceBytes != null) {
+                        runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, snap.serviceFile, snap.serviceFile.name, snap.prevServiceBytes) }
+                    } else {
+                        runCatching { snap.serviceFile.delete() }
+                    }
+                    if (snap.prevTimerBytes != null) {
+                        runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, snap.timerFile, snap.timerFile.name, snap.prevTimerBytes) }
+                    } else {
+                        runCatching { snap.timerFile.delete() }
+                    }
+                }
+                runCatching { runSystemctl("systemctl", "--user", "daemon-reload") }
+                val existingTimers = writtenSnapshots
+                    .filter { it.prevTimerBytes != null }
+                    .map { "${it.taskName}.timer" }
+                if (existingTimers.isNotEmpty()) {
+                    val reenableCmd = arrayOf("systemctl", "--user", "enable", "--now", "--no-block") + existingTimers.toTypedArray()
+                    runCatching { runSystemctl(*reenableCmd) }
+                }
                 failed.addAll(updated)
                 updated.clear()
-            } else {
-                val enableCmd = arrayOf("systemctl", "--user", "enable", "--now", "--no-block") + writtenTimers.toTypedArray()
-                val enableRes = runSystemctl(*enableCmd)
-                if (enableRes.isFailure) {
-                    failed.addAll(updated)
-                    updated.clear()
-                }
             }
         }
         return updated to failed

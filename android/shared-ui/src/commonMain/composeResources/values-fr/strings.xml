@@ -884,7 +884,7 @@
     <string name="settings_licenses_loading">Chargement…</string>
     <string name="settings_licenses_unavailable">Texte de licence indisponible.</string>
     <string name="settings_licenses_scroll_hint">Utilisez Haut/Bas pour défiler. Appuyez sur Retour pour revenir à la liste.</string>
-    <string name="settings_privacy_effective">En vigueur le 25 novembre 2026</string>
+    <string name="settings_privacy_effective">En vigueur le 26 décembre 2026</string>
     <string name="settings_privacy_h1">Données stockées sur votre appareil</string>
     <string name="settings_privacy_b1">Dialbird stocke sur votre appareil les sources que vous ajoutez, les informations des chaînes et du guide, vos équipes et chaînes favorites, vos rappels, vos chaînes récentes et vos préférences de lecture. Les enregistrements utilisent le stockage ou le serveur DVR de votre choix. Dialbird conserve aussi localement les programmations, les règles parentales et un vérificateur de code PIN salé. Supprimez individuellement vos captures depuis Enregistrements. Les identifiants fournisseur et détails de flux privés servent à vous connecter aux services choisis. L'application ne requiert aucun compte Dialbird.</string>
     <string name="settings_privacy_h2">Connexions aux fournisseurs et à ESPN</string>
@@ -980,7 +980,7 @@
     <string name="source_saving">Enregistrement…</string>
     <string name="source_save_and_sync">Enregistrer &amp; synchroniser</string>
     <string name="source_err_enter_name">Saisissez un nom de source.</string>
-    <string name="source_err_xtream_fields">Saisissez une URL de serveur HTTPS, un nom d'utilisateur et un mot de passe.</string>
+    <string name="source_err_xtream_fields">Saisissez une URL de serveur, un nom d'utilisateur et un mot de passe.</string>
     <string name="source_err_xtream_backup">Saisissez une URL de serveur de secours HTTPS.</string>
     <string name="source_err_stalker_fields">Saisissez une URL de portail HTTPS et l'adresse MAC à six paires enregistrée par votre fournisseur.</string>
     <string name="source_err_stalker_optional">Vérifiez les identifiants facultatifs et l'URL XMLTV (utilisez HTTPS pour les URL avec identifiants).</string>

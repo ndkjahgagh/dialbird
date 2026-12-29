@@ -271,7 +271,7 @@ extension LiveGuideView {
                     Text(model.loc("nav_tv_guide"))
                         .font(DialbirdTheme.font(13, weight: .bold))
                         .foregroundStyle(theme.textMuted)
-                    ForEach(progs.prefix(12), id: \.startEpochSec) { prog in
+                    ForEach(progs.prefix(12), id: \.id) { prog in
                         Button {
                             inspectedChannel = ch
                             inspectedProgram = prog

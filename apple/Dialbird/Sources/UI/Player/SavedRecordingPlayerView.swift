@@ -11,6 +11,28 @@ struct SavedRecordingTarget: Identifiable {
     let dispatcharrRecording: DispatcharrServerRecording?
     let dispatcharrSession: DispatcharrPlayback?
     let headers: [String: String]
+    var allowPrivateLan: Bool = false
+
+    /// Honors explicit LAN URLs as well as configured split-DNS Dispatcharr origins
+    /// (matching Android `MainViewModel.createSavedRecordingPlayer`).
+    static func shouldAllowPrivateLan(url: String, dispatcharrSession: DispatcharrPlayback?) -> Bool {
+        if let u = URL(string: url), AppleStreamSecurity.isPrivateOrLanUrl(u) {
+            return true
+        }
+        if let parsedUrl = ParsedHttpUrl.Companion.shared.parseOrNull(raw: url),
+           StreamUrlResolver.shared.isConfiguredDispatcharrOrigin(url: parsedUrl) {
+            return true
+        }
+        if let session = dispatcharrSession,
+           let baseUrl = (session.media.third as String?)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !baseUrl.isEmpty,
+           let parsedBase = ParsedHttpUrl.Companion.shared.parseOrNull(raw: baseUrl),
+           StreamUrlResolver.shared.isPrivateLanHostString(rawHost: parsedBase.host)
+            || StreamUrlResolver.shared.isConfiguredDispatcharrOrigin(url: parsedBase) {
+            return true
+        }
+        return false
+    }
 
     func usesCompanionStream(partIndex: Int) -> Bool {
         if companionItem != nil {
@@ -761,7 +783,10 @@ struct SavedRecordingPlayerSheet: View {
             url: url,
             userAgent: st.defaultUserAgent,
             headers: target.headers,
-            allowPrivateLan: URL(string: url).map { AppleStreamSecurity.isPrivateOrLanUrl($0) } ?? false
+            allowPrivateLan: target.allowPrivateLan || SavedRecordingTarget.shouldAllowPrivateLan(
+                url: url,
+                dispatcharrSession: target.dispatcharrSession
+            )
         )
         let startMs: KotlinLong? = {
             if let session = target.dispatcharrSession {

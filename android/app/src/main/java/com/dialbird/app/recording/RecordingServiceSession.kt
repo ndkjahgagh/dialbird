@@ -242,12 +242,19 @@ internal suspend fun RecordingRun.reclaimUnattendedCast(
     quota: ProviderQuota,
     sources: List<PlaylistSourceEntity>,
     provider: RecordingProvider,
-) = CastLease.device.reclaim(
-    prefs = SharedPrefsCastPrefs(service.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)),
-    recording = quota,
-    quotaFor = { sourceId -> ProviderQuota.forSource(sourceId, sources, provider.groups) },
-    connect = { sessionId, ref -> connectPersistedCastSession(service, sessionId, ref) },
-)
+) {
+    val prefs = withContext(Dispatchers.IO) {
+        SharedPrefsCastPrefs(service.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE))
+    }
+    CastLease.device.reclaim(
+        prefs = prefs,
+        recording = quota,
+        quotaFor = { sourceId -> ProviderQuota.forSource(sourceId, sources, provider.groups) },
+        ioDispatcher = Dispatchers.IO,
+        watchDispatcher = Dispatchers.Main.immediate,
+        connect = { sessionId, ref -> connectPersistedCastSession(service, sessionId, ref) },
+    )
+}
 
 internal suspend fun RecordingRun.planRequests(admission: RecordingAdmission): RecordingRequestPlan {
     val provider = admission.provider
@@ -355,7 +362,7 @@ internal suspend fun RecordingRun.planFailovers(
                     if (bQuota.account != currentQuota.account) {
                         RecordingService.runBoundedFailoverStep(
                             parentScope = service.scope,
-                            dispatcher = Dispatchers.Main.immediate,
+                            dispatcher = Dispatchers.IO,
                             timeoutMs = RecordingService.FAILOVER_CAST_RECLAIM_TIMEOUT_MS,
                             isCancelled = { !isFailoverActive() },
                             onJobCreated = { task.backupJob = it },

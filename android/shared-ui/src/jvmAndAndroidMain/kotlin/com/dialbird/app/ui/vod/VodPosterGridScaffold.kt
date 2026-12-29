@@ -45,6 +45,8 @@ import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.TALL_SCRIPT_LANGS
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import kotlin.math.ceil
 import org.jetbrains.compose.resources.stringResource
@@ -175,6 +177,7 @@ internal fun <T> VodPosterGridScaffold(
     loadMoreSelected: Boolean = false,
     loadMoreContinuationEnabled: Boolean = true,
     constrainRowEdges: Boolean = true,
+    navigationFocusRequester: FocusRequester? = null,
     contentPadding: PaddingValues = PaddingValues(
         start = 4.dp,
         top = 4.dp,
@@ -213,8 +216,11 @@ internal fun <T> VodPosterGridScaffold(
         // A short TV viewport cannot bring an oversized focused card fully into view.
         // Reserve the two title lines, metadata and padding in VodPosterCardBase,
         // then fit a 2:3 poster at the focused scale. Keep the wider cells on tall TVs.
+        val tallScript = rememberActiveDialbirdLocale().language in TALL_SCRIPT_LANGS
         val columns = if (isTvDevice && constraints.hasBoundedHeight) {
-            val caption = with(LocalDensity.current) { 18.sp.toDp() * 2 + 15.sp.toDp() } + 14.dp
+            val titleLineHeight = if (tallScript) 21.sp else 18.sp
+            val subtitleLineHeight = if (tallScript) 18.sp else 15.sp
+            val caption = with(LocalDensity.current) { titleLineHeight.toDp() * 2 + subtitleLineHeight.toDp() } + 14.dp
             val cardHeight = (maxHeight - tvBottomClearance) / CinemaTokens.FOCUS_SCALE_ARTWORK
             val maxPosterWidth = ((cardHeight - caption) * (2f / 3f)).coerceAtLeast(64.dp)
             val fittingColumns = ceil((gridWidth + gridSpacing) / (maxPosterWidth + gridSpacing)).toInt()
@@ -247,7 +253,7 @@ internal fun <T> VodPosterGridScaffold(
                         .then(
                             if (constrainRowEdges) {
                                 Modifier.focusProperties {
-                                    start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
+                                    start = if (isFirstCol) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                                     end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
                                 }
                             } else {
@@ -282,7 +288,7 @@ internal fun <T> VodPosterGridScaffold(
                                 },
                                 modifier = if (constrainRowEdges) {
                                     Modifier.focusProperties {
-                                        start = FocusRequester.Cancel
+                                        start = navigationFocusRequester ?: FocusRequester.Cancel
                                         end = FocusRequester.Cancel
                                     }
                                 } else {

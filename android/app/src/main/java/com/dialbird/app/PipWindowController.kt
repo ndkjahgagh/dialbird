@@ -18,11 +18,19 @@ import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.ui.AndroidSavedRecordingPlayer
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.recording.allowsSavedRecordingPip
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -35,7 +43,18 @@ internal class PipWindowController(
     private val viewModel: MainViewModel,
     private val isTvDevice: Boolean,
     private val hasPipFeature: Boolean,
+    private val onBackgroundAudioStopped: () -> Unit = {},
 ) {
+    private data class SavedPipSignal(
+        val isPlaying: Boolean,
+        val playWhenReady: Boolean,
+        val hasError: Boolean,
+        val isEnded: Boolean,
+        val displayAspectRatio: Float?,
+        val activeProfileId: String,
+        val allowsSavedPip: Boolean,
+    )
+
     private var pipReceiverRegistered = false
     private var bgAudioReceiverRegistered = false
     private var dismissedFromPip = false
@@ -46,12 +65,40 @@ internal class PipWindowController(
     private var pendingBgAudioAttemptId: Long = 0L
     private var savedPlayer: PlatformSavedRecordingPlayer? = null
     private var savedOwnerId: String? = null
+    private var savedPlayerObserverJob: Job? = null
 
     fun setSavedPlayer(player: PlatformSavedRecordingPlayer, attached: Boolean) {
         if (attached) {
             savedPlayer = player
             savedOwnerId = viewModel.uiState.value.activeProfile.id
+            savedPlayerObserverJob?.cancel()
+            val aspectFlow = (player as? AndroidSavedRecordingPlayer)?.videoAspectRatioFlow
+                ?: flowOf(player.displayAspectRatio)
+            val profileGateFlow = viewModel.uiState
+                .map { it.activeProfile.id to it.allowsSavedRecordingPip() }
+                .distinctUntilChanged()
+            savedPlayerObserverJob = activity.lifecycleScope.launch {
+                combine(player.state, aspectFlow, profileGateFlow) { playback, aspect, (profileId, allowsPip) ->
+                    SavedPipSignal(
+                        isPlaying = playback.isPlaying,
+                        playWhenReady = playback.playWhenReady,
+                        hasError = playback.hasError,
+                        isEnded = playback.isEnded,
+                        displayAspectRatio = aspect ?: player.displayAspectRatio,
+                        activeProfileId = profileId,
+                        allowsSavedPip = allowsPip,
+                    )
+                }
+                    .distinctUntilChanged()
+                    .collect {
+                        if (savedPlayer === player) {
+                            updatePipParams()
+                        }
+                    }
+            }
         } else if (savedPlayer === player) {
+            savedPlayerObserverJob?.cancel()
+            savedPlayerObserverJob = null
             savedPlayer = null
             savedOwnerId = null
         } else return
@@ -102,6 +149,12 @@ internal class PipWindowController(
                     viewModel.stopBackgroundLiveAudio()
                     pendingBgAudioAttemptId = 0L
                     MediaPlaybackService.stop(activity)
+                    onBackgroundAudioStopped()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    // Pre-promote while a visible PiP or split-screen window is still STARTED,
+                    // before onStop() transitions the process out of foreground on API 31–36.
+                    maybePrePromoteBackgroundAudio(screenOffOverride = true)
                 }
             }
         }
@@ -127,6 +180,7 @@ internal class PipWindowController(
             val bgFilter = IntentFilter().apply {
                 addAction(MediaPlaybackService.ACTION_TOGGLE_PAUSE)
                 addAction(MediaPlaybackService.ACTION_STOP)
+                addAction(Intent.ACTION_SCREEN_OFF)
             }
             ContextCompat.registerReceiver(
                 activity,
@@ -139,6 +193,10 @@ internal class PipWindowController(
     }
 
     fun unregisterReceiversAndCleanupOnDestroy() {
+        savedPlayerObserverJob?.cancel()
+        savedPlayerObserverJob = null
+        savedPlayer = null
+        savedOwnerId = null
         if (pipReceiverRegistered) {
             runCatching { activity.unregisterReceiver(pipActionReceiver) }
             pipReceiverRegistered = false
@@ -174,7 +232,7 @@ internal class PipWindowController(
     }
 
     fun onPause() {
-        maybePrePromoteBackgroundAudio()
+        maybePrePromoteBackgroundAudio(fromUserLeaveHint = false)
     }
 
     fun onUserLeaveHint() {
@@ -192,10 +250,15 @@ internal class PipWindowController(
                 return
             }
         }
-        maybePrePromoteBackgroundAudio()
+        maybePrePromoteBackgroundAudio(fromUserLeaveHint = true)
     }
 
-    private fun maybePrePromoteBackgroundAudio() {
+    private fun maybePrePromoteBackgroundAudio(
+        fromUserLeaveHint: Boolean = false,
+        screenOffOverride: Boolean = false,
+    ) {
+        val screenOff = screenOffOverride ||
+            activity.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false
         val shouldPrePromote = shouldPrePromoteBackgroundAudio(
             isChangingConfigurations = activity.isChangingConfigurations,
             isTvDevice = isTvDevice,
@@ -205,8 +268,10 @@ internal class PipWindowController(
             alreadyPromotedAttemptId = pendingBgAudioAttemptId,
             shouldContinueBackgroundLiveAudio = viewModel.shouldContinueBackgroundLiveAudio(),
             isInMultiWindowMode = activity.isInMultiWindowMode,
+            screenOff = screenOff,
+            fromUserLeaveHint = fromUserLeaveHint,
         )
-        if (!shouldPrePromote || awaitingPipEntry()) return
+        if (!shouldPrePromote || (!screenOff && awaitingPipEntry())) return
         val sp = viewModel.uiState.value.singlePlayer
         val attemptId = MediaPlaybackService.startTracked(
             context = activity,
@@ -244,9 +309,9 @@ internal class PipWindowController(
         )
     }
 
-    fun onStop() {
+    fun onStop(): Boolean {
         manualEntryAccepted = false
-        if (activity.isChangingConfigurations) return
+        if (activity.isChangingConfigurations) return false
         // A visible PiP activity remains STARTED. Stop also covers an obscured or dismissed PiP.
         val screenOff = activity.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false
         // Recheck the real window state even if a configured entry was cancelled.
@@ -271,13 +336,16 @@ internal class PipWindowController(
                 )
             }
             val usable = MediaPlaybackService.usableAttempt(attemptId)
-            viewModel.onBackgroundStop(keepLiveAudioAlive = usable > 0L, bgHandoffAttemptId = usable)
+            val keptAlive = usable > 0L
+            viewModel.onBackgroundStop(keepLiveAudioAlive = keptAlive, bgHandoffAttemptId = usable)
+            return keptAlive
         } else {
             pendingBgAudioAttemptId = 0L
             if (!isTvDevice) {
                 MediaPlaybackService.stop(activity)
             }
             viewModel.onBackgroundStop(keepLiveAudioAlive = false)
+            return false
         }
     }
 
@@ -490,10 +558,12 @@ internal class PipWindowController(
             alreadyPromotedAttemptId: Long,
             shouldContinueBackgroundLiveAudio: Boolean,
             isInMultiWindowMode: Boolean = false,
+            screenOff: Boolean = false,
+            fromUserLeaveHint: Boolean = false,
         ): Boolean = !isChangingConfigurations &&
             !isTvDevice &&
-            !isInPictureInPictureMode &&
-            !isInMultiWindowMode &&
+            (screenOff || !isInPictureInPictureMode) &&
+            (screenOff || fromUserLeaveHint || !isInMultiWindowMode) &&
             !dismissedFromPip &&
             alreadyPromotedAttemptId <= 0L &&
             shouldContinueBackgroundLiveAudio

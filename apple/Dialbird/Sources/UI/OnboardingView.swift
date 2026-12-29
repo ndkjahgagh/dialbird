@@ -86,6 +86,7 @@ struct OnboardingView: View {
     @State private var probedCloneFingerprint: String? = nil
     @State private var cloneSasCode = ""
     @State private var cloneStatus = ""
+    @State private var cloneImported = false
     @State private var isWorking = false
 
     @State private var jfUrl = ""
@@ -198,6 +199,12 @@ struct OnboardingView: View {
             }
         }
         .disabled(isSavingSource)
+        .onChange(of: st.enabledModules) { _, restored in
+            if cloneImported {
+                draftModules = restored
+                cloneImported = false
+            }
+        }
         .sheet(item: $groupRequest) { request in
             SourceGroupPicker(request: request) { groups in
                 guard groupRequest?.id == request.id, let secrets = request.draftSecrets else { return }
@@ -786,6 +793,8 @@ struct OnboardingView: View {
                     expectedFingerprintPrefix: probed,
                     typedVerificationCode: typedSas
                 )
+                cloneImported = true
+                draftModules = model.currentState.enabledModules
                 cloneStatus = msg
             } catch {
                 if tv.isStillSelected(selectedCloneTv) {

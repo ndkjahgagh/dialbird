@@ -15,7 +15,7 @@
     <string name="fam_confirm">تأكيد رمز PIN للعائلة</string>
     <string name="fam_unlock">أدخل رمز PIN للعائلة</string>
     <string name="fam_pin">رمز PIN للعائلة</string>
-    <string name="fam_pin_help">استخدم من ٤ إلى ٨ أرقام. بعد تعيين الرمز، ستحتاج إليه لإدارة مكتبة العائلة أو فتح المشغّل العادي.</string>
+    <string name="fam_pin_help">استخدم من 4 إلى 8 أرقام. بعد تعيين الرمز، ستحتاج إليه لإدارة مكتبة العائلة أو فتح المشغّل العادي.</string>
     <string name="fam_mismatch">الرمزان غير متطابقين. أعد إدخال الرمز الأول.</string>
     <string name="fam_retry">تحقّق من الرمز وحاول مجددًا.</string>
     <string name="fam_locked">محاولات كثيرة. حاول مجددًا بعد دقيقة.</string>

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +37,7 @@ import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.vod.formatDownloadBytes
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
@@ -117,13 +119,20 @@ internal fun StorageMaintenanceSection(
         return availRam < tightThreshold
     }
 
+    LaunchedEffect(allowed) {
+        if (!allowed) {
+            confirmingClean = false
+            confirmingCompact = false
+        }
+    }
+
     RestoreFocusOnOverlayDismiss(
-        overlayOpen = confirmingClean,
+        overlayOpen = confirmingClean && allowed,
         restoreTarget = cleanFocus,
         enabled = LocalIsTvDevice.current,
     )
     RestoreFocusOnOverlayDismiss(
-        overlayOpen = confirmingCompact,
+        overlayOpen = confirmingCompact && allowed,
         restoreTarget = compactFocus,
         enabled = LocalIsTvDevice.current,
     )
@@ -217,7 +226,8 @@ internal fun StorageMaintenanceSection(
 @Composable
 private fun StorageBreakdownRows(breakdown: StorageBreakdown) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    fun size(bytes: Long): String = LocaleFormatters.bidiWrap(formatDownloadBytes(bytes), isRtl)
+    val activeLocale = rememberActiveDialbirdLocale()
+    fun size(bytes: Long): String = LocaleFormatters.bidiWrap(formatDownloadBytes(bytes, activeLocale), isRtl)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),

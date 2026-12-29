@@ -30,8 +30,8 @@ concurrency:
 jobs:
   build:
     name: Build Unsigned Windows x64 Portable ZIP + MSIX
-    # Preview tags are outside the vX.Y.Z signing policy. Regular CI still tests their main commit.
-    if: ${{ github.event_name != 'release' || !github.event.release.prerelease || !startsWith(github.event.release.tag_name, 'preview-') }}
+    # Prerelease and draft releases are outside the vX.Y.Z signing policy. Regular CI still tests their main commit.
+    if: ${{ github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft) }}
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -177,7 +177,7 @@ jobs:
           $dstLgpl = Join-Path (Resolve-Path "windows\dist").Path $lgplName
 
           Write-Host "Attempting to fetch exact LGPL companion archive from $lgplUrl"
-          curl.exe -fsSL --retry 2 -o $dstLgpl $lgplUrl 2>$null
+          curl.exe --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o $dstLgpl $lgplUrl 2>$null
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dstLgpl -PathType Leaf) -or (Get-Item -LiteralPath $dstLgpl).Length -eq 0) {
             Write-Host "Exact tag archive not yet published; locating latest earlier release carrying a Windows LGPL companion archive..."
             if (Test-Path -LiteralPath $dstLgpl) { Remove-Item -LiteralPath $dstLgpl -Force }
@@ -186,7 +186,7 @@ jobs:
             $releases = $releasesJson | ConvertFrom-Json
             $prevTag = $null
             foreach ($rel in $releases) {
-              if ($rel.tag_name -eq $tag) { continue }
+              if ($rel.draft -or $rel.prerelease -or $rel.tag_name -eq $tag) { continue }
               $hasLgpl = $rel.assets | Where-Object { $_.name -like "*-windows-x86_64-lgpl-sources.zip" } | Select-Object -First 1
               if ($hasLgpl) {
                 $prevTag = $rel.tag_name
@@ -376,10 +376,35 @@ jobs:
       - name: Verify Authenticode signatures and write SHA256SUMS-windows.txt
         id: verify-signed
         env:
+          SIGNPATH_PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
           EXPECTED_LGPL_NAME: ${{ needs.build.outputs.lgpl_zip_name }}
           EXPECTED_LGPL_SHA256: ${{ needs.build.outputs.lgpl_sha256 }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $expectedPublisher = $env:SIGNPATH_PUBLISHER
+          if ([string]::IsNullOrWhiteSpace($expectedPublisher)) {
+            $expectedPublisher = "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US"
+          }
+          $normalizedExpectedPublisher = ($expectedPublisher.Trim() -replace ',\s+', ', ')
+
+          function Assert-SignedArtifact {
+            param([string]$Path, [string]$Label)
+            $sig = Get-AuthenticodeSignature -LiteralPath $Path
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
+            $tsaSubject = if ($sig.TimeStamperCertificate) { $sig.TimeStamperCertificate.Subject } else { "" }
+            Write-Host "$Label signature: Status=$($sig.Status) Subject=$subject TSA=$tsaSubject"
+            if ($sig.Status -ne "Valid") {
+              throw "Signed $Label Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            $normalizedSubject = ($subject.Trim() -replace ',\s+', ', ')
+            if ([string]::IsNullOrWhiteSpace($normalizedSubject) -or $normalizedSubject -ne $normalizedExpectedPublisher) {
+              throw "Signed $Label signer Subject mismatch: expected '$normalizedExpectedPublisher', got '$normalizedSubject'"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Signed $Label is missing a valid RFC 3161 TimeStamperCertificate"
+            }
+          }
 
           $signedPortable = Get-ChildItem -Path "signed-out/portable" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64-portable.zip" | Select-Object -First 1
           $signedMsix = Get-ChildItem -Path "signed-out/msix" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64.msix" | Select-Object -First 1
@@ -393,11 +418,7 @@ jobs:
             throw "Downloaded LGPL source archive SHA-256 mismatch! expected=$($env:EXPECTED_LGPL_SHA256) actual=$actualLgplSha"
           }
 
-          $msixSig = Get-AuthenticodeSignature -LiteralPath $signedMsix.FullName
-          Write-Host "MSIX signature: Status=$($msixSig.Status) Subject=$($msixSig.SignerCertificate.Subject)"
-          if ($msixSig.Status -ne "Valid") {
-            throw "Signed MSIX Authenticode verification failed: $($msixSig.Status) ($($msixSig.StatusMessage))"
-          }
+          Assert-SignedArtifact -Path $signedMsix.FullName -Label "MSIX"
 
           $verifyMsixDir = Join-Path $env:RUNNER_TEMP "verify-msix-sig"
           if (Test-Path -LiteralPath $verifyMsixDir) { Remove-Item -LiteralPath $verifyMsixDir -Recurse -Force }
@@ -405,11 +426,7 @@ jobs:
           foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
             $exe = Get-ChildItem -Path $verifyMsixDir -Recurse -Filter $exeName | Select-Object -First 1
             if (-not $exe) { throw "Missing $exeName inside signed MSIX" }
-            $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
-            Write-Host "MSIX/$exeName signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
-            if ($sig.Status -ne "Valid") {
-              throw "Signed MSIX/$exeName Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
-            }
+            Assert-SignedArtifact -Path $exe.FullName -Label "MSIX/$exeName"
           }
 
           $verifyPortableDir = Join-Path $env:RUNNER_TEMP "verify-portable-sig"
@@ -418,11 +435,7 @@ jobs:
           foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
             $exe = Get-ChildItem -Path $verifyPortableDir -Recurse -Filter $exeName | Select-Object -First 1
             if (-not $exe) { throw "Missing $exeName inside signed Portable ZIP" }
-            $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
-            Write-Host "Portable/$exeName signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
-            if ($sig.Status -ne "Valid") {
-              throw "Signed Portable/$exeName Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
-            }
+            Assert-SignedArtifact -Path $exe.FullName -Label "Portable/$exeName"
           }
 
           $portableSha = (Get-FileHash -LiteralPath $signedPortable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

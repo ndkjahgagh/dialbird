@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -467,6 +468,8 @@ internal fun SavedPlayer(
                 var coalescedSeekJob by remember(sessionKey) { mutableStateOf<Job?>(null) }
                 val tvTimelineFocusRequester = remember { FocusRequester() }
                 var controlsVisible by remember(sessionKey) { mutableStateOf(true) }
+                var isSurfaceFocused by remember(sessionKey) { mutableStateOf(false) }
+                val spacePressArmed = remember(sessionKey) { BooleanArray(1) }
                 val surfaceFocusRequester = remember { FocusRequester() }
                 val playPauseFocus = remember { FocusRequester() }
                 val skipAdFocus = remember { FocusRequester() }
@@ -582,6 +585,11 @@ internal fun SavedPlayer(
                 LaunchedEffect(isPlaying, playbackError) {
                     viewModel.setSavedRecordingPlaying(isPlaying && !playbackError)
                 }
+                LaunchedEffect(isSurfaceFocused, showControls, showSpeedPicker, trackMenu, playbackError, activeAdBreak) {
+                    if (!isSurfaceFocused || showControls || showSpeedPicker || trackMenu != null || playbackError || activeAdBreak != null) {
+                        spacePressArmed[0] = false
+                    }
+                }
                 RestoreFocusOnOverlayDismiss(
                     overlayOpen = showSpeedPicker,
                     restoreTarget = speedToggleFocus,
@@ -607,6 +615,11 @@ internal fun SavedPlayer(
                                 onStepCoalescedSeek = ::stepCoalescedSeek,
                                 onFlushCoalescedSeek = ::flushCoalescedSeek,
                                 desktopSeekKeys = com.dialbird.app.ui.PlatformSystemInfo.sdkInt == 0 && !prefs.isTvDevice,
+                                showSpeedPicker = showSpeedPicker,
+                                hasTrackMenu = trackMenu != null,
+                                coalescedSeekActive = coalescedSeekTargetCumMs != null || seekCoalescer.isActive,
+                                isSurfaceFocused = isSurfaceFocused,
+                                spacePressArmed = spacePressArmed,
                             )
                         },
                 ) {
@@ -640,6 +653,7 @@ internal fun SavedPlayer(
                             modifier = Modifier
                                 .fillMaxWidth().height(videoHeight)
                                 .focusRequester(surfaceFocusRequester)
+                                .onFocusChanged { isSurfaceFocused = it.isFocused }
                                 .focusable(!showControls && activeAdBreak == null)
                                 .pointerInput(controlsVisible, showSpeedPicker, isScrubbing, trackMenu) {
                                     detectTapGestures(

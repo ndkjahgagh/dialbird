@@ -337,12 +337,14 @@ internal fun SourceEditorDispatcharrSection(
             enabled = fieldsEnabled,
         ) { form.showDispatcharrApiSecrets = !form.showDispatcharrApiSecrets }
         if (onTestDispatcharr != null) {
+            // Keep busy action pills enabled while ignoring duplicate presses so TV focus stays on the pressed pill (UI-26).
             DialbirdActionPill(
                 label = stringResource(if (form.testingDispatcharr) Res.string.source_dispatcharr_testing else Res.string.source_dispatcharr_test),
                 selected = true,
                 accentTint = DialbirdGold,
-                enabled = !form.testingDispatcharr && fieldsEnabled,
+                enabled = fieldsEnabled,
             ) {
+                if (form.testingDispatcharr) return@DialbirdActionPill
                 form.dispatcharrTestJob?.cancel()
                 form.dispatcharrTestJob = editorScope.launch {
                     val effectiveToken = form.effectiveDispatcharrToken
@@ -390,8 +392,9 @@ internal fun SourceEditorDispatcharrSection(
         if (onDiscoverDispatcharr != null) {
             DialbirdActionPill(
                 label = stringResource(if (form.findingDispatcharr) Res.string.source_dispatcharr_finding else Res.string.source_dispatcharr_find),
-                enabled = !form.findingDispatcharr && fieldsEnabled,
+                enabled = fieldsEnabled,
             ) {
+                if (form.findingDispatcharr) return@DialbirdActionPill
                 form.dispatcharrFindNotice = null
                 form.dispatcharrScan.start(editorScope, onDiscoverDispatcharr) { found ->
                     form.discoveredDispatcharr = found
@@ -462,8 +465,9 @@ internal fun SourceEditorHdHomeRunSection(
                 label = stringResource(if (form.scanningHdhr) Res.string.source_hdhr_scanning else Res.string.source_hdhr_scan_lan),
                 selected = true,
                 accentTint = DialbirdGold,
-                enabled = !form.scanningHdhr && fieldsEnabled,
+                enabled = fieldsEnabled,
             ) {
+                if (form.scanningHdhr) return@DialbirdActionPill
                 form.hdhrScanNotice = null
                 form.hdhrScan.start(editorScope, onDiscoverHdHomeRun) { found ->
                     form.discoveredTuners = found
@@ -607,9 +611,15 @@ internal suspend fun validateHdHomeRunSourceInputs(
         if (cleanHdhr != HdHomeRunClient.normalizeBase(form.hdhomerunHost)) {
             return SourceValidationOutcome.Abort
         }
-        if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
-            form.hdhrLooksLikeDispatcharr = true
-            return SourceValidationOutcome.Error(Res.string.source_hdhr_dispatcharr_hint)
+        if (info != null) {
+            // Adopt discovered tuner count on manual HDHR probe when the user left the default 1 stream (LA-03).
+            if (form.maxConnections == 1 && info.tunerCount > 1) {
+                form.maxConnections = info.tunerCount.coerceIn(1, 5)
+            }
+            if (DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
+                form.hdhrLooksLikeDispatcharr = true
+                return SourceValidationOutcome.Error(Res.string.source_hdhr_dispatcharr_hint)
+            }
         }
     }
     return SourceValidationOutcome.Proceed

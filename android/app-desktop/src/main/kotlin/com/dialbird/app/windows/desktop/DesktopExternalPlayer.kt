@@ -19,6 +19,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -404,9 +405,13 @@ object DesktopExternalPlayer {
 
     private fun requiresOpaqueProxy(url: String, headers: Map<String, String>): Boolean {
         if (StreamUrlResolver.hasPrivateHeaders(headers)) return true
+        val allKnown = LinkedHashSet<String>().apply {
+            addAll(StreamUrlResolver.httpsOnlyConfiguredSecrets())
+            addAll(StreamUrlResolver.activeConfiguredSecrets())
+        }
         return !StreamUrlResolver.isCredentialSafeTransport(
             url.replaceFirst("https://", "http://", ignoreCase = true),
-            knownSecrets = StreamUrlResolver.activeConfiguredSecrets(),
+            knownSecrets = allKnown,
         )
     }
 
@@ -505,6 +510,7 @@ object DesktopExternalPlayer {
         hardDeadlineMs: Long,
         clockMs: () -> Long,
     ) {
+        val currentIdleDeadlineMs = AtomicLong(idleDeadlineMs)
         val check = object : Runnable {
             override fun run() {
                 val now = clockMs()
@@ -514,25 +520,24 @@ object DesktopExternalPlayer {
                 }
                 val active = runCatching { prepared.activeCallCount() }.getOrDefault(0)
                 if (active > 0) {
-                    val nextIdle = now + FAST_EXIT_IDLE_MS
-                    runCatching {
-                        scheduler.schedule(
-                            Runnable { checkWithDeadline(nextIdle) },
-                            FAST_EXIT_POLL_MS,
-                            TimeUnit.MILLISECONDS,
-                        )
-                    }
-                } else if (now >= idleDeadlineMs &&
+                    currentIdleDeadlineMs.set(now + FAST_EXIT_IDLE_MS)
+                    reschedule(this)
+                } else if (now >= currentIdleDeadlineMs.get() &&
                     (prepared.idleDurationMs() ?: Long.MAX_VALUE) >= FAST_EXIT_IDLE_MS
                 ) {
                     runCatching { prepared.unregisterProxySession() }
                 } else {
-                    runCatching { scheduler.schedule(this, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS) }
+                    reschedule(this)
                 }
             }
 
-            fun checkWithDeadline(nextIdle: Long) {
-                scheduleIdleUnregister(prepared, scheduler, nextIdle, hardDeadlineMs, clockMs)
+            private fun reschedule(task: Runnable) {
+                val scheduled = runCatching {
+                    scheduler.schedule(task, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS)
+                }.isSuccess
+                if (!scheduled) {
+                    runCatching { prepared.unregisterProxySession() }
+                }
             }
         }
         val scheduled = runCatching { scheduler.schedule(check, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS) }.isSuccess
@@ -549,9 +554,14 @@ object DesktopExternalPlayer {
         ProcessBuilder(command)
             .apply {
                 val env = environment()
-                if (!env["http_proxy"].isNullOrBlank() || !env["HTTP_PROXY"].isNullOrBlank()) {
+                val hasProxy = !env["http_proxy"].isNullOrBlank() ||
+                    !env["HTTP_PROXY"].isNullOrBlank() ||
+                    !env["all_proxy"].isNullOrBlank() ||
+                    !env["ALL_PROXY"].isNullOrBlank()
+                if (hasProxy) {
                     env["no_proxy"] = com.dialbird.app.windows.desktop.player.LibMpvNative.mergeLoopbackNoProxy(env["no_proxy"])
-                    if (env.containsKey("NO_PROXY")) {
+                    val hasUpperProxy = !env["HTTP_PROXY"].isNullOrBlank() || !env["ALL_PROXY"].isNullOrBlank()
+                    if (env.containsKey("NO_PROXY") || hasUpperProxy) {
                         env["NO_PROXY"] = com.dialbird.app.windows.desktop.player.LibMpvNative.mergeLoopbackNoProxy(env["NO_PROXY"])
                     }
                 }

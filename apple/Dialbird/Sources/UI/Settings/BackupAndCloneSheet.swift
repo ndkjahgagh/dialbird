@@ -220,6 +220,7 @@ struct UserSyncSheet: View {
     @Environment(\.dialbirdTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var enabled = false
     @State private var backend: UserSyncBackend = .none
@@ -347,6 +348,18 @@ struct UserSyncSheet: View {
                 .disabled(st.isMutationRestricted || busy || status.isSyncing || status.isTesting)
             }
             .navigationTitle(model.loc("settings_user_sync_title"))
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
+                    webDavPassword = ""
+                    passphrase = ""
+                }
+            }
+            .onChange(of: st.isMutationRestricted) { _, locked in
+                if locked {
+                    webDavPassword = ""
+                    passphrase = ""
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }

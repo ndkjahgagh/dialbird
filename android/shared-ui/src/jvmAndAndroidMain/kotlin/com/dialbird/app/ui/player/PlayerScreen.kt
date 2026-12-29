@@ -9,12 +9,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -149,6 +152,10 @@ fun PlayerScreen(
         val progressState = remember(playbackSessionKey) { PlayerProgressState() }
         // UI-PB-P1-1: Hold diagnostics state in a stable object read/written ONLY by isolated leaves.
         val diagnosticsState = remember(playbackSessionKey) { PlayerDiagnosticsState() }
+        var isSurfaceFocused by remember { mutableStateOf(false) }
+        val spacePressArmed = remember { BooleanArray(1) }
+        var visibleSkipSegmentId by remember(playbackSessionKey) { mutableStateOf<String?>(null) }
+        var dismissedSkipSegmentId by remember(playbackSessionKey) { mutableStateOf<String?>(null) }
         val gestureHudRequests = remember { Channel<Triple<Boolean, Int, Float>>(Channel.CONFLATED) }
         val isMobileTouch = !state.isTvDevice && PlatformSystemInfo.sdkInt > 0
         val artworkHost = rememberPlatformArtworkHost()
@@ -491,10 +498,10 @@ fun PlayerScreen(
             }
         }
 
-        // UI-PB-P1-7: Never auto-hide the OSD while paused so the viewer keeps a clear pause indicator.
+        // UI-PB-P1-7 + UI-09: Never auto-hide the OSD while paused or while Cast remote controls are active.
         val osdTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(5_500)
-        LaunchedEffect(uiState.showOsd, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, uiState.isTabletopMode, sp.isPaused, osdTimeoutMs) {
-            if (uiState.showOsd && !hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !uiState.isTabletopMode && !sp.isPaused) {
+        LaunchedEffect(uiState.showOsd, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, uiState.isTabletopMode, sp.isPaused, isCasting, osdTimeoutMs) {
+            if (!isCasting && uiState.showOsd && !hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !uiState.isTabletopMode && !sp.isPaused) {
                 while (uiState.osdKeepAlive.tryReceive().isSuccess) { }
                 while (true) {
                     val signal = awaitKeepAliveOrDelay(osdTimeoutMs, uiState.osdKeepAlive)
@@ -507,11 +514,22 @@ fun PlayerScreen(
         }
 
         LaunchedEffect(
+            isSurfaceFocused, isCasting, hasModalOpen, recoveryVisible, showUpNextCard,
+            sessionState.showEdgeSubtitleSyncBar, uiState.touchLocked, state.isInPictureInPictureMode,
+        ) {
+            if (!isSurfaceFocused || isCasting || hasModalOpen || recoveryVisible || showUpNextCard ||
+                sessionState.showEdgeSubtitleSyncBar || uiState.touchLocked || state.isInPictureInPictureMode
+            ) {
+                spacePressArmed[0] = false
+            }
+        }
+
+        LaunchedEffect(
             localOsdInteractive, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, effectiveRecoveryVisible,
             uiState.touchLocked, uiState.unlockButtonVisible, showUpNextCard, uiState.isTabletopMode,
-            state.isInPictureInPictureMode,
+            state.isInPictureInPictureMode, isCasting,
         ) {
-            if (state.isInPictureInPictureMode) return@LaunchedEffect
+            if (state.isInPictureInPictureMode || isCasting) return@LaunchedEffect
             if (!hasModalOpen && !sessionState.showEdgeSubtitleSyncBar) {
                 delay(40L)
                 if (uiState.touchLocked) {
@@ -601,6 +619,8 @@ fun PlayerScreen(
                 isCasting = isCasting,
                 showChannelDiag30sModal = showChannelDiag30sModal,
                 showCatchupDiagnosticsModal = showCatchupDiagnosticsModal,
+                visibleSkipSegmentId = visibleSkipSegmentId,
+                onDismissSkipSegment = { dismissedSkipSegmentId = it },
             )
         }
 
@@ -634,6 +654,8 @@ fun PlayerScreen(
                     focusRequesters = focusRequesters,
                     showUpNextCard = showUpNextCard,
                     localOsdInteractive = localOsdInteractive,
+                    dismissedSkipSegmentId = dismissedSkipSegmentId,
+                    onVisibleSkipSegmentChanged = { visibleSkipSegmentId = it },
                     modifier = modifier,
                 )
             }
@@ -665,6 +687,8 @@ fun PlayerScreen(
                     hasModalOpen = hasModalOpen,
                     recoveryVisible = recoveryVisible,
                     showUpNextCard = showUpNextCard,
+                    isSurfaceFocused = isSurfaceFocused,
+                    spacePressArmed = spacePressArmed,
                     isRtl = isRtl,
                     liveRewindUnavailable = liveRewindUnavailable,
                     seekMinus15Label = seekMinus15Label,
@@ -680,8 +704,9 @@ fun PlayerScreen(
                 // Preview and child handlers retain first refusal for seeking and live channel keys.
                 .desktopTvDpadFocusFallback(state.isTvDevice || showUpNextCard || exclusiveOverlay)
                 .focusRequester(focusRequesters.surface)
+                .onFocusChanged { isSurfaceFocused = it.isFocused }
                 .focusable(
-                    !state.isInPictureInPictureMode && (
+                    !state.isInPictureInPictureMode && !isCasting && (
                         (uiState.touchLocked && !uiState.unlockButtonVisible) ||
                             (!uiState.touchLocked && (!localOsdInteractive || sessionState.coalescedSeekTargetMs != null) &&
                                 !hasModalOpen && !exclusiveOverlay && !showUpNextCard)

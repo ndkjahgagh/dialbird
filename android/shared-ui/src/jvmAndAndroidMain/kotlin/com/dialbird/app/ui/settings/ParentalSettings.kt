@@ -453,6 +453,10 @@ private fun buildParentalCatalogSnapshot(
 @Composable
 fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> Unit) {
     val rules = state.parent
+    val latestOnClose by rememberUpdatedState(onClose)
+    LaunchedEffect(rules.unlocked) {
+        if (!rules.unlocked) latestOnClose()
+    }
     if (!rules.unlocked) return
     var groupMode by remember { mutableStateOf(true) }
     var search by remember { mutableStateOf("") }

@@ -258,13 +258,22 @@ internal object MpvOptionsBuilder {
      * [AudioCapabilities.getCapabilities] (API < 29, e.g. Fire TV Cube Android 9) to pick the
      * initial `ao_audiotrack` stage without a failed-open audio stall.
      */
+    internal fun requiresLocalPcmForDsp(
+        loudnessMode: BroadcastLoudnessMode,
+        audioGainPercent: Int,
+    ): Boolean = loudnessMode != BroadcastLoudnessMode.OFF ||
+        PlaybackConstants.clampAudioGainPercent(audioGainPercent) > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT
+
     @Suppress("DEPRECATION")
     fun probeDirectAudioCapabilities(
         context: Context,
         config: PlayerEngineConfig,
+        loudnessModeOverride: BroadcastLoudnessMode? = null,
     ): DirectAudioProbeResult {
         val btActive = isBluetoothAudioOutputActive(context)
-        if (btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix) {
+        val effectiveLoudness = loudnessModeOverride ?: config.broadcastLoudnessMode
+        val forceLocalPcmForDsp = requiresLocalPcmForDsp(effectiveLoudness, config.clampedAudioGainPercent)
+        if (btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix || forceLocalPcmForDsp) {
             return DirectAudioProbeResult(
                 bluetoothAudioActive = btActive,
                 supportsIec192k8ch = false,
@@ -381,9 +390,12 @@ internal object MpvOptionsBuilder {
         bluetoothAudioActive: Boolean,
         supportsIec192k8ch: Boolean,
         supportsRawDirectBitstream: Boolean,
+        loudnessMode: BroadcastLoudnessMode = config.broadcastLoudnessMode,
     ): AudioPassthroughStage = when {
         bluetoothAudioActive -> AudioPassthroughStage.LPCM_7_1_FALLBACK
-        config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix ->
+        config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
+            config.stereoDownmix ||
+            requiresLocalPcmForDsp(loudnessMode, config.clampedAudioGainPercent) ->
             AudioPassthroughStage.LPCM_7_1_FALLBACK
         config.plexAudioPassthroughCodecs.isEmpty() && !config.forceTrueHdPassthrough ->
             AudioPassthroughStage.LPCM_7_1_FALLBACK
@@ -709,9 +721,11 @@ internal object MpvOptionsBuilder {
 
         // Carrier-then-raw ao_audiotrack passthrough + Bluetooth guard + LPCM fallback
         opts["ao"] = if (enableOpenSlesFallback) "audiotrack,opensles" else "audiotrack"
+        val forceLocalPcmForDsp = requiresLocalPcmForDsp(loudnessMode, engineCfg.clampedAudioGainPercent)
         val effectiveStage = if (bluetoothAudioActive ||
             engineCfg.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
-            engineCfg.stereoDownmix
+            engineCfg.stereoDownmix ||
+            forceLocalPcmForDsp
         ) {
             AudioPassthroughStage.LPCM_7_1_FALLBACK
         } else {

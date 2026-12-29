@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -75,6 +76,7 @@ internal fun JellyfinConfigDialog(
     val initialRevision = remember { jellyfinState.sessionRevision }
     val firstFocus = remember { FocusRequester() }
     val quickConnectActionFocus = remember { FocusRequester() }
+    val passwordSignInFocus = remember { FocusRequester() }
     val isTv = LocalIsTvDevice.current
     var hadQuickConnectCode by remember { mutableStateOf(jellyfinState.quickConnectCode.isNotBlank()) }
     var wasAuthBusy by remember { mutableStateOf(jellyfinState.authBusy) }
@@ -91,10 +93,14 @@ internal fun JellyfinConfigDialog(
     }
     LaunchedEffect(isTv, useQuickConnect, jellyfinState.quickConnectCode.isNotBlank(), busy) {
         val hasCode = jellyfinState.quickConnectCode.isNotBlank()
-        if (isTv && useQuickConnect && (hasCode != hadQuickConnectCode || (wasAuthBusy && !busy))) {
-            withFrameNanos { }
-            val ok = runCatching { quickConnectActionFocus.requestFocus() }.isSuccess
-            if (!ok) runCatching { firstFocus.requestFocus() }
+        if (isTv) {
+            if (useQuickConnect && (hasCode != hadQuickConnectCode || (wasAuthBusy && !busy))) {
+                withFrameNanos { }
+                if (!quickConnectActionFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
+            } else if (!useQuickConnect && wasAuthBusy && !busy) {
+                withFrameNanos { }
+                if (!passwordSignInFocus.requestFocusSafely()) firstFocus.requestFocusSafely()
+            }
         }
         hadQuickConnectCode = hasCode
         wasAuthBusy = busy
@@ -298,6 +304,7 @@ internal fun JellyfinConfigDialog(
                         selected = true,
                         accentTint = DialbirdLiveGreen,
                         enabled = !busy && serverUrl.isNotBlank() && username.isNotBlank(),
+                        focusRequester = passwordSignInFocus,
                         onClick = { onSignInPassword(serverUrl, username, password) },
                     )
                 }

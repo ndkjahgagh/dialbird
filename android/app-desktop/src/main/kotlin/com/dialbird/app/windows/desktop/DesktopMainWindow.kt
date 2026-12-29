@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -111,8 +112,10 @@ import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.event.WindowStateListener
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -176,6 +179,10 @@ internal object DesktopMainWindowPolicies {
     /** VP0-02: LAN DVR pairing secret is visible/copyable ONLY when DVR is enabled AND parental/Kids is NOT restricted. */
     fun shouldAllowTrayPairingSecret(state: MainUiState, sessionLocked: Boolean = false): Boolean =
         !sessionLocked && state.enabledModules.effectiveDvr && !state.isMutationRestricted
+
+    /** DSK-3: Hide/mute pop-out Multi-View windows while the session is locked or profile selection is active. */
+    fun shouldSuppressPopOutWindows(state: MainUiState, sessionLocked: Boolean = false): Boolean =
+        sessionLocked || state.showProfilePicker || state.isProfileSelectionRequired || state.isProfilePickerVisible
 
     /** VP0-02: Clear OS media-session metadata when the desktop session is locked (Win+L / screen lock). */
     fun buildMediaSessionState(
@@ -331,12 +338,13 @@ internal fun ApplicationScope.DesktopApplicationHost(
     var volumeOsdSeq by remember { mutableIntStateOf(0) }
     var preferNativeHdrSurface by remember { mutableStateOf(services.initialNativeHdrSurface) }
     var sessionLocked by remember { mutableStateOf(false) }
-    val mediaInput = remember(store, appScope, windowState) {
-        DesktopMediaInput(
+    val mediaInput = remember(store, appScope) {
+        lateinit var input: DesktopMediaInput
+        input = DesktopMediaInput(
             currentState = { store.uiState.value },
             canReachPlayer = {
                 DesktopGlobalMediaKeys.allowsStartFromMediaButton(
-                    windowVisible = isVisible && !windowState.isMinimized,
+                    windowVisible = input.isWindowVisibleAndUnminimized,
                     isActivelyPlaying = DesktopGlobalMediaKeys.isSlotActivelyPlaying(
                         rawPlaybackEngine.slots.value[0], store.uiState.value.singlePlayer.isPaused,
                     ),
@@ -344,6 +352,11 @@ internal fun ApplicationScope.DesktopApplicationHost(
             },
             enqueue = { action -> appScope.launch { action() } },
         )
+        input.updateWindowVisibility(visible = !services.startMinimized, minimized = false)
+        input
+    }
+    SideEffect {
+        mediaInput.updateWindowVisibility(visible = isVisible, minimized = windowState.isMinimized)
     }
     val dispatchMediaKey: (Int) -> Boolean = remember(mediaInput) {
         { code -> mediaInput.submit { DesktopMediaKeys.dispatch(store, code) } }
@@ -510,19 +523,56 @@ internal fun ApplicationScope.DesktopApplicationHost(
         }
     }
 
+    val popOutsSuppressed = DesktopMainWindowPolicies.shouldSuppressPopOutWindows(uiState, sessionLocked)
+
     fun togglePopOutMultiViewWorkspace() {
+        if (sessionLocked || !mediaInput.acceptsInput(store.uiState.value)) return
         if (uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty()) {
             popOutMultiViewWorkspace = !popOutMultiViewWorkspace
         }
     }
 
     fun togglePopOutTile(tileIndex: Int) {
+        if (sessionLocked || !mediaInput.acceptsInput(store.uiState.value)) return
         val tiles = uiState.multiView.tileChannels
         if (uiState.activeSection != NavSection.MULTI_VIEW || tileIndex !in tiles.indices) return
         poppedOutTileIndices = if (tileIndex in poppedOutTileIndices) {
             poppedOutTileIndices - tileIndex
         } else {
             poppedOutTileIndices + tileIndex
+        }
+    }
+
+    var popOutMutedSlotForSuppression by remember { mutableStateOf<Int?>(null) }
+    val hasActiveMultiViewPopOut = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
+    LaunchedEffect(
+        popOutsSuppressed,
+        hasActiveMultiViewPopOut,
+        uiState.activeSection,
+        uiState.singlePlayer.isSinglePlayerOpen,
+        uiState.multiView.audioPlayingTileIndex,
+    ) {
+        if (popOutsSuppressed && hasActiveMultiViewPopOut &&
+            uiState.activeSection == NavSection.MULTI_VIEW && !uiState.singlePlayer.isSinglePlayerOpen
+        ) {
+            val audioTile = uiState.multiView.availableAudioTile(uiState.multiView.audioPlayingTileIndex)
+            if (audioTile >= 0 && rawPlaybackEngine.hasSlot(audioTile) && !rawPlaybackEngine.getSlotMute(audioTile)) {
+                rawPlaybackEngine.setSlotMute(audioTile, true)
+                popOutMutedSlotForSuppression = audioTile
+            }
+        } else if (!popOutsSuppressed) {
+            val prevMutedSlot = popOutMutedSlotForSuppression
+            if (prevMutedSlot != null) {
+                popOutMutedSlotForSuppression = null
+                val currentAudioTile = uiState.multiView.availableAudioTile(uiState.multiView.audioPlayingTileIndex)
+                if (uiState.activeSection == NavSection.MULTI_VIEW &&
+                    !uiState.singlePlayer.isSinglePlayerOpen &&
+                    currentAudioTile == prevMutedSlot &&
+                    rawPlaybackEngine.hasSlot(prevMutedSlot)
+                ) {
+                    rawPlaybackEngine.setSlotMute(prevMutedSlot, false)
+                }
+            }
         }
     }
 
@@ -605,7 +655,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
         isPaused = uiState.singlePlayer.isPaused,
     )
     val latestSlot0ActivelyPlaying by rememberUpdatedState(slot0ActivelyPlaying)
-    val latestWindowVisible by rememberUpdatedState(isVisible && !windowState.isMinimized)
     val latestSessionLocked by rememberUpdatedState(sessionLocked)
     val globalMediaKeys = remember(mediaInput) {
         DesktopGlobalMediaKeys.createForCurrentOs { vkCode -> dispatchMediaKey(vkCode) }
@@ -634,13 +683,17 @@ internal fun ApplicationScope.DesktopApplicationHost(
             },
             onButton = { button ->
                 mediaInput.submit {
+                    val slot0PlayingNow = DesktopGlobalMediaKeys.isSlotActivelyPlaying(
+                        rawPlaybackEngine.slots.value[0],
+                        store.uiState.value.singlePlayer.isPaused,
+                    )
                     WindowsSystemMediaControls.dispatch(
                         store,
                         button,
-                        isPlaying = latestSlot0ActivelyPlaying,
+                        isPlaying = slot0PlayingNow,
                         allowStart = DesktopGlobalMediaKeys.allowsStartFromMediaButton(
-                            windowVisible = latestWindowVisible,
-                            isActivelyPlaying = latestSlot0ActivelyPlaying,
+                            windowVisible = mediaInput.isWindowVisibleAndUnminimized,
+                            isActivelyPlaying = slot0PlayingNow,
                         ),
                     )
                 }
@@ -1218,7 +1271,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
                           _: Boolean,
                           onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
                           modifier: Modifier ->
-                val poppedOut = isMultiViewGridVisible &&
+                val poppedOut = !popOutsSuppressed && isMultiViewGridVisible &&
                     (popOutMultiViewWorkspace || slotId in poppedOutTileIndices)
                 if (poppedOut) {
                     LaunchedEffect(slotId, onBoundsChanged) { onBoundsChanged?.invoke(null) }
@@ -1310,11 +1363,15 @@ internal fun ApplicationScope.DesktopApplicationHost(
                     val sectionStates = rememberSaveableStateHolder()
                     val appContent: @Composable () -> Unit = {
                         val rootBg = if (isPlaybackActiveForCursor) Color.Black else com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas
+                        val volumeWheelEnabled = isPlaybackActiveForCursor && !sessionLocked && mediaInput.acceptsInput(uiState)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(rootBg)
-                                .desktopVolumeWheel(enabled = isPlaybackActiveForCursor) { deltaY ->
+                                .desktopVolumeWheel(enabled = volumeWheelEnabled) { deltaY ->
+                                    if (sessionLocked || !mediaInput.acceptsInput(store.uiState.value)) {
+                                        return@desktopVolumeWheel null
+                                    }
                                     adjustVolumeFromWheelDelta(
                                         scrollDeltaY = deltaY,
                                         uiBridge = uiBridge,
@@ -1458,6 +1515,8 @@ internal fun ApplicationScope.DesktopApplicationHost(
             poppedOutTileIndices = poppedOutTileIndices - it
         },
         onShowVolumeOsd = ::showVolumeOsd,
+        suppressed = popOutsSuppressed,
+        acceptsInput = { !sessionLocked && mediaInput.acceptsInput(store.uiState.value) },
     )
 }
 
@@ -1471,6 +1530,17 @@ internal object DesktopReducedMotionProbe {
     private const val SPI_GETCLIENTAREAANIMATION = 0x1042
     private const val COMMAND_TIMEOUT_MS = 1_000L
     private const val MAX_STDOUT_BYTES = 256
+    internal const val SUBPROCESS_PROBE_MIN_INTERVAL_MS = 10_000L
+
+    private data class CachedProbeResult(val checkedAtMs: Long, val motionEnabled: Boolean)
+
+    private val missingExecutables: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val cachedSubprocessResults: ConcurrentHashMap<DesktopOs, CachedProbeResult> = ConcurrentHashMap()
+
+    internal fun clearCacheForTest() {
+        missingExecutables.clear()
+        cachedSubprocessResults.clear()
+    }
 
     private interface Win32MotionUser32 : StdCallLibrary {
         fun SystemParametersInfoW(
@@ -1486,7 +1556,18 @@ internal object DesktopReducedMotionProbe {
         else runCatching { Native.load("user32", Win32MotionUser32::class.java) }.getOrNull()
     }
 
-    fun isMotionEnabled(os: DesktopOs = detectDesktopOs()): Boolean = when (os) {
+    fun isMotionEnabled(os: DesktopOs = detectDesktopOs()): Boolean =
+        isMotionEnabledInternal(os = os)
+
+    internal fun isMotionEnabledInternal(
+        os: DesktopOs = detectDesktopOs(),
+        nowMs: () -> Long = ::monotonicNowMs,
+        processStarter: (List<String>) -> Process = { cmd ->
+            ProcessBuilder(cmd)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+        },
+    ): Boolean = when (os) {
         DesktopOs.WINDOWS -> runCatching {
             val api = win32User32 ?: return@runCatching true
             val enabled = IntByReference(1)
@@ -1496,12 +1577,41 @@ internal object DesktopReducedMotionProbe {
                 true
             }
         }.getOrDefault(true)
-        DesktopOs.LINUX -> runBoundedStdout(
-            listOf("gsettings", "get", "org.gnome.desktop.interface", "enable-animations"),
-        )?.let(::parseLinuxEnableAnimations) ?: true
-        DesktopOs.MACOS -> runBoundedStdout(
-            listOf("defaults", "read", "com.apple.universalaccess", "reduceMotion"),
-        )?.let(::parseMacOsReduceMotion) ?: true
+        DesktopOs.LINUX -> probeSubprocessThrottled(
+            os = os,
+            command = listOf("gsettings", "get", "org.gnome.desktop.interface", "enable-animations"),
+            parser = ::parseLinuxEnableAnimations,
+            nowMs = nowMs,
+            processStarter = processStarter,
+        )
+        DesktopOs.MACOS -> probeSubprocessThrottled(
+            os = os,
+            command = listOf("defaults", "read", "com.apple.universalaccess", "reduceMotion"),
+            parser = ::parseMacOsReduceMotion,
+            nowMs = nowMs,
+            processStarter = processStarter,
+        )
+    }
+
+    private fun probeSubprocessThrottled(
+        os: DesktopOs,
+        command: List<String>,
+        parser: (String) -> Boolean?,
+        nowMs: () -> Long,
+        processStarter: (List<String>) -> Process,
+    ): Boolean {
+        val executable = command.firstOrNull().orEmpty()
+        if (executable.isNotEmpty() && executable in missingExecutables) {
+            return true
+        }
+        val now = nowMs()
+        val cached = cachedSubprocessResults[os]
+        if (cached != null && (now - cached.checkedAtMs) in 0L until SUBPROCESS_PROBE_MIN_INTERVAL_MS) {
+            return cached.motionEnabled
+        }
+        val result = runBoundedStdout(command, processStarter)?.let(parser) ?: true
+        cachedSubprocessResults[os] = CachedProbeResult(checkedAtMs = now, motionEnabled = result)
+        return result
     }
 
     internal fun parseLinuxEnableAnimations(stdout: String): Boolean? =
@@ -1518,26 +1628,40 @@ internal object DesktopReducedMotionProbe {
             else -> null
         }
 
-    private fun runBoundedStdout(command: List<String>): String? = runCatching {
-        val process = ProcessBuilder(command)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start()
-        try {
-            process.outputStream.close()
-            process.inputStream.use { input ->
-                val finished = process.waitFor(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                if (!finished || process.exitValue() != 0) return@runCatching null
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(128)
-                while (out.size() < MAX_STDOUT_BYTES) {
-                    val read = input.read(buf, 0, minOf(buf.size, MAX_STDOUT_BYTES - out.size()))
-                    if (read <= 0) break
-                    out.write(buf, 0, read)
-                }
-                out.toString(StandardCharsets.UTF_8)
+    private fun runBoundedStdout(
+        command: List<String>,
+        processStarter: (List<String>) -> Process,
+    ): String? {
+        val executable = command.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        if (executable in missingExecutables) return null
+        val process = try {
+            processStarter(command)
+        } catch (e: IOException) {
+            if (DesktopOsDarkModeMonitor.isMissingExecutableError(e)) {
+                missingExecutables.add(executable)
             }
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
+            return null
+        } catch (_: Throwable) {
+            return null
         }
-    }.getOrNull()
+        return runCatching {
+            try {
+                process.outputStream.close()
+                process.inputStream.use { input ->
+                    val finished = process.waitFor(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    if (!finished || process.exitValue() != 0) return@runCatching null
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(128)
+                    while (out.size() < MAX_STDOUT_BYTES) {
+                        val read = input.read(buf, 0, minOf(buf.size, MAX_STDOUT_BYTES - out.size()))
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                    out.toString(StandardCharsets.UTF_8)
+                }
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+            }
+        }.getOrNull()
+    }
 }

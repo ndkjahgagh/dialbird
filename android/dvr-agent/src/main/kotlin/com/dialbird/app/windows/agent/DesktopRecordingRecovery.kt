@@ -9,6 +9,7 @@ import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.finalizeOpenHlsPlaylistsInDir
+import java.io.File
 
 /**
  * Crash/reboot recovery shared by the agent (`--recover`, `--daemon`) and the desktop GUI startup reconcile.
@@ -166,9 +167,21 @@ object DesktopRecordingRecovery {
         ) ?: paths.recordingsDir
         // A removable filesystem can leave a readable empty mount point behind.
         // When a specific capture directory was recorded, inspect that directory.
-        val localResult = if (root.isDirectory && root.canRead() &&
-            (recordedDir == null || (recordedDir.isDirectory && recordedDir.canRead()))
-        ) MediaCheck.ABSENT else MediaCheck.UNKNOWN
+        // For DELETING rows, step 2 of deletion removes recordedDir itself; when its parent
+        // root is healthy and readable (and either under the default recordingsDir or writable),
+        // a deleted recordedDir confirms local media is ABSENT rather than resurrecting as FAILED.
+        val recordedDirOk = when {
+            recordedDir == null -> true
+            recordedDir.isDirectory -> recordedDir.canRead()
+            rec.status == Recording.DELETING -> !recordedDir.exists() &&
+                (isUnderDefaultRecordingsRoot(root, paths) || root.canWrite())
+            else -> false
+        }
+        val localResult = if (root.isDirectory && root.canRead() && recordedDirOk) {
+            MediaCheck.ABSENT
+        } else {
+            MediaCheck.UNKNOWN
+        }
         val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return localResult
         val smbCfg = runCatching { smbConfigProvider() }.getOrNull() ?: return MediaCheck.UNKNOWN
         if (!smbCfg.isConfigured || !rec.matchesSmbConfig(smbCfg)) return MediaCheck.UNKNOWN
@@ -194,5 +207,11 @@ object DesktopRecordingRecovery {
             detail = "",
             detailCode = RecordingDetailCodes.INTERRUPTED_RESUMED,
         ) == 1
+    }
+
+    private fun isUnderDefaultRecordingsRoot(root: File, paths: WindowsPlatformPaths): Boolean {
+        val rootPath = runCatching { root.canonicalFile.toPath().normalize() }.getOrNull() ?: return false
+        val defaultPath = runCatching { paths.recordingsDir.canonicalFile.toPath().normalize() }.getOrNull() ?: return false
+        return rootPath.startsWith(defaultPath)
     }
 }

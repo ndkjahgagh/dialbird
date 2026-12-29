@@ -122,6 +122,17 @@ struct ProfilePickerSheet: View {
             }
         }
         .interactiveDismissDisabled(st.isProfileSelectionRequired)
+        .onChange(of: st.parent.restricted || st.isMutationRestricted) { _, locked in
+            guard locked else { return }
+            if manageMode {
+                resetEditor()
+                manageMode = false
+            }
+            pendingDeleteProfile = nil
+            pendingConfirmDeleteProfile = nil
+            deleteAuthPinInput = ""
+            deleteAuthPinError = ""
+        }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
             switchPinInput = ""
@@ -522,12 +533,14 @@ struct ProfilePickerSheet: View {
         // Clearing or growing a Kids profile's allowed groups / country filter needs the parent or admin PIN.
         let groupsJson = draftGroupsJson()
         let countriesJson = draftCountriesJson()
+        let clearsGroups = !isKidsProfile || (groupsModified && groupsJson == nil)
+        let clearsCountries = !isKidsProfile || (countriesModified && countriesJson == nil)
         let widensKidsScope = ProfileController.Companion.shared.widensKidsScope(
             existing: existing,
-            allowedGroupsJson: groupsModified ? groupsJson : nil,
-            countryFilterJson: countriesModified ? countriesJson : nil,
-            clearAllowedGroups: groupsModified && groupsJson == nil,
-            clearCountryFilter: countriesModified && countriesJson == nil
+            allowedGroupsJson: isKidsProfile && groupsModified ? groupsJson : nil,
+            countryFilterJson: isKidsProfile && countriesModified ? countriesJson : nil,
+            clearAllowedGroups: clearsGroups,
+            clearCountryFilter: clearsCountries
         )
         return ProfileController.Companion.shared.manageAuthPinRequired(
             state: st,
@@ -541,12 +554,13 @@ struct ProfilePickerSheet: View {
 
     /// Allowed-groups JSON the editor draft would save (nil = no group restriction).
     private func draftGroupsJson() -> String? {
-        selectedGroups.isEmpty ? nil : Self.encodeStringArrayJson(Array(selectedGroups).sorted())
+        guard isKidsProfile else { return nil }
+        return selectedGroups.isEmpty ? nil : Self.encodeStringArrayJson(Array(selectedGroups).sorted())
     }
 
     /// Country-filter JSON the editor draft would save (nil = no country filter).
     private func draftCountriesJson() -> String? {
-        guard !selectedCountries.isEmpty else { return nil }
+        guard isKidsProfile, !selectedCountries.isEmpty else { return nil }
         return ProfileController.Companion.shared.encodeCountryFilter(
             filter: CountryFilterConfig(
                 allowedCountries: selectedCountries,
@@ -662,17 +676,19 @@ struct ProfilePickerSheet: View {
         Task {
             do {
                 if let editId = editingProfileId {
+                    let clearsGroups = !isKidsProfile || (groupsModified && groupsJson == nil)
+                    let clearsCountries = !isKidsProfile || (countriesModified && countriesJson == nil)
                     _ = try await model.updateProfile(
                         profileId: editId,
                         name: cleanName,
                         avatarColor: avatarColor,
                         isKidsProfile: isKidsProfile,
-                        allowedGroupsJson: groupsModified ? groupsJson : nil,
-                        countryFilterJson: countriesModified ? countriesJson : nil,
+                        allowedGroupsJson: isKidsProfile && groupsModified ? groupsJson : nil,
+                        countryFilterJson: isKidsProfile && countriesModified ? countriesJson : nil,
                         pin: cleanPin.isEmpty ? nil : cleanPin,
                         clearPin: clearPin && cleanPin.isEmpty,
-                        clearAllowedGroups: groupsModified && groupsJson == nil,
-                        clearCountryFilter: countriesModified && countriesJson == nil,
+                        clearAllowedGroups: clearsGroups,
+                        clearCountryFilter: clearsCountries,
                         authPin: editorAuthPinInput.isEmpty ? nil : editorAuthPinInput
                     )
                 } else {

@@ -838,7 +838,7 @@
     <string name="settings_licenses_loading">正在加载…</string>
     <string name="settings_licenses_unavailable">无法加载许可证文本。</string>
     <string name="settings_licenses_scroll_hint">使用上/下键滚动，按返回键回到列表。</string>
-    <string name="settings_privacy_effective">生效日期：2026 年 11 月 25 日</string>
+    <string name="settings_privacy_effective">生效日期：2026 年 12 月 26 日</string>
     <string name="settings_privacy_h1">存储在您设备上的数据</string>
     <string name="settings_privacy_b1">Dialbird 会在您的设备上存储您添加的播放源、频道和节目单信息、关注的球队和频道、提醒、最近观看的频道以及播放偏好设置。录制文件使用您选择的存储位置或 DVR 服务器。Dialbird 还会在本地存储预约计划、家长控制规则和加盐 PIN 校验值。您可在“录制”页面删除单个录制文件。服务商凭据和私有流信息仅用于连接您选择的服务。本应用无需注册 Dialbird 账号。</string>
     <string name="settings_privacy_h2">与服务商及 ESPN 的连接</string>
@@ -934,7 +934,7 @@
     <string name="source_saving">正在保存…</string>
     <string name="source_save_and_sync">保存并同步播放源</string>
     <string name="source_err_enter_name">请输入播放源名称。</string>
-    <string name="source_err_xtream_fields">请输入 HTTPS 服务器地址、用户名和密码。</string>
+    <string name="source_err_xtream_fields">请输入服务器地址、用户名和密码。</string>
     <string name="source_err_xtream_backup">请输入 HTTPS 备用服务器地址。</string>
     <string name="source_err_stalker_fields">请输入 HTTPS 门户地址以及服务商注册的六组 MAC 地址。</string>
     <string name="source_err_stalker_optional">请检查可选登录信息和 XMLTV 地址（含凭据的地址请使用 HTTPS）。</string>

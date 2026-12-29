@@ -517,7 +517,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
     onToggleFavorite: (ChannelEntity) -> Unit,
     allowListPreview: Boolean,
     onChooseReplay: (ChannelEntity, FocusRequester) -> Unit,
-    onOpenChannelContext: (ChannelEntity) -> Unit,
+    onOpenChannelContext: (ChannelEntity, FocusRequester) -> Unit,
 ) {
     val listPreviewController = remember { ChannelListPreviewController() }
     val canShowListPreview = allowListPreview && GuideAutoPreviewPolicy.canShowInlinePreview(
@@ -597,7 +597,7 @@ internal fun ColumnScope.TvGuideChannelListBody(
                         )
                     },
                     onToggleFavorite = { onToggleFavorite(ch) },
-                    onLongClick = { onOpenChannelContext(ch) },
+                    onLongClick = { onOpenChannelContext(ch, rowFocus) },
                     onClick = {
                         if (showReplaysOnly) {
                             if (progs.isNotEmpty()) onChooseReplay(ch, rowFocus)

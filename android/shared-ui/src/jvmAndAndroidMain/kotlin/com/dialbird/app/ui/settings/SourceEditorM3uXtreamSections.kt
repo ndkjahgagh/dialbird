@@ -262,9 +262,16 @@ internal fun validateXtreamSourceInputs(form: SourceEditorFormState): StringReso
     if (!StreamUrlResolver.isSafeHttpUrl(base) || form.xtreamUser.isBlank() || form.xtreamPass.isBlank()) {
         return Res.string.source_err_xtream_fields
     }
+    val strictHttps = StreamUrlResolver.isStrictHttpsCredentialsEnabled()
+    if (strictHttps && !base.startsWith("https://", ignoreCase = true)) {
+        return Res.string.err_provider_requires_https
+    }
     val mirrorCandidates = parseXtreamMirrorInputs(form.xtreamMirrors)
     if (mirrorCandidates.any { !StreamUrlResolver.isSafeHttpUrl(it) }) {
         return Res.string.source_err_xtream_backup
+    }
+    if (strictHttps && mirrorCandidates.any { !it.startsWith("https://", ignoreCase = true) }) {
+        return Res.string.err_provider_requires_https
     }
     if (form.xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(form.xmltvUrl.trim())) {
         return Res.string.source_err_xmltv_http

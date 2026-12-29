@@ -20,7 +20,12 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
+
+
+EXIT_VERIFICATION_ERROR = 2
+EXIT_DOWNLOAD_ERROR = 3
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -66,11 +71,10 @@ def verify_library_bytes(
         if marker.lower() in lower:
             raise ValueError(f"{filename}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}")
     if filename.lower().startswith("libmpv"):
-        feat_match = ENABLED_FEATURES_RE.search(data)
-        if feat_match and "gpl" in feat_match.group(1).decode("latin1", "ignore").split():
-            raise ValueError(f"{filename}: forbidden mpv 'gpl' feature token found")
-        cfg_match = MPV_CONFIGURATION_RE.search(data)
-        if cfg_match is None or b"-Dgpl=false" not in cfg_match.group(1):
+        for feat_match in ENABLED_FEATURES_RE.finditer(data):
+            if "gpl" in feat_match.group(1).decode("latin1", "ignore").split():
+                raise ValueError(f"{filename}: forbidden mpv 'gpl' feature token found")
+        if not any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)):
             raise ValueError(f"{filename}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
 
 
@@ -82,6 +86,10 @@ def is_output_dir_verified(
     if not output_dir.is_dir():
         return False
     expected = {item["filename"]: item for item in pin["native_libraries"]}
+    # Reject any unexpected files, symlinks, or directories (e.g. rogue/stale *.so*).
+    for entry in output_dir.iterdir():
+        if entry.name not in expected:
+            return False
     for filename, item in expected.items():
         candidate = output_dir / filename
         if not candidate.is_file() or candidate.is_symlink():
@@ -130,34 +138,40 @@ def provision_from_portable(
 
     expected_libs = {item["filename"]: item for item in pin["native_libraries"]}
     extracted: dict[str, bytes] = {}
-    with tarfile.open(portable_tar_gz, "r:gz") as archive:
-        for member in archive.getmembers():
-            if not member.name.startswith(PORTABLE_RESOURCE_PREFIX):
-                continue
-            rel = member.name[len(PORTABLE_RESOURCE_PREFIX):]
-            if "/" in rel or rel not in expected_libs:
-                continue
-            if not member.isfile():
-                raise ValueError(f"Expected regular file for {member.name}")
-            if rel in extracted:
-                raise ValueError(f"Duplicate library entry {rel} in portable archive")
-            stream = archive.extractfile(member)
-            if stream is None:
-                raise ValueError(f"Could not extract {member.name}")
-            data = stream.read()
-            item = expected_libs[rel]
-            verify_library_bytes(data, rel, item["size_bytes"], item["sha256"], markers)
-            extracted[rel] = data
+    try:
+        with tarfile.open(portable_tar_gz, "r:gz") as archive:
+            for member in archive.getmembers():
+                if not member.name.startswith(PORTABLE_RESOURCE_PREFIX):
+                    continue
+                rel = member.name[len(PORTABLE_RESOURCE_PREFIX):]
+                if "/" in rel or rel not in expected_libs:
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"Expected regular file for {member.name}")
+                if rel in extracted:
+                    raise ValueError(f"Duplicate library entry {rel} in portable archive")
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise ValueError(f"Could not extract {member.name}")
+                data = stream.read()
+                item = expected_libs[rel]
+                verify_library_bytes(data, rel, item["size_bytes"], item["sha256"], markers)
+                extracted[rel] = data
+    except tarfile.TarError as exc:
+        raise ValueError(f"Corrupt or unreadable Linux portable tarball {portable_tar_gz}: {exc}") from exc
 
     missing = sorted(set(expected_libs) - set(extracted))
     if missing:
         raise ValueError(f"Portable tarball missing pinned Linux libraries: {missing}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Remove any stale .so files not in the pinned closure.
-    for existing in list(output_dir.glob("*.so*")):
+    # Remove any unexpected files, symlinks, or subdirectories not in the pinned closure.
+    for existing in list(output_dir.iterdir()):
         if existing.name not in expected_libs:
-            existing.unlink()
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
 
     staged: list[Path] = []
     for filename in sorted(extracted):
@@ -169,9 +183,19 @@ def provision_from_portable(
     return staged
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS redirect to {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download_file(url: str, dest: Path) -> None:
+    if not url.lower().startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS download URL: {url!r}")
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "Dialbird-Linux-LGPL-Provisioner/1.0"})
-    with urllib.request.urlopen(req, timeout=180) as response, dest.open("wb") as out:
+    with opener.open(req, timeout=180) as response, dest.open("wb") as out:
         shutil.copyfileobj(response, out, length=1 << 20)
 
 
@@ -225,6 +249,12 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        print(f"ERROR (download): {exc}", file=sys.stderr)
+        raise SystemExit(EXIT_DOWNLOAD_ERROR)
+    except (ValueError, json.JSONDecodeError, KeyError, FileNotFoundError) as exc:
+        print(f"ERROR (verification): {exc}", file=sys.stderr)
+        raise SystemExit(EXIT_VERIFICATION_ERROR)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

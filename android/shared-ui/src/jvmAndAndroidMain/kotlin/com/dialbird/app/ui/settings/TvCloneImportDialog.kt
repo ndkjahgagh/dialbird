@@ -250,13 +250,15 @@ fun TvCloneImportDialog(
                             pin = ""
                             statusText = msg
                         }.onFailure { error ->
-                            val reason = when (error) {
-                                is IllegalStateException,
-                                is com.dialbird.app.LocalizedBackupRestoreException,
-                                is com.dialbird.app.data.config.BackupValidationException -> error.message
-                                else -> null
+                            errorText = when (error) {
+                                is com.dialbird.app.data.config.BackupValidationException ->
+                                    localizeBackupValidationError(error, fallbackRes = Res.string.err_backup_invalid_json)
+                                is com.dialbird.app.LocalizedBackupRestoreException ->
+                                    error.message?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
+                                is IllegalStateException ->
+                                    error.message?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
+                                else -> getString(Res.string.tv_clone_err_import_failed)
                             }
-                            errorText = reason?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
                         }
                     }
                 }
@@ -373,6 +375,7 @@ fun TvCloneImportDialog(
                             keyboardType = KeyboardType.Ascii,
                             imeAction = ImeAction.Done,
                         ),
+                        onDone = { if (!pulling && sasEntry.isNotBlank()) verifyTypedSasCode(certHex) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     DialbirdActionPill(

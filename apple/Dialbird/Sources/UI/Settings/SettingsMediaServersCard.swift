@@ -457,7 +457,7 @@ extension SettingsView {
                             _ = model.setOfflineStorageCapGb(gb)
                             model.store.setOfflineMaxStorageGb(gb: Int32(gb))
                         } label: {
-                            DialbirdPill(title: label, isSelected: model.offlineStorageCapGb == gb)
+                            DialbirdPill(title: label, isSelected: Int(st.offlineMaxStorageGb) == gb)
                         }
                         .buttonStyle(.dialbirdPillFocus)
                     }

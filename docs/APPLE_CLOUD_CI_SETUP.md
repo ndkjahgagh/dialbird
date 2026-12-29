@@ -1,6 +1,6 @@
 # Dialbird Apple CI & TestFlight Setup
 
-Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.8.1 / 381`) uses:
+Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.9.1 / 394`) uses:
 - **GitHub Actions Free macOS Runners (`.github/workflows/apple-ci.yml`):** Automated `macos-15` simulator verification on pushes to `main`, `v*` tags, and PRs touching `apple/**` or `android/core-*` (plus manual `workflow_dispatch`), which compiles `DialbirdCore.xcframework`, runs `Dialbird-iOS` + `Dialbird-tvOS` simulator tests, and uploads to TestFlight when explicitly dispatched with `release_testflight = true`.
 
 ## 1. Automated Verification Without Any Secrets
@@ -21,8 +21,8 @@ Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top S
    - Generate an **App Store Connect API Key** (`App Manager` role) and note its **Key ID**, **Issuer ID**, and download the `.p8` file.
 3. Generate an **Apple Distribution** `.p12` certificate and **App Store** provisioning profiles for `com.dialbird.app` (iOS), `com.dialbird.app` (tvOS), and `com.dialbird.app.TopShelfExtension` (tvOS).
 
-## 3. GitHub Repository Secrets Required for `testflight-release`
-Add these under **GitHub Repository -> Settings -> Secrets and variables -> Actions**:
+## 3. GitHub Environment Secrets Required for `testflight-release`
+Configure a protected GitHub Environment named `testflight-release` (with required reviewers and deployment branches/tags restricted to `main` and `v*`) under **GitHub Repository -> Settings -> Environments -> `testflight-release`**, and add these 9 secrets there (`apple-ci.yml` restricts `testflight-release` to `refs/heads/main` and matching `refs/tags/vX.Y.Z` dispatches):
 
 | Secret | Description |
 | --- | --- |

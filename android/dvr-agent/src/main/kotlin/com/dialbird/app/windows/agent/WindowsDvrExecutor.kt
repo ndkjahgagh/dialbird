@@ -1076,7 +1076,7 @@ class WindowsDvrExecutor(
         @Volatile
         private var activeRecordFinalizationLatch: java.util.concurrent.CountDownLatch? = null
 
-        /** M161: Registers a finalization latch in `--record` mode so SIGTERM waits briefly for playlist/DB close. */
+        /** M161: Registers a finalization latch in `--record` / `--recover` mode so SIGTERM waits briefly for playlist/DB close. */
         internal fun registerRecordFinalizationLatch(latch: java.util.concurrent.CountDownLatch) {
             activeRecordFinalizationLatch = latch
             ensureShutdownHookRegistered()

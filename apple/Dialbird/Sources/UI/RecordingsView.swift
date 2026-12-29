@@ -383,7 +383,11 @@ struct RecordingsView: View {
                                       model.canAccessCompanionRecording(item) else { return }
                                 let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
                                 let partUrls = (0..<totalParts).compactMap { idx in
-                                    model.companionClient.playbackLoopbackUrl(recordingId: item.id, partIndex: idx)
+                                    model.companionClient.playbackLoopbackUrl(
+                                        recordingId: item.id,
+                                        partIndex: idx,
+                                        expectedServer: server
+                                    )
                                 }
                                 guard !partUrls.isEmpty else {
                                     model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
@@ -634,7 +638,11 @@ struct RecordingsView: View {
                                     companionItem: nil,
                                     dispatcharrRecording: freshRec,
                                     dispatcharrSession: session,
-                                    headers: hdrs
+                                    headers: hdrs,
+                                    allowPrivateLan: SavedRecordingTarget.shouldAllowPrivateLan(
+                                        url: url,
+                                        dispatcharrSession: session
+                                    )
                                 )
                             } else if !Task.isCancelled && model.recordingsState.activeProfile.id == requestedProfileId {
                                 model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)

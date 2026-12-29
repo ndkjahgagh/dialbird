@@ -145,7 +145,7 @@ extension PlayerOverlayView {
                     .buttonStyle(.bordered)
                 }
 
-                if model.isMpvActiveOnPrimarySlot || activeEngine.caseInsensitiveCompare("libmpv") == .orderedSame {
+                if model.isPictureAdjustmentsAvailableOnPrimarySlot || activeEngine.caseInsensitiveCompare("libmpv") == .orderedSame {
                     let pic = st.pictureAdjustments
                     Section(model.loc("player_picture_adjustments_title")) {
                         Toggle(model.loc("player_picture_compare_original"), isOn: Binding(

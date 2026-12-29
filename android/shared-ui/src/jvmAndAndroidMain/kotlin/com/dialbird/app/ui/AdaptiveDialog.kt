@@ -133,7 +133,7 @@ fun AdaptiveDialog(
                 PlatformBackHandler(onBack = onDismissRequest)
             }
             PlatformDialogDecorEffect()
-            if (secure) PlatformDialogWindowEffect()
+            PlatformDialogWindowEffect(secure = secure)
             val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
             val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
             val atEnd = alignEnd && isTv
@@ -756,7 +756,7 @@ fun DialbirdTimePickerDialog(
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     // Dismissing the Android IME can leave a phone in keyboard mode. Keep
     // its touch dial available, just like the calendar in the date picker.
-    val useStepperPicker = remember(isTv) {
+    val useStepperPicker = remember(isTv, isKeyboardMode) {
         isTv || (PlatformSystemInfo.sdkInt == 0 && isKeyboardMode)
     }
     var stepHour by remember(initialHour) { mutableStateOf(initialHour.coerceIn(0, 23)) }
@@ -773,7 +773,7 @@ fun DialbirdTimePickerDialog(
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onDismiss,
-        maxWidth = 380.dp,
+        maxWidth = 420.dp,
         initialFocusRequester = initialFocus,
         footer = {
             FlowRow(
@@ -828,10 +828,11 @@ fun DialbirdTimePickerDialog(
                     fontWeight = FontWeight.Bold,
                     style = com.dialbird.app.ui.theme.TabularTextStyle,
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(hourLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)

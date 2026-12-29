@@ -37,6 +37,7 @@ import com.dialbird.app.ui.LocalAdultSession
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.readBoundedDocumentText
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -330,8 +331,22 @@ internal fun FeedbackDialogContent(
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val deliveryFailedMsg = stringResource(Res.string.feedback_delivery_failed)
+    val isTv = LocalIsTvDevice.current
     val messageFocus = remember { FocusRequester() }
+    val sendFocus = remember { FocusRequester() }
     val closeFocus = remember { FocusRequester() }
+    var wasSending by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sending, caseId, isTv) {
+        if (isTv && caseId.isNotEmpty()) {
+            withFrameNanos { }
+            closeFocus.requestFocusSafely()
+        } else if (isTv && wasSending && !sending) {
+            withFrameNanos { }
+            if (!sendFocus.requestFocusSafely()) messageFocus.requestFocusSafely()
+        }
+        wasSending = sending
+    }
 
     // UI-P1-18: AdaptiveDialogScaffold (border, heading, initial TV focus, single scroll container).
     AdaptiveDialogScaffold(
@@ -355,6 +370,7 @@ internal fun FeedbackDialogContent(
                         selected = true,
                         accentTint = DialbirdGold,
                         enabled = !sending && meaningful,
+                        focusRequester = sendFocus,
                     ) {
                         if (sending) return@DialbirdActionPill
                         val freshMatchers = compileActiveSecretMatchers()

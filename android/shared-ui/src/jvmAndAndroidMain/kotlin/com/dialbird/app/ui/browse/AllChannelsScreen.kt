@@ -164,10 +164,12 @@ fun AllChannelsScreen(
     val noFilterNeeded = filterKey.query.isBlank() && !filterKey.favoritesOnly &&
         (filterKey.showUnhealthyFeeds || filterKey.unhealthyChannelIds.isEmpty())
     fun unfiltered() = DirectoryResult(filterKey.baseChannels, viewModel.visiblePositions(filterKey.baseChannels), filterKey)
-    var filterState by remember(state.activeProfile.id, state.effectiveParentRules, state.visibleChannels) {
+    // Key teardown strictly on profile/parental rules so visibleChannels updates keep the previous
+    // filtered result mounted during async recomputation instead of flashing empty and dropping TV focus.
+    var filterState by remember(state.activeProfile.id, state.effectiveParentRules) {
         mutableStateOf(if (noFilterNeeded) unfiltered() else DirectoryResult(emptyList(), emptyMap(), null))
     }
-    LaunchedEffect(state.activeProfile.id, filterKey) {
+    LaunchedEffect(state.activeProfile.id, state.effectiveParentRules, filterKey) {
         if (filterState.key == filterKey) return@LaunchedEffect
         if (noFilterNeeded) {
             filterState = unfiltered()
@@ -203,13 +205,14 @@ fun AllChannelsScreen(
             DirectoryResult(channels, resultPositions, filterKey)
         }
     }
-    val filtered = filterState.channels
-    val isFilteringInFlight = filterState.key != filterKey
+    val activeFilterState = if (noFilterNeeded) remember(filterKey, viewModel) { unfiltered() } else filterState
+    val filtered = activeFilterState.channels
+    val isFilteringInFlight = activeFilterState.key != filterKey
 
     val listState = rememberLazyGridState()
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
-    val targetChannelId = state.lastReturnedChannelId?.takeIf { it in filterState.positions } ?: filtered.firstOrNull()?.channelId
-    val targetListIndex = targetChannelId?.let(filterState.positions::get) ?: -1
+    val targetChannelId = state.lastReturnedChannelId?.takeIf { it in activeFilterState.positions } ?: filtered.firstOrNull()?.channelId
+    val targetListIndex = targetChannelId?.let(activeFilterState.positions::get) ?: -1
     val targetFocusRequester = remember { FocusRequester() }
     val filterPillFocusRequester = remember { FocusRequester() }
     val allPreviewController = remember { ChannelListPreviewController() }
@@ -255,7 +258,7 @@ fun AllChannelsScreen(
         autoPreviewEnabled = state.autoPreviewInGuide,
         isTvDevice = state.isTvDevice,
         controller = allPreviewController,
-        positions = filterState.positions,
+        positions = activeFilterState.positions,
     )
 
     RestoreChannelFocusEffect(
@@ -405,7 +408,7 @@ fun AllChannelsScreen(
             }
 
             // Until the first filtered list is ready, a running preview would look like a channel that is not listed.
-            if (toolbarHeight > 0.dp && filterState.key != null) ChannelListPreviewSection(
+            if (toolbarHeight > 0.dp && activeFilterState.key != null) ChannelListPreviewSection(
                 layoutAllowsPreview = allowPreview,
                 state = state,
                 viewModel = viewModel,
@@ -422,7 +425,7 @@ fun AllChannelsScreen(
                 onRestoreFocusAfterStop = {
                     restoreChannelOrFallbackFocus(targetFocusRequester, filterPillFocusRequester)
                 },
-                positions = filterState.positions,
+                positions = activeFilterState.positions,
             )
 
             if ((!state.hasLoadedCatalog || isFilteringInFlight) && filtered.isEmpty() && shelfCount == 0) {

@@ -75,6 +75,7 @@ struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var name = ""
     @State private var type: SourceType = .xtream
     @State private var classificationMode: ClassificationMode = .rawProviderSmartFilter
@@ -546,6 +547,26 @@ struct SourcesManagerSheet: View {
                 guard !udpxyLoaded else { return }
                 udpxyLoaded = true
                 udpxyField = model.store.getUdpxyBaseUrl()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
+                    passField = ""
+                    dispatcharrLogin.xcPassword = ""
+                    dispatcharrLogin.apiPassword = ""
+                    dispatcharrLogin.token = ""
+                    exportHeaderValueField = ""
+                    portalIdentity.signature = ""
+                }
+            }
+            .onChange(of: restricted) { _, locked in
+                if locked {
+                    passField = ""
+                    dispatcharrLogin.xcPassword = ""
+                    dispatcharrLogin.apiPassword = ""
+                    dispatcharrLogin.token = ""
+                    exportHeaderValueField = ""
+                    portalIdentity.signature = ""
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

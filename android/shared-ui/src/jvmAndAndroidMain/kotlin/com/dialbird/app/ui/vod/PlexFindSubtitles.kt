@@ -29,10 +29,12 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vm.PlexController.SubtitleOffer
 import com.dialbird.shared.ui.generated.resources.*
@@ -109,8 +111,14 @@ internal fun PlexFindSubtitles(
     onAdded: (PlexMediaItem, Long) -> Unit,
 ) = key(item.ratingKey, partId, revision) {
     var open by remember { mutableStateOf(false) }
+    val triggerFocus = remember { FocusRequester() }
     val title = stringResource(Res.string.plex_sub_find)
-    DialbirdActionPill(label = title, onClick = { open = true })
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = open,
+        restoreTarget = triggerFocus,
+        enabled = LocalIsTvDevice.current,
+    )
+    DialbirdActionPill(label = title, focusRequester = triggerFocus, onClick = { open = true })
     if (open) {
         PlexSubtitleDialogCore(
             title = title,

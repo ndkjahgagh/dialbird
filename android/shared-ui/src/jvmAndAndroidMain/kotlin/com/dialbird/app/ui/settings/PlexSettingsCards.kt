@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,11 +24,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -54,7 +55,6 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.config.PlexSubtitlePolicy
-import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.plex.PlexHomeUser
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.AdaptiveDialogScaffold
@@ -62,6 +62,7 @@ import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -764,6 +765,7 @@ internal fun PlexAvSettingsCard(
                 )
             }
             FlowRow(
+                modifier = Modifier.selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -833,16 +835,8 @@ internal fun PlexSignInSettingsDialog(
         }
     }
 
-    // Offload QR matrix generation to Dispatchers.Default so TV/desktop UI frames never stutter.
-    val qrMatrix by produceState<QrMatrix?>(initialValue = null, state.plex.pinLinkUrl) {
-        val url = state.plex.pinLinkUrl
-        value = if (url.isNotBlank()) {
-            withContext(Dispatchers.Default) {
-                viewModel.generateQrMatrix(url, 220)
-            }
-        } else {
-            null
-        }
+    val qrMatrixProvider = remember(viewModel) {
+        { url: String -> viewModel.generateQrMatrix(url, 220) }
     }
 
     AdaptiveDialogScaffold(
@@ -860,7 +854,7 @@ internal fun PlexSignInSettingsDialog(
         ) {
             PlexQuickSignInCard(
                 plex = state.plex,
-                qrMatrixProvider = { url -> if (url == state.plex.pinLinkUrl) qrMatrix else null },
+                qrMatrixProvider = qrMatrixProvider,
                 onStartPinAuth = viewModel.plex::startPinAuth,
                 onCancelPinAuth = viewModel.plex::cancelAuth,
                 onConfigureManualServer = { url, token, name, machineId ->
@@ -888,6 +882,7 @@ internal fun PlexHomeUserSwitcherDialog(
     val firstUserFocus = remember { FocusRequester() }
     val focusRestore = rememberTvFocusRestoreScope()
     var busy by remember { mutableStateOf(false) }
+    var wasBusy by remember { mutableStateOf(false) }
     var pendingPinUser by remember { mutableStateOf<PlexHomeUser?>(null) }
 
     // Reconcile pendingPinUser if users changes while the PIN overlay is open.
@@ -896,6 +891,17 @@ internal fun PlexHomeUserSwitcherDialog(
         if (users.none { it.uuid.equals(pending.uuid, ignoreCase = true) }) {
             pendingPinUser = null
         }
+    }
+
+    LaunchedEffect(busy, isTv) {
+        if (wasBusy && !busy && isTv && pendingPinUser == null) {
+            withFrameNanos { }
+            val target = focusRestore.restoreTarget()
+            if (target?.requestFocusSafely() != true) {
+                firstUserFocus.requestFocusSafely()
+            }
+        }
+        wasBusy = busy
     }
 
     RestoreFocusOnOverlayDismiss(
@@ -949,6 +955,7 @@ internal fun PlexHomeUserSwitcherDialog(
                             if (index == 0) focusRestore.record(firstUserFocus) else focusRestore.mark(userKey)
                             pendingPinUser = user
                         } else {
+                            if (index == 0) focusRestore.record(firstUserFocus) else focusRestore.mark(userKey)
                             busy = true
                             scope.launch {
                                 try {

@@ -30,12 +30,19 @@ checkout kunai974/libmpv-android-lgpl a6bce1d7038a3f0cb58c64f784234c70a632d582 p
 checkout mpv-player/mpv 41f6a645068483470267271e1d09966ca3b9f413 mpv
 checkout FFmpeg/FFmpeg bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa ffmpeg
 
-aar="$android/app/libs/libmpv-lgpl-0.41.0-3.aar"
+read -r aar_filename aar_sha256 aar_repo aar_tag < <(
+    python3 -B -c '
+import json, pathlib, sys
+inv = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["aar_artifact"]
+print(inv["filename"], inv["sha256"], inv["recipe_repo"], inv["recipe_tag"])
+' "$android/app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json"
+)
+aar="$android/app/libs/$aar_filename"
 if [[ ! -f "$aar" ]]; then
     aar="$work/libmpv.aar"
-    curl -fL --retry 3 -o "$aar" https://github.com/kunai974/libmpv-android-lgpl/releases/download/aar-0.41.0-3/libmpv-lgpl-0.41.0-3.aar
+    curl --proto '=https' --proto-redir '=https' -fL --retry 3 -o "$aar" "${aar_repo}/releases/download/${aar_tag}/${aar_filename}"
 fi
-printf '%s  %s\n' f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab "$aar" | sha256sum -c -
+printf '%s  %s\n' "$aar_sha256" "$aar" | sha256sum -c -
 for name in libmpv.so libavcodec.so; do
     unzip -p "$aar" "jni/armeabi-v7a/$name" > "reference/$name"
 done
@@ -89,7 +96,16 @@ cp "$build/libass.so" result/
     -o result/libasskt.so
 
 expected_libs=(libass.so libasskt.so libc++_shared.so libdovi_android.so libplayer.so)
-forbidden_re='(--enable-gpl|--enable-nonfree|-Dgpl=true|libx264|x264_encoder_open|libx265|x265_encoder_open|librubberband|rubberband_new|libfdk_aac|aacEncoder_Open|fdk-aac|libdvdcss|dvdcss_open|libvidstab|libxvid|libdavs2|libxavs2|libfrei0r|This build of mpv is licensed under the GPL)'
+forbidden_re="$(
+    python3 -B -c '
+import json, pathlib, re, sys
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+markers = cfg["forbidden_gpl_markers"]
+if not markers:
+    raise SystemExit("Empty forbidden_gpl_markers")
+print("(" + "|".join(re.escape(m) for m in markers) + ")")
+' "$android/scripts/gpl-prohibited-markers.json"
+)"
 
 for name in "${expected_libs[@]}"; do
     file="result/$name"

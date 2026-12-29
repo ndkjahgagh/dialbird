@@ -884,7 +884,7 @@
     <string name="settings_licenses_loading">Cargando…</string>
     <string name="settings_licenses_unavailable">Texto de la licencia no disponible.</string>
     <string name="settings_licenses_scroll_hint">Usa Arriba/Abajo para desplazarte. Pulsa Atrás para volver a la lista.</string>
-    <string name="settings_privacy_effective">Vigente desde el 25 de noviembre de 2026</string>
+    <string name="settings_privacy_effective">Vigente desde el 26 de diciembre de 2026</string>
     <string name="settings_privacy_h1">Datos almacenados en tu dispositivo</string>
     <string name="settings_privacy_b1">Dialbird guarda en tu dispositivo las fuentes que agregas, la información de canales y guía, equipos y canales favoritos, recordatorios, canales recientes y preferencias de reproducción. Las grabaciones se guardan en el almacenamiento o servidor DVR que elijas. Dialbird también guarda localmente las programaciones, las reglas parentales y un verificador de PIN con sal. Elimina grabaciones individuales desde Grabaciones. Las credenciales del proveedor y los datos de transmisión privados se usan para conectar con tus servicios elegidos. La app no requiere una cuenta de Dialbird.</string>
     <string name="settings_privacy_h2">Conexiones con proveedores y ESPN</string>
@@ -980,7 +980,7 @@
     <string name="source_saving">Guardando…</string>
     <string name="source_save_and_sync">Guardar y sincronizar fuente</string>
     <string name="source_err_enter_name">Ingresa un nombre de fuente.</string>
-    <string name="source_err_xtream_fields">Ingresa una URL de servidor HTTPS, usuario y contraseña.</string>
+    <string name="source_err_xtream_fields">Ingresa una URL de servidor, usuario y contraseña.</string>
     <string name="source_err_xtream_backup">Ingresa una URL de servidor de respaldo HTTPS.</string>
     <string name="source_err_stalker_fields">Ingresa una URL de portal HTTPS y la dirección MAC de seis pares registrada por tu proveedor.</string>
     <string name="source_err_stalker_optional">Revisa el acceso opcional y la URL XMLTV (usa HTTPS si incluye credenciales).</string>

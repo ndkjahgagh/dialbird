@@ -884,7 +884,7 @@
     <string name="settings_licenses_loading">Carregando…</string>
     <string name="settings_licenses_unavailable">Texto da licença indisponível.</string>
     <string name="settings_licenses_scroll_hint">Use Cima/Baixo para rolar. Pressione Voltar para retornar à lista.</string>
-    <string name="settings_privacy_effective">Em vigor desde 25 de novembro de 2026</string>
+    <string name="settings_privacy_effective">Em vigor desde 26 de dezembro de 2026</string>
     <string name="settings_privacy_h1">Dados armazenados no seu dispositivo</string>
     <string name="settings_privacy_b1">O Dialbird armazena no seu dispositivo as fontes adicionadas, informações de canais e guia, times e canais favoritos, lembretes, canais recentes e preferências de reprodução. As gravações usam o armazenamento ou servidor DVR que você escolher. O Dialbird também guarda localmente os agendamentos, as regras parentais e um verificador de PIN com salt. Exclua gravações individuais em Gravações. Credenciais do provedor e detalhes privados de stream são usados para conectar aos serviços escolhidos. O aplicativo não exige conta do Dialbird.</string>
     <string name="settings_privacy_h2">Conexões com provedores e ESPN</string>
@@ -980,7 +980,7 @@
     <string name="source_saving">Salvando…</string>
     <string name="source_save_and_sync">Salvar e sincronizar fonte</string>
     <string name="source_err_enter_name">Informe um nome para a fonte.</string>
-    <string name="source_err_xtream_fields">Informe uma URL HTTPS do servidor, usuário e senha.</string>
+    <string name="source_err_xtream_fields">Informe uma URL do servidor, usuário e senha.</string>
     <string name="source_err_xtream_backup">Informe uma URL HTTPS para o servidor reserva.</string>
     <string name="source_err_stalker_fields">Informe uma URL HTTPS do portal e o MAC de seis pares registrado pelo provedor.</string>
     <string name="source_err_stalker_optional">Verifique o login opcional e a URL XMLTV (use HTTPS para URLs com credenciais).</string>

@@ -388,8 +388,11 @@ internal fun DesktopPopOutWindows(
     onPromoteFromWorkspace: (Int) -> Unit,
     onPromoteFromTile: (Int) -> Unit,
     onShowVolumeOsd: (Float) -> Unit,
+    suppressed: Boolean = false,
+    acceptsInput: () -> Boolean = { true },
 ) {
     fun handleKeys(fullscreen: DesktopFullscreenToggleState, event: KeyEvent, tile: Int? = null): Boolean {
+        if (suppressed || !acceptsInput()) return false
         if (fullscreen.handleKeyEvent(event)) return true
         if (event.isShiftPressed && !event.isAltPressed && (event.isCtrlPressed || (Platform.isMac() && event.isMetaPressed))) {
             val returnKey = if (tile == null) Key.M else listOf(Key.One, Key.Two, Key.Three, Key.Four).getOrNull(tile)
@@ -416,7 +419,8 @@ internal fun DesktopPopOutWindows(
         }
     }
 
-    if (popOutMultiViewWorkspace &&
+    if (!suppressed &&
+        popOutMultiViewWorkspace &&
         uiState.activeSection == NavSection.MULTI_VIEW &&
         !uiState.singlePlayer.isSinglePlayerOpen &&
         uiState.multiView.tileChannels.isNotEmpty()
@@ -465,10 +469,11 @@ internal fun DesktopPopOutWindows(
                             poppedOutTileIndices = poppedOutTileIndices,
                             desktopStrings = activeDesktopStrings,
                             onReturnTile = onReturnTile,
-                            onFocusTile = { store.focusMultiViewTile(it) },
-                            onPromoteTile = onPromoteFromWorkspace,
+                            onFocusTile = { if (!suppressed && acceptsInput()) store.focusMultiViewTile(it) },
+                            onPromoteTile = { if (!suppressed && acceptsInput()) onPromoteFromWorkspace(it) },
                             onScrollVolume = { deltaY ->
-                                adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(onShowVolumeOsd)
+                                if (suppressed || !acceptsInput()) null
+                                else adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(onShowVolumeOsd)
                             },
                             volumeOsdPercent = volumeOsdPercent,
                         )
@@ -478,7 +483,7 @@ internal fun DesktopPopOutWindows(
         }
     }
 
-    if (!uiState.singlePlayer.isSinglePlayerOpen && uiState.activeSection == NavSection.MULTI_VIEW) {
+    if (!suppressed && !uiState.singlePlayer.isSinglePlayerOpen && uiState.activeSection == NavSection.MULTI_VIEW) {
         for (tileIdx in poppedOutTileIndices.sorted()) {
             val channel = uiState.multiView.tileChannels.getOrNull(tileIdx) ?: continue
             key(tileIdx) {
@@ -521,10 +526,11 @@ internal fun DesktopPopOutWindows(
                                     slotState = playbackSlots[tileIdx],
                                     playbackEngine = rawPlaybackEngine,
                                     desktopStrings = activeDesktopStrings,
-                                    onFocusAudio = { store.focusMultiViewTile(tileIdx) },
-                                    onPromoteFullscreen = { onPromoteFromTile(tileIdx) },
+                                    onFocusAudio = { if (!suppressed && acceptsInput()) store.focusMultiViewTile(tileIdx) },
+                                    onPromoteFullscreen = { if (!suppressed && acceptsInput()) onPromoteFromTile(tileIdx) },
                                     onScrollVolume = { deltaY ->
-                                        adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(onShowVolumeOsd)
+                                        if (suppressed || !acceptsInput()) null
+                                        else adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(onShowVolumeOsd)
                                     },
                                     volumeOsdPercent = volumeOsdPercent,
                                 )

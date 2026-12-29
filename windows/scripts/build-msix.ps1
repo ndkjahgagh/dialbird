@@ -130,6 +130,9 @@ if ($hasAzureDlib) {
     if (-not (Test-Path -LiteralPath $AzureSigningMetadataPath -PathType Leaf)) {
         throw "REFUSING TO PACKAGE: Azure Artifact Signing metadata JSON not found: $AzureSigningMetadataPath"
     }
+    if (-not $SkipMsixPack -and (-not $PSBoundParameters.ContainsKey("Publisher") -or $Publisher -eq "CN=DialbirdDev")) {
+        throw "REFUSING TO PACKAGE: Azure Artifact Signing cannot auto-sync <Identity Publisher>; pass an explicit non-dev -Publisher matching your Azure Artifact Signing certificate Subject DN."
+    }
 }
 if ($SkipMsixPack -and [string]::IsNullOrWhiteSpace($OutputPortableZipPath)) {
     throw "REFUSING TO PACKAGE: -SkipMsixPack requires -OutputPortableZipPath."

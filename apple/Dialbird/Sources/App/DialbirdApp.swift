@@ -11,14 +11,11 @@ final class DialbirdAppDelegate: NSObject, UIApplicationDelegate {
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
-        if let model = AppModel.running {
-            model.vodDownloadManager.handleBackgroundSessionEvents(
-                identifier: identifier,
-                completionHandler: completionHandler
-            )
-        } else {
-            completionHandler()
-        }
+        let manager = AppModel.running?.vodDownloadManager ?? AppleVodDownloadManager.shared
+        manager.handleBackgroundSessionEvents(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
     }
     #endif
 }

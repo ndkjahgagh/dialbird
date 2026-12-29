@@ -20,6 +20,7 @@ import com.dialbird.app.R
 import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.recording.PlexSmbUri
+import com.dialbird.app.recording.StreamCapacity
 import kotlin.math.roundToInt
 
 /**
@@ -128,6 +129,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             config = updatedConfig.copy(audioGainPercent = currentSlot.audioGainPercent),
             isLiveContent = isLive,
             aspectMode = savedAspect,
+            channelId = channelId,
         )
         if (isMultiView) rebuilt.gridAudio.requestedVolume = slot.gridAudio.requestedVolume
         rebuilt.automaticSoftwareRetry = automaticSoftwareRetry && updatedConfig.videoDecoderMode == VideoDecoderMode.SOFTWARE
@@ -196,6 +198,13 @@ internal fun IptvPlayerPool.ext_scheduleBlackScreenWatchdog(slot: ManagedSlot) {
             s.renderedChannel.value = null
             s.audioConfirmed = false
             s.player.volume = 0f
+            s.transport?.retire()
+            s.transport = null
+            s.activeSmbProxyUrl?.let { proxyUrl ->
+                s.activeSmbProxyUrl = null
+                revokeSmbLoopbackUrl(proxyUrl)
+            }
+            StreamCapacity.device.release(s)
             notifySlotError(s.slotIndex, PlaybackErrorCode.UNAVAILABLE, ex.localizedMessage)
             onPlayerError?.invoke(s.slotIndex, ex, false)
         },
@@ -641,6 +650,13 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (playbackState == Player.STATE_ENDED) {
                 managed.zapDecoders.end()
                 cancelBlackScreenWatchdog(managed)
+                managed.transport?.retire()
+                managed.transport = null
+                managed.activeSmbProxyUrl?.let { proxyUrl ->
+                    managed.activeSmbProxyUrl = null
+                    revokeSmbLoopbackUrl(proxyUrl)
+                }
+                StreamCapacity.device.release(managed)
                 // RC-05: If non-live VOD ends at position ~0 without rendering a single frame
                 // (e.g. end-indexed MP4 on a server ignoring Range requests), surface an actionable error.
                 if (!managed.isLiveStream &&
@@ -853,6 +869,13 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             managed.renderedChannel.value = null
             managed.audioConfirmed = false
             player.volume = 0f
+            managed.transport?.retire()
+            managed.transport = null
+            managed.activeSmbProxyUrl?.let { proxyUrl ->
+                managed.activeSmbProxyUrl = null
+                revokeSmbLoopbackUrl(proxyUrl)
+            }
+            StreamCapacity.device.release(managed)
             notifySlotError(slotIndex, classifyErrorCode(error, isMultiView = managed.isMultiViewMode), error.localizedMessage)
             onPlayerError?.invoke(slotIndex, error, isCodecResourceExhausted(error, isMultiView = managed.isMultiViewMode))
         }

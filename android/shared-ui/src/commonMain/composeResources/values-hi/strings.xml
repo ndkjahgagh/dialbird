@@ -861,7 +861,7 @@
     <string name="settings_licenses_loading">लोड हो रहा है…</string>
     <string name="settings_licenses_unavailable">लाइसेंस टेक्स्ट उपलब्ध नहीं है।</string>
     <string name="settings_licenses_scroll_hint">स्क्रॉल करने के लिए ऊपर/नीचे का उपयोग करें। सूची पर लौटने के लिए वापस दबाएँ।</string>
-    <string name="settings_privacy_effective">प्रभावी तिथि: 25 नवंबर 2026</string>
+    <string name="settings_privacy_effective">प्रभावी तिथि: 26 दिसंबर 2026</string>
     <string name="settings_privacy_h1">आपके डिवाइस पर सहेजा गया डेटा</string>
     <string name="settings_privacy_b1">Dialbird आपके द्वारा जोड़े गए स्रोत, चैनल और गाइड जानकारी, पसंदीदा टीमें और चैनल, रिमाइंडर, हाल के चैनल तथा प्लेबैक प्राथमिकताएँ आपके डिवाइस पर सहेजता है। रिकॉर्डिंग आपके चुने हुए स्टोरेज या DVR सर्वर पर सहेजी जाती हैं। Dialbird शेड्यूल, पैरेंटल नियम और सॉल्टेड PIN सत्यापनकर्ता स्थानीय रूप से भी सहेजता है। व्यक्तिगत रिकॉर्डिंग को रिकॉर्डिंग अनुभाग से हटाएँ। प्रदाता क्रेडेंशियल और निजी स्ट्रीम विवरण आपकी चुनी हुई सेवाओं से कनेक्ट करने के लिए उपयोग किए जाते हैं। इस ऐप के लिए Dialbird खाते की आवश्यकता नहीं है।</string>
     <string name="settings_privacy_h2">प्रदाताओं और ESPN से कनेक्शन</string>
@@ -957,7 +957,7 @@
     <string name="source_saving">सहेजा जा रहा है…</string>
     <string name="source_save_and_sync">स्रोत सहेजें और सिंक करें</string>
     <string name="source_err_enter_name">स्रोत का नाम दर्ज करें।</string>
-    <string name="source_err_xtream_fields">HTTPS सर्वर URL, उपयोगकर्ता नाम और पासवर्ड दर्ज करें।</string>
+    <string name="source_err_xtream_fields">सर्वर URL, उपयोगकर्ता नाम और पासवर्ड दर्ज करें।</string>
     <string name="source_err_xtream_backup">HTTPS बैकअप सर्वर URL दर्ज करें।</string>
     <string name="source_err_stalker_fields">HTTPS पोर्टल URL और अपने प्रदाता द्वारा पंजीकृत छह-जोड़ी MAC दर्ज करें।</string>
     <string name="source_err_stalker_optional">वैकल्पिक लॉगिन और XMLTV URL जाँचें (क्रेडेंशियल वाले URL के लिए HTTPS उपयोग करें)।</string>

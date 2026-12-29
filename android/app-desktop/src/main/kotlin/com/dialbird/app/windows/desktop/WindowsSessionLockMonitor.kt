@@ -252,24 +252,7 @@ internal class WindowsSessionLockMonitor private constructor(
                 .start()
         },
         private val shutdownTimeoutMs: Long = 250L,
-        private val resolveSessionPath: () -> String? = {
-            // Ask login1 for *this process*, independent of session numbering/escaping.
-            runCatching {
-                val proc = ProcessBuilder("gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
-                    "--object-path", "/org/freedesktop/login1", "--method",
-                    "org.freedesktop.login1.Manager.GetSessionByPID", ProcessHandle.current().pid().toString())
-                    .redirectError(ProcessBuilder.Redirect.DISCARD).start()
-                try {
-                    if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
-                        proc.inputStream.bufferedReader().use { reader ->
-                            Regex("/org/freedesktop/login1/session/[A-Za-z0-9_]+").find(reader.readText())?.value
-                        }
-                    } else null
-                } finally {
-                    if (proc.isAlive) proc.destroyForcibly()
-                }
-            }.getOrNull()
-        },
+        private val resolveSessionPath: () -> String? = { resolveLinuxLoginSessionPath() },
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         private val processes = CopyOnWriteArrayList<Process>()
@@ -281,7 +264,12 @@ internal class WindowsSessionLockMonitor private constructor(
                 loginSession = true,
                 commandCandidates = listOf(
                     listOf("gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"),
-                    listOf("dbus-monitor", "--system", "type='signal',interface='org.freedesktop.login1.Session'"),
+                    listOf(
+                        "dbus-monitor",
+                        "--system",
+                        "type='signal',interface='org.freedesktop.login1.Session'",
+                        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.login1.Session'",
+                    ),
                 ),
             )
             spawnWatcher(
@@ -295,6 +283,9 @@ internal class WindowsSessionLockMonitor private constructor(
 
         private fun spawnWatcher(name: String, commandCandidates: List<List<String>>, loginSession: Boolean = false) {
             val t = Thread({
+                // DSK-17: Resolve the current user's login1 session path (supporting systemd --user scopes,
+                // dbus-send, XDG_SESSION_ID, and /run/systemd/users/<uid> for dbus-monitor-only hosts).
+                // Keep session-path scoping mandatory so other users' system-bus signals are never trusted.
                 val path = if (loginSession) resolveSessionPath() else null
                 if (loginSession && path == null) return@Thread
                 for (cmd in commandCandidates) {
@@ -338,6 +329,207 @@ internal class WindowsSessionLockMonitor private constructor(
                 start()
             }
             threads.add(t)
+        }
+
+        internal companion object {
+            private val SESSION_PATH_RE = Regex("/org/freedesktop/login1/session/[A-Za-z0-9_]+")
+            private val SAFE_SESSION_ID_RE = Regex("^[A-Za-z0-9_.-]+$")
+            private val GDBUS_LIST_SESSION_RE = Regex(
+                """\('[^']*',\s*uint32\s+(\d+),\s*'([^']*)',\s*'([^']*)',\s*objectpath\s*'(/org/freedesktop/login1/session/[A-Za-z0-9_]+)'\)""",
+            )
+            private val DBUS_SEND_LIST_SESSION_RE = Regex(
+                """uint32\s+(\d+)\s+string\s+"([^"]*)"\s+string\s+"([^"]*)"\s+object path\s+"(/org/freedesktop/login1/session/[A-Za-z0-9_]+)"""",
+            )
+
+            /** Mirrors systemd's `bus_label_escape` for `/org/freedesktop/login1/session/<id>`. */
+            internal fun escapeLogindSessionId(sessionId: String): String {
+                if (sessionId.isEmpty()) return "_"
+                return buildString(sessionId.length * 2) {
+                    for ((index, ch) in sessionId.withIndex()) {
+                        val code = ch.code
+                        val isAsciiAlpha = ch in 'A'..'Z' || ch in 'a'..'z'
+                        val isAsciiDigit = ch in '0'..'9'
+                        if (isAsciiAlpha || (index > 0 && isAsciiDigit)) {
+                            append(ch)
+                        } else {
+                            append('_')
+                            append("%02x".format(java.util.Locale.ROOT, code and 0xFF))
+                        }
+                    }
+                }
+            }
+
+            internal fun parseListSessionsForUid(output: String, currentUid: Long?, currentUser: String?): String? {
+                var seatMatch: String? = null
+                var anyMatch: String? = null
+                fun consider(uidStr: String, user: String, seat: String, path: String) {
+                    val uid = uidStr.toLongOrNull()
+                    val matchesUser = (currentUid != null && uid == currentUid) ||
+                        (currentUid == null && !currentUser.isNullOrBlank() && user == currentUser)
+                    if (!matchesUser) return
+                    if (seat.isNotBlank() && seatMatch == null) {
+                        seatMatch = path
+                    } else if (anyMatch == null) {
+                        anyMatch = path
+                    }
+                }
+                for (m in GDBUS_LIST_SESSION_RE.findAll(output)) {
+                    consider(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+                }
+                if (seatMatch == null && anyMatch == null) {
+                    for (m in DBUS_SEND_LIST_SESSION_RE.findAll(output)) {
+                        consider(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+                    }
+                }
+                return seatMatch ?: anyMatch
+            }
+
+            private fun readCurrentLinuxUid(): Long? = runCatching {
+                java.io.File("/proc/self/status").useLines { lines ->
+                    lines.firstOrNull { it.startsWith("Uid:") }
+                        ?.removePrefix("Uid:")
+                        ?.trim()
+                        ?.split(Regex("\\s+"))
+                        ?.firstOrNull()
+                        ?.toLongOrNull()
+                }
+            }.getOrNull()
+
+            private fun runQueryStdout(cmd: List<String>, runner: (List<String>) -> String?): String? =
+                runCatching { runner(cmd) }.getOrNull()
+
+            private fun defaultRunQuery(cmd: List<String>): String? {
+                val proc = ProcessBuilder(cmd)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+                return try {
+                    runCatching { proc.outputStream.close() }
+                    if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
+                        proc.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    } else {
+                        null
+                    }
+                } finally {
+                    if (proc.isAlive) proc.destroyForcibly()
+                }
+            }
+
+            private fun readSystemdUserStateFile(uid: Long): String? = runCatching {
+                val file = java.io.File("/run/systemd/users/$uid")
+                if (file.isFile && file.canRead()) file.readText(StandardCharsets.UTF_8) else null
+            }.getOrNull()
+
+            internal fun parseSystemdUserDisplaySession(content: String): String? {
+                var displaySession: String? = null
+                var fallbackSession: String? = null
+                for (rawLine in content.lineSequence()) {
+                    val line = rawLine.trim()
+                    if (line.startsWith("DISPLAY=")) {
+                        val id = line.removePrefix("DISPLAY=").trim()
+                        if (SAFE_SESSION_ID_RE.matches(id)) displaySession = id
+                    } else if (line.startsWith("SESSIONS=")) {
+                        val first = line.removePrefix("SESSIONS=")
+                            .trim()
+                            .split(Regex("\\s+"))
+                            .firstOrNull { SAFE_SESSION_ID_RE.matches(it) }
+                        if (first != null && fallbackSession == null) fallbackSession = first
+                    }
+                }
+                return displaySession ?: fallbackSession
+            }
+
+            internal fun resolveLinuxLoginSessionPath(
+                pid: Long = ProcessHandle.current().pid(),
+                env: Map<String, String> = System.getenv(),
+                currentUid: Long? = readCurrentLinuxUid(),
+                currentUser: String? = System.getProperty("user.name"),
+                queryRunner: (List<String>) -> String? = ::defaultRunQuery,
+                systemdUserStateReader: (Long) -> String? = ::readSystemdUserStateFile,
+            ): String? {
+                fun findSinglePath(vararg commands: List<String>): String? {
+                    for (cmd in commands) {
+                        val out = runQueryStdout(cmd, queryRunner) ?: continue
+                        val matched = SESSION_PATH_RE.find(out)?.value
+                        if (matched != null) return matched
+                    }
+                    return null
+                }
+
+                // 1. Direct PID lookup (works in traditional PAM session scopes).
+                findSinglePath(
+                    listOf(
+                        "gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
+                        "--object-path", "/org/freedesktop/login1", "--method",
+                        "org.freedesktop.login1.Manager.GetSessionByPID", pid.toString(),
+                    ),
+                    listOf(
+                        "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.login1",
+                        "/org/freedesktop/login1", "org.freedesktop.login1.Manager.GetSessionByPID",
+                        "uint32:$pid",
+                    ),
+                )?.let { return it }
+
+                // 2. XDG_SESSION_ID lookup (works under systemd --user graphical scopes).
+                val xdgSessionId = env["XDG_SESSION_ID"]?.trim()?.takeIf { SAFE_SESSION_ID_RE.matches(it) }
+                if (xdgSessionId != null) {
+                    findSinglePath(
+                        listOf(
+                            "gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
+                            "--object-path", "/org/freedesktop/login1", "--method",
+                            "org.freedesktop.login1.Manager.GetSession", xdgSessionId,
+                        ),
+                        listOf(
+                            "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.login1",
+                            "/org/freedesktop/login1", "org.freedesktop.login1.Manager.GetSession",
+                            "string:$xdgSessionId",
+                        ),
+                    )?.let { return it }
+                }
+
+                // 3. GetSession("auto") (supported by systemd-logind for user-service graphical sessions).
+                findSinglePath(
+                    listOf(
+                        "gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
+                        "--object-path", "/org/freedesktop/login1", "--method",
+                        "org.freedesktop.login1.Manager.GetSession", "auto",
+                    ),
+                    listOf(
+                        "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.login1",
+                        "/org/freedesktop/login1", "org.freedesktop.login1.Manager.GetSession",
+                        "string:auto",
+                    ),
+                )?.let { return it }
+
+                // 4. ListSessions filtered to current UID/user, preferring a seated graphical session.
+                for (cmd in listOf(
+                    listOf(
+                        "gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
+                        "--object-path", "/org/freedesktop/login1", "--method",
+                        "org.freedesktop.login1.Manager.ListSessions",
+                    ),
+                    listOf(
+                        "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.login1",
+                        "/org/freedesktop/login1", "org.freedesktop.login1.Manager.ListSessions",
+                    ),
+                )) {
+                    val out = runQueryStdout(cmd, queryRunner) ?: continue
+                    parseListSessionsForUid(out, currentUid, currentUser)?.let { return it }
+                }
+
+                // 5. Minimal dbus-monitor-only system (no gdbus or dbus-send): derive exact escaped path from XDG_SESSION_ID
+                // or /run/systemd/users/<uid> (which records DISPLAY=<sessionId> for the user's graphical session).
+                if (xdgSessionId != null) {
+                    return "/org/freedesktop/login1/session/${escapeLogindSessionId(xdgSessionId)}"
+                }
+                if (currentUid != null) {
+                    val stateText = runCatching { systemdUserStateReader(currentUid) }.getOrNull()
+                    val sessionId = stateText?.let(::parseSystemdUserDisplaySession)
+                    if (sessionId != null) {
+                        return "/org/freedesktop/login1/session/${escapeLogindSessionId(sessionId)}"
+                    }
+                }
+                return null
+            }
         }
 
         override fun close() {

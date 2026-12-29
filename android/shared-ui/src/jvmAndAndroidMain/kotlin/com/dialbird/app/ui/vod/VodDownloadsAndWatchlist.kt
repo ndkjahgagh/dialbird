@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -31,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +66,8 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -80,6 +84,7 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
@@ -101,13 +106,14 @@ internal fun vodDownloadStatusLabel(status: String): String = when (status) {
     else -> status
 }
 
-internal fun formatDownloadBytes(bytes: Long): String {
+internal fun formatDownloadBytes(bytes: Long, locale: Locale = Locale.getDefault()): String {
+    val numberLocale = LocaleFormatters.westernDigitLocale(locale)
     val b = bytes.coerceAtLeast(0L)
     return when {
-        b >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", b / 1_073_741_824.0)
-        b >= 1_048_576L -> String.format(Locale.US, "%.1f MB", b / 1_048_576.0)
-        b >= 1_024L -> String.format(Locale.US, "%.0f KB", b / 1_024.0)
-        else -> "$b B"
+        b >= 1_073_741_824L -> String.format(numberLocale, "%.2f GB", b / 1_073_741_824.0)
+        b >= 1_048_576L -> String.format(numberLocale, "%.1f MB", b / 1_048_576.0)
+        b >= 1_024L -> String.format(numberLocale, "%.0f KB", b / 1_024.0)
+        else -> String.format(numberLocale, "%d B", b)
     }
 }
 
@@ -303,6 +309,9 @@ internal fun VodDownloadsBody(
             kotlinx.coroutines.delay(5_000L)
         }
     }
+    val activeLocale = rememberActiveDialbirdLocale()
+    val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val totalUsedBytes = directoryBytes ?: 0L
     val storageCapGb = state?.offlineMaxStorageGb ?: 0
     LazyColumn(
@@ -334,14 +343,19 @@ internal fun VodDownloadsBody(
         }
         if (state != null && directoryBytes != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
             item(key = "vod_downloads_quota_summary", contentType = "vod_downloads_quota") {
-                val capLabel = if (storageCapGb > 0) "$storageCapGb GB" else stringResource(Res.string.settings_offline_max_storage_unlimited)
+                val capLabel = if (storageCapGb > 0) {
+                    LocaleFormatters.isolateLtr(String.format(numberLocale, "%d GB", storageCapGb), isRtl)
+                } else {
+                    stringResource(Res.string.settings_offline_max_storage_unlimited)
+                }
                 val usedBytesCap = storageCapGb.toLong() * 1024L * 1024L * 1024L
                 val overCap = storageCapGb > 0 && totalUsedBytes >= usedBytesCap
                 Text(
                     text = stringResource(
                         Res.string.vod_downloads_quota_summary,
                         stringResource(Res.string.settings_offline_max_storage_title),
-                        formatDownloadBytes(totalUsedBytes), capLabel,
+                        LocaleFormatters.isolateLtr(formatDownloadBytes(totalUsedBytes, activeLocale), isRtl),
+                        capLabel,
                     ),
                     style = TabularTextStyle,
                     color = if (overCap) DialbirdRose else DialbirdTextMuted,
@@ -360,10 +374,11 @@ internal fun VodDownloadsBody(
                 else -> DialbirdAccentText
             }
             val progressText = if (dl.totalBytes > 0L) {
-                val pct = ((dl.bytesDownloaded * 100L) / dl.totalBytes).coerceIn(0L, 100L)
-                "${formatDownloadBytes(dl.bytesDownloaded)} / ${formatDownloadBytes(dl.totalBytes)} · $pct%"
+                val pct = ((dl.bytesDownloaded * 100L) / dl.totalBytes).coerceIn(0L, 100L).toInt()
+                val pctLabel = stringResource(Res.string.common_percent_value, pct)
+                "${formatDownloadBytes(dl.bytesDownloaded, activeLocale)} / ${formatDownloadBytes(dl.totalBytes, activeLocale)} · $pctLabel"
             } else if (dl.bytesDownloaded > 0L) {
-                formatDownloadBytes(dl.bytesDownloaded)
+                formatDownloadBytes(dl.bytesDownloaded, activeLocale)
             } else {
                 ""
             }
@@ -552,7 +567,7 @@ internal fun VodDownloadsBody(
         val details = listOfNotNull(
             target.title.takeIf { it.isNotBlank() },
             target.subtitle.takeIf { it.isNotBlank() },
-            sizeBytes?.let(::formatDownloadBytes),
+            sizeBytes?.let { LocaleFormatters.isolateLtr(formatDownloadBytes(it, activeLocale), isRtl) },
         ).joinToString(" · ")
         DialbirdConfirmDialog(
             title = stringResource(
@@ -741,12 +756,49 @@ internal fun VodWatchlistAndContinueBody(
     onOpenWatchlistItem: (VodWatchlistItem) -> Unit,
     onRemoveWatchlistItem: (VodWatchlistItem) -> Unit,
 ) {
-    val uniqueContinue = remember(continueWatching) { continueWatching.distinctBy { it.key } }
+    val uniqueContinue = remember(continueWatching) { continueWatching.distinctBy { it.source to it.key } }
     val uniqueWatchlist = remember(watchlist) { watchlist.distinctBy { it.itemKey } }
+    val listState = rememberLazyListState()
+    val rowRequesters = rememberTvFocusRestoreScope()
+    var pendingRemoval by remember { mutableStateOf<Pair<String, Int>?>(null) }
+
+    LaunchedEffect(pendingRemoval, uniqueWatchlist, uniqueContinue, state.isTvDevice) {
+        val (removedKey, removedIdx) = pendingRemoval ?: return@LaunchedEffect
+        if (!state.isTvDevice || uniqueWatchlist.any { it.itemKey == removedKey }) return@LaunchedEffect
+        rowRequesters.evict("wl_rm_$removedKey")
+        val fallback = upFocusResolver?.invoke() ?: upFocusRequester
+        if (uniqueWatchlist.isNotEmpty()) {
+            val nextIdx = removedIdx.coerceAtMost(uniqueWatchlist.lastIndex)
+            val target = rowRequesters.rememberRequester("wl_rm_${uniqueWatchlist[nextIdx].itemKey}")
+            withFrameNanos { }
+            if (!target.requestFocusSafely()) {
+                val continueOffset = if (uniqueContinue.isNotEmpty()) uniqueContinue.size + 1 else 0
+                listState.scrollToItem(continueOffset + 1 + nextIdx)
+                withFrameNanos { }
+                if (!target.requestFocusSafely()) fallback.requestFocusSafely()
+            }
+        } else if (uniqueContinue.isNotEmpty()) {
+            val last = uniqueContinue.last()
+            val target = rowRequesters.rememberRequester("cw_${last.source}:${last.key}")
+            withFrameNanos { }
+            if (!target.requestFocusSafely()) {
+                listState.scrollToItem(uniqueContinue.size)
+                withFrameNanos { }
+                if (!target.requestFocusSafely()) fallback.requestFocusSafely()
+            }
+        } else {
+            withFrameNanos { }
+            fallback.requestFocusSafely()
+        }
+        pendingRemoval = null
+    }
+
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .focusRequester(entryFocusRequester),
+            .focusRequester(entryFocusRequester)
+            .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = if (state.isTvDevice) 72.dp else 24.dp),
     ) {
@@ -762,9 +814,12 @@ internal fun VodWatchlistAndContinueBody(
             }
             itemsIndexed(uniqueContinue, key = { _, it -> "wl_cw_${it.source}:${it.key}" }, contentType = { _, _ -> "resume" }) { idx, item ->
                 DialbirdDoubleRingCard(
-                    modifier = Modifier.fillMaxWidth().let { mod ->
-                        if (idx == 0) mod.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester } else mod
-                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(rowRequesters.rememberRequester("cw_${item.source}:${item.key}"))
+                        .let { mod ->
+                            if (idx == 0) mod.focusProperties { up = upFocusResolver?.invoke() ?: upFocusRequester } else mod
+                        },
                     onClick = { onOpenContinueWatching(item) },
                 ) {
                     Row(
@@ -791,7 +846,10 @@ internal fun VodWatchlistAndContinueBody(
                                 )
                             }
                         }
-                        DialbirdMetadataTag("${item.completionPercent}%", DialbirdLiveGreen)
+                        DialbirdMetadataTag(
+                            stringResource(Res.string.common_percent_value, item.completionPercent),
+                            DialbirdLiveGreen,
+                        )
                     }
                 }
             }
@@ -867,10 +925,14 @@ internal fun VodWatchlistAndContinueBody(
                     DialbirdActionPill(
                         label = stringResource(Res.string.vod_watchlist_remove),
                         accentTint = DialbirdRose,
+                        focusRequester = rowRequesters.rememberRequester("wl_rm_${entry.itemKey}"),
                         modifier = Modifier.focusProperties {
                             if (uniqueContinue.isEmpty() && idx == 0) up = upFocusResolver?.invoke() ?: upFocusRequester
                         },
-                        onClick = { onRemoveWatchlistItem(entry) },
+                        onClick = {
+                            if (state.isTvDevice) pendingRemoval = entry.itemKey to idx
+                            onRemoveWatchlistItem(entry)
+                        },
                     )
                 }
             }

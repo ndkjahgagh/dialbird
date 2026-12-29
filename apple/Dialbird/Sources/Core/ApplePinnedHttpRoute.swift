@@ -390,7 +390,9 @@ struct ApplePinnedHttpPolicy {
             }
         }
         guard !endpoints.isEmpty else { return nil }
-        self.host = host.lowercased()
+        let normalizedHost = host.lowercased()
+        self.host = normalizedHost.hasSuffix(".") ? String(normalizedHost.dropLast()) : normalizedHost
+        guard !self.host.isEmpty else { return nil }
         self.port = endpointPort
         self.endpoints = endpoints
         approvedIPv4 = ipv4
@@ -415,7 +417,11 @@ struct ApplePinnedHttpPolicy {
         case 1:
             return approvedIPv4.contains(address)
         case 3:
-            return String(bytes: address, encoding: .ascii)?.lowercased() == host
+            guard let raw = String(bytes: address, encoding: .ascii)?.lowercased(), !raw.isEmpty else {
+                return false
+            }
+            let candidate = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+            return !candidate.isEmpty && candidate == host
         case 4:
             return approvedIPv6.contains(address)
         default:
@@ -472,7 +478,6 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     private let startup = ApplePinnedListenerState()
     private let onInvalidated: (() -> Void)?
     private var flows: [UUID: ApplePinnedHttpSocketFlow] = [:]
-    private var firstFlow = true
     private var closed = false
 
     var isUsable: Bool {
@@ -480,7 +485,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     }
 
     init?(policy: ApplePinnedHttpPolicy, onInvalidated: (() -> Void)? = nil) {
-        let firstDeadline = DispatchTime.now() + .milliseconds(Int(policy.connectTimeoutMs))
+        let startupDeadline = DispatchTime.now() + .milliseconds(Int(policy.connectTimeoutMs))
         let queue = DispatchQueue(label: "com.dialbird.http.pinned-route", qos: .userInitiated)
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -517,7 +522,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
             let flow = ApplePinnedHttpSocketFlow(
                 local: connection,
                 policy: policy,
-                deadline: self.firstFlow ? firstDeadline : .now() + .milliseconds(Int(policy.connectTimeoutMs)),
+                deadline: .now() + .milliseconds(Int(policy.connectTimeoutMs)),
                 username: Data(self.username.utf8),
                 password: Data(self.password.utf8),
                 queue: queue,
@@ -525,7 +530,6 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
                     _ = self?.flows.removeValue(forKey: id)
                 }
             )
-            self.firstFlow = false
             self.flows[id] = flow
             flow.start()
         }
@@ -533,7 +537,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
         // Cold network services can take several seconds on a busy simulator. Keep
         // the previous main-thread bound for synchronous callers, and fail closed.
         let budget: DispatchTimeInterval = .seconds(Thread.isMainThread ? 2 : 8)
-        guard startup.waitForPort(until: min(firstDeadline, .now() + budget)) else {
+        guard startup.waitForPort(until: min(startupDeadline, .now() + budget)) else {
             listener.cancel()
             return nil
         }
@@ -650,7 +654,8 @@ private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
                     guard Int(length[0]) == self.password.count else { self.stop(); return }
                     self.read(self.password.count) { [weak self] suppliedPassword in
                         guard let self else { return }
-                        guard Data(suppliedUser) == self.username, Data(suppliedPassword) == self.password else {
+                        guard AppleNetworkAddressPolicy.constantTimeEqual(Data(suppliedUser), self.username),
+                              AppleNetworkAddressPolicy.constantTimeEqual(Data(suppliedPassword), self.password) else {
                             self.send([1, 1]) { [weak self] in self?.stop() }
                             return
                         }

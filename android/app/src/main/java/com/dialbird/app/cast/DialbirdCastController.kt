@@ -463,14 +463,15 @@ class DialbirdCastController(
             val mainExecutor = ContextCompat.getMainExecutor(appContext)
             CastContext.getSharedInstance(appContext, mainExecutor)
                 .addOnSuccessListener(mainExecutor) { ctx ->
-                    initInFlight.set(false)
                     if (released) {
+                        initInFlight.set(false)
                         pendingOnInitialized.clear()
                         return@addOnSuccessListener
                     }
                     castContext = ctx
                     initialized = true
                     lastInitFailureElapsedMs = Long.MIN_VALUE
+                    initInFlight.set(false)
                     val selector = ctx.mergedSelector ?: MediaRouteSelector.Builder()
                         .addControlCategory(
                             CastMediaControlIntent.categoryForCast(
@@ -875,7 +876,9 @@ class DialbirdCastController(
     fun watchUnattended(ref: CastTargetRef, onFinished: (sessionEnded: Boolean) -> Unit): UnattendedCastSession? {
         val sessions = castContext?.sessionManager ?: return null
         val session = activeSession ?: return null
-        return runCatching { GmsUnattendedCastSession(sessions, session, ref, onFinished) }.getOrNull()
+        return runCatching {
+            GmsUnattendedCastSession(sessions, session, ref, onFinished, alreadyLoaded = !expectingLoadStart)
+        }.getOrNull()
     }
 
     fun release() {

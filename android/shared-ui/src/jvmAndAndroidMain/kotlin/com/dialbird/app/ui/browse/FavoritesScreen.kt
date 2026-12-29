@@ -151,6 +151,7 @@ fun FavoritesScreen(
     var contextChannel by remember(state.activeProfile.id) { mutableStateOf<ChannelEntity?>(null) }
     val contextFocusRestore = rememberTvFocusRestoreScope()
     val listState = rememberLazyListState()
+    val searchBtnFocusRequester = remember { FocusRequester() }
     LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
         val cId = contextChannel?.channelId ?: return@LaunchedEffect
         if (cId !in viewModel.visiblePositions(state.visibleChannels)) contextChannel = null
@@ -160,6 +161,8 @@ fun FavoritesScreen(
         target = reorderFocusTarget,
         focusRequester = reorderFocusRequester,
         enabled = reorderMode,
+        fallback = searchBtnFocusRequester,
+        reveal = { index -> listState.revealReorderedRow(index, "fav_${orderedFavoriteIds[index]}") },
         onConsumed = { reorderFocusTarget = null },
     )
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
@@ -171,7 +174,6 @@ fun FavoritesScreen(
         if (targetChannelId != null) favoriteChannels.indexOfFirst { it.channelId == targetChannelId } else -1
     }
     val targetFocusRequester = remember { FocusRequester() }
-    val searchBtnFocusRequester = remember { FocusRequester() }
     val favPreviewController = remember { ChannelListPreviewController() }
     val previewableFavorites = remember(favoriteChannels, recentChannels) {
         (favoriteChannels + recentChannels).distinctBy { it.channelId }

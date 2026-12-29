@@ -438,6 +438,14 @@ internal class AndroidMpvObserverDelegate(
             holder.isPlaying = false
             holder.isBuffering = false
             holder.status = SlotPlaybackStatus.ENDED
+            holder.providerDrain.begin()
+            StreamCapacity.device.release(holder)
+            val routedSession = releaseDohSession(holder)
+            holder.activeSmbProxyUrl?.let { proxyUrl ->
+                holder.activeSmbProxyUrl = null
+                revokeSmbLoopbackRoute(proxyUrl)
+            }
+            holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {}
             audioDelegate.updateAudioFocusForActiveHolders()
             publishSlotState(holder)
             listeners.forEach {
@@ -502,8 +510,6 @@ internal class AndroidMpvObserverDelegate(
             else -> generic
         }
         holder.errorMessage = msg
-        audioDelegate.updateAudioFocusForActiveHolders()
-        publishSlotState(holder)
         val errEvent = SlotErrorEvent(
             errorCode = errorCode,
             localizedMessage = msg,
@@ -514,6 +520,16 @@ internal class AndroidMpvObserverDelegate(
             isTransientTransportError = kind == ProxyFailureKind.UPSTREAM_UNREACHABLE,
             emptyHttpResponse = failure == null && httpCode == null && session?.emptyHttpResponse() == true,
         )
+        holder.providerDrain.begin()
+        StreamCapacity.device.release(holder)
+        val routedSession = releaseDohSession(holder)
+        holder.activeSmbProxyUrl?.let { proxyUrl ->
+            holder.activeSmbProxyUrl = null
+            revokeSmbLoopbackRoute(proxyUrl)
+        }
+        holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {}
+        audioDelegate.updateAudioFocusForActiveHolders()
+        publishSlotState(holder)
         listeners.forEach {
             it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)
             it.onSlotError(holder.slotId, errEvent)

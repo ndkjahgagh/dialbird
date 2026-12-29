@@ -100,7 +100,28 @@ EXPECTED_LOCALE_DIRS = {
     "values-ar",
 }
 
-PRINTF_SPECIFIER_RE = re.compile(r'%(?:\d+\$)?[sScdoxXeEfgGaAtTbBhH]')
+PRINTF_SPECIFIER_RE = re.compile(
+    r'%(?:(?P<pos>\d+)\$)?(?P<flags>[-+# 0,(]*)(?P<width>\d*)(?P<prec>\.\d+)?'
+    r'(?P<length>hh|h|ll|l|j|z|t|L)?(?P<conv>[sScdoxXeEfgGaAtTbBhH])'
+)
+MIXED_POSITIONAL_MARKER = "<MIXED_POSITIONAL>"
+ANDROID_INVENTORY_REL_PATH = pathlib.Path("android/app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json")
+
+
+def resolve_android_libmpv_aar(root: pathlib.Path) -> pathlib.Path:
+    inventory_path = root / ANDROID_INVENTORY_REL_PATH
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    filename = str(inventory.get("aar_artifact", {}).get("filename", "")).strip()
+    if (
+        not filename
+        or pathlib.Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or not filename.startswith("libmpv-lgpl-")
+        or not filename.endswith(".aar")
+    ):
+        raise ValueError(f"Invalid aar_artifact.filename {filename!r} in {inventory_path}")
+    return root / "android/app/libs" / filename
 
 
 def is_allowed_host(host: str, is_test: bool) -> bool:
@@ -221,14 +242,13 @@ def find_forbidden_markers(data: bytes, filename: str = "") -> list[str]:
         for marker, needle in zip(FORBIDDEN_NATIVE_MARKERS, FORBIDDEN_NATIVE_MARKERS_LOWER)
         if needle in lower
     ]
-    feat_match = ENABLED_FEATURES_RE.search(data)
-    if feat_match:
+    for feat_match in ENABLED_FEATURES_RE.finditer(data):
         tokens = feat_match.group(1).decode("latin1", "ignore").split()
         if "gpl" in tokens:
             hits.append("mpv-feature:gpl")
+            break
     if filename.lower().startswith("libmpv"):
-        cfg_match = MPV_CONFIGURATION_RE.search(data)
-        if cfg_match is None or b"-Dgpl=false" not in cfg_match.group(1):
+        if not any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)):
             hits.append("missing:-Dgpl=false")
     return hits
 
@@ -238,7 +258,20 @@ def element_text(el: ET.Element) -> str:
 
 
 def format_signature(text: str) -> tuple[str, ...]:
-    return tuple(sorted(PRINTF_SPECIFIER_RE.findall(text.replace("%%", ""))))
+    matches = list(PRINTF_SPECIFIER_RE.finditer(text.replace("%%", "")))
+    if not matches:
+        return ()
+    numbered = [m for m in matches if m.group("pos") is not None]
+    unnumbered = [m for m in matches if m.group("pos") is None]
+    if numbered and unnumbered:
+        return (MIXED_POSITIONAL_MARKER,) + tuple(m.group(0) for m in matches)
+    if numbered:
+        return tuple(
+            m.group(0)
+            for m in sorted(numbered, key=lambda m: (int(m.group("pos")), m.group(0)))
+        )
+    # Preserve exact positional order for unnumbered placeholders (e.g. "%s %d" != "%d %s").
+    return tuple(m.group(0) for m in unnumbered)
 
 
 def check_version_single_source(root: pathlib.Path) -> str | None:
@@ -291,8 +324,18 @@ def check_version_single_source(root: pathlib.Path) -> str | None:
         if hit:
             return f"Hard-coded app version in {kt}: {hit.group(0)!r}; use DialbirdBuildConstants.VERSION_NAME"
 
-    if f"## [{name}]" not in (root / "CHANGELOG.md").read_text(encoding="utf-8"):
+    changelog_text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    version_heading = f"## [{name}]"
+    heading_idx = changelog_text.find(version_heading)
+    if heading_idx < 0:
         return f"CHANGELOG.md has no [{name}] entry for dialbirdVersionName"
+    next_heading = changelog_text.find("\n## [", heading_idx + len(version_heading))
+    active_changelog = changelog_text[:next_heading] if next_heading >= 0 else changelog_text
+    if not re.search(rf"\b(?:versionCode|build)\s+{re.escape(code)}\b", active_changelog):
+        return (
+            f"CHANGELOG.md does not document dialbirdVersionCode {code} "
+            f"under [Unreleased] or [{name}]"
+        )
     return None
 
 
@@ -324,11 +367,18 @@ def check_locale_xml_parity(res_root: pathlib.Path) -> str | None:
         req_keys = {el.attrib["name"] for el in base_strings if el.attrib.get("translatable", "true") != "false"}
         all_base_keys = {el.attrib["name"] for el in base_strings}
         base_fmt = {el.attrib["name"]: format_signature(element_text(el)) for el in base_strings}
+        for key, sig in base_fmt.items():
+            if MIXED_POSITIONAL_MARKER in sig:
+                return f"Mixed numbered and unnumbered format specifiers in {base_xml} key={key}: {sig}"
         req_plurals = {el.attrib["name"] for el in base_plurals}
         plural_fmt = {
             el.attrib["name"]: {item.attrib["quantity"]: format_signature(element_text(item)) for item in el.findall("item")}
             for el in base_plurals
         }
+        for key, qmap in plural_fmt.items():
+            for qty, sig in qmap.items():
+                if MIXED_POSITIONAL_MARKER in sig:
+                    return f"Mixed numbered and unnumbered plural format specifiers in {base_xml} key={key}[{qty}]: {sig}"
         translatable_bases[base_xml.name] = (req_keys, all_base_keys, base_fmt, req_plurals, plural_fmt)
 
     expected_xml_names = set(translatable_bases.keys())
@@ -364,16 +414,23 @@ def check_locale_xml_parity(res_root: pathlib.Path) -> str | None:
             for el in s_elems:
                 name = el.attrib["name"]
                 loc_sig = format_signature(element_text(el))
+                if MIXED_POSITIONAL_MARKER in loc_sig:
+                    return f"Mixed numbered and unnumbered format specifiers in {xml_path} key={name}: {loc_sig}"
                 if loc_sig != base_fmt.get(name, ()):
                     return f"Format mismatch in {xml_path} key={name}: base={base_fmt.get(name)} loc={loc_sig}"
             for el in p_elems:
                 name = el.attrib["name"]
                 base_p_map = plural_fmt.get(name, {})
                 expected_sigs = set(base_p_map.values())
-                if len(expected_sigs) == 1:
-                    expected_sig = next(iter(expected_sigs))
-                    for item in el.findall("item"):
-                        loc_sig = format_signature(element_text(item))
+                for item in el.findall("item"):
+                    loc_sig = format_signature(element_text(item))
+                    if MIXED_POSITIONAL_MARKER in loc_sig:
+                        return (
+                            f"Mixed numbered and unnumbered plural format specifiers in {xml_path} "
+                            f"key={name}[{item.attrib.get('quantity')}]: {loc_sig}"
+                        )
+                    if len(expected_sigs) == 1:
+                        expected_sig = next(iter(expected_sigs))
                         if loc_sig != expected_sig:
                             return (
                                 f"Plural format mismatch in {xml_path} "
@@ -514,7 +571,7 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
             print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {so}")
             return 1
 
-    aar = root / "android/app/libs/libmpv-lgpl-0.41.0-3.aar"
+    aar = resolve_android_libmpv_aar(root)
     if not aar.is_file():
         print(f"::error::Resolved LGPL libmpv AAR missing after Gradle build: {aar}")
         return 1

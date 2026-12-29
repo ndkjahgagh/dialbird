@@ -62,6 +62,7 @@ class WindowsDisplayAfrManager(
     interface AfrDisplayBackend {
         fun resolveDeviceName(window: Window?): String?
         fun stableMonitorId(deviceName: String): String? = null
+        fun findDeviceByStableMonitorId(monitorId: String): String? = null
         fun getCurrentMode(deviceName: String?): DisplayModeSpec?
         fun enumerateModes(deviceName: String?): List<DisplayModeSpec>
         fun applyMode(deviceName: String?, mode: DisplayModeSpec, cdsFlags: Int): Boolean
@@ -83,6 +84,7 @@ class WindowsDisplayAfrManager(
     private val afrDispatcher = afrExecutor.asCoroutineDispatcher()
     private val recovery = markerFile?.let(::WindowsAfrRecovery)
     private var recoveryChecked = false
+    private var pendingRecovery: WindowsAfrRecovery.Entry? = null
     private var ownedMonitor: String? = null
     private var retryRestore = false
     private var baselineDeviceName: String? = null
@@ -153,6 +155,13 @@ class WindowsDisplayAfrManager(
             if (deviceName == null && request.window != null) {
                 return false
             }
+            val deferredRecovery = pendingRecovery
+            if (deferredRecovery != null && deviceName != null &&
+                runCatching { backend.stableMonitorId(deviceName) }.getOrNull() == deferredRecovery.monitor
+            ) {
+                // Do not start a fresh switch on a monitor whose prior crash marker still needs recovery.
+                return false
+            }
 
             val current = backend.getCurrentMode(deviceName) ?: return false
             val cacheKey = ModeCacheKey(
@@ -221,7 +230,12 @@ class WindowsDisplayAfrManager(
                 ownedMonitor = monitor
                 registerShutdownHookLocked()
             } else if (previous == null) {
-                journal?.clear()
+                val deferred = pendingRecovery
+                if (deferred != null) {
+                    runCatching { journal?.save(deferred) }
+                } else {
+                    journal?.clear()
+                }
             } else if (journal != null && deviceName != null && monitor != null) {
                 runCatching { journal.save(WindowsAfrRecovery.Entry(deviceName, monitor, base, previous)) }
             }
@@ -232,6 +246,7 @@ class WindowsDisplayAfrManager(
     fun restoreBaseline(): Boolean {
         if (!isWindowsHost()) return false
         synchronized(lock) {
+            tryResolvePendingRecoveryLocked()
             return restoreBaselineLocked()
         }
     }
@@ -241,11 +256,12 @@ class WindowsDisplayAfrManager(
         synchronized(lock) {
             if (closed) return
             closed = true
+            tryResolvePendingRecoveryLocked()
             restoreBaselineLocked()
             cachedModeKey = null
             cachedModes = emptyList()
             // A transient failure during close still needs the shutdown retry.
-            hookToRemove = if (appliedMode == null) shutdownHook else null
+            hookToRemove = if (appliedMode == null && pendingRecovery == null) shutdownHook else null
             if (hookToRemove != null) shutdownHook = null
         }
         if (hookToRemove != null) {
@@ -257,33 +273,61 @@ class WindowsDisplayAfrManager(
 
     private fun recoverPreviousModeLocked(): Boolean {
         val journal = recovery ?: return true
-        if (recoveryChecked) return true
-        val entry = runCatching { journal.read() }.getOrElse { return false }
-        if (entry == null) {
+        if (!recoveryChecked) {
+            val entry = runCatching { journal.read() }.getOrElse { return false }
             recoveryChecked = true
-            return true
+            pendingRecovery = entry
         }
-        val stableId = runCatching { backend.stableMonitorId(entry.device) }.getOrNull()
-        if (stableId != entry.monitor) return false
-        val current = backend.getCurrentMode(entry.device) ?: return false
+        return tryResolvePendingRecoveryLocked()
+    }
+
+    /**
+     * DSK-6: Restores a crash-marker display if that monitor is currently connected (at its original
+     * `\\.\DISPLAYn` device name or relocated to another active device path matching `stableMonitorId`).
+     * When the crashed monitor is disconnected, keeps [pendingRecovery] armed for future reconnection
+     * while returning `true` so AFR continues working normally on other connected monitors.
+     */
+    private fun tryResolvePendingRecoveryLocked(): Boolean {
+        val journal = recovery ?: return true
+        val entry = pendingRecovery ?: return true
+        val matchedDevice = when {
+            runCatching { backend.stableMonitorId(entry.device) }.getOrNull() == entry.monitor -> entry.device
+            else -> runCatching { backend.findDeviceByStableMonitorId(entry.monitor) }.getOrNull()
+                ?.takeIf { candidate ->
+                    candidate.isNotBlank() &&
+                        runCatching { backend.stableMonitorId(candidate) }.getOrNull() == entry.monitor
+                }
+        } ?: return true
+
+        val current = runCatching { backend.getCurrentMode(matchedDevice) }.getOrNull() ?: return true
         if (!modesEquivalent(current, entry.applied)) {
             // Ownership expired: the OS or user selected a different mode after exit.
-            journal.clear()
-            recoveryChecked = true
+            pendingRecovery = null
+            if (appliedMode == null) journal.clear()
             return true
         }
         // Never pass an untrusted marker's raw mode to ChangeDisplaySettingsEx.
-        val base = backend.enumerateModes(entry.device).firstOrNull {
+        val base = backend.enumerateModes(matchedDevice).firstOrNull {
             modesEquivalent(it, entry.baseline) && it.width == current.width && it.height == current.height &&
                 it.bitsPerPel == current.bitsPerPel && it.displayOrientation == current.displayOrientation
-        } ?: return false
-        baselineDeviceName = entry.device
-        ownedMonitor = entry.monitor
-        baselineMode = base
-        appliedMode = current
-        registerShutdownHookLocked()
-        recoveryChecked = true
-        return restoreBaselineLocked()
+        } ?: return true
+
+        if (appliedMode == null) {
+            baselineDeviceName = matchedDevice
+            ownedMonitor = entry.monitor
+            baselineMode = base
+            appliedMode = current
+            pendingRecovery = null
+            registerShutdownHookLocked()
+            return restoreBaselineLocked()
+        }
+        val restored = runCatching { backend.restoreDefaultMode(matchedDevice, base) }.getOrDefault(false)
+        if (restored) {
+            pendingRecovery = null
+        } else {
+            retryRestore = true
+        }
+        return true
     }
 
     private fun isOwnedDisplayLocked(): Boolean {
@@ -293,7 +337,12 @@ class WindowsDisplayAfrManager(
     }
 
     private fun clearOwnershipLocked() {
-        recovery?.clear()
+        val deferred = pendingRecovery
+        if (deferred != null) {
+            runCatching { recovery?.save(deferred) }
+        } else {
+            recovery?.clear()
+        }
         ownedMonitor = null
         retryRestore = false
         appliedMode = null
@@ -432,6 +481,10 @@ class WindowsDisplayAfrManager(
     internal class Win32User32AfrBackend : AfrDisplayBackend {
         override fun stableMonitorId(deviceName: String): String? =
             WindowsDisplayHdrController.Win32DisplayHdrBackend().stableMonitorPath(deviceName)
+
+        override fun findDeviceByStableMonitorId(monitorId: String): String? =
+            WindowsDisplayHdrController.Win32DisplayHdrBackend().queryMonitorCapability(monitorId, 0L)
+                ?.displayName?.takeIf { it.isNotBlank() }
 
         override fun resolveDeviceName(window: Window?): String? {
             if (!Platform.isWindows() || window == null || !window.isDisplayable) return null

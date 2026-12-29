@@ -523,11 +523,14 @@ private fun GuidePreviewSlotHost(
     if (isPhoneCompact) return
     val canQuerySlot = previewAllowed && guidePreviewChannelId != null
     val slotVisual = if (canQuerySlot) {
+        val initialSlotVisual = remember(playbackEngine) {
+            mapGuidePreviewSlotVisualState(playbackEngine.slots.value[0])
+        }
         remember(playbackEngine) {
             playbackEngine.slots
                 .map { mapGuidePreviewSlotVisualState(it[0]) }
                 .distinctUntilChanged()
-        }.collectAsStateMultiplatform(initial = GuidePreviewSlotVisualState()).value
+        }.collectAsStateMultiplatform(initial = initialSlotVisual).value
     } else {
         GuidePreviewSlotVisualState()
     }
@@ -1084,8 +1087,8 @@ internal fun GuideSpotlightBanner(
                                     drawRoundRect(trackCol, cornerRadius = r)
                                     val fw = size.width * frac
                                     if (fw > 0f) {
-                                        val left = if (isRtl) size.width - fw else 0f
-                                        drawRoundRect(fillCol, topLeft = Offset(left, 0f), size = Size(fw, size.height), cornerRadius = r)
+                                        // Airing progress fills left-to-right across locales to match PlayerTimeline and preview banners.
+                                        drawRoundRect(fillCol, topLeft = Offset.Zero, size = Size(fw, size.height), cornerRadius = r)
                                     }
                                 },
                         )

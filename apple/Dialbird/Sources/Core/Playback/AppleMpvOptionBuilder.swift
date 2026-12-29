@@ -38,9 +38,27 @@ struct AppleCaptionStyle: Equatable {
     let scale: Int
     let background: Int
     let edge: Int
+    let textColorArgb: Int32
+
+    init(
+        scale: Int,
+        background: Int,
+        edge: Int,
+        textColorArgb: Int32 = Int32(bitPattern: 0xFFFFFFFF)
+    ) {
+        self.scale = scale
+        self.background = background
+        self.edge = edge
+        self.textColorArgb = textColorArgb
+    }
 
     func textStyleRule() -> AVTextStyleRule? {
         let opacity = Double(min(100, max(0, background))) / 100
+        let argb = UInt32(bitPattern: textColorArgb)
+        let a = Double((argb >> 24) & 0xFF) / 255.0
+        let r = Double((argb >> 16) & 0xFF) / 255.0
+        let g = Double((argb >> 8) & 0xFF) / 255.0
+        let b = Double(argb & 0xFF) / 255.0
         let edgeStyle: CFString
         switch edge {
         case 1: edgeStyle = kCMTextMarkupCharacterEdgeStyle_Uniform
@@ -49,6 +67,7 @@ struct AppleCaptionStyle: Equatable {
         }
         return AVTextStyleRule(textMarkupAttributes: [
             kCMTextMarkupAttribute_RelativeFontSize as String: min(200, max(50, scale)),
+            kCMTextMarkupAttribute_ForegroundColorARGB as String: [a, r, g, b],
             kCMTextMarkupAttribute_BackgroundColorARGB as String: [opacity, 0.0, 0.0, 0.0],
             kCMTextMarkupAttribute_CharacterEdgeStyle as String: edgeStyle
         ])
@@ -56,12 +75,23 @@ struct AppleCaptionStyle: Equatable {
 }
 
 enum AppleMpvOptionBuilder {
-    static func captionOptions(scale: Int, background: Int, edge: Int) -> [String: String] {
+    static func mpvSubColorString(textColorArgb: Int32) -> String {
+        let argb = UInt32(bitPattern: textColorArgb)
+        return String(format: "#%08X", argb)
+    }
+
+    static func captionOptions(
+        scale: Int,
+        background: Int,
+        edge: Int,
+        textColorArgb: Int32 = Int32(bitPattern: 0xFFFFFFFF)
+    ) -> [String: String] {
         // mpv expects #AARRGGBB. In outline mode the same color paints the shadow.
         let boxAlpha = (min(100, max(0, background)) * 255 + 50) / 100
         let alpha = boxAlpha == 0 && edge == 2 ? 255 : boxAlpha
         return [
             "sub-scale": String(Double(min(200, max(50, scale))) / 100),
+            "sub-color": mpvSubColorString(textColorArgb: textColorArgb),
             "sub-back-color": String(format: "#%02X000000", alpha),
             "sub-border-style": boxAlpha > 0 ? "background-box" : "outline-and-shadow",
             "sub-border-size": edge == 1 ? "2" : "0",

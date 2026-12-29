@@ -88,6 +88,7 @@ struct JellyfinAuthSheet: View {
     @State private var confirmDisconnect = false
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var serverUrl = ""
     @State private var username = ""
     @State private var password = ""
@@ -95,15 +96,16 @@ struct JellyfinAuthSheet: View {
     var body: some View {
         let jf = model.jellyfinSlice.jellyfin
         let restricted = model.shellSlice.isMutationRestricted
+        let liveTvEnabled = model.settingsSlice.jellyfinLiveTvEnabled
         NavigationStack {
             Form {
                 if jf.isConfigured {
                     Text("\(jf.serverName) · \(jf.username)")
                     Toggle(model.loc("settings_jellyfin_live_tv_title"), isOn: Binding(
-                        get: { model.currentState.jellyfinLiveTvEnabled },
+                        get: { liveTvEnabled },
                         set: { model.store.setJellyfinLiveTvEnabled(enabled: $0) }
                     ))
-                    .disabled(model.currentState.isMutationRestricted)
+                    .disabled(restricted)
                     Text(model.loc("settings_jellyfin_live_tv_sub"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -115,7 +117,7 @@ struct JellyfinAuthSheet: View {
                             Text(JellyfinBitratePresets.label(for: bps, model: model)).tag(bps)
                         }
                     }
-                    .disabled(model.currentState.isMutationRestricted)
+                    .disabled(restricted)
                     Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
                         confirmDisconnect = true
                     }
@@ -147,6 +149,9 @@ struct JellyfinAuthSheet: View {
             .onChange(of: restricted) { _, locked in
                 if locked { password = "" }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { password = "" }
+            }
             .navigationTitle(model.loc("jellyfin_label"))
             .alert(model.loc("settings_jellyfin_disconnect_title"), isPresented: $confirmDisconnect) {
                 Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
@@ -169,11 +174,13 @@ struct JellyfinAuthSheet: View {
 struct TmdbSettingsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var tokenInput = ""
 
     var body: some View {
         let st = model.settingsSlice
+        let restricted = model.shellSlice.isMutationRestricted
         NavigationStack {
             Form {
                 Section(model.loc("settings_tmdb_title")) {
@@ -185,20 +192,31 @@ struct TmdbSettingsSheet: View {
                         text: $tokenInput
                     )
                     Button(model.loc("common_save")) {
+                        guard !model.shellSlice.isMutationRestricted else { return }
                         model.setTmdbReadToken(tokenInput)
+                        tokenInput = ""
                         dismiss()
                     }
                     .buttonStyle(.dialbirdPrimary)
-                    .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(restricted || tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if st.tmdbConfigured {
                         Button(model.loc("settings_tmdb_clear_btn"), role: .destructive) {
+                            guard !model.shellSlice.isMutationRestricted else { return }
                             model.setTmdbReadToken("")
                             tokenInput = ""
                             dismiss()
                         }
+                        .disabled(restricted)
                     }
                 }
+            }
+            .disabled(restricted)
+            .onChange(of: restricted) { _, locked in
+                if locked { tokenInput = "" }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { tokenInput = "" }
             }
             .navigationTitle(model.loc("settings_tmdb_title"))
             .toolbar {

@@ -134,8 +134,7 @@ fun hasGplEnabledFeatureTokenInBinary(file: File): Boolean {
             if (read <= 0) break
             val total = carry + read
             val text = String(buf, 0, total, Charsets.ISO_8859_1)
-            val m = enabledFeaturesRegex.find(text)
-            if (m != null) {
+            for (m in enabledFeaturesRegex.findAll(text)) {
                 val tokens = m.groupValues[1].trim().split(Regex("\\s+"))
                 if ("gpl" in tokens) return true
             }

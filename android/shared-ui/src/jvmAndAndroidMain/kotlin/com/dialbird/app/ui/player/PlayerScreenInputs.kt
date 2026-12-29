@@ -147,6 +147,8 @@ internal fun handlePlayerBackOrEscape(
     isCasting: Boolean,
     showChannelDiag30sModal: Boolean,
     showCatchupDiagnosticsModal: Boolean,
+    visibleSkipSegmentId: String? = null,
+    onDismissSkipSegment: ((String) -> Unit)? = null,
 ) {
     when {
         keypad.active -> keypad.cancel()
@@ -173,6 +175,7 @@ internal fun handlePlayerBackOrEscape(
         uiState.showMiniGuide -> uiState.showMiniGuide = false
         sp.upNextCountdownSec > 0 -> viewModel.cancelUpNextCountdown()
         !isCasting && uiState.showOsd -> uiState.showOsd = false
+        !isCasting && visibleSkipSegmentId != null && onDismissSkipSegment != null -> onDismissSkipSegment(visibleSkipSegmentId)
         state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
         state.canReturnToMultiView -> viewModel.returnToMultiView()
         else -> viewModel.closeSinglePlayer(resumeGuidePreview = true)
@@ -192,6 +195,8 @@ internal fun Modifier.playerPreviewKeyEventHandler(
     hasModalOpen: Boolean,
     recoveryVisible: Boolean,
     showUpNextCard: Boolean,
+    isSurfaceFocused: Boolean,
+    spacePressArmed: BooleanArray,
     isRtl: Boolean,
     liveRewindUnavailable: String,
     seekMinus15Label: String,
@@ -275,9 +280,28 @@ internal fun Modifier.playerPreviewKeyEventHandler(
         return@onPreviewKeyEvent true
     }
     if (ev.isSpaceKey()) {
-        if (isUp) {
-            viewModel.togglePauseSinglePlayer()
-            uiState.showOsd = true
+        // UI-09 + UI-10: Yield Spacebar to Cast remote controls and any focused child button/overlay;
+        // only toggle pause when the player surface itself holds focus and a fresh KeyDown armed it.
+        val canToggleBySpace = isSurfaceFocused && !isCasting && !hasModalOpen &&
+            !sessionState.showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard &&
+            !sessionState.isSkipSegmentFocused
+        if (!canToggleBySpace) {
+            spacePressArmed[0] = false
+            return@onPreviewKeyEvent false
+        }
+        when (ev.type) {
+            KeyEventType.KeyDown -> {
+                if (repeatCount == 0) spacePressArmed[0] = true
+            }
+            KeyEventType.KeyUp -> {
+                val fire = spacePressArmed[0] && !isCanceled
+                spacePressArmed[0] = false
+                if (fire) {
+                    viewModel.togglePauseSinglePlayer()
+                    uiState.showOsd = true
+                    uiState.bumpOsdTimer()
+                }
+            }
         }
         return@onPreviewKeyEvent true
     }
@@ -433,9 +457,9 @@ internal fun Modifier.playerPreviewKeyEventHandler(
             }
         }
 
-        // P0-02 + M258: Keep D-pad Up/Down/Left/Right working while the auto-focused Skip Intro/Credits
-        // pill is shown with OSD hidden; only exclude confirmKey so OK/Center reaches the skip pill.
-        if (!hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && (!uiState.showOsd || uiState.osdOpenedByZap)) {
+        // P0-02 + M258 + UI-09: Yield D-pad/Enter to Cast remote controls while casting; keep D-pad
+        // Up/Down/Left/Right working while the auto-focused Skip Intro/Credits pill is shown with OSD hidden.
+        if (!isCasting && !hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && (!uiState.showOsd || uiState.osdOpenedByZap)) {
             when {
                 ev.isDpadUpKey() -> {
                     if (sp.isLiveStream) {
@@ -539,7 +563,7 @@ internal fun Modifier.playerPreviewKeyEventHandler(
     } else if (isUp && confirmKey) {
         flags.okLongPressJob?.cancel()
         flags.okLongPressJob = null
-        if (!hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !uiState.showOsd && !recoveryVisible && !showUpNextCard && !sessionState.isSkipSegmentFocused) {
+        if (!isCasting && !hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !uiState.showOsd && !recoveryVisible && !showUpNextCard && !sessionState.isSkipSegmentFocused) {
             val shouldToggleOsd = flags.okPressArmed && !flags.okLongPressFired && !isCanceled
             flags.okPressArmed = false
             flags.okLongPressFired = false

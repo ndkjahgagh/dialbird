@@ -795,8 +795,23 @@ fun ProfileEditorDialog(
     val activeLocale = rememberActiveDialbirdLocale()
     val selectedKeys = remember(selectedGroups) { selectedGroups.mapTo(hashSetOf()) { it.lowercase() } }
     var groupSearch by remember(existing?.id) { mutableStateOf("") }
-    val matchingGroups = remember(groupCandidates, groupSearch, activeLocale) {
-        groupCandidates.filter { it.contains(groupSearch.trim(), ignoreCase = true) }
+    val groupResources = remember(groupCandidates) {
+        groupCandidates.associateWith(DialbirdStringMappers::bucketLabelRes)
+    }
+    val distinctGroupResources = remember(groupResources) {
+        groupResources.values.filterNotNull().distinct()
+    }
+    val translatedGroups = distinctGroupResources.map { stringResource(it) }
+    val localizedGroups = remember(groupResources, translatedGroups) {
+        val byResource = distinctGroupResources.zip(translatedGroups).toMap()
+        groupResources.map { (raw, resource) -> raw to (resource?.let(byResource::get) ?: raw) }
+    }
+    val matchingGroups = remember(localizedGroups, groupSearch, activeLocale) {
+        val q = groupSearch.trim()
+        if (q.isEmpty()) localizedGroups
+        else localizedGroups.filter { (raw, label) ->
+            raw.contains(q, ignoreCase = true) || label.contains(q, ignoreCase = true)
+        }
     }
     val countryPresets = remember(initialCountryFilter, activeLocale) {
         val presets = CountryChannelFilter.POPULAR_COUNTRIES
@@ -998,9 +1013,8 @@ fun ProfileEditorDialog(
                     }
                 }
             }
-            items(matchingGroups, key = { "group_$it" }) { group ->
+            items(matchingGroups, key = { (group, _) -> "group_$group" }) { (group, translated) ->
                 val active = group.lowercase() in selectedKeys
-                val translated = DialbirdStringMappers.localizedBucketLabel(group)
                 DialbirdActionPill(
                     label = if (translated == group) group else "$translated ($group)",
                     selected = active,

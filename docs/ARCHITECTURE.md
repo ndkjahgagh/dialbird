@@ -1,7 +1,7 @@
-# Dialbird Architecture (`v3.8.1`)
+# Dialbird Architecture (`v3.9.1`)
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
-- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 381`, `versionName = "3.8.1"`, Windows MSIX `3.8.1.0`, Apple `3.8.1` / `381`, Room schema `v19`.
+**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows/Linux/macOS Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
+- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 394`, `versionName = "3.9.1"`, Windows MSIX `3.9.1.0`, Apple `3.9.1` / `394`, Room schema `v22`.
 - Everything runs natively on the device, with no central proxy or developer account:
   - playlist ingestion and channel classification;
   - XMLTV EPG parsing and ESPN scoreboard matching;
@@ -14,7 +14,7 @@
 
 ## Logical module & package map
 
-Dialbird `v3.8.1` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
+Dialbird `v3.9.1` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
 
 ```text
 android/
@@ -30,7 +30,7 @@ android/
 ├── core-data/src/
 │   ├── commonMain/kotlin/com/dialbird/app/
 │   │   ├── data/config/{ConfigBackupCodec,LanOnboardingModels,LanPlaylistEditorHandler,LanTvCloneClient,ParentalControls,ParentalGate,PreferencesStore,SecretStores,StartupCatalogCache,StreamUrlResolver,UserSyncModels,UserSyncRepository,WebDavSyncTransport}.kt
-│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v19 KMP (1..19.json)
+│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v22 KMP (1..22.json)
 │   │   ├── data/ingest/{Dispatcharr*,GuideHealthStore,HdHomeRun*,IptvHttpClient,LanArtworkOriginPolicy,M3u*,Pure*,StalkerPortal,SyncRepository,SyncRequests,XmltvStreamParser,XtreamClient}.kt
 │   │   ├── data/mapping/{CatalogSortPolicy,CountryChannelFilter,SmartChannelMapper,SportsReplayFilter,TitleOptimizer}.kt
 │   │   ├── data/net/{DialbirdIpUtils,LanHostAddressPolicy,ParsedHttpUrl}.kt
@@ -116,7 +116,7 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
 
      A changed fingerprint triggers a full source refresh. A guide older than 3 h triggers an EPG-only refresh. Both are deferred while playback, Cast or a recording is active.
    - **Budget and failover.**
-     - `DispatcharrConnectionBudget` uses a `TunerCount` of 1–5 as the limit and falls back to 2 for larger, aggregated counts.
+     - `DispatcharrConnectionBudget` defaults to `SERVER_MANAGED = 0` (letting Dispatcharr manage upstream concurrency automatically, or honoring an explicit user override clamped to `1..ProviderQuota.DEVICE_LIMIT` = `1..5`), while HDHomeRun sources clamp probed `TunerCount` to `1..ProviderQuota.DEVICE_LIMIT` (`5`).
      - `DispatcharrFailoverPolicy` blocks Dialbird from hopping between two Dispatcharr channels, because Dispatcharr already fails over internally.
    - User guide: [DISPATCHARR.md](DISPATCHARR.md).
 4. **Resilient Playback, HDR Telemetry & Multi-View (`IptvPlayerPool` + `MultiViewBudgetPolicy`)**
@@ -128,7 +128,7 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
      - custom captions;
      - HDMI passthrough or Stereo Downmix, and an audio sync offset;
      - HW/SW codec selection (Media3 ExoPlayer `1.11.1` + Apache-2.0 FFmpeg `9.0.1` audio decoder JNI `libffmpegJNI.so` + LGPL-2.1+ `libmpv` `0.41.0`; zero GPL/nonfree media components);
-    - Windows Desktop playback (`LibMpvPlaybackEngine` offscreen WGL FBO + async PBO, Decision A4 pure in-process `Win32MediaKeyHook` + JNA COM `ITaskbarList3` with zero `powershell.exe`/`csc.exe`, and `jlink` runtime bundling `jdk.charsets` + `jdk.localedata` + `jdk.crypto.mscapi` (Windows `ROOT` trust store) + `jdk.accessibility` (Java Access Bridge)).
+    - Windows Desktop playback (`LibMpvPlaybackEngine` offscreen WGL FBO + async PBO, in-process `Win32MediaKeyHook` + active-playback `DesktopGlobalMediaKeys` (`RegisterHotKey`) + WinRT `WindowsSystemMediaControls` (SMTC) + JNA COM `ITaskbarList3` with zero `powershell.exe`/`csc.exe`, and `jlink` runtime bundling `jdk.charsets` + `jdk.localedata` + `jdk.crypto.mscapi` (Windows `ROOT` trust store) + `jdk.accessibility` (Java Access Bridge)).
    - **Recovery:** retries are fenced by `prepGen`, and a 14 s stall watchdog catches frozen streams.
    - The primary single-player slot exposes a Media3 `MediaSession`. The opt-in handheld `MediaPlaybackService` (a `MediaSessionService`) adopts that session through `BackgroundSessionRegistry` for system media controls.
    - **Multi-View** activates when two conditions hold:
@@ -169,7 +169,7 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
   - `android/build-local.ps1` maps a free `subst` drive and runs the wrapper from it.
   - For manual runs, map a drive yourself, for example `subst W: "<repo root>"`, then run `cd /w/android && ./gradlew --no-daemon <tasks>` (Git Bash) or `W:\android\gradlew.bat` (cmd / PowerShell).
 - **CI.** `.github/workflows/android.yml` runs on every push, pull request and manual dispatch:
-  - `build` job (`ubuntu-latest`, JDK 17, SDK 37.2, SHA-pinned actions): fail-closed credential leak guard, LGPL compliance & 7-locale parity guard (`LGPL-2.1`/`LGPL-3.0`/`LGPL-3.0-GPL-reference.txt`, zero `GPL-3.0.txt`, 8-marker zero-GPL/nonfree binary scan across AAR/JNI `.so`s, zero `jniLibs/x86`), `:core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest :core-vm:jvmTest :shared-ui:jvmTest :dvr-agent:test :app-desktop:test :app:testReleaseUnitTest`, `:core-data:lint :core-vm:lint :shared-ui:lint :app:lintRelease`, `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
+  - `build` job (`ubuntu-latest`, JDK 17, SDK 37.2, SHA-pinned actions): fail-closed credential leak guard, LGPL compliance & 7-locale parity guard (`LGPL-2.1`/`LGPL-3.0`/`LGPL-3.0-GPL-reference.txt`, zero `GPL-3.0.txt`, canonical 20-marker zero-GPL/nonfree binary scan across AAR/JNI `.so`s via `gpl-prohibited-markers.json`, zero `jniLibs/x86`), `:core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest :core-vm:jvmTest :shared-ui:jvmTest :dvr-agent:test :app-desktop:test :app:testReleaseUnitTest`, `:core-data:lint :core-vm:lint :shared-ui:lint :app:lintRelease`, `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
   - `windows-desktop-test` job (`windows-latest`, JDK 17): `:core-data:jvmTest :core-vm:jvmTest :dvr-agent:test :app-desktop:test`.
   - No signing secrets are needed. The release keystore gate covers only the tasks that package or sign a shippable APK/AAB (`assembleRelease`, `bundleRelease`, `packageRelease*`, `sign*Release*`).
 - **R8.** `proguard-rules.pro` keeps only audited reflective and JNI entry points: the Media3 FFmpeg decoder package and SMBJ enum/handler reflection. It no longer uses blanket package keeps.

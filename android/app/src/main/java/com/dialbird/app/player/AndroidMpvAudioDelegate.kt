@@ -149,7 +149,8 @@ internal class AndroidMpvAudioDelegate(
         if (holder.bluetoothAudioActive ||
             audioStage == AudioPassthroughStage.LPCM_7_1_FALLBACK ||
             holder.engineConfig.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
-            holder.engineConfig.stereoDownmix
+            holder.engineConfig.stereoDownmix ||
+            MpvOptionsBuilder.requiresLocalPcmForDsp(holder.loudnessMode, holder.audioGainPercent)
         ) {
             return true
         }
@@ -199,22 +200,27 @@ internal class AndroidMpvAudioDelegate(
         probe: DirectAudioProbeResult,
     ) {
         val btActive = probe.bluetoothAudioActive
+        val effectiveConfig = config.copy(
+            broadcastLoudnessMode = holder.loudnessMode,
+            audioGainPercent = holder.audioGainPercent,
+        )
         val spdif = MpvOptionsBuilder.buildAudioSpdifString(
-            codecs = config.plexAudioPassthroughCodecs,
-            forceTrueHd = config.forceTrueHdPassthrough,
+            codecs = effectiveConfig.plexAudioPassthroughCodecs,
+            forceTrueHd = effectiveConfig.forceTrueHdPassthrough,
             bluetoothAudioActive = btActive,
         )
         val targetStage = MpvOptionsBuilder.selectInitialAudioPassthroughStage(
-            config = config,
+            config = effectiveConfig,
             bluetoothAudioActive = btActive,
             supportsIec192k8ch = probe.supportsIec192k8ch,
             supportsRawDirectBitstream = probe.supportsRawDirectBitstream,
+            loudnessMode = holder.loudnessMode,
         )
         synchronized(holder.aoFallbackLock) {
             holder.audioFallbackGate.onRoutingReloadQueued()
             holder.audioStage = targetStage
         }
-        submitAudioStageReload(holder, config, targetStage, spdif, btActive)
+        submitAudioStageReload(holder, effectiveConfig, targetStage, spdif, btActive)
     }
 
     fun triggerAudioStageFallback(holder: AndroidMpvSlotHolder, failedAttempt: Int) {

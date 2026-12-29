@@ -1199,10 +1199,12 @@ enum ApplePinnedHttpFetcher {
         private static let idleTtlSeconds: TimeInterval = 60.0
 
         private let lock = NSLock()
+        private let evictionQueue = DispatchQueue(label: "com.dialbird.fetch.pool.evict", qos: .utility)
         private var entries: [Key: Entry] = [:]
         private var generation: UInt64 = 0
         private var nextSeq: UInt64 = 0
         private var pathObserverToken: UUID?
+        private var evictionWorkItem: DispatchWorkItem?
 
         private init() {
             pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
@@ -1345,6 +1347,7 @@ enum ApplePinnedHttpFetcher {
             newEntry.lastUsedUptime = createdNow
             newEntry.lastUsedSeq = nextSeq
             entries[key] = newEntry
+            scheduleIdleEvictionLocked()
             lock.unlock()
             toRelease.forEach {
                 $0.session.finishTasksAndInvalidate()
@@ -1373,6 +1376,9 @@ enum ApplePinnedHttpFetcher {
                 }
             }
             pruneIdleLocked(nowUptime: now, into: &toFinish)
+            if !entries.isEmpty {
+                scheduleIdleEvictionLocked()
+            }
             lock.unlock()
             toFinish.forEach {
                 $0.session.finishTasksAndInvalidate()
@@ -1399,6 +1405,8 @@ enum ApplePinnedHttpFetcher {
                 }
             }
             entries.removeAll()
+            evictionWorkItem?.cancel()
+            evictionWorkItem = nil
             lock.unlock()
             activeDelegates.forEach { $0.cancelAllTasks() }
             toCloseNow.forEach {
@@ -1423,6 +1431,47 @@ enum ApplePinnedHttpFetcher {
                 }
             }
         }
+
+        /// Caller must hold `lock`. Coalesces periodic eviction so idle pooled listeners/sessions
+        /// are closed even when no further `acquire()` calls arrive.
+        private func scheduleIdleEvictionLocked() {
+            guard evictionWorkItem == nil, !entries.isEmpty else { return }
+            let work = DispatchWorkItem { [weak self] in
+                self?.runScheduledIdleEviction()
+            }
+            evictionWorkItem = work
+            evictionQueue.asyncAfter(deadline: .now() + Self.idleTtlSeconds, execute: work)
+        }
+
+        private func runScheduledIdleEviction() {
+            let now = ProcessInfo.processInfo.systemUptime
+            var toClose: [Entry] = []
+            lock.lock()
+            evictionWorkItem = nil
+            pruneIdleLocked(nowUptime: now, into: &toClose)
+            if !entries.isEmpty {
+                scheduleIdleEvictionLocked()
+            }
+            lock.unlock()
+            toClose.forEach {
+                $0.session.finishTasksAndInvalidate()
+                $0.route.close()
+            }
+        }
+    }
+
+    static func defaultResolveUpstream(
+        host: String,
+        allowPrivateLan: Bool
+    ) -> AppleNetworkAddressPolicy.UpstreamResolution {
+        let dohProviderId: String? = (!allowPrivateLan && IptvHttpClient.Companion.shared.isDohEnabled())
+            ? IptvHttpClient.Companion.shared.currentDohProvider().id
+            : nil
+        return AppleNetworkAddressPolicy.resolveUpstream(
+            host: host,
+            allowPrivateLan: allowPrivateLan,
+            dohProviderId: dohProviderId
+        )
     }
 
     static func fetch(
@@ -1434,7 +1483,7 @@ enum ApplePinnedHttpFetcher {
         customAuthHeaderNames: Set<String> = [],
         provider: ApplePinnedHttpProvider = .shared,
         resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
-            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+            ApplePinnedHttpFetcher.defaultResolveUpstream(host: host, allowPrivateLan: allowLan)
         }
     ) async -> (data: Data, response: HTTPURLResponse)? {
         guard maxBytes > 0,
@@ -1451,6 +1500,8 @@ enum ApplePinnedHttpFetcher {
         }
 
         var effectiveInitialTargetIsLan: Bool? = nil
+        var initialHostIsSplitDnsLan = false
+        var pinnedLanIps: Set<String> = []
         var stillSameOrigin = true
         var leftLanZone = false
         var currentRequest = initialRequest
@@ -1465,9 +1516,13 @@ enum ApplePinnedHttpFetcher {
                 return nil
             }
             let allowPrivateForHop = allowPrivateLan && !leftLanZone
-            let resolution = await Task.detached(priority: .utility) {
+            let rawResolution = await Task.detached(priority: .utility) {
                 resolveUpstream(hopOrigin.host, allowPrivateForHop)
             }.value
+            let resolution = AppleNetworkAddressPolicy.enforcingPinnedLanAddresses(
+                rawResolution,
+                pinnedIps: pinnedLanIps
+            )
             guard !Task.isCancelled, case .approved(let resolvedIps) = resolution else {
                 return nil
             }
@@ -1502,6 +1557,14 @@ enum ApplePinnedHttpFetcher {
                     return nil
                 }
                 effectiveInitialTargetIsLan = allowPrivateLan && (initialIsLanHost || resolvedIsPrivate)
+                initialHostIsSplitDnsLan = allowPrivateLan && !initialIsLanHost && resolvedIsPrivate
+                if resolvedIsPrivate {
+                    pinnedLanIps = Set(
+                        approvedIps
+                            .filter { AppleNetworkAddressPolicy.isPrivateOrLanHost($0) }
+                            .map { $0.lowercased() }
+                    )
+                }
             } else {
                 let initialIsLan = effectiveInitialTargetIsLan ?? false
                 if hopIsLan {
@@ -1550,6 +1613,7 @@ enum ApplePinnedHttpFetcher {
                     from: http.url ?? hopUrl,
                     initialOrigin: initialOrigin,
                     initialTargetIsLan: effectiveInitialTargetIsLan ?? false,
+                    initialHostIsSplitDnsLan: initialHostIsSplitDnsLan,
                     stillSameOrigin: stillSameOrigin,
                     leftLanZone: leftLanZone,
                     newRequest: candidateReq,

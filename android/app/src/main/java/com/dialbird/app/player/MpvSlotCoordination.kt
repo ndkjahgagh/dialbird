@@ -56,6 +56,7 @@ internal class MpvNativeSurfaceState {
 
     @Volatile
     private var current: Lease? = null
+    private var disposed: Boolean = false
     private val pending = mutableSetOf<Lease>()
 
     class Lease(private val onReleased: (Lease) -> Unit) {
@@ -78,6 +79,27 @@ internal class MpvNativeSurfaceState {
     @Synchronized
     fun acquire(onReleased: (Lease) -> Unit): Lease =
         current ?: Lease(onReleased).also { pending.add(it); current = it }
+
+    /** Acquires the active lease unless disposal has already finished, returning `(lease, isNew)`. */
+    @Synchronized
+    fun acquireIfActive(onReleased: (Lease) -> Unit): Pair<Lease, Boolean>? {
+        if (disposed) return null
+        val existing = current
+        if (existing != null) return existing to false
+        val created = Lease(onReleased)
+        pending.add(created)
+        current = created
+        return created to true
+    }
+
+    /** Releases a freshly acquired lease whose native attach submission was rejected. */
+    fun abortAcquire(lease: Lease) {
+        val removed = synchronized(this) {
+            if (current === lease) current = null
+            pending.remove(lease)
+        }
+        if (removed) lease.signalRelease()
+    }
 
     @Synchronized
     fun retire(): Lease? = current.also { current = null }
@@ -107,6 +129,7 @@ internal class MpvNativeSurfaceState {
 
     fun finishDisposal() {
         val remaining = synchronized(this) {
+            disposed = true
             current = null
             pending.toList().also { pending.clear() }
         }

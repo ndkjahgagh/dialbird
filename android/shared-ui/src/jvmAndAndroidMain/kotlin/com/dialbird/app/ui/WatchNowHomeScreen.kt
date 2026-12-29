@@ -569,15 +569,22 @@ fun WatchNowHomeScreen(
 
     val handoffState = remember(
         viewModel, showIptv, state.activeProfile, state.effectiveParentRules, state.isProfileSelectionRequired,
-        state.catalogRevision, state.sources, state.channelPrefs, state.epgSummaryEpochSec, state.epgByChannelId,
-        state.isHostForeground, state.singlePlayer.isSinglePlayerOpen,
     ) {
         // A new profile or eligibility snapshot must never show the previous bookmark while loading.
         mutableStateOf<LiveHandoffBookmark?>(null)
     }
     var liveHandoff by handoffState
-    LaunchedEffect(handoffState) {
-        if (showIptv && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
+    LaunchedEffect(
+        handoffState,
+        state.catalogRevision,
+        state.sources,
+        state.channelPrefs,
+        state.epgSummaryEpochSec,
+        state.epgByChannelId,
+        state.isHostForeground,
+        state.singlePlayer.isSinglePlayerOpen,
+    ) {
+        if (showIptv && !state.isProfileSelectionRequired && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
             liveHandoff = withContext(Dispatchers.IO) { viewModel.playback.loadFreshLiveHandoff() }
         }
     }
@@ -912,6 +919,7 @@ fun WatchNowHomeScreen(
                                 item = item,
                                 plex = state.plex,
                                 imageLoader = defaultImageLoader,
+                                modifier = Modifier.width(124.dp).assignEntryFocusIfFirst(shelf.cardKey(item)),
                                 seriesFirst = shelf.kind != PlexShelfKind.RECENT,
                                 hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                                 onClick = {

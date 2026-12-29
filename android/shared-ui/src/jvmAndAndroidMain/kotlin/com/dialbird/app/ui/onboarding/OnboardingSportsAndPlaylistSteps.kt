@@ -424,7 +424,7 @@ internal fun PlaylistStep(
             )
             if (!isTvDevice) {
                 DialbirdActionPill(
-                    label = stringResource(Res.string.onboarding_scan_qr),
+                    label = stringResource(Res.string.settings_pair_qr),
                     selected = false,
                     focusRequester = effectiveQrFocus,
                     onClick = { onRecordTriggerFocus(effectiveQrFocus); onStartQr() },

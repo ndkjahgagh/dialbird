@@ -52,10 +52,26 @@ def restamp_archive(
     notices_bytes = notices_path.read_bytes()
 
     with zipfile.ZipFile(src_zip, "r") as zin:
+        manifest_info = zin.getinfo("MANIFEST.json")
+        manifest_date_time = manifest_info.date_time
+        raw_manifest = json.loads(zin.read(manifest_info.filename).decode("utf-8"))
+        declared_inst = ""
+        if isinstance(raw_manifest.get("instructions"), dict):
+            declared_inst = str(raw_manifest["instructions"].get("path", "")).replace("\\", "/")
+        declared_notices = "licenses/THIRD-PARTY-NOTICES.txt"
+        if isinstance(raw_manifest.get("notices"), dict):
+            declared_notices = str(raw_manifest["notices"].get("path", declared_notices)).replace("\\", "/")
+        instruction_names = {
+            name
+            for name in (declared_inst, "BUILD-AND-REPLACEMENT-INSTRUCTIONS.txt", "BUILD-INSTRUCTIONS.txt")
+            if name
+        }
+        notices_names = {name for name in (declared_notices, "licenses/THIRD-PARTY-NOTICES.txt") if name}
+
         for info in zin.infolist():
             norm_name = info.filename.replace("\\", "/")
             data = zin.read(info.filename)
-            if norm_name in ("BUILD-AND-REPLACEMENT-INSTRUCTIONS.txt", "BUILD-INSTRUCTIONS.txt"):
+            if norm_name in instruction_names:
                 text = data.decode("utf-8")
                 text = re.sub(r"Dialbird Desktop \d+\.\d+\.\d+", f"Dialbird Desktop {version}", text)
                 text = re.sub(
@@ -64,7 +80,7 @@ def restamp_archive(
                     text,
                 )
                 data = text.encode("utf-8")
-            elif norm_name == "licenses/THIRD-PARTY-NOTICES.txt":
+            elif norm_name in notices_names:
                 data = notices_bytes
 
             new_info = zipfile.ZipInfo(filename=norm_name, date_time=info.date_time)
@@ -82,10 +98,15 @@ def restamp_archive(
         revision = pinned["revision"]
         member = f"sources/openal-soft-{revision}.zip"
         source = openal_git_archive(revision)
-        entries.append((zipfile.ZipInfo(member), source))
+        openal_info = zipfile.ZipInfo(filename=member, date_time=manifest_date_time)
+        openal_info.compress_type = zipfile.ZIP_DEFLATED
+        openal_info.external_attr = 0o644 << 16
+        entries.append((openal_info, source))
+        by_name[member] = source
         old["lgpl_components"]["openal-soft"] = pinned
         old["sources"]["openal-soft"] = {"path": member, "sha256": sha256_bytes(source)}
-        instruction = old["instructions"]["path"]
+        instruction = str(old["instructions"]["path"]).replace("\\", "/")
+        old["instructions"]["path"] = instruction
         by_name[instruction] += (
             f"\nUse the enclosed {member} as the OpenAL Soft source tree for the audio capture dependency.\n"
         ).encode("utf-8")

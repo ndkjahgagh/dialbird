@@ -158,6 +158,16 @@ internal fun PlayerProgressPollerLeaf(
     }
 }
 
+private fun extractPlayerSlotVisualState(slots: Map<Int, PlayerSlotState>): PlayerSlotVisualState {
+    val s = slots[0] ?: return PlayerSlotVisualState()
+    return PlayerSlotVisualState(
+        channelId = s.channelId,
+        firstFrameRendered = s.firstFrameRendered,
+        displayAspectRatio = s.displayAspectRatio,
+        status = s.status,
+    )
+}
+
 @Composable
 private fun PlayerSlotBlackVeil(
     slotsFlow: StateFlow<Map<Int, PlayerSlotState>>,
@@ -166,24 +176,16 @@ private fun PlayerSlotBlackVeil(
     activeChannelId: String,
     modifier: Modifier = Modifier,
 ) {
-    // UI-PB-P1-1: Isolate slot-0 visual readiness so per-frame/buffer slot emissions never recompose PlayerScreen.
+    // UI-PB-P1-1 + UI-07: Isolate slot-0 visual readiness and seed synchronously from slotsFlow.value
+    // so promotion or recomposition never flashes a 1-frame black veil.
+    val initialVisualState = remember(slotsFlow) {
+        extractPlayerSlotVisualState(slotsFlow.value)
+    }
     val visualState by remember(slotsFlow) {
         slotsFlow
-            .map { slots ->
-                val s = slots[0]
-                if (s == null) {
-                    PlayerSlotVisualState()
-                } else {
-                    PlayerSlotVisualState(
-                        channelId = s.channelId,
-                        firstFrameRendered = s.firstFrameRendered,
-                        displayAspectRatio = s.displayAspectRatio,
-                        status = s.status,
-                    )
-                }
-            }
+            .map(::extractPlayerSlotVisualState)
             .distinctUntilChanged()
-    }.collectAsStateMultiplatform(initial = PlayerSlotVisualState())
+    }.collectAsStateMultiplatform(initial = initialVisualState)
     val showPicture = !isCasting && errorMessage == null && visualState.firstFrameRendered &&
         visualState.status != SlotPlaybackStatus.ERROR && visualState.channelId == activeChannelId
     if (!showPicture) {

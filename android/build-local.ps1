@@ -421,10 +421,28 @@ function Test-ApkNativeEntry {
             throw "FATAL: $name differs from the stripped project JNI library"
         }
     }
-    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString($bytes)
     foreach ($gplMarker in $ForbiddenMarkers) {
-        if ($ascii.IndexOf($gplMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        if ($text.IndexOf($gplMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
             throw "FATAL: LGPL compliance violation — forbidden GPL/nonfree marker '$gplMarker' found in $name"
+        }
+    }
+    foreach ($featMatch in [regex]::Matches($text, 'List of enabled features:\s*([^\x00\r\n]+)')) {
+        if (($featMatch.Groups[1].Value -split '\s+') -contains "gpl") {
+            throw "FATAL: LGPL compliance violation — prohibited mpv 'gpl' feature token found in $name"
+        }
+    }
+    if ($soname.StartsWith("libmpv", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $hasLgplCfg = $false
+        foreach ($cfgMatch in [regex]::Matches($text, 'Configuration:\s*([^\x00\r\n]+)')) {
+            if ($cfgMatch.Groups[1].Value.IndexOf("-Dgpl=false", [System.StringComparison]::Ordinal) -ge 0) {
+                $hasLgplCfg = $true
+                break
+            }
+        }
+        if (-not $hasLgplCfg) {
+            throw "FATAL: LGPL compliance violation — missing positive '-Dgpl=false' evidence in $name"
         }
     }
     if ($Is64Bit) {
@@ -492,16 +510,15 @@ $zip = [System.IO.Compression.ZipFile]::OpenRead($ApkOut)
 try {
     $requiredLibs = @("libandroidx.graphics.path.so", "libffmpegJNI.so", "libmpv.so", "libdovi_android.so", "libass.so", "libasskt.so", "libplayer.so", "libc++_shared.so")
     $requiredLicenses = @("Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt", "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt")
-    $forbiddenGplMarkers = @(
-        "--enable-gpl",
-        "--enable-nonfree",
-        "-Dgpl=true",
-        "libx264",
-        "x264_encoder_open",
-        "libx265",
-        "x265_encoder_open",
-        "This build of mpv is licensed under the GPL"
-    )
+    $gplMarkersPath = Join-Path $AndroidDir "scripts\gpl-prohibited-markers.json"
+    if (-not (Test-Path -LiteralPath $gplMarkersPath -PathType Leaf)) {
+        throw "FATAL: Missing canonical GPL marker configuration: $gplMarkersPath"
+    }
+    $gplMarkersConfig = Get-Content -LiteralPath $gplMarkersPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $forbiddenGplMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
+    if ($forbiddenGplMarkers.Count -eq 0) {
+        throw "FATAL: Empty forbidden_gpl_markers in $gplMarkersPath"
+    }
     $foundV7a = [System.Collections.Generic.HashSet[string]]::new()
     $foundV8a = [System.Collections.Generic.HashSet[string]]::new()
     $foundLicenses = [System.Collections.Generic.HashSet[string]]::new()

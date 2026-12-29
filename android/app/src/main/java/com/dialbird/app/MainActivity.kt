@@ -137,6 +137,14 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     // an access screen over a still-interactive adult playback session.
     private fun restartIfStale(incoming: Intent? = null): Boolean {
         if (restarting) return true
+        if (!family.adult) {
+            family.stoppedAt = null
+            return false
+        }
+        if (!isTvDevice && com.dialbird.app.player.MediaPlaybackService.isRunning) {
+            family.stoppedAt = null
+            return false
+        }
         if (!family.stale(android.os.SystemClock.elapsedRealtime())) return false
         restartAtGate(incoming)
         return true
@@ -212,6 +220,17 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
             viewModel = viewModel,
             isTvDevice = isTvDevice,
             hasPipFeature = hasPipFeature,
+            onBackgroundAudioStopped = {
+                if (family.adult &&
+                    !isChangingConfigurations &&
+                    !isFinishing &&
+                    !restarting &&
+                    !isInPictureInPictureMode &&
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                ) {
+                    family.stoppedAt = android.os.SystemClock.elapsedRealtime()
+                }
+            },
         )
     }
 
@@ -654,10 +673,10 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && !isFinishing && !restarting && !isInPictureInPictureMode) {
-            family.stoppedAt = android.os.SystemClock.elapsedRealtime()
-        }
         if (!playerStarted) {
+            if (family.adult && !isChangingConfigurations && !isFinishing && !restarting && !isInPictureInPictureMode) {
+                family.stoppedAt = android.os.SystemClock.elapsedRealtime()
+            }
             super.onStop()
             return
         }
@@ -667,7 +686,18 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         }
         thermalMonitor.unregister()
         afrController.unregisterDisplayListener()
-        pipController.onStop()
+        val keepingBackgroundAudio = pipController.onStop()
+        if (family.adult &&
+            !isChangingConfigurations &&
+            !isFinishing &&
+            !restarting &&
+            !isInPictureInPictureMode &&
+            !keepingBackgroundAudio
+        ) {
+            family.stoppedAt = android.os.SystemClock.elapsedRealtime()
+        } else if (keepingBackgroundAudio) {
+            family.stoppedAt = null
+        }
         com.dialbird.app.recording.RecordingScheduler.stopForegroundDueWatcher()
         super.onStop()
     }
