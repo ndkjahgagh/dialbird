@@ -172,9 +172,19 @@ class RecordingFormDeviceTest : DialogStoreDeviceFixture() {
             action.assertIsFocused()
         }
         if (!remote) {
-            instrumentation.uiAutomation.waitForIdle(250, 3_000)
-            compose.waitForIdle()
-            action.performScrollTo()
+            compose.waitUntil(5_000L) {
+                instrumentation.uiAutomation.waitForIdle(100, 1_000)
+                compose.waitForIdle()
+                runCatching {
+                    val targetNode = action.fetchSemanticsNode()
+                    if (hasAnyAncestor(hasScrollAction()).matches(targetNode)) {
+                        action.performScrollTo()
+                        compose.waitForIdle()
+                    }
+                    action.assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
         }
         action.assertIsDisplayed().assertIsEnabled()
         val node = action.fetchSemanticsNode()
