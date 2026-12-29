@@ -3,7 +3,6 @@ package com.dialbird.app.jellyfin
 import com.dialbird.app.data.ingest.lanIpv4BroadcastTargets
 import com.dialbird.app.data.net.DialbirdIpUtils
 import kotlin.time.TimeSource
-import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
@@ -17,7 +16,6 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -97,15 +95,6 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
     val discovered = LinkedHashMap<String, JellyfinDiscoveredServer>()
     val fd = socket(AF_INET, SOCK_DGRAM, 0)
     if (fd < 0) return@withContext emptyList()
-    val fdClosed = atomic(false)
-    fun closeSocketOnce() {
-        if (fdClosed.compareAndSet(false, true)) {
-            close(fd)
-        }
-    }
-    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
-        closeSocketOnce()
-    }
     try {
         memScoped {
             val one = alloc<IntVar>().apply { value = 1 }
@@ -180,8 +169,7 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
             currentCoroutineContext().ensureActive()
         }
     } finally {
-        cancelHandle?.dispose()
-        closeSocketOnce()
+        close(fd)
     }
     discovered.values.toList()
 }

@@ -23,6 +23,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
+import com.dialbird.app.data.net.urlEncodePathSegmentUtf8
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.plex.MediaCodecProfilePolicy
 import kotlin.time.Instant
@@ -193,13 +194,26 @@ class JellyfinClient(
         tagMultiViewHomeItems: Boolean = false,
     ): JellyfinHomeFeed {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = urlEncodeFormUtf8(config.userId)
+        val pathUid = urlEncodePathSegmentUtf8(config.userId)
+        val queryUid = urlEncodeFormUtf8(config.userId)
         val permits = Semaphore(MAX_CONCURRENT_VIEW_QUERIES)
-        val viewsRaw = executeJsonAsync("GET", "$base/Users/$uid/Views", base, config.accessToken, config.deviceId, deviceName)
+        val viewsRaw = executeJsonAsync("GET", "$base/Users/$pathUid/Views", base, config.accessToken, config.deviceId, deviceName)
         val allViews = parseLibraryViews(viewsRaw)
         val views = allViews.filter(allowedViewPredicate)
         if (views.isEmpty()) {
             return JellyfinHomeFeed(views = emptyList())
+        }
+        suspend fun runIsolatedHomeRow(block: suspend () -> List<JellyfinItem>): Result<List<JellyfinItem>> = try {
+            Result.success(block())
+        } catch (c: CancellationException) {
+            throw c
+        } catch (m: MalformedHomeResponseException) {
+            throw m
+        } catch (auth: JellyfinHttpException) {
+            if (auth.statusCode == 401) throw auth
+            Result.failure(auth)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
         val usePerViewScopedQueries = views.size < allViews.size || (tagMultiViewHomeItems && views.size > 1)
         val (resume, nextUp, latest) = if (usePerViewScopedQueries) {
@@ -207,13 +221,13 @@ class JellyfinClient(
             coroutineScope {
                 val perView = scopedViews.map { view ->
                     async {
-                        run {
-                            val encParent = urlEncodeFormUtf8(view.id)
-                            val viewResume = async {
+                        val encParent = urlEncodeFormUtf8(view.id)
+                        val viewResume = async {
+                            runIsolatedHomeRow {
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$uid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$pathUid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -223,11 +237,13 @@ class JellyfinClient(
                                     parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
                                 }
                             }
-                            val viewNextUp = async {
+                        }
+                        val viewNextUp = async {
+                            runIsolatedHomeRow {
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Shows/NextUp?UserId=$uid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -237,11 +253,13 @@ class JellyfinClient(
                                     parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
                                 }
                             }
-                            val viewLatest = async {
+                        }
+                        val viewLatest = async {
+                            runIsolatedHomeRow {
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$pathUid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -251,12 +269,16 @@ class JellyfinClient(
                                     parseHomeRows(page, allowArray = true).map { it.copy(libraryViewName = view.name) }
                                 }
                             }
-                            Triple(viewResume.await(), viewNextUp.await(), viewLatest.await())
                         }
+                        Triple(viewResume.await(), viewNextUp.await(), viewLatest.await())
                     }
                 }.awaitAll()
+                val allResults = perView.flatMap { listOf(it.first, it.second, it.third) }
+                if (allResults.isNotEmpty() && allResults.none { it.isSuccess }) {
+                    throw allResults.firstNotNullOf { it.exceptionOrNull() }
+                }
                 val interleavedNextUp = buildList<JellyfinItem> {
-                    val lists = perView.map { it.second }
+                    val lists = perView.map { it.second.getOrDefault(emptyList()) }
                     val maxLen = lists.maxOfOrNull { it.size } ?: 0
                     for (idx in 0 until maxLen) {
                         for (list in lists) {
@@ -265,9 +287,9 @@ class JellyfinClient(
                     }
                 }
                 Triple(
-                    perView.flatMap { it.first }.distinctBy { it.id }.sortedByDescending { it.lastPlayedEpochMs }.take(20),
+                    perView.flatMap { it.first.getOrDefault(emptyList()) }.distinctBy { it.id }.sortedByDescending { it.lastPlayedEpochMs }.take(20),
                     interleavedNextUp.distinctBy { it.id }.take(20),
-                    perView.flatMap { it.third }.distinctBy { it.id }.sortedByDescending { it.dateCreatedEpochMs }.take(24),
+                    perView.flatMap { it.third.getOrDefault(emptyList()) }.distinctBy { it.id }.sortedByDescending { it.dateCreatedEpochMs }.take(24),
                 )
             }
         } else {
@@ -276,48 +298,65 @@ class JellyfinClient(
             val homeScopeTag = if (views.size == 1 && allViews.size == 1) views[0].name else ""
             coroutineScope {
                 val resumeDeferred = async {
-                    permits.withPermit {
-                        executeJsonAsync(
-                            "GET",
-                            "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                            base,
-                            config.accessToken,
-                            config.deviceId,
-                            deviceName,
-                        )
-                    }.let { page ->
-                        parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Users/$pathUid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page ->
+                            parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                        }
                     }
                 }
                 val nextUpDeferred = async {
-                    permits.withPermit {
-                        executeJsonAsync(
-                            "GET",
-                            "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                            base,
-                            config.accessToken,
-                            config.deviceId,
-                            deviceName,
-                        )
-                    }.let { page ->
-                        parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page ->
+                            parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                        }
                     }
                 }
                 val latestDeferred = async {
-                    permits.withPermit {
-                        executeJsonAsync(
-                            "GET",
-                            "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                            base,
-                            config.accessToken,
-                            config.deviceId,
-                            deviceName,
-                        )
-                    }.let { page ->
-                        parseHomeRows(page, allowArray = true).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Users/$pathUid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page ->
+                            parseHomeRows(page, allowArray = true).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                        }
                     }
                 }
-                Triple(resumeDeferred.await(), nextUpDeferred.await(), latestDeferred.await())
+                val resumeRes = resumeDeferred.await()
+                val nextUpRes = nextUpDeferred.await()
+                val latestRes = latestDeferred.await()
+                val allResults = listOf(resumeRes, nextUpRes, latestRes)
+                if (allResults.none { it.isSuccess }) {
+                    throw allResults.firstNotNullOf { it.exceptionOrNull() }
+                }
+                Triple(
+                    resumeRes.getOrDefault(emptyList()),
+                    nextUpRes.getOrDefault(emptyList()),
+                    latestRes.getOrDefault(emptyList()),
+                )
             }
         }
         cacheItems(config, resume)
@@ -342,7 +381,7 @@ class JellyfinClient(
         collectionType: String = "",
     ): JellyfinItemsPage {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = urlEncodeFormUtf8(config.userId)
+        val uid = urlEncodePathSegmentUtf8(config.userId)
         val includeItemTypes = when (collectionType.trim().lowercase()) {
             "homevideos" -> "Video"
             "musicvideos" -> "MusicVideo"
@@ -375,7 +414,7 @@ class JellyfinClient(
     suspend fun fetchSeasonsAsync(config: JellyfinConfig, seriesId: String, deviceName: String = "Dialbird"): List<JellyfinItem> {
         val base = normalizeServerUrl(config.serverUrl)
         val uid = urlEncodeFormUtf8(config.userId)
-        val sid = urlEncodeFormUtf8(seriesId)
+        val sid = urlEncodePathSegmentUtf8(seriesId)
         val raw = executeJsonAsync(
             "GET",
             "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview,ChildCount&EnableUserData=true",
@@ -395,7 +434,7 @@ class JellyfinClient(
     ): List<JellyfinItem> {
         val base = normalizeServerUrl(config.serverUrl)
         val uid = urlEncodeFormUtf8(config.userId)
-        val sid = urlEncodeFormUtf8(seriesId)
+        val sid = urlEncodePathSegmentUtf8(seriesId)
         val seasonParam = if (seasonId.isNotBlank()) "&SeasonId=${urlEncodeFormUtf8(seasonId)}" else ""
         val raw = executeJsonAsync(
             "GET",
@@ -427,8 +466,8 @@ class JellyfinClient(
                 ?.let { return it.item }
         }
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = urlEncodeFormUtf8(config.userId)
-        val iid = urlEncodeFormUtf8(itemId)
+        val uid = urlEncodePathSegmentUtf8(config.userId)
+        val iid = urlEncodePathSegmentUtf8(itemId)
         val raw = executeJsonAsync("GET", "$base/Users/$uid/Items/$iid", base, config.accessToken, config.deviceId, deviceName)
         val obj = json.parseToJsonElement(raw) as? JsonObject ?: throw IOException("Invalid Jellyfin item response")
         val item = parseItemObject(obj) ?: throw IOException("Empty Jellyfin item")
@@ -443,7 +482,7 @@ class JellyfinClient(
     ): List<JellyfinMediaSegment> {
         if (!config.isConfigured || itemId.isBlank()) return emptyList()
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return emptyList()
-        val iid = urlEncodeFormUtf8(itemId)
+        val iid = urlEncodePathSegmentUtf8(itemId)
         val endpoints = listOf(
             "$base/MediaSegments/$iid",
             "$base/Episode/$iid/IntroSkipperSegments",
@@ -483,8 +522,8 @@ class JellyfinClient(
     ): JellyfinSeekMetadata {
         if (!config.isConfigured || itemId.isBlank()) return JellyfinSeekMetadata()
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = urlEncodeFormUtf8(config.userId)
-        val iid = urlEncodeFormUtf8(itemId)
+        val uid = urlEncodePathSegmentUtf8(config.userId)
+        val iid = urlEncodePathSegmentUtf8(itemId)
         val raw = executeJsonAsync("GET", "$base/Users/$uid/Items/$iid", base, config.accessToken, config.deviceId, deviceName)
         return parseSeekMetadata(raw, itemId, mediaSourceId)
     }
@@ -523,7 +562,7 @@ class JellyfinClient(
         val transcodeOnly = forceTranscode || (onLiveStreamOpened != null && effectiveBitrate > 0)
         val effectiveCapBps = resolveEffectivePlaybackBitrateCapBps(effectiveBitrate, transcodeOnly)
         val uid = urlEncodeFormUtf8(config.userId)
-        val iid = urlEncodeFormUtf8(itemId)
+        val iid = urlEncodePathSegmentUtf8(itemId)
         val authHeader = buildAuthorizationHeader(
             deviceName = deviceName,
             deviceId = config.deviceId.ifBlank { "dialbird" },
@@ -694,7 +733,7 @@ class JellyfinClient(
 
     suspend fun markPlayedAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird") {
         val base = normalizeServerUrl(config.serverUrl)
-        val url = "$base/Users/${urlEncodeFormUtf8(config.userId)}/PlayedItems/${urlEncodeFormUtf8(itemId)}"
+        val url = "$base/Users/${urlEncodePathSegmentUtf8(config.userId)}/PlayedItems/${urlEncodePathSegmentUtf8(itemId)}"
         executeJsonAsync("POST", url, base, config.accessToken, config.deviceId, deviceName)
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
     }
@@ -702,7 +741,7 @@ class JellyfinClient(
     /** B5: Mark a Jellyfin movie, episode, season, or series as unwatched. */
     suspend fun markUnplayedAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird") {
         val base = normalizeServerUrl(config.serverUrl)
-        val url = "$base/Users/${urlEncodeFormUtf8(config.userId)}/PlayedItems/${urlEncodeFormUtf8(itemId)}"
+        val url = "$base/Users/${urlEncodePathSegmentUtf8(config.userId)}/PlayedItems/${urlEncodePathSegmentUtf8(itemId)}"
         executeJsonAsync("DELETE", url, base, config.accessToken, config.deviceId, deviceName)
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
     }
@@ -747,6 +786,7 @@ class JellyfinClient(
         val uid = urlEncodeFormUtf8(config.userId)
         val out = ArrayList<MappedChannelCandidate>()
         var startIndex = 0
+        var pages = 0
         do {
             val raw = executeJsonAsync(
                 "GET",
@@ -755,6 +795,7 @@ class JellyfinClient(
             )
             val (rows, total) = parseLiveTvRows(raw)
             for ((index, row) in rows.withIndex()) {
+                if (out.size >= MAX_LIVE_CHANNELS) break
                 val id = row.str("Id")
                 val name = row.str("Name")
                 if (id.isEmpty() || name.isEmpty()) continue
@@ -774,7 +815,8 @@ class JellyfinClient(
                 )
             }
             startIndex += rows.size
-        } while (rows.isNotEmpty() && startIndex < total)
+            pages++
+        } while (rows.isNotEmpty() && startIndex < total && pages < MAX_LIVE_CHANNEL_PAGES && out.size < MAX_LIVE_CHANNELS)
         return out
     }
 
@@ -935,6 +977,8 @@ class JellyfinClient(
         /** Guide id of a tuner channel, followed by its item id. */
         internal const val LIVE_GUIDE_PREFIX = "jellyfin."
         private const val LIVE_CHANNEL_PAGE = 500
+        private const val MAX_LIVE_CHANNEL_PAGES = 100
+        private const val MAX_LIVE_CHANNELS = 50_000
 
         /** Channels per guide request, which keeps a week of programmes well under [MAX_JSON_BYTES]. */
         private const val LIVE_GUIDE_CHANNELS = 25
@@ -943,6 +987,11 @@ class JellyfinClient(
             val statusCode: Int,
             message: String,
         ) : IOException(message)
+
+        private class MalformedHomeResponseException(
+            message: String,
+            cause: Throwable? = null,
+        ) : IOException(message, cause)
 
         private class MissingTranscodeUrlForCapException(
             val playSessionId: String,
@@ -1071,7 +1120,7 @@ class JellyfinClient(
         fun buildItemDownloadUrl(serverUrl: String, itemId: String): String {
             if (serverUrl.isBlank() || itemId.isBlank()) return ""
             val cleanBase = serverUrl.trim().trimEnd('/')
-            return "$cleanBase/Items/${urlEncodeFormUtf8(itemId)}/Download"
+            return "$cleanBase/Items/${urlEncodePathSegmentUtf8(itemId)}/Download"
         }
 
         fun isItemDownloadUrl(url: String): Boolean {
@@ -1091,9 +1140,14 @@ class JellyfinClient(
             val idx = path.lowercase().lastIndexOf("/items/")
             if (idx < 0) return null
             val basePath = path.substring(0, idx)
-            val fallbackItemId = itemId.trim().ifBlank {
-                path.substring(idx + "/items/".length).substringBefore('/')
-            }.ifBlank { return null }
+            val rawItemId = itemId.trim()
+            val encodedItemId = if (rawItemId.isNotEmpty()) {
+                urlEncodePathSegmentUtf8(rawItemId)
+            } else {
+                // Already percent-encoded in parsed.encodedPath; reuse without double-encoding.
+                path.substring(idx + "/items/".length).substringBefore('/').ifBlank { return null }
+            }
+            if (encodedItemId == "." || encodedItemId == "..") return null
             val ms = mediaSourceId.trim().ifBlank {
                 parsed.queryParameter("mediaSourceId").orEmpty()
             }
@@ -1104,7 +1158,7 @@ class JellyfinClient(
                 }
             }
             return parsed.newBuilder()
-                .encodedPath("$basePath/Videos/${urlEncodeFormUtf8(fallbackItemId)}/stream")
+                .encodedPath("$basePath/Videos/$encodedItemId/stream")
                 .encodedQuery(query)
                 .fragment(null)
                 .build()
@@ -1175,11 +1229,6 @@ class JellyfinClient(
             val initialParsed = initialBase.toParsedHttpUrlOrNull() ?: return initialBase
             if (!finalProbeUrl.host.equals(initialParsed.host, ignoreCase = true)) return initialBase
             if (initialParsed.isHttps && !finalProbeUrl.isHttps) return initialBase
-            if (!StreamUrlResolver.isPrivateLanHostString(initialParsed.host) &&
-                StreamUrlResolver.isPrivateLanHostString(finalProbeUrl.host)
-            ) {
-                return initialBase
-            }
             val trimmedPath = finalProbeUrl.encodedPath.trimEnd('/')
             val suffix = "/system/info/public"
             if (!trimmedPath.lowercase().endsWith(suffix)) return initialBase
@@ -1272,7 +1321,7 @@ class JellyfinClient(
                 else -> "Primary"
             }
             val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = urlEncodeFormUtf8(itemId)
+            val encId = urlEncodePathSegmentUtf8(itemId)
             if (rawOriginal) {
                 val query = if (tag.isNotBlank()) "?tag=${urlEncodeFormUtf8(tag)}" else ""
                 return "$cleanBase/Items/$encId/Images/$safeType$query"
@@ -1303,7 +1352,7 @@ class JellyfinClient(
         fun buildBackdropImageUrl(serverUrl: String, itemId: String, tag: String, maxWidth: Int = 1280): String {
             if (serverUrl.isBlank() || itemId.isBlank() || tag.isBlank()) return ""
             val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = urlEncodeFormUtf8(itemId)
+            val encId = urlEncodePathSegmentUtf8(itemId)
             val encTag = urlEncodeFormUtf8(tag)
             return "$cleanBase/Items/$encId/Images/Backdrop/0?tag=$encTag&maxWidth=${maxWidth.coerceIn(360, 1920)}&quality=80&format=jpg"
         }
@@ -1362,9 +1411,10 @@ class JellyfinClient(
                     put("Conditions", conditions)
                 }
             }
+            val effectiveMaxBitrate = maxStreamingBitrateBps.coerceAtLeast(1_000_000)
             val root = buildJsonObject {
                 put("UserId", userId)
-                put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
+                put("MaxStreamingBitrate", effectiveMaxBitrate)
                 put("EnableDirectPlay", enableDirectPlay)
                 put("EnableDirectStream", true)
                 put("EnableTranscoding", true)
@@ -1381,8 +1431,8 @@ class JellyfinClient(
                     "DeviceProfile",
                     buildJsonObject {
                         put("Name", "Dialbird")
-                        put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
-                        put("MaxStaticBitrate", AUTO_DIRECT_PLAY_CAP_BPS)
+                        put("MaxStreamingBitrate", effectiveMaxBitrate)
+                        put("MaxStaticBitrate", effectiveMaxBitrate)
                         put(
                             "DirectPlayProfiles",
                             buildJsonArray {
@@ -1506,7 +1556,7 @@ class JellyfinClient(
             val withinBitrateCap = !bitrateCapActive || (bitrate in 1..maxBitrateBps)
             val bitrateCapExceeded = bitrateCapActive && !withinBitrateCap
             val supportsDirect = !forceTranscode && supportsDirectPlayFlag && withinBitrateCap
-            val encItem = urlEncodeFormUtf8(itemId)
+            val encItem = urlEncodePathSegmentUtf8(itemId)
             val encMs = urlEncodeFormUtf8(mediaSourceId)
             val liveQs = source.str("LiveStreamId").takeIf { it.isNotEmpty() }
                 ?.let { "&liveStreamId=${urlEncodeFormUtf8(it)}" }.orEmpty()
@@ -1614,27 +1664,32 @@ class JellyfinClient(
         }
 
         private fun homeArray(raw: String, allowArray: Boolean): JsonArray {
-            val root = json.parseToJsonElement(raw)
+            val root = try {
+                json.parseToJsonElement(raw)
+            } catch (e: Exception) {
+                throw MalformedHomeResponseException("Jellyfin returned an incomplete library", e)
+            }
             return (if (allowArray && root is JsonArray) root else (root as? JsonObject)?.get("Items") as? JsonArray)
-                ?: throw IOException("Jellyfin returned an incomplete library")
+                ?: throw MalformedHomeResponseException("Jellyfin returned an incomplete library")
         }
 
         private fun parseHomeRows(raw: String, allowArray: Boolean = false): List<JellyfinItem> =
             homeArray(raw, allowArray).map { row ->
-                (row as? JsonObject)?.let(::parseItemObject) ?: throw IOException("Invalid Jellyfin item")
+                (row as? JsonObject)?.let(::parseItemObject) ?: throw MalformedHomeResponseException("Invalid Jellyfin item")
             }
 
         fun parseLibraryViews(rawJson: String): List<JellyfinLibraryView> {
             val rows = homeArray(rawJson, false)
-            if (rows.any { it !is JsonObject || it.str("Id").isBlank() || it.str("Name").isBlank() }) {
-                throw IOException("Invalid Jellyfin library view")
-            }
-            return rows.filterIsInstance<JsonObject>().mapNotNull { obj ->
+            val ignoredCollectionTypes = setOf("music", "books", "photos", "livetv", "playlists", "boxsets")
+            return rows.mapNotNull { row ->
+                val obj = row as? JsonObject ?: throw MalformedHomeResponseException("Invalid Jellyfin library view")
+                val ctype = obj.str("CollectionType").lowercase()
+                if (ctype in ignoredCollectionTypes) return@mapNotNull null
                 val id = obj.str("Id")
                 val name = obj.str("Name")
-                val ctype = obj.str("CollectionType").lowercase()
-                if (id.isBlank() || name.isBlank()) return@mapNotNull null
-                if (ctype in setOf("music", "books", "photos", "livetv", "playlists", "boxsets")) return@mapNotNull null
+                if (id.isBlank() || name.isBlank()) {
+                    throw MalformedHomeResponseException("Invalid Jellyfin library view")
+                }
                 val imageTags = obj["ImageTags"] as? JsonObject
                 JellyfinLibraryView(
                     id = id,

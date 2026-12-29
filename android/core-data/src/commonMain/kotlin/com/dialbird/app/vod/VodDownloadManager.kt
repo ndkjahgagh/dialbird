@@ -15,6 +15,7 @@ import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformFileSystem
 import com.dialbird.app.data.platformFreeSpaceReserveBytes
@@ -674,14 +675,14 @@ class VodDownloadManager(
         } else {
             emptyList()
         }
-        val matchesConfiguredPlexLan = parsed != null &&
-            StreamUrlResolver.isPrivateLanHostString(parsed.host) &&
+        val isLanOrTailscaleHost = parsed != null &&
+            (StreamUrlResolver.isPrivateLanHostString(parsed.host) || LanHostAddressPolicy.isTailscaleMagicDnsHost(parsed.host))
+        val matchesConfiguredPlexLan = isLanOrTailscaleHost &&
             plexBaseUrls.any { isStrictSameOrigin(url, it) }
 
-        val matchesConfiguredJfLan = parsed != null &&
+        val matchesConfiguredJfLan = isLanOrTailscaleHost &&
             jfCfg != null &&
             jfCfg.serverUrl.isNotBlank() &&
-            StreamUrlResolver.isPrivateLanHostString(parsed.host) &&
             IptvHttpSecurity.isTrustedJellyfinAuthOriginUrl(url, jfCfg.serverUrl)
 
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(secrets) ||

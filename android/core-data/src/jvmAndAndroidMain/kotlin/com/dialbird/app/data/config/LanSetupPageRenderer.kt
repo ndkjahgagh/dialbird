@@ -362,7 +362,7 @@ async function saveSmb() {
     enabled: true,
     host: document.getElementById('smbHost').value.trim(),
     share: document.getElementById('smbShare').value.trim(),
-    subdir: document.getElementById('smbSubdir').value.trim() || 'Dialbird',
+    subdir: document.getElementById('smbSubdir').value.trim(),
     username: document.getElementById('smbUser').value.trim(),
     password: document.getElementById('smbPass').value,
     domain: document.getElementById('smbDomain').value.trim(),

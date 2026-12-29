@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
@@ -270,8 +271,8 @@ internal class AppleDnsCache(
         cleanHost: String,
         recordType: String,
     ): DohRecordResult {
-        val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
         return runCatching {
+            val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
             val stmt = appleDohClient.prepareRequest {
                 this.method = HttpMethod.Get
                 url(dohUrl)
@@ -1553,14 +1554,18 @@ actual class IptvHttpClient actual constructor() {
     ): ByteArray {
         val buffer = Buffer()
         var total = 0L
-        val effectiveReadTimeout = maxOf(1_000L, readTimeoutMs)
+        val effectiveReadTimeout = if (readTimeoutMs <= 0L) 0L else maxOf(1_000L, readTimeoutMs)
         while (true) {
             syncReqs?.checkActive()
-            val received = withTimeoutOrNull(effectiveReadTimeout) {
+            val received = if (effectiveReadTimeout <= 0L) {
                 opened.ctx.dataQueue.receiveCatching()
-            } ?: run {
-                opened.close(poisonSession = true)
-                throw IOException("HTTP response read timed out (${effectiveReadTimeout}ms)")
+            } else {
+                withTimeoutOrNull(effectiveReadTimeout) {
+                    opened.ctx.dataQueue.receiveCatching()
+                } ?: run {
+                    opened.close(poisonSession = true)
+                    throw IOException("HTTP response read timed out (${effectiveReadTimeout}ms)")
+                }
             }
             if (received.isSuccess) {
                 val chunk = received.getOrThrow()
@@ -1706,8 +1711,10 @@ actual class IptvHttpClient actual constructor() {
         }
         val isConfiguredDualStackLanRoot = allowPrivateLan &&
             rootOriginHost != null &&
-            rootOriginHost.equals(currentUrl.host, ignoreCase = true) &&
-            StreamUrlResolver.isPrivateLanHostString(rootOriginHost) &&
+            IptvHttpSecurity.normalizeHost(rootOriginHost)
+                .equals(IptvHttpSecurity.normalizeHost(currentUrl.host), ignoreCase = true) &&
+            (StreamUrlResolver.isPrivateLanHostString(rootOriginHost) ||
+                LanHostAddressPolicy.isAllowedLanHostString(rootOriginHost)) &&
             initialResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
         val initialStartedPublic = !allowPrivateLan ||
             (!isConfiguredDualStackLanRoot && initialResolved.any { !DialbirdIpUtils.isPrivateLanAddressBytes(it) })
@@ -1716,6 +1723,7 @@ actual class IptvHttpClient actual constructor() {
             lanOnly = lanOnly,
             lanHost = currentUrl.host,
             lanPort = currentUrl.port,
+            lanIsHttps = currentUrl.isHttps,
         )
 
         var currentHopResolved = initialResolved
@@ -1865,7 +1873,9 @@ actual class IptvHttpClient actual constructor() {
         rootOriginHost: String? = null,
     ): OriginZonePolicy {
         val effectiveRoot = rootOriginHost?.trim()?.takeIf { it.isNotEmpty() } ?: if (allowPrivateLan) {
-            url.toParsedHttpUrlOrNull()?.host?.takeIf { StreamUrlResolver.isPrivateLanHostString(it) }
+            url.toParsedHttpUrlOrNull()?.host?.takeIf {
+                StreamUrlResolver.isPrivateLanHostString(it) || LanHostAddressPolicy.isAllowedLanHostString(it)
+            }
         } else {
             null
         }

@@ -47,12 +47,22 @@ class PlexClient(
         val cachedAtMs: Long,
     )
 
+    private data class CachedHubs(
+        val hubs: List<PlexHub>,
+        val cachedAtMs: Long,
+    )
+
+    private data class CachedSections(
+        val sections: List<PlexLibrarySection>,
+        val cachedAtMs: Long,
+    )
+
     private val startMark = TimeSource.Monotonic.markNow()
     internal var monotonicNowMs: () -> Long = { startMark.elapsedNow().inWholeMilliseconds }
     private val cacheLock = SynchronizedObject()
     private val detailCache = BoundedLruCache<String, CachedDetailItem>(64, MAX_CACHED_ITEMS)
-    private val hubsCache = BoundedLruCache<String, List<PlexHub>>(16, 32)
-    private val sectionsCache = BoundedLruCache<String, List<PlexLibrarySection>>(16, 32)
+    private val hubsCache = BoundedLruCache<String, CachedHubs>(16, 32)
+    private val sectionsCache = BoundedLruCache<String, CachedSections>(16, 32)
 
     fun clearCache() {
         synchronized(cacheLock) {
@@ -261,8 +271,11 @@ class PlexClient(
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val tokFp = tokenFingerprint(token)
         val cacheKey = "${cleanBase}|$tokFp|$count"
+        val now = monotonicNowMs()
         if (!forceRefresh) {
-            synchronized(cacheLock) { hubsCache.get(cacheKey) }?.let { return it }
+            synchronized(cacheLock) { hubsCache.get(cacheKey) }
+                ?.takeIf { (now - it.cachedAtMs) in 0L until HUBS_CACHE_TTL_MS }
+                ?.let { return it.hubs }
         }
         val clampedCount = count.coerceIn(1, 50)
         val raw = executeServerJson(
@@ -273,8 +286,9 @@ class PlexClient(
             clientIdentifier = clientIdentifier,
         )
         val hubs = decodeHubContainer(raw) ?: throw IOException("Invalid Plex home response")
+        val cachedNow = monotonicNowMs()
         synchronized(cacheLock) {
-            hubsCache[cacheKey] = hubs
+            hubsCache[cacheKey] = CachedHubs(hubs = hubs, cachedAtMs = cachedNow)
         }
         return hubs
     }
@@ -287,8 +301,11 @@ class PlexClient(
     ): List<PlexLibrarySection> {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val cacheKey = "${cleanBase}|${tokenFingerprint(token)}"
+        val now = monotonicNowMs()
         if (!forceRefresh) {
-            synchronized(cacheLock) { sectionsCache[cacheKey] }?.let { return it }
+            synchronized(cacheLock) { sectionsCache[cacheKey] }
+                ?.takeIf { (now - it.cachedAtMs) in 0L until SECTIONS_CACHE_TTL_MS }
+                ?.let { return it.sections }
         }
         val raw = executeServerJson(
             method = "GET",
@@ -298,7 +315,10 @@ class PlexClient(
             clientIdentifier = clientIdentifier,
         )
         val sections = parseSectionsResponse(raw)
-        synchronized(cacheLock) { sectionsCache[cacheKey] = sections }
+        val cachedNow = monotonicNowMs()
+        synchronized(cacheLock) {
+            sectionsCache[cacheKey] = CachedSections(sections = sections, cachedAtMs = cachedNow)
+        }
         return sections
     }
 
@@ -487,13 +507,15 @@ class PlexClient(
     }
 
     suspend fun addSubtitle(baseUrl: String, token: String, clientIdentifier: String, match: PlexSubtitleMatch) {
+        val cleanRatingKey = match.ratingKey.trim()
+        require(cleanRatingKey.toLongOrNull()?.let { it > 0L } == true) { "Invalid Plex ratingKey" }
         val base = normalizeServerBaseUrl(baseUrl)
         val params = listOf(
             "key" to match.sourceKey, "codec" to match.codec, "language" to match.language,
             "forced" to if (match.forced) "1" else "0", "hearingImpaired" to if (match.hearingImpaired) "1" else "0",
             "providerTitle" to match.provider,
         ).joinToString("&") { (k, v) -> "$k=${urlEncodeFormUtf8(v)}" }
-        executeServerJson("PUT", "$base/library/metadata/${match.ratingKey}/subtitles?$params",
+        executeServerJson("PUT", "$base/library/metadata/$cleanRatingKey/subtitles?$params",
             base, token, clientIdentifier, timeoutMs = 8_000L)
     }
 
@@ -561,7 +583,11 @@ class PlexClient(
             deviceName = deviceName,
             playbackId = playbackId,
         )
-        invalidateDetailItem(cleanBase, token, ratingKey.trim())
+        if (safeState == "stopped") {
+            invalidateDetailAndHubs(cleanBase, token, ratingKey.trim())
+        } else {
+            invalidateDetailItem(cleanBase, token, ratingKey.trim())
+        }
         return parseTimelineResponse(raw)
     }
 
@@ -927,6 +953,8 @@ class PlexClient(
 
         private const val MAX_CACHED_ITEMS = 200
         private const val DETAIL_CACHE_TTL_MS = 60_000L
+        private const val HUBS_CACHE_TTL_MS = 60_000L
+        private const val SECTIONS_CACHE_TTL_MS = 60_000L
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
         private val SUBTITLE_LANG_RE = Regex("^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$")
@@ -946,10 +974,8 @@ class PlexClient(
             }
         }
 
-        private fun isPrivateOrTailscaleHost(host: String): Boolean {
-            val clean = host.trim().trimEnd('.').lowercase()
-            return StreamUrlResolver.isPrivateLanHostString(clean) || clean.endsWith(".ts.net")
-        }
+        private fun isPrivateOrTailscaleHost(host: String): Boolean =
+            StreamUrlResolver.isPrivateLanHostString(host) || LanHostAddressPolicy.isTailscaleMagicDnsHost(host)
 
         fun transcodeLocationForTier(tier: PlexRouteTier): String =
             if (tier == PlexRouteTier.LAN_SMB || tier == PlexRouteTier.LAN_HTTP) "lan" else "wan"
@@ -1597,7 +1623,11 @@ class PlexClient(
             return PlexTimelineResponse()
         }
 
-        fun parseTranscodeDecisionResponse(rawJson: String): PlexTranscodeDecision {
+        fun parseTranscodeDecisionResponse(
+            rawJson: String,
+            requestedMediaIndex: Int = 0,
+            requestedPartIndex: Int = 0,
+        ): PlexTranscodeDecision {
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
                 ?: throw IOException("Invalid Plex transcode decision JSON")
             val mc = (root["MediaContainer"] as? JsonObject) ?: root
@@ -1609,9 +1639,39 @@ class PlexClient(
             val transcodeText = mc.str("transcodeDecisionText")
             val sessionKey = mc.str("transcodeSessionKey")
             val metadata = (mc["Metadata"] as? JsonArray)?.firstOrNull() as? JsonObject
-            val media = (metadata?.get("Media") as? JsonArray)?.firstOrNull() as? JsonObject
-                ?: (mc["Media"] as? JsonArray)?.firstOrNull() as? JsonObject
-            val part = (media?.get("Part") as? JsonArray)?.firstOrNull() as? JsonObject
+            val mediaList = (metadata?.get("Media") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+                .ifEmpty { (mc["Media"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>() }
+            fun mediaParts(m: JsonObject): List<JsonObject> =
+                (m["Part"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            fun partHasDecision(p: JsonObject): Boolean =
+                p.str("decision").isNotBlank() ||
+                    p.str("videoDecision").isNotBlank() ||
+                    (p["Stream"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().any { it.str("decision").isNotBlank() }
+            fun mediaHasSelected(m: JsonObject): Boolean =
+                m.bool("selected") == true || mediaParts(m).any { it.bool("selected") == true }
+            fun mediaHasDecision(m: JsonObject): Boolean =
+                m.str("decision").isNotBlank() || mediaParts(m).any(::partHasDecision)
+
+            val requestedMedia = requestedMediaIndex.takeIf { it in mediaList.indices }?.let { mediaList[it] }
+            val media = requestedMedia?.takeIf { mediaHasSelected(it) && mediaHasDecision(it) }
+                ?: mediaList.firstOrNull { mediaHasSelected(it) && mediaHasDecision(it) }
+                ?: requestedMedia?.takeIf(::mediaHasSelected)
+                ?: mediaList.firstOrNull(::mediaHasSelected)
+                ?: requestedMedia?.takeIf(::mediaHasDecision)
+                ?: mediaList.firstOrNull(::mediaHasDecision)
+                ?: requestedMedia
+                ?: mediaList.firstOrNull()
+
+            val partList = media?.let(::mediaParts).orEmpty()
+            val requestedPart = requestedPartIndex.takeIf { it in partList.indices }?.let { partList[it] }
+            val part = requestedPart?.takeIf { it.bool("selected") == true && partHasDecision(it) }
+                ?: partList.firstOrNull { it.bool("selected") == true && partHasDecision(it) }
+                ?: requestedPart?.takeIf { it.bool("selected") == true }
+                ?: partList.firstOrNull { it.bool("selected") == true }
+                ?: requestedPart?.takeIf(::partHasDecision)
+                ?: partList.firstOrNull(::partHasDecision)
+                ?: requestedPart
+                ?: partList.firstOrNull()
             val streams = (part?.get("Stream") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             fun pickActiveStream(type: Int): JsonObject? {
                 val matching = streams.filter { it.int("streamType") == type }
@@ -1641,6 +1701,7 @@ class PlexClient(
                 .ifBlank {
                     when {
                         partDecision.equals("directplay", ignoreCase = true) ||
+                            partDecision.equals("directstream", ignoreCase = true) ||
                             partDecision.equals("copy", ignoreCase = true) ||
                             generalCode == 1000 -> "copy"
                         partDecision.equals("transcode", ignoreCase = true) -> "transcode"

@@ -10,6 +10,7 @@ import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import okio.IOException
@@ -69,7 +70,13 @@ class PlexPlaybackPlanner(
             if (response.code !in 200..299) {
                 throw PlexHttpException(response.code, "Plex decision returned HTTP ${response.code}")
             }
-            PlexClient.parseTranscodeDecisionResponse(response.bodyText)
+            val reqMediaIdx = origin.queryParameter("mediaIndex")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val reqPartIdx = origin.queryParameter("partIndex")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            PlexClient.parseTranscodeDecisionResponse(
+                rawJson = response.bodyText,
+                requestedMediaIndex = reqMediaIdx,
+                requestedPartIndex = reqPartIdx,
+            )
         },
     )
 
@@ -130,7 +137,9 @@ class PlexPlaybackPlanner(
         val clientId = config.clientIdentifier.ifBlank { "dialbird" }
         val baseUrl = activeRoute.baseUrl.trimEnd('/')
         val allowPrivateLan = !activeRoute.tier.isRemote ||
-            (baseUrl.toParsedHttpUrlOrNull()?.host?.let(StreamUrlResolver::isPrivateLanHostString) == true)
+            (baseUrl.toParsedHttpUrlOrNull()?.host?.let {
+                StreamUrlResolver.isPrivateLanHostString(it) || LanHostAddressPolicy.isTailscaleMagicDnsHost(it)
+            } == true)
         val headers = PlexClient.buildPlexHeaders(
             token = token,
             clientIdentifier = clientId,

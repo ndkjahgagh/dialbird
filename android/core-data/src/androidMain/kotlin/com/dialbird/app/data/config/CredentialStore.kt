@@ -31,7 +31,7 @@ class CredentialStore(context: Context) :
 
     private fun prefs(): SharedPreferences {
         sharedPrefsInstance?.let { return it }
-        val cachedErr = synchronized(sharedPrefsLock) {
+        val cachedErr = synchronized(prefsInitLock) {
             sharedPrefsInstance?.let { return it }
             val err = lastInitFailure
             if (err != null && (elapsedRealtimeMs() - lastInitFailureElapsedMs) < INIT_FAILURE_COOLDOWN_MS) {
@@ -46,21 +46,17 @@ class CredentialStore(context: Context) :
         val firstAttempt = synchronized(prefsInitLock) {
             sharedPrefsInstance?.let { return@synchronized it }
             try {
-                createEncryptedPrefs()
+                createEncryptedPrefs().also {
+                    sharedPrefsInstance = it
+                    lastInitFailure = null
+                    lastInitFailureElapsedMs = 0L
+                }
             } catch (e: Exception) {
                 firstErr = e
                 null
             }
         }
-        if (firstAttempt != null) {
-            return synchronized(sharedPrefsLock) {
-                sharedPrefsInstance ?: firstAttempt.also {
-                    sharedPrefsInstance = it
-                    lastInitFailure = null
-                    lastInitFailureElapsedMs = 0L
-                }
-            }
-        }
+        if (firstAttempt != null) return firstAttempt
 
         val err1 = firstErr!!
         // P2-CFG-01: Never sleep, retry, or run Keystore corruption recovery on the main thread,
@@ -70,50 +66,54 @@ class CredentialStore(context: Context) :
         }
 
         // Retry once off Main outside all locks in case Keystore was momentarily contended on cold boot.
-        runCatching { Thread.sleep(100L) }
+        try {
+            Thread.sleep(100L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         sharedPrefsInstance?.let { return it }
 
         var secondErr: Exception? = null
         val retryAttempt = synchronized(prefsInitLock) {
             sharedPrefsInstance?.let { return@synchronized it }
             try {
-                createEncryptedPrefs()
+                createEncryptedPrefs().also {
+                    sharedPrefsInstance = it
+                    lastInitFailure = null
+                    lastInitFailureElapsedMs = 0L
+                }
             } catch (e: Exception) {
                 secondErr = e
                 null
             }
         }
-        if (retryAttempt != null) {
-            return synchronized(sharedPrefsLock) {
-                sharedPrefsInstance ?: retryAttempt.also {
-                    sharedPrefsInstance = it
-                    lastInitFailure = null
-                    lastInitFailureElapsedMs = 0L
-                }
-            }
-        }
+        if (retryAttempt != null) return retryAttempt
 
         val err2 = secondErr!!
+        // Strict lock order (sharedPrefsLock -> prefsInitLock) matches withStorageLock -> storageLocked -> prefs()
+        // while serializing corruption recovery against concurrent cold-start createEncryptedPrefs() calls.
         return synchronized(sharedPrefsLock) {
-            sharedPrefsInstance?.let { return@synchronized it }
-            // The vault contains the recovery journal. Keep it available for retry when a seed is pending.
-            if (!isPermanentKeysetCorruption(err1) || !isPermanentKeysetCorruption(err2) ||
-                startupPrefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false)
-            ) {
-                lastInitFailure = err2
-                lastInitFailureElapsedMs = elapsedRealtimeMs()
-                throw err2
-            }
-            try {
-                recoverCorruptedEncryptedPrefsLocked().also {
-                    sharedPrefsInstance = it
-                    lastInitFailure = null
-                    lastInitFailureElapsedMs = 0L
+            synchronized(prefsInitLock) {
+                sharedPrefsInstance?.let { return@synchronized it }
+                // The vault contains the recovery journal. Keep it available for retry when a seed is pending.
+                if (!isPermanentKeysetCorruption(err1) || !isPermanentKeysetCorruption(err2) ||
+                    startupPrefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false)
+                ) {
+                    lastInitFailure = err2
+                    lastInitFailureElapsedMs = elapsedRealtimeMs()
+                    throw err2
                 }
-            } catch (e: Exception) {
-                lastInitFailure = e
-                lastInitFailureElapsedMs = elapsedRealtimeMs()
-                throw e
+                try {
+                    recoverCorruptedEncryptedPrefsLocked().also {
+                        sharedPrefsInstance = it
+                        lastInitFailure = null
+                        lastInitFailureElapsedMs = 0L
+                    }
+                } catch (e: Exception) {
+                    lastInitFailure = e
+                    lastInitFailureElapsedMs = elapsedRealtimeMs()
+                    throw e
+                }
             }
         }
     }

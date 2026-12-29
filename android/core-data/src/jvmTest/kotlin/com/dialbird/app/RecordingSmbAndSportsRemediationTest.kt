@@ -929,7 +929,7 @@ class RecordingSmbAndSportsRemediationTest {
     }
 
     @Test
-    fun hlsManifestParser_tracksKeysPerKeyformat_clearsProtectionOnNone_rejectsStrayLines_andPreservesBackslash() {
+    fun hlsManifestParser_tracksKeysPerKeyformat_preservesProtectionAcrossNone_rejectsStrayLines_andPreservesBackslash() {
         val manifest = """
             #EXTM3U
             #EXT-X-VERSION:7
@@ -955,9 +955,10 @@ class RecordingSmbAndSportsRemediationTest {
         assertEquals("identity", seg0Key.keyFormat)
         // RFC 8216 §4.2: backslashes inside quoted attributes are literal, NOT escapes
         assertEquals("""https://keys.example/a\b\clear.key""", seg0Key.uri)
-        // METHOD=NONE clears both segment key and playlist protectionSchemes
+        // METHOD=NONE clears subsequent segment encryptionKey, while B-M9 keeps playlist protectionSchemes
+        // sticky so earlier FairPlay/DRM segments remain visible to LiveCapture.
         assertNull(parsed.segments[1].encryptionKey)
-        assertNull(parsed.protectionSchemes)
+        assertEquals("com.apple.streamingkeydelivery", parsed.protectionSchemes)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.dialbird.app.data.smb
 
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.platformElapsedRealtimeMs
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMBApiException
@@ -169,7 +170,7 @@ class SmbSessionPool(
     private val idleTtlMs: Long = DEFAULT_IDLE_TTL_MS,
     private val maxIdlePerRoute: Int = DEFAULT_MAX_IDLE_PER_ROUTE,
     private val maxTotalIdle: Int = DEFAULT_MAX_TOTAL_IDLE,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = ::platformElapsedRealtimeMs,
     private val enableBackgroundReaper: Boolean = true,
     private val closeExecutor: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() },
 ) : Closeable {

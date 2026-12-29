@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
@@ -482,6 +483,20 @@ class StalkerPortal(
             if (!wildcard && rowCategory.isNotBlank() && rowCategory != categoryId) continue
             val resolvedId = rowCategory.ifBlank { categoryId }
             val category = categories[resolvedId]
+            val rowAdultFlag = isCensored(row.string("censored")) ||
+                isCensored(row.string("is_adult")) ||
+                isCensored(row.string("adult"))
+            val categoryIsAdult = if (wildcard && (rowCategory.isBlank() || rowCategory == "*")) {
+                val rowCategoryName = row.string("category_name")
+                    .ifBlank { row.string("category_title") }
+                    .ifBlank { row.string("genres_str") }
+                    .trim()
+                ParentalGate.isAdultCategory(rowCategoryName) ||
+                    ParentalGate.isAdultCategory(categoryName) ||
+                    ParentalGate.isAdultCategory(title)
+            } else {
+                category?.isAdult != false
+            }
             items.add(
                 VodCatalogItem(
                     id = fullId,
@@ -496,7 +511,7 @@ class StalkerPortal(
                     streamRef = "",
                     stalkerCmd = cmd,
                     providerItemId = id,
-                    isAdult = isCensored(row.string("censored")) || category?.isAdult != false,
+                    isAdult = rowAdultFlag || categoryIsAdult,
                 ),
             )
         }

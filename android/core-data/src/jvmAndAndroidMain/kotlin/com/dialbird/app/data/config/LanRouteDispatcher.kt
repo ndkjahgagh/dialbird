@@ -322,7 +322,7 @@ internal class LanRouteDispatcher(
                 val sanitized = sub.copy(
                     host = cleanHost,
                     share = cleanShare,
-                    subdir = cleanSubdir.ifEmpty { "Dialbird" },
+                    subdir = cleanSubdir,
                     username = sub.username.trim(),
                     domain = sub.domain.trim(),
                 )

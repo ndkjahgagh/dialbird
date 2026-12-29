@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformFileSystem
 import com.dialbird.app.recording.SmbRecordingStorage
@@ -124,8 +125,15 @@ class PlexSmartDownloadManager(
         var skippedQuota = 0
         var stopAllRules = false
 
-        for (rule in allEnabledRules) {
-            if (!shouldContinue() || stopAllRules) break
+        val prefetchedEpisodesByRuleIdx = HashMap<Int, List<PlexMediaItem>>()
+        val resolvedAuthByRuleIdx = HashMap<Int, Pair<String, String>>()
+        val failedPass1RuleIdx = HashSet<Int>()
+
+        // Pass 1 (B-H6): Prune watched/synced episodes across ALL enabled rules before downloading
+        // under quota, preventing a 100% storage quota deadlock when an earlier rule triggers stopAllRules.
+        for ((ruleIdx, rule) in allEnabledRules.withIndex()) {
+            if (!shouldContinue()) break
+            if (!rule.autoDeleteWatchedAndSynced) continue
             if (!isRuleCurrent(rule)) continue
             val resolvedAuth = resolveRuleAuth(
                 config = config,
@@ -135,38 +143,56 @@ class PlexSmartDownloadManager(
             ) ?: continue
             val (ruleToken, ruleUserUuid) = resolvedAuth
             if (ruleToken.isBlank()) continue
-
-            // Short-circuit metered network fetches when auto-delete is disabled and Wi-Fi is required.
-            if (!rule.autoDeleteWatchedAndSynced && rule.wifiOnly && !isWifiConnected()) {
-                skippedWifi++
-                continue
-            }
+            resolvedAuthByRuleIdx[ruleIdx] = resolvedAuth
 
             val episodes = runSuspendCatching {
                 fetchSortedShowEpisodes(cleanBase, ruleToken, clientId, rule.seriesRatingKey)
-            }.getOrNull() ?: continue
+            }.getOrNull()
+            if (episodes == null) {
+                failedPass1RuleIdx.add(ruleIdx)
+                continue
+            }
+            prefetchedEpisodesByRuleIdx[ruleIdx] = episodes
             if (!shouldContinue()) break
 
-            if (rule.autoDeleteWatchedAndSynced) {
-                val watchedKeys = episodes
-                    .filter { it.isWatched }
-                    .mapTo(HashSet()) { it.ratingKey }
-                totalPruned += syncMutex.withLock {
-                    pruneWatchedAndSyncedInternal(
-                        profileId = rule.profileId,
-                        watchedRatingKeys = watchedKeys,
-                        seriesRatingKey = rule.seriesRatingKey,
-                        serverMachineId = serverMachineId,
-                        plexUserUuid = ruleUserUuid,
-                        serverAuthoritative = true,
-                    )
-                }
+            val watchedKeys = episodes
+                .filter { it.isWatched }
+                .mapTo(HashSet()) { it.ratingKey }
+            totalPruned += syncMutex.withLock {
+                pruneWatchedAndSyncedInternal(
+                    profileId = rule.profileId,
+                    watchedRatingKeys = watchedKeys,
+                    seriesRatingKey = rule.seriesRatingKey,
+                    serverMachineId = serverMachineId,
+                    plexUserUuid = ruleUserUuid,
+                    serverAuthoritative = true,
+                )
             }
+        }
+
+        // Pass 2: Evaluate keep windows and download under quota.
+        for ((ruleIdx, rule) in allEnabledRules.withIndex()) {
+            if (!shouldContinue() || stopAllRules) break
+            if (ruleIdx in failedPass1RuleIdx) continue
+            if (!isRuleCurrent(rule)) continue
+            val resolvedAuth = resolvedAuthByRuleIdx[ruleIdx] ?: resolveRuleAuth(
+                config = config,
+                rule = rule,
+                serverMachineId = serverMachineId,
+                profileTokenResolver = profileTokenResolver,
+            ) ?: continue
+            val (ruleToken, ruleUserUuid) = resolvedAuth
+            if (ruleToken.isBlank()) continue
 
             if (rule.wifiOnly && !isWifiConnected()) {
                 skippedWifi++
                 continue
             }
+
+            val episodes = prefetchedEpisodesByRuleIdx[ruleIdx] ?: runSuspendCatching {
+                fetchSortedShowEpisodes(cleanBase, ruleToken, clientId, rule.seriesRatingKey)
+            }.getOrNull() ?: continue
+            if (!shouldContinue()) break
 
             val outboxDao = db.plexOfflineProgressOutboxDao()
             val maxKeep = rule.keepNextUnwatchedCount.coerceIn(1, 50)
@@ -308,7 +334,9 @@ class PlexSmartDownloadManager(
                     val allowLan = when {
                         routeTier == PlexRouteTier.RELAY -> false
                         !routeTier.isRemote -> true
-                        else -> cleanBase.toParsedHttpUrlOrNull()?.host?.let(StreamUrlResolver::isPrivateLanHostString) == true
+                        else -> cleanBase.toParsedHttpUrlOrNull()?.host?.let {
+                            StreamUrlResolver.isPrivateLanHostString(it) || LanHostAddressPolicy.isTailscaleMagicDnsHost(it)
+                        } == true
                     }
                     val headers = PlexClient.buildPlexHeaders(token = ruleToken, clientIdentifier = clientId)
                     val posterUrl = fullEp.thumb.takeIf { it.isNotBlank() }?.let { thumb ->
@@ -420,19 +448,25 @@ class PlexSmartDownloadManager(
         )
     }
 
+    private fun isMatchingCurrentRule(stored: PlexDownloadRuleEntity, rule: PlexDownloadRuleEntity): Boolean =
+        stored.enabled &&
+            stored.serverMachineId == rule.serverMachineId &&
+            stored.seriesRatingKey == rule.seriesRatingKey &&
+            stored.downloadMode == rule.downloadMode &&
+            stored.wifiOnly == rule.wifiOnly &&
+            stored.keepNextUnwatchedCount == rule.keepNextUnwatchedCount
+
     /** An edited rule also ends here. Saving it starts a new evaluation with the new settings. */
     private suspend fun isRuleCurrent(rule: PlexDownloadRuleEntity): Boolean {
         val stored = db.plexDownloadRuleDao()
             .getByKey(rule.profileId, rule.serverMachineId, rule.seriesRatingKey) ?: return false
-        return stored.enabled &&
-            stored.downloadMode == rule.downloadMode &&
-            stored.wifiOnly == rule.wifiOnly &&
-            stored.keepNextUnwatchedCount == rule.keepNextUnwatchedCount
+        return isMatchingCurrentRule(stored, rule)
     }
 
     /**
-     * Runs [transfer] and stops only it when [rule] is deleted or disabled, so the evaluation can go on
-     * with the other rules. Returns null when the rule stopped it.
+     * Runs [transfer] and stops only it when [rule] is deleted, disabled, or edited (`wifiOnly`,
+     * `downloadMode`, `keepNextUnwatchedCount`), so the evaluation can go on with the other rules.
+     * Returns null when the rule stopped it.
      */
     private suspend fun transferWhileRuleEnabled(
         rule: PlexDownloadRuleEntity,
@@ -443,11 +477,7 @@ class PlexSmartDownloadManager(
         val running = async { transfer() }
         val watcher = launch {
             db.plexDownloadRuleDao().observeForProfile(rule.profileId).first { rules ->
-                rules.none {
-                    it.enabled &&
-                        it.serverMachineId == rule.serverMachineId &&
-                        it.seriesRatingKey == rule.seriesRatingKey
-                }
+                rules.none { isMatchingCurrentRule(it, rule) }
             }
             stoppedByRule.complete(Unit)
             running.cancel()
@@ -457,6 +487,8 @@ class PlexSmartDownloadManager(
         } catch (c: CancellationException) {
             currentCoroutineContext().ensureActive()
             if (!stoppedByRule.isCompleted) throw c
+            // Wait for running's NonCancellable cleanup to finish before reading/updating DAO.
+            running.join()
             // Cancelling between enqueue and engine startup leaves the row QUEUED.
             val row = db.vodDownloadDao().getById(downloadId)
             if (row != null &&

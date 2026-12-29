@@ -785,7 +785,9 @@ object M3uStreamParser {
                 val pathBeforeQuery = rawUrl.substringBefore('?')
                 // An explicit station declaration beats duration-only VOD heuristics. Track evidence still
                 // decides presentation, so a mislabeled TV stream retains all video and recovery behavior.
-                val isVodMedia = detectVodEntries && ((finiteDuration && !declaredRadio) || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
+                // Do NOT treat replay-named categories alone as VOD: live #EXTINF:-1 MPEG-TS/HLS channels
+                // in replay-named groups (e.g. "UK| SOCCER REPLAY") stay live unless backed by VOD evidence.
+                val isVodMedia = detectVodEntries && ((finiteDuration && !declaredRadio) ||
                     VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery))
                 if (isVodMedia) {
                     if (includeSportsReplayVod &&

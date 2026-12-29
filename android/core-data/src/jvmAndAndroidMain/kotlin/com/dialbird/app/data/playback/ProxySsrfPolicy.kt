@@ -81,6 +81,13 @@ internal object ProxySsrfPolicy {
             ?: LanHostAddressPolicy.parsePlexDirectIpBytes(clean)
     }
 
+    /**
+     * Syntactic private-LAN host check recognizing private IP literals, local suffixes,
+     * `*.plex.direct` private hosts, and Tailscale MagicDNS (`*.ts.net`).
+     */
+    internal fun isPrivateOrTailscaleHostString(host: String): Boolean =
+        StreamUrlResolver.isPrivateLanHostString(host) || LanHostAddressPolicy.isAllowedLanHostString(host)
+
     internal fun defaultOriginZone(
         allowedOrigin: OriginBoundPlaybackProxy.OriginKey,
         allowPrivateLan: Boolean,
@@ -92,7 +99,7 @@ internal object ProxySsrfPolicy {
         if (!allowPrivateLan) {
             return OriginBoundPlaybackProxy.OriginIpZone.PUBLIC
         }
-        if (StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)) {
+        if (isPrivateOrTailscaleHostString(allowedOrigin.host)) {
             return OriginBoundPlaybackProxy.OriginIpZone.PRIVATE_LAN
         }
         // Check allowLoopback only to keep parameter meaningful; loopback hosts were handled above.
@@ -155,7 +162,7 @@ internal object ProxySsrfPolicy {
         if (privateAddrs.isEmpty()) {
             return OriginPinResolution(OriginBoundPlaybackProxy.OriginIpZone.PUBLIC, emptySet())
         }
-        if (publicAddrs.isEmpty() || StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)) {
+        if (publicAddrs.isEmpty() || isPrivateOrTailscaleHostString(allowedOrigin.host)) {
             val pinned = privateAddrs.map(::canonicalIp).toSet()
             return OriginPinResolution(OriginBoundPlaybackProxy.OriginIpZone.PRIVATE_LAN, pinned)
         }
@@ -213,7 +220,7 @@ internal object ProxySsrfPolicy {
     private fun isCredentialFreeReferrer(name: String, value: String): Boolean {
         if (value.any { it.code !in 0x21..0x7E } || '#' in value || '\\' in value) return false
         val url = value.toParsedHttpUrlOrNull() ?: return false
-        if (StreamUrlResolver.isPrivateLanHostString(url.host)) return false
+        if (isPrivateOrTailscaleHostString(url.host)) return false
         if (StreamUrlResolver.headersContainSensitiveMaterial(
                 listOf(name to value),
                 StreamUrlResolver.activeConfiguredSecrets(),
@@ -331,13 +338,13 @@ internal object ProxySsrfPolicy {
         ) {
             return false
         }
-        if (isLoopbackHttpUrl(raw) || StreamUrlResolver.isPrivateLanHostString(parsed.host)) {
+        if (isLoopbackHttpUrl(raw) || isPrivateOrTailscaleHostString(parsed.host)) {
             if (!isEquivalentSessionOrigin(origin, session)) return false
         }
         if (session.allowLoopback && isLoopbackHttpUrl(raw)) return true
         if (!StreamUrlResolver.isSafeHttpUrl(raw)) return false
         if (!LanHostAddressPolicy.isSafeHostString(parsed.host)) return false
-        if (!session.allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(parsed.host)) {
+        if (!session.allowPrivateLan && isPrivateOrTailscaleHostString(parsed.host)) {
             return false
         }
         return true
@@ -357,7 +364,7 @@ internal object ProxySsrfPolicy {
         if (allowLoopback && isLoopbackHttpUrl(raw)) return true
         if (!StreamUrlResolver.isSafeHttpUrl(raw)) return false
         if (!LanHostAddressPolicy.isSafeHostString(parsed.host)) return false
-        if (!allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(parsed.host)) return false
+        if (!allowPrivateLan && isPrivateOrTailscaleHostString(parsed.host)) return false
         return true
     }
 

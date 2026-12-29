@@ -95,8 +95,11 @@ object DesktopSystemTrust {
      * (`CertOpenSystemStore(null, "Disallowed")`), because JDK 17 SunMSCAPI only exposes `Windows-MY`
      * and `Windows-ROOT`. The current-user logical `Disallowed` store includes LocalMachine physical
      * disallowed entries on Windows.
+     *
+     * Returns `null` when the store cannot be read (so callers can fail closed), distinct from an
+     * empty set when enumeration succeeds with zero disallowed certificates.
      */
-    fun loadWindowsDisallowedThumbprints(): Set<String> = tryLoadWindowsDisallowedThumbprints().orEmpty()
+    fun loadWindowsDisallowedThumbprints(): Set<String>? = tryLoadWindowsDisallowedThumbprints()
 
     /** Null means the OS store could not be read. An empty set is a successful empty enumeration. */
     internal fun tryLoadWindowsDisallowedThumbprints(): Set<String>? {
@@ -143,17 +146,31 @@ object DesktopSystemTrust {
      * Rebuilds [delegate] as an in-memory trust manager omitting any accepted issuer whose SHA-256
      * thumbprint appears in [disallowed]. This guarantees that `[leaf, intermediate]` chains whose
      * root CA is omitted on the wire cannot still build a valid PKIX path to a Windows-disallowed
-     * root bundled in JDK `cacerts`.
+     * root bundled in JDK `cacerts`. Fails closed to [RejectAllX509TrustManager] if filtering fails.
      */
-    private fun filterDisallowedTrustManager(
+    internal fun filterDisallowedTrustManager(
         delegate: X509TrustManager,
         disallowed: Set<String>,
         label: String,
     ): X509TrustManager {
         if (disallowed.isEmpty()) return delegate
-        val issuers = runCatching { delegate.acceptedIssuers }.getOrNull() ?: return delegate
+        val issuers = runCatching { delegate.acceptedIssuers }.getOrElse { t ->
+            log.log(
+                Level.WARNING,
+                "Reading accepted issuers for $label trust manager failed (${t.javaClass.simpleName}); failing closed",
+            )
+            return RejectAllX509TrustManager
+        }
         if (issuers.isEmpty()) return delegate
-        val allowed = issuers.filter { certSha256Hex(it) !in disallowed }
+        val allowed = runCatching {
+            issuers.filter { certSha256Hex(it) !in disallowed }
+        }.getOrElse { t ->
+            log.log(
+                Level.WARNING,
+                "Hashing accepted issuers for $label trust manager failed (${t.javaClass.simpleName}); failing closed",
+            )
+            return RejectAllX509TrustManager
+        }
         if (allowed.size == issuers.size) return delegate
         if (allowed.isEmpty()) return RejectAllX509TrustManager
         return runCatching {
@@ -167,40 +184,68 @@ object DesktopSystemTrust {
         }.getOrElse { t ->
             log.log(
                 Level.WARNING,
-                "Building filtered $label trust manager failed (${t.javaClass.simpleName}); falling back to unfiltered delegate",
+                "Building filtered $label trust manager failed (${t.javaClass.simpleName}); failing closed",
             )
-            delegate
+            RejectAllX509TrustManager
         }
     }
 
     /**
      * The OkHttp trust configuration for this desktop process: JDK default + Windows `ROOT` on Windows,
      * rejecting any chain containing or anchored at a certificate present in Windows `Windows-DISALLOWED`.
+     * Fails closed when the Windows `Disallowed` store cannot be read or filtered, and still filters
+     * JDK `cacerts` against `Disallowed` even when `Windows-ROOT` is empty or unavailable.
      * Linux and macOS use the same validated CA bundle as native playback, including macOS Deny rules.
      */
     fun platformTlsTrust(
         isWindows: Boolean = isWindowsOs(),
         osTrustManagerProvider: () -> X509TrustManager? = ::windowsRootTrustManager,
         defaultTrustManagerProvider: () -> X509TrustManager = ::defaultJvmTrustManager,
-        disallowedThumbprintsProvider: () -> Set<String> = { if (isWindowsOs()) loadWindowsDisallowedThumbprints() else emptySet() },
+        disallowedThumbprintsProvider: () -> Set<String>? = { if (isWindowsOs()) loadWindowsDisallowedThumbprints() else emptySet() },
     ): PlatformTlsTrust? {
         if (!isWindows) {
             val os = detectDesktopOs()
             if (os == DesktopOs.WINDOWS) return null
             return buildMergedTlsTrust(os = os, defaultTrustManagerProvider = defaultTrustManagerProvider)
         }
-        val osTrust = osTrustManagerProvider() ?: return null
-        val disallowed = runCatching { disallowedThumbprintsProvider() }.getOrDefault(emptySet())
+        val rawDisallowed = runCatching { disallowedThumbprintsProvider() }.getOrElse { t ->
+            log.log(
+                Level.WARNING,
+                "Reading Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store threw (${t.javaClass.simpleName}); failing closed",
+            )
+            null
+        }
+        if (rawDisallowed == null) {
+            log.warning("Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store could not be read; failing closed")
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(RejectAllX509TrustManager), null)
+            return PlatformTlsTrust(ctx.socketFactory, RejectAllX509TrustManager, "windows-disallowed-fail-closed")
+        }
+        val disallowed = if (rawDisallowed.isEmpty()) {
+            emptySet()
+        } else {
+            rawDisallowed.map { it.replace(":", "").replace(" ", "").trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+        }
+        val osTrust = osTrustManagerProvider()
+        if (osTrust == null && disallowed.isEmpty()) return null
         val defaultTrust = filterDisallowedTrustManager(defaultTrustManagerProvider(), disallowed, "JDK default")
-        val filteredOsTrust = filterDisallowedTrustManager(osTrust, disallowed, WINDOWS_ROOT_STORE_TYPE)
+        val delegates = if (osTrust != null) {
+            val filteredOsTrust = filterDisallowedTrustManager(osTrust, disallowed, WINDOWS_ROOT_STORE_TYPE)
+            listOf(defaultTrust, filteredOsTrust)
+        } else {
+            listOf(defaultTrust)
+        }
         val composite = CompositeX509TrustManager(
-            delegates = listOf(defaultTrust, filteredOsTrust),
+            delegates = delegates,
             disallowedSha256Hex = disallowed,
         )
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(composite), null)
-        log.info("TLS trust: JDK default roots + $WINDOWS_ROOT_STORE_TYPE (${composite.acceptedIssuers.size} issuers, ${disallowed.size} disallowed)")
-        return PlatformTlsTrust(ctx.socketFactory, composite, "jvm+windows-root")
+        val desc = if (osTrust != null) "jvm+windows-root" else "jvm+windows-disallowed"
+        log.info("TLS trust: $desc (${composite.acceptedIssuers.size} issuers, ${disallowed.size} disallowed)")
+        return PlatformTlsTrust(ctx.socketFactory, composite, desc)
     }
 
     fun buildMergedTlsTrust(

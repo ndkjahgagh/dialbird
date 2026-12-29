@@ -32,8 +32,9 @@ import javax.net.ssl.X509TrustManager
  * + JVM [X509TrustManager]).
  *
  * Strictly enforces CA basic constraints (`basicConstraints >= 0`), certificate validity dates
- * (`checkValidity`), and macOS Deny / Never Trust trust-settings exclusions across all OSes, and
- * fails CLOSED on export or validation errors rather than disabling `tls-verify`.
+ * (`checkValidity`), Windows `Disallowed` certificate exclusions, and macOS Deny / Never Trust
+ * trust-settings exclusions across all OSes, and fails CLOSED on export or validation errors
+ * rather than disabling `tls-verify`.
  */
 object DesktopCaBundleExporter {
     private const val MAX_PEM_BYTES = 16 * 1024 * 1024
@@ -161,7 +162,8 @@ object DesktopCaBundleExporter {
     /**
      * Loads and merges JVM trust-store roots with OS-managed CA certificates for [os], strictly
      * enforcing X.509 CA constraints (`basicConstraints >= 0`), validity dates (`checkValidity`),
-     * and macOS Keychain Deny / Never Trust exclusions across BOTH JVM `cacerts` and OS roots.
+     * Windows `Disallowed` exclusions, and macOS Keychain Deny / Never Trust exclusions across
+     * BOTH JVM `cacerts` and OS roots.
      *
      * Shared by [exportCaBundlePem] (`libmpv` `tls-ca-file`) and [ProxyTrustStore]
      * (`OriginBoundPlaybackProxy`) so Deny policies are enforced consistently on every TLS path.
@@ -173,6 +175,7 @@ object DesktopCaBundleExporter {
         macKeychainCertsProvider: () -> List<X509Certificate> = defaultMacKeychainCertsProvider,
         linuxCaCertsProvider: () -> List<X509Certificate> = defaultLinuxCaCertsProvider,
         macTrustPolicyProvider: (() -> MacOsTrustPolicy?)? = null,
+        windowsDisallowedThumbprintsProvider: (() -> Set<String>?)? = null,
         now: Date = Date(),
     ): ValidatedMergedCaBundle {
         val macPolicy = when {
@@ -180,6 +183,30 @@ object DesktopCaBundleExporter {
             macTrustPolicyProvider != null -> macTrustPolicyProvider()
             macKeychainCertsProvider === defaultMacKeychainCertsProvider -> loadMacOsTrustPolicy()
             else -> null
+        }
+        val windowsDisallowed: Set<String>? = when {
+            os != DesktopOs.WINDOWS -> emptySet()
+            windowsDisallowedThumbprintsProvider != null -> runCatching {
+                windowsDisallowedThumbprintsProvider()
+            }.getOrElse { t ->
+                log.log(
+                    Level.WARNING,
+                    "CA bundle export: reading Windows ${DesktopSystemTrust.WINDOWS_DISALLOWED_STORE_NAME} store threw (${t.javaClass.simpleName}); failing closed",
+                )
+                null
+            }
+            DesktopSystemTrust.isWindowsOs() -> DesktopSystemTrust.loadWindowsDisallowedThumbprints()
+            else -> emptySet()
+        }
+        if (windowsDisallowed == null) {
+            log.warning(
+                "CA bundle export: Windows ${DesktopSystemTrust.WINDOWS_DISALLOWED_STORE_NAME} store could not be read; failing closed",
+            )
+            return ValidatedMergedCaBundle(
+                certificates = emptyList(),
+                macOsTrustPolicy = macPolicy,
+                osCertificateCount = 0,
+            )
         }
         val collected = ArrayList<X509Certificate>()
         collected.addAll(trustManagerCertsProvider())
@@ -197,10 +224,15 @@ object DesktopCaBundleExporter {
             log.warning("CA bundle export: no OS trust-store roots found for $os; using JDK roots only")
         }
         collected.addAll(osCerts)
+        val deniedFingerprints = if (windowsDisallowed.isEmpty()) {
+            macPolicy?.deniedFingerprints.orEmpty()
+        } else {
+            macPolicy?.deniedFingerprints.orEmpty() + windowsDisallowed
+        }
         val uniqueCerts = deduplicateAndValidate(
             certs = collected,
             now = now,
-            deniedFingerprints = macPolicy?.deniedFingerprints.orEmpty(),
+            deniedFingerprints = deniedFingerprints,
             deniedSubjectNames = macPolicy?.deniedSubjectNames.orEmpty(),
         )
         return ValidatedMergedCaBundle(
@@ -217,6 +249,7 @@ object DesktopCaBundleExporter {
         windowsRootCertsProvider: () -> List<X509Certificate> = ::loadWindowsRootCerts,
         macKeychainCertsProvider: () -> List<X509Certificate> = defaultMacKeychainCertsProvider,
         linuxCaCertsProvider: () -> List<X509Certificate> = defaultLinuxCaCertsProvider,
+        windowsDisallowedThumbprintsProvider: (() -> Set<String>?)? = null,
     ): ExportResult {
         exportCountForTest.incrementAndGet()
         val uniqueCerts = loadValidatedMergedCaCertificates(
@@ -225,6 +258,7 @@ object DesktopCaBundleExporter {
             windowsRootCertsProvider = windowsRootCertsProvider,
             macKeychainCertsProvider = macKeychainCertsProvider,
             linuxCaCertsProvider = linuxCaCertsProvider,
+            windowsDisallowedThumbprintsProvider = windowsDisallowedThumbprintsProvider,
         ).certificates
         if (uniqueCerts.isEmpty()) {
             throw IllegalStateException("No valid trusted OS CA certificates available to export for $os")

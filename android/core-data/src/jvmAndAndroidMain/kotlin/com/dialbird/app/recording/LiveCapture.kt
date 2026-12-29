@@ -193,7 +193,7 @@ class LiveCapture(
         val lines = StringBuilder()
         /** Number of segments present in the last playlist written to disk. */
         var writtenCount = 0
-        var lastWriteElapsedMs = 0L
+        var lastWriteElapsedMs = Long.MIN_VALUE
         /** A discontinuity / map change was appended but not yet written. */
         var structuralChangePending = false
 
@@ -268,10 +268,15 @@ class LiveCapture(
         // Segments streamed to external (SAF) storage bump the count but have no playlist lines.
         if (state.lines.isEmpty()) return
         val now = elapsedRealtimeClock()
+        val msSinceLastWrite = if (state.lastWriteElapsedMs == Long.MIN_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            now - state.lastWriteElapsedMs
+        }
         if (PlaylistWriteThrottle.shouldWrite(
                 pendingSegments = state.count - state.writtenCount,
                 writtenSegments = state.writtenCount,
-                msSinceLastWrite = now - state.lastWriteElapsedMs,
+                msSinceLastWrite = msSinceLastWrite,
                 targetDurationMs = state.maxDuration * 1000L,
                 forced = forced || state.structuralChangePending,
             )
@@ -303,7 +308,14 @@ class LiveCapture(
                 for (attempt in 0 until 3) {
                     val ok = runCatching { writeTrackPlaylist(trackId, state, finalize = true) }.isSuccess
                     if (ok) break
-                    if (attempt < 2) runCatching { sleepFn(50L) }
+                    if (attempt < 2) {
+                        try {
+                            sleepFn(50L)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -388,7 +400,7 @@ class LiveCapture(
         var partIndex = 0
         var openedTsConnections = 0
         var failures = 0
-        var localOutageGraceStartMs = -1L
+        var localOutageGraceStartMs = Long.MIN_VALUE
         try {
             while (running()) {
                 val openedAt = elapsedRealtimeClock()
@@ -538,13 +550,13 @@ class LiveCapture(
                         // A finished channel often stops answering; do not hold a connection until endMs for it.
                         if (!reopenAfterEarlyEnd()) break
                         failures = 0
-                        localOutageGraceStartMs = -1L
+                        localOutageGraceStartMs = Long.MIN_VALUE
                         continue
                     }
                     if (!transient(failure)) {
                         if (trySwitchToBackupFeed()) {
                             failures = 0
-                            localOutageGraceStartMs = -1L
+                            localOutageGraceStartMs = Long.MIN_VALUE
                             continue
                         }
                         // H15: Keep fail-fast when no media has been written (unusable channel / initial 4xx).
@@ -560,21 +572,21 @@ class LiveCapture(
                 // A slow failed request does not count as a healthy capture.
                 if (totalBytesWritten > bytesAtOpen && elapsedRealtimeClock() - openedAt >= 10_000) {
                     failures = 0
-                    localOutageGraceStartMs = -1L
+                    localOutageGraceStartMs = Long.MIN_VALUE
                 }
                 if (lastFailureWasLocalOutage) {
-                    if (localOutageGraceStartMs < 0L) localOutageGraceStartMs = elapsedRealtimeClock()
+                    if (localOutageGraceStartMs == Long.MIN_VALUE) localOutageGraceStartMs = elapsedRealtimeClock()
                 } else {
-                    localOutageGraceStartMs = -1L
+                    localOutageGraceStartMs = Long.MIN_VALUE
                 }
                 val inLocalOutageGrace = lastFailureWasLocalOutage &&
-                    localOutageGraceStartMs >= 0L &&
+                    localOutageGraceStartMs != Long.MIN_VALUE &&
                     (elapsedRealtimeClock() - localOutageGraceStartMs) < LOCAL_OUTAGE_GRACE_MS &&
                     withinOutageBudget()
                 if (failures >= 2 && !inLocalOutageGrace) {
                     if (trySwitchToBackupFeed()) {
                         failures = 0
-                        localOutageGraceStartMs = -1L
+                        localOutageGraceStartMs = Long.MIN_VALUE
                         continue
                     }
                     // No backup left: keep reconnecting to the same feed (new part / appended playlist,
@@ -1062,7 +1074,7 @@ class LiveCapture(
             if (audio != null) tracks += Track("audio", media(audio.url.toString()), allowSafSingleTs = false)
         }
         var failures = 0
-        var outageStartedMs = -1L
+        var outageStartedMs = Long.MIN_VALUE
         var firstPass = true
         var pendingFailure = false
         val originStr = origin.toString()
@@ -1105,20 +1117,21 @@ class LiveCapture(
                         return HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                     if (!transient(e) && derivedTrackUrl) {
-                        if (trySwitchToBackupFeed()) return HlsCaptureOutcome.FAILED_OVER
-                        // A fresh master can renew a signed child URL. Bound refreshes per failing track.
+                        // B-M2: A fresh master on the current origin can renew an expiring signed child URL.
+                        // Attempt bounded master refreshes before failing over to a backup feed.
                         missedSegments = true
                         val retries = hlsChildRefreshRetries[track.id] ?: 0
-                        if (retries >= 2) {
-                            if (totalBytesWritten > 0L && withinOutageBudget()) {
-                                hlsChildRefreshRetries[track.id] = 0
-                                return HlsCaptureOutcome.REOPEN_ORIGIN
-                            }
-                            return HlsCaptureOutcome.FAILOVER_EXHAUSTED
+                        if (retries < 2) {
+                            hlsChildRefreshRetries[track.id] = retries + 1
+                            backoff(retries)
+                            return HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE
                         }
-                        hlsChildRefreshRetries[track.id] = retries + 1
-                        backoff(retries)
-                        return HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE
+                        if (trySwitchToBackupFeed()) return HlsCaptureOutcome.FAILED_OVER
+                        if (totalBytesWritten > 0L && withinOutageBudget()) {
+                            hlsChildRefreshRetries[track.id] = 0
+                            return HlsCaptureOutcome.REOPEN_ORIGIN
+                        }
+                        return HlsCaptureOutcome.FAILOVER_EXHAUSTED
                     }
                     localOutage = localOutage || isLocalNetworkOutage(e)
                     pendingFailure = true
@@ -1130,11 +1143,14 @@ class LiveCapture(
                 writeText("index.m3u8", "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n" +
                     "#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO=\"a\"\nvideo.m3u8\n")
             }
-            if (!localOutage) outageStartedMs = -1L
+            if (!localOutage) outageStartedMs = Long.MIN_VALUE
             if (pendingFailure) {
                 val now = elapsedRealtimeClock()
-                if (localOutage && outageStartedMs < 0L) outageStartedMs = now
-                val inGrace = localOutage && now - outageStartedMs < LOCAL_OUTAGE_GRACE_MS && withinOutageBudget()
+                if (localOutage && outageStartedMs == Long.MIN_VALUE) outageStartedMs = now
+                val inGrace = localOutage &&
+                    outageStartedMs != Long.MIN_VALUE &&
+                    now - outageStartedMs < LOCAL_OUTAGE_GRACE_MS &&
+                    withinOutageBudget()
                 if (failures >= 2 && !inGrace) {
                     return when {
                         trySwitchToBackupFeed() -> HlsCaptureOutcome.FAILED_OVER
@@ -1691,7 +1707,12 @@ class LiveCapture(
             } catch (e: java.nio.file.FileSystemException) {
                 lastErr = e
                 if (attempt < 5) {
-                    runCatching { sleepFn(20L * (attempt + 1)) }
+                    try {
+                        sleepFn(20L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
                 }
             }
         }

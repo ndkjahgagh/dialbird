@@ -57,9 +57,9 @@ internal object ProxyTrustStore {
 
     internal val loopbackOnlySocketGuard: Interceptor = Interceptor { chain ->
         val peerAddr = chain.connection()?.socket()?.inetAddress
-        if (peerAddr != null && !peerAddr.isLoopbackAddress) {
+        if (peerAddr == null || !peerAddr.isLoopbackAddress) {
             runCatching { chain.connection()?.socket()?.close() }
-            throw IOException("Blocked non-loopback socket connection for loopback proxy session")
+            throw IOException("Blocked non-loopback or unresolved socket connection for loopback proxy session")
         }
         chain.proceed(chain.request())
     }
@@ -73,7 +73,11 @@ internal object ProxyTrustStore {
         val req = chain.request()
         val pinPolicy = req.tag(ProxySsrfPolicy.PinnedOriginPolicy::class.java)
         val peerAddr = chain.connection()?.socket()?.inetAddress
-        if (pinPolicy != null && peerAddr != null && !peerAddr.isLoopbackAddress) {
+        if (peerAddr == null) {
+            runCatching { chain.connection()?.socket()?.close() }
+            throw IOException("Blocked socket connection with unresolved peer address")
+        }
+        if (pinPolicy != null && !peerAddr.isLoopbackAddress) {
             if (com.dialbird.app.data.config.StreamUrlResolver.isBlockedSpecialAddress(peerAddr)) {
                 runCatching { chain.connection()?.socket()?.close() }
                 throw IOException("Blocked socket connection to special address")

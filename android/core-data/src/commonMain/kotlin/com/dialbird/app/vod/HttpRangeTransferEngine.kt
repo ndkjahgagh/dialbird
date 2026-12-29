@@ -1266,6 +1266,7 @@ internal class HttpRangeTransferEngine(
             directContentRange = direct416ContentRange,
             directEtag = direct416Etag,
             directLastModified = direct416LastModified,
+            needLastModified = !checkpoint?.lastModified.isNullOrBlank(),
         )
         if (validateComplete416Response(
                 existingPartBytes = existingPartBytes,
@@ -1314,6 +1315,7 @@ internal class HttpRangeTransferEngine(
         directContentRange: String? = null,
         directEtag: String? = null,
         directLastModified: String? = null,
+        needLastModified: Boolean = false,
     ): Probe416Result {
         var totalBytes: Long? = parseContentRangeTotalBytes(directContentRange)
         var etag: String = directEtag?.trim().orEmpty()
@@ -1325,12 +1327,19 @@ internal class HttpRangeTransferEngine(
                 lastModified = lastModified,
             )
         }
+        // B-L6: Skip redundant GET/HEAD fallback probes when totalBytes + ETag are already present
+        // (unless the checkpoint requires verifying a persisted Last-Modified header).
+        fun needsProbe(): Boolean =
+            totalBytes == null ||
+                etag.isEmpty() ||
+                (needLastModified && lastModified.isEmpty())
+
         val originHost = request.url.toParsedHttpUrlOrNull()?.host
         val policy = IptvHttpClient.OriginZonePolicy(
             allowPrivateLan = request.allowPrivateLan,
             rootOriginHost = originHost,
         )
-        if (totalBytes == null || etag.isEmpty() || lastModified.isEmpty()) {
+        if (needsProbe()) {
             val rangeHeaders = LinkedHashMap<String, String>(request.headers).apply {
                 putHeaderCaseInsensitive(this, "Range", "bytes=$existingPartBytes-")
             }
@@ -1364,7 +1373,7 @@ internal class HttpRangeTransferEngine(
                 }
             }
         }
-        if ((totalBytes == null || etag.isEmpty() || lastModified.isEmpty()) &&
+        if (needsProbe() &&
             !HeadUnsupportedCache.shared.isHeadUnsupported("", request.url)
         ) {
             val headResp = runSuspendCatching {

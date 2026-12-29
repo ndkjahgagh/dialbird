@@ -62,7 +62,9 @@ class DesktopCredentialStore internal constructor(
 
     private data class VaultFileStamp(
         val lastModifiedNs: Long,
+        val creationTimeNs: Long,
         val length: Long,
+        val fileKey: Any?,
     )
 
     private val cacheLock = Any()
@@ -73,7 +75,9 @@ class DesktopCredentialStore internal constructor(
         val attrs = Files.readAttributes(secretsFile.toPath(), BasicFileAttributes::class.java)
         VaultFileStamp(
             lastModifiedNs = attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
+            creationTimeNs = attrs.creationTime().to(TimeUnit.NANOSECONDS),
             length = attrs.size(),
+            fileKey = attrs.fileKey(),
         )
     } catch (_: NoSuchFileException) {
         null
@@ -81,7 +85,9 @@ class DesktopCredentialStore internal constructor(
         if (!secretsFile.exists()) null
         else VaultFileStamp(
             lastModifiedNs = TimeUnit.MILLISECONDS.toNanos(secretsFile.lastModified()),
+            creationTimeNs = -1L,
             length = secretsFile.length(),
+            fileKey = null,
         )
     }
 

@@ -14,6 +14,7 @@ import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformFileSystem
 import com.dialbird.app.data.platformFreeSpaceReserveBytes
@@ -408,11 +409,20 @@ class PlexTranscodeDownloader(
         var segmentsSinceCheckpoint = 0
         var lastCheckpointMs = nowMs()
 
-        fun closePartSink() {
+        fun closePartSink(swallowFlushErrors: Boolean = true) {
             val s = partSink ?: return
             partSink = null
-            runCatching { s.flush() }
-            runCatching { s.close() }
+            var flushError: Exception? = null
+            try {
+                s.flush()
+            } catch (e: Exception) {
+                flushError = e
+            } finally {
+                runCatching { s.close() }
+            }
+            if (!swallowFlushErrors && flushError != null) {
+                throw flushError
+            }
         }
 
         fun openOrReusePartSink(append: Boolean): BufferedSink {
@@ -756,11 +766,25 @@ class PlexTranscodeDownloader(
                             err !is QuotaExceededException &&
                             !HttpRangeTransferEngine.isOutOfSpaceError(err)
                         if (!canRetry) throw err
-                        closePartSink()
+                        closePartSink(swallowFlushErrors = false)
+                        if (startOffset > 0L && !fileSystem.exists(partPath)) {
+                            throw IOException("Plex transcode partial file missing before segment retry (expected $startOffset bytes)")
+                        }
                         if (fileSystem.exists(partPath)) {
                             fileSystem.openReadWrite(partPath).use { handle ->
-                                if (handle.size() > startOffset) {
-                                    handle.resize(startOffset)
+                                val actualSize = handle.size()
+                                when {
+                                    actualSize > startOffset -> {
+                                        handle.resize(startOffset)
+                                        if (handle.size() != startOffset) {
+                                            throw IOException("Failed to truncate Plex transcode partial file to $startOffset bytes")
+                                        }
+                                    }
+                                    actualSize < startOffset -> {
+                                        throw IOException(
+                                            "Plex transcode partial file truncated ($actualSize < $startOffset bytes) before segment retry",
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -952,8 +976,7 @@ class PlexTranscodeDownloader(
                 return paused
             }
 
-            partSink?.flush()
-            closePartSink()
+            closePartSink(swallowFlushErrors = false)
             val finalSize = currentDownloaded
             val media = entry.copy(
                 bytesDownloaded = finalSize, totalBytes = finalSize,
@@ -1495,6 +1518,9 @@ class PlexTranscodeDownloader(
                 if (received <= 0L || (resp.contentLength >= 0L && received != resp.contentLength)) {
                     throw IOException("Empty or incomplete Plex media segment")
                 }
+                // B-H5: Flush each completed segment to disk immediately so a subsequent segment
+                // retry never splices over un-flushed buffered bytes.
+                sink.flush()
             } finally {
                 ConcurrentDownloadCoordinator.detachActiveResponseIfSame(transferKey, resp)
             }
@@ -1555,6 +1581,7 @@ class PlexTranscodeDownloader(
         if (!routeTier.isRemote) return true
         val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return false
         return StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
+            LanHostAddressPolicy.isTailscaleMagicDnsHost(parsed.host) ||
             LanArtworkOriginPolicy.pinnedLanOriginFor(
                 parsed.host,
                 parsed.port,
@@ -1809,7 +1836,12 @@ class PlexTranscodeDownloader(
                             parsed.encodedQuery?.takeIf { it.isNotEmpty() }?.let { append('?').append(it) }
                         }
                         val originStr = buildString {
-                            append(targetParsed.scheme).append("://").append(targetParsed.host)
+                            append(targetParsed.scheme).append("://")
+                            if (':' in targetParsed.host) {
+                                append('[').append(targetParsed.host).append(']')
+                            } else {
+                                append(targetParsed.host)
+                            }
                             val isDefaultPort = (targetParsed.scheme == "http" && targetParsed.port == 80) ||
                                 (targetParsed.scheme == "https" && targetParsed.port == 443)
                             if (!isDefaultPort) append(':').append(targetParsed.port)

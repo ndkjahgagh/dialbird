@@ -16,12 +16,23 @@ import okio.use
 import kotlin.concurrent.Volatile
 import kotlin.time.Instant
 
+/**
+ * Parse summary for a single XMLTV stream.
+ *
+ * - [programsParsedRaw]: raw `<programme>` elements encountered in the input.
+ * - [programsSkipped]: raw `<programme>` elements that produced zero emitted rows.
+ * - [programsKept]: total [EpgProgramEntity] rows emitted across matched channel targets.
+ * - [programsFanoutExtra]: additional rows emitted beyond the first target when a single
+ *   `<programme>` fans out to multiple alias targets
+ *   (`programsKept - programsFanoutExtra + programsSkipped == programsParsedRaw`).
+ */
 data class XmltvParseStats(
     val programsKept: Int,
     val programsSkipped: Int,
     val programsParsedRaw: Int = programsKept + programsSkipped,
     val programsUnmatchedChannel: Int = 0,
     val catchupIdsByProgramKey: Map<String, String> = emptyMap(),
+    val programsFanoutExtra: Int = 0,
 )
 
 /** Channel metadata for normalized XMLTV `<channel id>` / `<display-name>` fallback matching. */
@@ -248,7 +259,13 @@ object XmltvStreamParser {
             }
         }
 
-        private class OpenRow(val row: EpgProgramEntity, val rawSpelling: String)
+        private class OpenGroup(var remainingKept: Int)
+
+        private class OpenRow(
+            val row: EpgProgramEntity,
+            val rawSpelling: String,
+            val group: OpenGroup? = null,
+        )
 
         private val maxTrackedSlots = if (lowMemory) 100_000 else 350_000
         private var trackedSlots = 0
@@ -258,6 +275,7 @@ object XmltvStreamParser {
         private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
         private val batch = ArrayList<EpgProgramEntity>(batchSize)
         private var kept = 0
+        private var fanoutExtra = 0
         private var invalidStarts = 0
         private var validStarts = 0
         private val openRows = LinkedHashMap<String, OpenRow>()
@@ -366,7 +384,6 @@ object XmltvStreamParser {
             val held = tracker.heldRow
             if (sameSpelling) {
                 if (tracker.hasStart(row.startEpochSec) || (held != null && row.startEpochSec == held.startEpochSec)) {
-                    skipped++
                     return false
                 }
                 if (held != null && row.startEpochSec > held.startEpochSec) {
@@ -388,7 +405,6 @@ object XmltvStreamParser {
                 if (held != null && row.startEpochSec < held.startEpochSec) {
                     // Out-of-order row: skip if mostly covered by an already-kept slot.
                     if (tracker.isMostlyCovered(row.startEpochSec, row.endEpochSec)) {
-                        skipped++
                         return false
                     }
                     if (trackedSlots < maxTrackedSlots) {
@@ -408,7 +424,6 @@ object XmltvStreamParser {
                 if (tracker.overlapsAny(row.startEpochSec, row.endEpochSec) ||
                     (held != null && held.startEpochSec < row.endEpochSec && held.endEpochSec > row.startEpochSec)
                 ) {
-                    skipped++
                     return false
                 }
                 if (held != null && row.startEpochSec >= held.endEpochSec) {
@@ -424,6 +439,20 @@ object XmltvStreamParser {
             }
         }
 
+        private fun onOpenRowRejected(open: OpenRow) {
+            kept--
+            val group = open.group
+            if (group == null) {
+                skipped++
+            } else if (group.remainingKept > 1) {
+                group.remainingKept--
+                fanoutExtra--
+            } else {
+                group.remainingKept = 0
+                skipped++
+            }
+        }
+
         private fun queueProgramme(
             template: EpgProgramEntity,
             targets: List<String>,
@@ -431,16 +460,17 @@ object XmltvStreamParser {
             rawSpelling: String = curRawChanId,
         ) {
             val cleanCatchupId = UrlSecurityPolicy.sanitizeHeaderValue(catchupId.ifEmpty { template.catchupId }).take(256)
+            var keptForThisRaw = 0
+            var openGroup: OpenGroup? = null
             for (targetTvg in targets) {
                 if (kept >= MAX_KEPT_PROGRAMMES_PER_FEED) {
                     throw XmltvLimitExceededException("XMLTV feed exceeded $MAX_KEPT_PROGRAMMES_PER_FEED kept programmes limit")
                 }
                 // A7: Per-channel past guide window (only when catchupDaysById & nowEpochSec supplied).
                 if (nowEpochSec > 0L && catchupDaysById.isNotEmpty() && template.endEpochSec > template.startEpochSec) {
-                    val days = (catchupDaysById[targetTvg] ?: 1).coerceIn(1, 14)
+                    val days = (catchupDaysById[targetTvg] ?: 1).coerceIn(1, 30)
                     val minEnd = nowEpochSec - (days * 86_400L) - 14L * 3600L
                     if (template.endEpochSec <= minEnd) {
-                        skipped++
                         continue
                     }
                 }
@@ -458,7 +488,7 @@ object XmltvStreamParser {
                             previous.rawSpelling,
                         )
                     ) {
-                        kept--
+                        onOpenRowRejected(previous)
                     }
                 }
                 if (row.endEpochSec > row.startEpochSec) {
@@ -466,7 +496,8 @@ object XmltvStreamParser {
                 } else if (targetTvg in openRows || openRows.size >= 8192) {
                     stored = emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), rawSpelling)
                 } else {
-                    openRows[targetTvg] = OpenRow(row, rawSpelling)
+                    val grp = if (targets.size > 1) openGroup ?: OpenGroup(0).also { openGroup = it } else null
+                    openRows[targetTvg] = OpenRow(row, rawSpelling, grp)
                     stored = true
                 }
                 if (!stored) continue
@@ -482,6 +513,13 @@ object XmltvStreamParser {
                     )
                 }
                 kept++
+                keptForThisRaw++
+            }
+            if (keptForThisRaw == 0) {
+                skipped++
+            } else {
+                if (keptForThisRaw > 1) fanoutExtra += (keptForThisRaw - 1)
+                openGroup?.remainingKept = keptForThisRaw
             }
         }
 
@@ -830,7 +868,7 @@ object XmltvStreamParser {
             if (invalidStarts > 0 && validStarts == 0) throw okio.IOException("Invalid XMLTV programme timestamps")
             for (open in openRows.values) {
                 if (!emitDeduplicatedRow(open.row.copy(endEpochSec = open.row.startEpochSec + 3600), open.rawSpelling)) {
-                    kept--
+                    onOpenRowRejected(open)
                 }
             }
             openRows.clear()
@@ -854,6 +892,7 @@ object XmltvStreamParser {
                 programsParsedRaw = parsedRaw,
                 programsUnmatchedChannel = unmatchedChannel,
                 catchupIdsByProgramKey = catchupIdsByProgramKey,
+                programsFanoutExtra = fanoutExtra,
             )
         }
 

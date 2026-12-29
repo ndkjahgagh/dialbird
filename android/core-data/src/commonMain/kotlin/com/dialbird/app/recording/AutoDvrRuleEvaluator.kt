@@ -93,6 +93,8 @@ object AutoDvrRuleEvaluator {
     private const val SQLITE_IN_CHUNK_SIZE = 500
     private const val AUTO_DVR_TERM_PAGE_LIMIT = 500
     private const val MAX_AUTO_DVR_TERM_ROWS = 2_000
+    private const val MAX_AUTO_DVR_TERM_SCANNED_PAGES = 20
+    private const val MAX_AUTO_DVR_TERM_SCANNED_ROWS = MAX_AUTO_DVR_TERM_SCANNED_PAGES * AUTO_DVR_TERM_PAGE_LIMIT
 
     private val DEDUP_STATUSES = setOf(
         Recording.SCHEDULED,
@@ -237,6 +239,8 @@ object AutoDvrRuleEvaluator {
         val chById = channels.associateBy { it.channelId }
         for (rule in activeRules) {
             val type = AutoDvrRuleTypes.normalize(rule.ruleType)
+            // B-M14: RECURRING wall-clock rules never inspect upcoming EPG rows.
+            if (type == AutoDvrRuleTypes.RECURRING) continue
             val query = rule.matchQuery.trim()
             if (type == AutoDvrRuleTypes.CHANNEL_SHOW || !rule.channelId.isNullOrBlank()) {
                 val ch = rule.channelId?.let { chById[it] } ?: continue
@@ -266,8 +270,14 @@ object AutoDvrRuleEvaluator {
                 var afterStartSec = Long.MIN_VALUE
                 var afterId = Long.MIN_VALUE
                 var remaining = MAX_AUTO_DVR_TERM_ROWS
-                while (windowStartSec < windowEndSec && remaining > 0) {
-                    val pageLimit = AUTO_DVR_TERM_PAGE_LIMIT
+                var scannedPages = 0
+                var scannedRows = 0
+                while (windowStartSec < windowEndSec &&
+                    remaining > 0 &&
+                    scannedPages < MAX_AUTO_DVR_TERM_SCANNED_PAGES &&
+                    scannedRows < MAX_AUTO_DVR_TERM_SCANNED_ROWS
+                ) {
+                    val pageLimit = minOf(AUTO_DVR_TERM_PAGE_LIMIT, MAX_AUTO_DVR_TERM_SCANNED_ROWS - scannedRows)
                     val ftsHits = ftsExpr?.let { expression ->
                         runSuspendCatching {
                             epgDao.searchProgramsForAutoDvrFts(
@@ -281,6 +291,8 @@ object AutoDvrRuleEvaluator {
                             clean, windowStartSec, windowEndSec, pageLimit, afterStartSec, afterId,
                         )
                     }
+                    scannedPages++
+                    scannedRows += rows.size
                     // Advance over every raw hit, but only spend the bounded candidate budget on
                     // programs the selected channels can actually use. Do not shrink the query
                     // to one row at a time when only one candidate slot remains.

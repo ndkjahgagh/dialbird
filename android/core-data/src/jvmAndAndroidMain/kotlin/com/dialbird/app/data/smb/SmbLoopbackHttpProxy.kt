@@ -251,11 +251,23 @@ open class SmbLoopbackHttpProxy(
     }
 
     private fun acceptClients(ss: ServerSocket) {
+        var consecutiveErrors = 0
         while (!closed.get() && !ss.isClosed) {
             val client = try {
-                ss.accept()
+                val accepted = ss.accept()
+                consecutiveErrors = 0
+                accepted
             } catch (_: IOException) {
-                break
+                if (closed.get() || ss.isClosed) break
+                consecutiveErrors++
+                val backoffMs = minOf(MAX_ACCEPT_BACKOFF_MS, BASE_ACCEPT_BACKOFF_MS * consecutiveErrors)
+                try {
+                    Thread.sleep(backoffMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                continue
             }
             activeSockets.add(client)
             if (closed.get()) {
@@ -651,6 +663,8 @@ open class SmbLoopbackHttpProxy(
         const val DEFAULT_MAX_REGISTERED_ROUTES: Int = 16
         val DEFAULT_OPEN_RETRY_BACKOFFS_MS: LongArray = longArrayOf(0L)
         private const val MAX_HTTP_HEADER_BYTES: Int = 16 * 1024
+        private const val BASE_ACCEPT_BACKOFF_MS: Long = 50L
+        private const val MAX_ACCEPT_BACKOFF_MS: Long = 200L
         private val SAFE_NAME_CHARS_RE = Regex("""[^A-Za-z0-9._\-]""")
         private val RNG = SecureRandom()
         private val HEX = "0123456789abcdef".toCharArray()

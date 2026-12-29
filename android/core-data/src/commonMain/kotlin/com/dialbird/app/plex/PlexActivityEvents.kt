@@ -3,7 +3,9 @@ package com.dialbird.app.plex
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.jsonContentOrNull
 import com.dialbird.app.data.ingest.HttpRequestSpec
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -129,12 +131,17 @@ suspend fun PlexClient.observeRemoteStops(
     val headers = PlexClient.buildPlexHeaders(
         token, clientId, extraHeaders = mapOf("Accept" to "text/event-stream"),
     )
+    val allowLan = StreamUrlResolver.isPrivateLanHostString(host) ||
+        LanHostAddressPolicy.isTailscaleMagicDnsHost(host)
     SyncRequests.run {
         httpClient.openRawStreamAsync(
             HttpRequestSpec(
                 url = "$url/:/eventsource/notifications?filters=playing",
                 headers = headers,
-                allowPrivateLan = StreamUrlResolver.isPrivateLanHostString(host),
+                zonePolicy = IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = allowLan,
+                    rootOriginHost = host,
+                ),
                 readTimeoutMs = 0L,
                 callTimeoutMs = 0L,
             ),

@@ -11,6 +11,7 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -19,6 +20,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import okio.IOException
 
 /**
  * Opt-in user-key TMDB metadata enricher.
@@ -49,14 +51,24 @@ class VodMetadataEnricher(
         val token = StreamUrlResolver.sanitizeHeaderValue(config.apiReadAccessToken)
         if (token.isBlank() || id <= 0) return null
         val type = if (kind == VodKind.MOVIE) "movie" else "tv"
-        val response = executeTmdbGet("$TMDB_BASE_URL/$type/$id/external_ids", token)
-        if (response.code !in 200..299) return null
-        val ids = json.parseToJsonElement(response.bodyText) as? JsonObject ?: return null
-        val imdb = (ids["imdb_id"] as? JsonPrimitive)?.contentOrNull
-            ?.takeIf { Regex("""tt\d{5,12}""").matches(it) } ?: return null
-        val current = cacheDao.getByKey(key)
-        if (current?.tmdbId == id) cacheDao.upsert(current.copy(imdbId = imdb))
-        return imdb
+        return try {
+            val response = executeTmdbGet("$TMDB_BASE_URL/$type/$id/external_ids", token)
+            if (response.code !in 200..299) return null
+            val ids = json.parseToJsonElement(response.bodyText) as? JsonObject ?: return null
+            val imdb = (ids["imdb_id"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf { IMDB_ID_RE.matches(it) } ?: return null
+            val current = cacheDao.getByKey(key)
+            if (current?.tmdbId == id) cacheDao.upsert(current.copy(imdbId = imdb))
+            imdb
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: IOException) {
+            null
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     suspend fun enrichOrGetCached(
@@ -311,6 +323,7 @@ class VodMetadataEnricher(
         )
         private val TRAILING_BARE_RELEASE_YEAR_RE = Regex("""\s+((?:19|20)\d{2})\s*$""")
         private val LANG_TAG_RE = Regex("""^[a-z]{2}(?:-[A-Z]{2})?$""")
+        private val IMDB_ID_RE = Regex("""tt\d{5,12}""")
         private val MULTI_SPACE_RE = Regex("""\s+""")
 
         private val TMDB_GENRE_NAMES: Map<Int, String> = mapOf(

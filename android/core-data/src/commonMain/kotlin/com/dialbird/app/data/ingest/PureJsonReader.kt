@@ -490,6 +490,7 @@ internal class PureJsonReader(
         while (true) {
             if (pos >= limit && !ensureBuffered(1)) throw IOException("Unterminated string")
             val start = pos
+            var escaped = false
             while (pos < limit) {
                 val b = buf[pos].toInt() and 0xFF
                 if (b == quoteByte) {
@@ -498,12 +499,17 @@ internal class PureJsonReader(
                 }
                 if (b == '\\'.code) {
                     pos++
+                    skipped += (pos - start)
                     readEscapeCharacter()
+                    skipped++
+                    escaped = true
                     break
                 }
                 pos++
             }
-            skipped += (pos - start)
+            if (!escaped) {
+                skipped += maxOf(0, pos - start)
+            }
             if (skipped >= 65_536L) {
                 skipped = 0L
                 SyncRequests.checkActive()

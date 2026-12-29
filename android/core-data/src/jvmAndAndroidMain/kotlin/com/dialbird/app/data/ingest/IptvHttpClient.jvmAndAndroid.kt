@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -691,14 +692,14 @@ actual class IptvHttpClient private constructor(
             if (Thread.currentThread().isInterrupted) {
                 return DohRecordResult(emptyList(), false)
             }
-            val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", accept)
-                .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                .get()
-                .build()
             return runCatching {
+                val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", accept)
+                    .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                    .get()
+                    .build()
                 val custom = dohExecutor
                 if (custom != null) {
                     val rawBody = custom(req) ?: return@runCatching DohRecordResult(emptyList(), false)
@@ -780,10 +781,8 @@ actual class IptvHttpClient private constructor(
             val lanOnly = policy?.lanOnly ?: false
             val peerAddr = chain.connection()?.socket()?.inetAddress
             if (peerAddr == null) {
-                if (!allowPrivateLan || lanOnly) {
-                    throw IOException("Blocked socket connection with unavailable peer address")
-                }
-                return chain.proceed(req)
+                runCatching { chain.connection()?.socket()?.close() }
+                throw IOException("Blocked socket connection with unavailable peer address")
             }
             if (StreamUrlResolver.isBlockedSpecialAddress(peerAddr)) {
                 runCatching { chain.connection()?.socket()?.close() }
@@ -854,14 +853,16 @@ actual class IptvHttpClient private constructor(
                 rootOriginHost != null &&
                 IptvHttpSecurity.normalizeHost(rootOriginHost)
                     .equals(IptvHttpSecurity.normalizeHost(initialUrl.host), ignoreCase = true) &&
-                StreamUrlResolver.isPrivateLanHostString(rootOriginHost) &&
+                (StreamUrlResolver.isPrivateLanHostString(rootOriginHost) ||
+                    LanHostAddressPolicy.isAllowedLanHostString(rootOriginHost)) &&
                 initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }
             // Treat any mixed public+private RRset as public-origin so dual-stack spoofing cannot bypass cross-zone checks,
             // except for an explicitly configured private LAN root hostname (e.g. *.local / *.ts.net) resolving dual-stack.
             val initialStartedPublic = !allowPrivateLan ||
                 (!isConfiguredDualStackLanRoot && initialResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) })
             val initialLanHost = initialUrl.host
-            val initialLanPort = initialUrl.port
+            var pinnedLanPort = initialUrl.port
+            var pinnedLanIsHttps = initialUrl.isHttps
             var leftLanZone = false
             val effectivePolicy = OriginZonePolicy(
                 allowPrivateLan = allowPrivateLan && !initialStartedPublic,
@@ -903,9 +904,19 @@ actual class IptvHttpClient private constructor(
                         response.close()
                         throw IOException("Blocked redirect bouncing from public host back into private LAN")
                     }
-                    if (!nextUrl.host.equals(initialLanHost, ignoreCase = true) || nextUrl.port != initialLanPort) {
+                    val sameLanHost = nextUrl.host.equals(initialLanHost, ignoreCase = true)
+                    val allowedSchemeUpgrade = sameLanHost &&
+                        GuardedHttpExecutor.isAllowedLanSchemeUpgrade(
+                            pinnedLanIsHttps = pinnedLanIsHttps,
+                            nextIsHttps = nextUrl.isHttps,
+                        )
+                    if (!sameLanHost || (nextUrl.port != pinnedLanPort && !allowedSchemeUpgrade)) {
                         response.close()
                         throw IOException("Blocked cross-host/port private-LAN redirect")
+                    }
+                    if (allowedSchemeUpgrade) {
+                        pinnedLanPort = nextUrl.port
+                        pinnedLanIsHttps = true
                     }
                 } else if (!initialStartedPublic) {
                     leftLanZone = true
@@ -1122,7 +1133,9 @@ actual class IptvHttpClient private constructor(
             rootOriginHost: String? = null,
         ): OriginZonePolicy {
             val effectiveRoot = rootOriginHost?.trim()?.takeIf { it.isNotEmpty() } ?: if (allowPrivateLan) {
-                url.toParsedHttpUrlOrNull()?.host?.takeIf { StreamUrlResolver.isPrivateLanHostString(it) }
+                url.toParsedHttpUrlOrNull()?.host?.takeIf {
+                    StreamUrlResolver.isPrivateLanHostString(it) || LanHostAddressPolicy.isAllowedLanHostString(it)
+                }
             } else {
                 null
             }
@@ -1342,7 +1355,8 @@ actual class IptvHttpClient private constructor(
             authHeaderProvider: () -> String? = { resolveJellyfinArtworkAuthHeader(allowedOrigin) },
             strictHttpsProvider: () -> Boolean = StreamUrlResolver::isStrictHttpsCredentialsEnabled,
         ): OkHttpClient {
-            val allowLan = StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)
+            val allowLan = StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host) ||
+                LanHostAddressPolicy.isAllowedLanHostString(allowedOrigin.host)
             val effectiveDns = if (upstreamDns != null) CachedIpv4FirstDns(upstreamDns) else sharedDns
             return sharedBaseClient.newBuilder()
                 .proxy(Proxy.NO_PROXY)
@@ -1461,7 +1475,9 @@ actual class IptvHttpClient private constructor(
             if (strictHttps && allowedOrigin.isHttps && !candidate.isHttps) return false
             if (candidate.host.equals(allowedOrigin.host, ignoreCase = true)) {
                 // Prevent cross-port private-LAN pivots while still allowing public-host CDN port variance.
-                return !StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host) || candidate.port == allowedOrigin.port
+                val isLanOrigin = StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host) ||
+                    LanHostAddressPolicy.isAllowedLanHostString(allowedOrigin.host)
+                return !isLanOrigin || candidate.port == allowedOrigin.port
             }
             return StreamUrlResolver.isPublicNonLanHttpUrl(candidate.toString())
         }

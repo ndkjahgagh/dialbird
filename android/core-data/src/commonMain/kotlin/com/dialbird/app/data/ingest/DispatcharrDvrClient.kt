@@ -1,7 +1,9 @@
 package com.dialbird.app.data.ingest
 
-import com.dialbird.app.data.SynchronizedHashMap
+import com.dialbird.app.data.BoundedLruCache
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.platformElapsedRealtimeMs
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.jsonBoolOrNull
 import com.dialbird.app.data.config.jsonIntOrNull
@@ -279,6 +281,8 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
     companion object {
         private const val MAX_JSON_BYTES: Long = 2L * 1024L * 1024L
         private const val SERVER_CHANNEL_CACHE_TTL_MS: Long = 3L * 60_000L
+        private const val LOGIN_CACHE_TTL_MS: Long = 15L * 60_000L
+        private const val MAX_CACHED_LOGINS: Int = 16
         private const val TIMEOUT_MS: Long = 15_000L
         private const val MAX_PAGINATION_PAGES: Int = 200
         private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
@@ -754,12 +758,49 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         }
     }
 
-    private class Login {
+    private class Login(val baseUrl: String) {
         val mutex = Mutex()
         var token = ""
+        var issuedAtElapsedMs = 0L
+
+        @Volatile
+        var lastAccessElapsedMs = 0L
     }
 
-    private val logins = SynchronizedHashMap<Triple<String, String, String>, Login>()
+    private val loginCacheLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val logins = BoundedLruCache<String, Login>(initialCapacity = 8, maxEntries = MAX_CACHED_LOGINS)
+
+    /** Evicts all cached Dispatcharr JWT logins (e.g. on credential reset or sign-out). */
+    fun clearCachedLogins() {
+        kotlinx.atomicfu.locks.synchronized(loginCacheLock) {
+            logins.clear()
+        }
+    }
+
+    /** Evicts cached Dispatcharr JWT logins associated with [baseUrl] (e.g. on source edit/delete). */
+    fun evictCachedLogins(baseUrl: String) {
+        val normalizedBase = baseUrl.trim().trimEnd('/').lowercase()
+        if (normalizedBase.isEmpty()) return
+        kotlinx.atomicfu.locks.synchronized(loginCacheLock) {
+            for ((key, entry) in logins.entriesSnapshot()) {
+                if (entry.baseUrl == normalizedBase) {
+                    logins.remove(key)
+                }
+            }
+        }
+    }
+
+    private fun loginCacheKey(normalizedBase: String, username: String, password: String): String {
+        val digest = PlatformCrypto.sha256("$normalizedBase\u0000$username\u0000$password".encodeToByteArray())
+        val hex = "0123456789abcdef"
+        return buildString(digest.size * 2) {
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                append(hex[v ushr 4])
+                append(hex[v and 0x0F])
+            }
+        }
+    }
 
     /** Returns a token other than [refused] and whether it is new, so that parallel calls share one sign-in. */
     private suspend fun renewToken(
@@ -770,11 +811,34 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
     ): Pair<String, Boolean> {
         val username = secrets.dispatcharrApiUsername.trim()
         val password = secrets.dispatcharrApiPassword.trim()
-        val login = logins.getOrPut(Triple(cfg.baseUrl, username, password)) { Login() }
+        val normalizedBase = cfg.baseUrl.trim().trimEnd('/').lowercase()
+        val cacheKey = loginCacheKey(normalizedBase, username, password)
+        val nowMs = platformElapsedRealtimeMs()
+        val login = kotlinx.atomicfu.locks.synchronized(loginCacheLock) {
+            for ((k, existing) in logins.entriesSnapshot()) {
+                if (k != cacheKey && !existing.mutex.isLocked && nowMs - existing.lastAccessElapsedMs >= LOGIN_CACHE_TTL_MS) {
+                    logins.remove(k)
+                }
+            }
+            logins.getOrPut(cacheKey) { Login(normalizedBase) }.also {
+                it.lastAccessElapsedMs = nowMs
+            }
+        }
         return login.mutex.withLock {
-            if (login.token.isNotEmpty() && login.token != refused) return@withLock login.token to false
-            login.token = loginJwt(cfg, username, password, userAgent)
-            login.token to true
+            val checkNowMs = platformElapsedRealtimeMs()
+            val fresh = login.token.isNotEmpty() &&
+                login.token != refused &&
+                checkNowMs - login.issuedAtElapsedMs < LOGIN_CACHE_TTL_MS
+            if (fresh) {
+                login.lastAccessElapsedMs = checkNowMs
+                return@withLock login.token to false
+            }
+            val issued = loginJwt(cfg, username, password, userAgent)
+            val issuedAtMs = platformElapsedRealtimeMs()
+            login.token = issued
+            login.issuedAtElapsedMs = issuedAtMs
+            login.lastAccessElapsedMs = issuedAtMs
+            issued to true
         }
     }
 

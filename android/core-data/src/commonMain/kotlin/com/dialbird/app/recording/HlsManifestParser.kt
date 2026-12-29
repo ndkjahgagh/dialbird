@@ -303,7 +303,11 @@ object HlsManifestParser {
         fun refreshCurrentKeyAndProtection() {
             currentKey = activeKeysByFormat["identity"] ?: activeKeysByFormat.values.firstOrNull()
             val activeDrm = activeKeysByFormat.values.firstOrNull { isDrmProtectedKey(it) }
-            protectionSchemes = activeDrm?.let { it.keyFormat ?: it.method }
+            // B-M9: Keep protectionSchemes sticky across trailing #EXT-X-KEY:METHOD=NONE segments
+            // (e.g. unencrypted ad/bumper) so earlier DRM segments remain visible to callers.
+            if (activeDrm != null) {
+                protectionSchemes = activeDrm.keyFormat ?: activeDrm.method
+            }
         }
 
         var pendingDurationUs: Long? = null

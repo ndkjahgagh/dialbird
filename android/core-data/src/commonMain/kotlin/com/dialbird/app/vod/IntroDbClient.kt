@@ -40,7 +40,7 @@ data class IntroDbSegment(
 }
 
 /**
- * Opt-in community intro/outro/recap timestamp lookup client by TMDB or IMDb ID.
+ * Opt-in community intro/outro/recap timestamp lookup client by IMDb ID.
  * Disabled by default (`enabledProvider = { false }`): performs ZERO network calls when disabled
  * or offline, enforces strict short timeouts, and fails open with `emptyList()`.
  */
@@ -60,6 +60,12 @@ class IntroDbClient(
     private val cacheLock = SynchronizedObject()
     private val cache = BoundedLruCache<String, CachedSegments>(64, 256)
 
+    /**
+     * Fetches skip segments from IntroDB for a validated IMDb ID (`tt...`).
+     * [tmdbId] is retained for caller compatibility; IntroDB's `/segments` API requires an IMDb ID,
+     * so requests without a valid [imdbId] return `emptyList()` without hitting the network.
+     */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun fetchSegments(
         imdbId: String? = null,
         tmdbId: Int? = null,
@@ -73,13 +79,11 @@ class IntroDbClient(
         val cleanBase = baseUrl.trim().trimEnd('/')
         if (!StreamUrlResolver.isPublicNonLanHttpUrl(cleanBase)) return emptyList()
 
-        val cleanImdb = imdbId?.trim()?.takeIf { IMDB_ID_RE.matches(it) }
-        val cleanTmdb = tmdbId?.takeIf { it > 0 }
-        if (cleanImdb == null) return emptyList()
+        val cleanImdb = imdbId?.trim()?.takeIf { IMDB_ID_RE.matches(it) } ?: return emptyList()
 
         val cleanSeason = season?.takeIf { it > 0 }
         val cleanEpisode = episode?.takeIf { it > 0 }
-        val cacheKey = "${cleanImdb.orEmpty()}|${cleanTmdb ?: 0}|${cleanSeason ?: 0}|${cleanEpisode ?: 0}"
+        val cacheKey = "$cleanImdb|${cleanSeason ?: 0}|${cleanEpisode ?: 0}"
         val now = nowMs()
         synchronized(cacheLock) {
             val cached = cache[cacheKey]

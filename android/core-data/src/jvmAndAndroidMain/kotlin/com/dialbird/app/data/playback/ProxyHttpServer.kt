@@ -342,6 +342,7 @@ internal class ProxyHttpServer(
         val headerLines = ArrayList<String>()
         val lineBuf = StringBuilder()
         var totalBytes = 0
+        var leadingEmptyLines = 0
         var terminated = false
         while (totalBytes < MAX_HEADER_BYTES) {
             val b = input.read()
@@ -359,7 +360,10 @@ internal class ProxyHttpServer(
                 lineBuf.clear()
                 if (line.isEmpty()) {
                     if (headerLines.isEmpty()) {
-                        // RFC 9112 §2.2: ignore at most a single leading empty line if present? Fail cleanly if repeated.
+                        // RFC 9112 §2.2: tolerate at most a small bounded count of leading empty lines.
+                        if (++leadingEmptyLines > MAX_LEADING_EMPTY_LINES) {
+                            return HeadReadResult.Malformed
+                        }
                         continue
                     }
                     terminated = true
@@ -439,6 +443,7 @@ internal class ProxyHttpServer(
         internal const val CORE_WORKER_THREADS = 4
         internal const val MAX_WORKER_THREADS = 64
         internal const val MAX_HEADER_BYTES = 32 * 1024
+        private const val MAX_LEADING_EMPTY_LINES = 2
         internal const val ACTIVE_SOCKET_TIMEOUT_MS = 30_000
         internal const val DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS = 2_000
         internal const val MAX_REQUESTS_PER_CONNECTION = 256

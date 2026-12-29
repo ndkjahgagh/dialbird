@@ -73,7 +73,12 @@ private fun movePlaylistReplacing(src: File, dest: File) {
         } catch (e: java.nio.file.FileSystemException) {
             lastErr = e
             if (attempt < 5) {
-                runCatching { Thread.sleep(20L * (attempt + 1)) }
+                try {
+                    Thread.sleep(20L * (attempt + 1))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
             }
         }
     }

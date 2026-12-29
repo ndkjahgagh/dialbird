@@ -20,6 +20,7 @@ import okio.IOException
  */
 object PlexOfflineOutboxSyncer {
     private const val TARGETS_PER_FLUSH = 200
+    private const val MAX_CONSECUTIVE_SERVER_ERRORS = 2
     const val MAX_RETRY_ATTEMPTS = 10
     const val MAX_TRANSIENT_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
@@ -175,12 +176,16 @@ object PlexOfflineOutboxSyncer {
             }
         }
         var flushedCount = 0
+        var consecutiveServerErrors = 0
+        val unauthorizedOwners = HashSet<String>()
         for ((groupMembers, entry) in roundRobin) {
             if (!shouldContinue()) break
             if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS }) {
                 dao.abandon(groupMembers)
                 continue
             }
+            val ownerKey = entry.plexUserUuid.trim()
+            if (ownerKey in unauthorizedOwners) continue
             val token = tokenFor(entry)
             if (token.isBlank()) continue
             val failure = runSuspendCatching {
@@ -202,13 +207,19 @@ object PlexOfflineOutboxSyncer {
                     dao.markSynced(groupMembers, nowEpochMs())
                 }
                 flushedCount++
+                consecutiveServerErrors = 0
             }.exceptionOrNull() ?: continue
+            val httpStatus = extractHttpStatus(failure)
             when {
                 // Item permanently deleted on server (HTTP 404/410): evict instead of infinite poison-pill retry loop.
-                isPermanentNotFoundError(failure) -> runSuspendCatching { dao.markSynced(groupMembers, nowEpochMs()) }
+                isPermanentNotFoundError(failure) -> {
+                    consecutiveServerErrors = 0
+                    runSuspendCatching { dao.markSynced(groupMembers, nowEpochMs()) }
+                }
                 // H07: Offline/unreachable server or timeout must not burn retry budget or loop through remaining rows.
                 isTransportFailure(failure) -> break
                 isPermanentClientRejection(failure) -> {
+                    consecutiveServerErrors = 0
                     val message = (failure.message ?: failure::class.simpleName ?: "Sync failed").take(240)
                     for (member in groupMembers) {
                         runSuspendCatching {
@@ -224,8 +235,28 @@ object PlexOfflineOutboxSyncer {
                     }
                     dao.abandon(groupMembers.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS })
                 }
-                // H07: Transient server/auth failures (401/403/429/5xx) keep the row pending without
+                // H07 & B-M12: Transient server/auth failures (401/403/429/5xx) keep the row pending without
                 // burning retryCount; only age-based expiry (MAX_TRANSIENT_AGE_MS) evicts abandoned rows.
+                // Short-circuit batch/owner to avoid hammering rate-limited, overloaded, or unauthorized servers.
+                httpStatus == 401 || httpStatus == 403 -> {
+                    consecutiveServerErrors = 0
+                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                        dao.abandon(groupMembers)
+                    }
+                    unauthorizedOwners.add(ownerKey)
+                }
+                httpStatus == 429 || httpStatus == 502 || httpStatus == 503 || httpStatus == 504 -> {
+                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                        dao.abandon(groupMembers)
+                    }
+                    break
+                }
+                httpStatus != null && httpStatus in 500..599 -> {
+                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                        dao.abandon(groupMembers)
+                    }
+                    if (++consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) break
+                }
                 entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS ->
                     dao.abandon(groupMembers)
             }

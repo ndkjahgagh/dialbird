@@ -826,7 +826,11 @@ class XtreamClient(
             val candidate: MappedChannelCandidate,
             val isRadio: Boolean,
             val categoryId: String,
-        )
+            val categoryIds: Set<String> = emptySet(),
+        ) {
+            fun matchesCategory(expected: String): Boolean =
+                categoryId == expected || expected in categoryIds
+        }
 
         private fun readNextLiveItem(
             reader: PureJsonReader,
@@ -834,6 +838,7 @@ class XtreamClient(
             safeExt: String,
             orderIdx: Int,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            expectedCategory: String? = null,
         ): ParsedLiveItem? {
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                 reader.skipValue()
@@ -843,6 +848,7 @@ class XtreamClient(
             var num: Int? = null
             var name = ""
             var catId = ""
+            var catIds: Set<String> = emptySet()
             var icon = ""
             var epgId = ""
             var added = 0L
@@ -858,6 +864,7 @@ class XtreamClient(
                     "num" -> num = readFlexibleInt(reader, -1).takeIf { it >= 1 }
                     "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
                     "category_id" -> catId = readFlexibleString(reader, "").trim()
+                    "category_ids" -> catIds = readCategoryIds(reader)
                     "stream_icon" -> icon = readFlexibleString(reader, "").trim()
                     "epg_channel_id" -> epgId = readFlexibleString(reader, "").trim()
                     "stream_type" -> streamType = readFlexibleString(reader, "").trim().lowercase()
@@ -872,7 +879,12 @@ class XtreamClient(
 
             if (streamId.isEmpty() || name.isEmpty()) return null
 
-            val groupName = categoriesById[catId] ?: ""
+            val resolvedCatId = when {
+                expectedCategory != null && (catId == expectedCategory || expectedCategory in catIds) -> expectedCategory
+                catId.isNotEmpty() && catId in categoriesById -> catId
+                else -> catIds.firstOrNull { it in categoriesById } ?: catId.ifEmpty { catIds.firstOrNull().orEmpty() }
+            }
+            val groupName = categoriesById[resolvedCatId] ?: ""
             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
             val hasCatchup = tvArchive > 0
             val rawDays = tvArchiveDuration.coerceAtLeast(0)
@@ -897,6 +909,7 @@ class XtreamClient(
                 ),
                 isRadio = isRadio,
                 categoryId = catId,
+                categoryIds = catIds,
             )
         }
 
@@ -918,9 +931,10 @@ class XtreamClient(
                 val isArray = reader.peek() == PureJsonToken.BEGIN_ARRAY
                 var sawItem = false
                 var sawOtherCategory = false
+                var abortedOtherCategory = false
                 val envelope = mutableMapOf<String, String>()
                 var ambiguousEnvelope = false
-                val ok = forEachArrayOrObjectItem(reader, handleObjectEntry = { key ->
+                val ok = forEachArrayOrObjectItemWhile(reader, handleObjectEntry = { key ->
                     if (key !in LIVE_ENVELOPE_FIELDS) false else {
                         val value = when (reader.peek()) {
                             PureJsonToken.STRING, PureJsonToken.NUMBER -> reader.nextStringTruncated(256).trim()
@@ -939,22 +953,37 @@ class XtreamClient(
                         true
                     }
                 }) {
+                    // Abort early once the stream confirms more entries after a mismatched category,
+                    // avoiding draining huge full-catalog responses or tripping maxEntries before fallback.
+                    // Keeping the loop running through hasNext() on the first mismatch still rejects
+                    // single-item truncated JSON arrays.
+                    if (sawOtherCategory) {
+                        abortedOtherCategory = true
+                        return@forEachArrayOrObjectItemWhile false
+                    }
                     sawItem = true
                     if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderOffset + orderIdx, lanOrigin)
+                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderOffset + orderIdx, lanOrigin, expectedCategory)
                     if (item != null) {
                         orderIdx++
                         if (!item.isRadio) nonRadioCount++
-                        if (expectedCategory != null && item.categoryId != expectedCategory) sawOtherCategory = true
+                        if (expectedCategory != null && !item.matchesCategory(expectedCategory)) sawOtherCategory = true
                         if (!sawOtherCategory) emit(item.candidate, item.isRadio)
                     }
+                    true
+                }
+                val failed = "error" in envelope || envelope["success"] == "false" ||
+                    listOfNotNull(envelope["status"], envelope["code"]).any { (it.toIntOrNull() ?: 0) in 400..599 }
+                if (abortedOtherCategory) {
+                    if (failed) {
+                        throw IOException("Xtream get_live_streams did not return a valid live catalog")
+                    }
+                    throw UnsupportedLiveCategory()
                 }
                 if (expectedCategory != null && reader.peek() != PureJsonToken.END_DOCUMENT) {
                     throw IOException("Xtream live category returned trailing data")
                 }
-                val failed = "error" in envelope || envelope["success"] == "false" ||
-                    listOfNotNull(envelope["status"], envelope["code"]).any { (it.toIntOrNull() ?: 0) in 400..599 }
                 if (expectedCategory != null && !sawItem && (isArray || isCategoryRejection(envelope, ambiguousEnvelope))) {
                     throw UnsupportedLiveCategory()
                 }
@@ -1112,7 +1141,8 @@ class XtreamClient(
                     var year = ""
                     var timestamp = 0L
                     var ext = "mp4"
-                    var itemCatId = categoryId
+                    var itemCatId = ""
+                    var itemCatIds: Set<String> = emptySet()
                     var isAdult = false
 
                     reader.beginObject()
@@ -1144,6 +1174,7 @@ class XtreamClient(
                                 val c = readFlexibleString(reader, "").trim()
                                 if (c.isNotEmpty()) itemCatId = c
                             }
+                            "category_ids" -> itemCatIds = readCategoryIds(reader)
                             "is_adult" -> isAdult = readAdultFlag(reader)
                             else -> reader.skipValue()
                         }
@@ -1151,9 +1182,18 @@ class XtreamClient(
                     reader.endObject()
 
                     if (itemId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
-                    // A provider may silently ignore category_id. Do not relabel those titles.
-                    if (categoryId.isNotBlank() && categoryId != "*" && itemCatId != categoryId) {
+                    // A provider may silently ignore category_id. Do not relabel those titles,
+                    // while accepting multi-category items listed in category_ids.
+                    val hasDeclaredCategory = itemCatId.isNotEmpty() || itemCatIds.isNotEmpty()
+                    val requestedSpecific = categoryId.isNotBlank() && categoryId != "*"
+                    if (requestedSpecific && hasDeclaredCategory && itemCatId != categoryId && categoryId !in itemCatIds) {
                         return@forEachArrayOrObjectItemWhile true
+                    }
+                    val resolvedCatId = when {
+                        requestedSpecific && (itemCatId == categoryId || categoryId in itemCatIds) -> categoryId
+                        itemCatId.isNotEmpty() -> itemCatId
+                        itemCatIds.isNotEmpty() -> itemCatIds.first()
+                        else -> categoryId
                     }
                     val id = "$idPrefix:$sourceId:$itemId"
                     if (wantedId != null && wantedId != id && wantedId != itemId) return@forEachArrayOrObjectItemWhile true
@@ -1166,7 +1206,7 @@ class XtreamClient(
                             sourceId = sourceId,
                             kind = kind,
                             title = cleanTitle,
-                            categoryId = itemCatId,
+                            categoryId = resolvedCatId,
                             categoryName = categoryName,
                             posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(poster, lanOrigin),
                             rating = rating,
@@ -1557,6 +1597,21 @@ class XtreamClient(
 
         private fun makeReplayId(sourceId: String, streamRef: String): String =
             "rep_${SmartChannelMapper.sha256Hex16(sourceId, streamRef)}"
+
+        private fun readCategoryIds(reader: PureJsonReader): Set<String> {
+            if (reader.peek() != PureJsonToken.BEGIN_ARRAY) {
+                val single = readFlexibleString(reader, "").trim()
+                return if (single.isNotEmpty()) setOf(single) else emptySet()
+            }
+            val ids = LinkedHashSet<String>(4)
+            reader.beginArray()
+            while (reader.hasNext()) {
+                val id = readFlexibleString(reader, "").trim()
+                if (id.isNotEmpty() && ids.size < 64) ids.add(id)
+            }
+            reader.endArray()
+            return ids
+        }
 
         private fun readFlexibleString(
             reader: PureJsonReader,

@@ -22,6 +22,11 @@ import javax.net.ssl.X509TrustManager
 internal actual fun platformDecimalDigitOrNull(ch: Char): Int? =
     if (Character.isDigit(ch)) Character.digit(ch, 10).takeIf { it in 0..9 } else null
 
+// Escaping a MAX_BACKUP_BYTES (2 MiB) JSON string inside {"ok":true,"backupJson":"..."}
+// inflates quotes, backslashes, and HTML-safe escapes; allow up to 4 MiB on the wire while
+// still enforcing ConfigBackupCodec.MAX_BACKUP_BYTES on the decoded backupJson payload.
+private const val MAX_CLONE_ENVELOPE_BYTES = 4 * 1024 * 1024
+
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class LanTvCloneClientBase actual constructor() {
     /**
@@ -193,72 +198,101 @@ actual open class LanTvCloneClientBase actual constructor() {
             init(null, arrayOf(pinnedTrustManager), SecureRandom())
         }
         val orderedAddresses = verifiedLanAddresses.sortedBy { if (it is Inet4Address) 0 else 1 }
-        val chosenIp = orderedAddresses.first().hostAddress?.substringBefore('%')?.trim().orEmpty()
-        if (chosenIp.isEmpty()) {
+        val candidateTargets = orderedAddresses.mapNotNull { addr ->
+            val ip = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+            if (ip.isEmpty()) null else addr to ip
+        }
+        if (candidateTargets.isEmpty()) {
             throw CloneClientException(
                 CloneClientErrorCode.INVALID_HOST,
                 message = "Clone host did not resolve to a usable LAN IP address.",
             )
         }
-        val pinnedDns = object : okhttp3.Dns {
-            override fun lookup(hostname: String): List<InetAddress> = orderedAddresses
-        }
-        val client = OkHttpClient.Builder()
-            .proxy(Proxy.NO_PROXY)
-            .dns(pinnedDns)
-            .sslSocketFactory(sslCtx.socketFactory, pinnedTrustManager)
-            .hostnameVerifier { _, _ -> true }
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
 
-        // Always use the resolved literal IP (IPv4-first, IPv6 %zone stripped) so Host and Origin headers
-        // match LanOnboardingServer's literal-IP Host validation even when the user entered a .local hostname.
-        val formattedHost = if (':' in chosenIp) "[$chosenIp]" else chosenIp
-        val origin = "https://$formattedHost:$port"
-        val req = Request.Builder()
-            .url("$origin/api/clone-export")
-            .header("Origin", origin)
-            .header("X-Setup-Pin", cleanPin)
-            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        try {
-            val resp = try {
-                client.newCall(req).execute()
-            } catch (ssl: javax.net.ssl.SSLHandshakeException) {
-                throw CloneClientException(
-                    CloneClientErrorCode.FINGERPRINT_MISMATCH,
-                    message = "TLS fingerprint verification failed",
-                    cause = ssl,
-                )
-            } catch (io: IOException) {
-                throw CloneClientException(
-                    CloneClientErrorCode.NETWORK_ERROR,
-                    message = io.message ?: "Could not connect to source TV",
-                    cause = io,
-                )
+        val maxEnvelopeBytes = maxOf(LanTvCloneClient.MAX_RESPONSE_BYTES, MAX_CLONE_ENVELOPE_BYTES)
+        var lastIoError: IOException? = null
+        for ((addr, candidateIp) in candidateTargets) {
+            val singleAddressDns = object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(addr)
             }
-            resp.use { r ->
-                val bodyBytes = r.body.source().use { src ->
-                    if (src.request(LanTvCloneClient.MAX_RESPONSE_BYTES.toLong() + 1L)) {
-                        throw CloneClientException(CloneClientErrorCode.RESPONSE_TOO_LARGE, message = "Backup response exceeded 2 MiB limit")
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(singleAddressDns)
+                .sslSocketFactory(sslCtx.socketFactory, pinnedTrustManager)
+                .hostnameVerifier { _, _ -> true }
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+
+            // Always use this candidate's literal IP (IPv6 %zone stripped) so Host and Origin headers
+            // match LanOnboardingServer's literal-IP Host validation on every fallback candidate.
+            val formattedHost = if (':' in candidateIp) "[$candidateIp]" else candidateIp
+            val origin = "https://$formattedHost:$port"
+            val req = Request.Builder()
+                .url("$origin/api/clone-export")
+                .header("Origin", origin)
+                .header("X-Setup-Pin", cleanPin)
+                .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            try {
+                val resp = try {
+                    client.newCall(req).execute()
+                } catch (ssl: javax.net.ssl.SSLHandshakeException) {
+                    throw CloneClientException(
+                        CloneClientErrorCode.FINGERPRINT_MISMATCH,
+                        message = "TLS fingerprint verification failed",
+                        cause = ssl,
+                    )
+                } catch (io: IOException) {
+                    lastIoError = io
+                    continue
+                }
+                resp.use { r ->
+                    val bodyBytes = try {
+                        r.body.source().use { src ->
+                            if (src.request(maxEnvelopeBytes.toLong() + 1L)) {
+                                throw CloneClientException(
+                                    CloneClientErrorCode.RESPONSE_TOO_LARGE,
+                                    message = "Backup response exceeded ${maxEnvelopeBytes / (1024 * 1024)} MiB envelope limit",
+                                )
+                            }
+                            src.readByteArray()
+                        }
+                    } catch (e: CloneClientException) {
+                        throw e
+                    } catch (io: IOException) {
+                        throw CloneClientException(
+                            CloneClientErrorCode.NETWORK_ERROR,
+                            message = io.message ?: "Connection interrupted while reading backup from source TV",
+                            cause = io,
+                        )
                     }
-                    src.readByteArray()
+                    val bodyText = String(bodyBytes, Charsets.UTF_8)
+                    val parsed = runCatching { LanTvCloneClient.json.decodeFromString<CloneExportResponse>(bodyText) }.getOrNull()
+                    if (!r.isSuccessful || parsed == null || !parsed.ok || parsed.backupJson.isBlank()) {
+                        val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: "TV clone failed (HTTP ${r.code})"
+                        throw CloneClientException(CloneClientErrorCode.SERVER_REJECTED, httpStatus = r.code, message = msg)
+                    }
+                    if (parsed.backupJson.toByteArray(Charsets.UTF_8).size > ConfigBackupCodec.MAX_BACKUP_BYTES) {
+                        throw CloneClientException(
+                            CloneClientErrorCode.RESPONSE_TOO_LARGE,
+                            message = "Backup payload exceeded 2 MiB limit",
+                        )
+                    }
+                    return parsed.backupJson
                 }
-                val bodyText = String(bodyBytes, Charsets.UTF_8)
-                val parsed = runCatching { LanTvCloneClient.json.decodeFromString<CloneExportResponse>(bodyText) }.getOrNull()
-                if (!r.isSuccessful || parsed == null || !parsed.ok || parsed.backupJson.isBlank()) {
-                    val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: "TV clone failed (HTTP ${r.code})"
-                    throw CloneClientException(CloneClientErrorCode.SERVER_REJECTED, httpStatus = r.code, message = msg)
-                }
-                return parsed.backupJson
+            } finally {
+                runCatching { client.dispatcher.executorService.shutdown() }
+                runCatching { client.connectionPool.evictAll() }
             }
-        } finally {
-            runCatching { client.dispatcher.executorService.shutdown() }
-            runCatching { client.connectionPool.evictAll() }
         }
+        throw CloneClientException(
+            CloneClientErrorCode.NETWORK_ERROR,
+            message = lastIoError?.message ?: "Could not connect to source TV",
+            cause = lastIoError,
+        )
     }
 }

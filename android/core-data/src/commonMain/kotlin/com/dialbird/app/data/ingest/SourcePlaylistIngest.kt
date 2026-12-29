@@ -1014,11 +1014,12 @@ internal class SourcePlaylistIngest(
             opener.openBufferedSource(url)?.use { parseAndCommit(it) }
                 ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
         } else {
-            // Smart Filter includes the local day in the committed raw configuration hash.
-            // A 304 cannot reclassify events across a calendar boundary.
-            val configMatches = source.classificationMode == ClassificationMode.CURATED_PASSTHROUGH.name ||
-                source.rawLineupDigest.substringAfterLast('|').substringBefore(':') ==
-                    computeM3uRawConfigHash(ctx.udpxyBaseUrl?.trim()?.takeIf { it.isNotEmpty() })
+            // Validate the committed raw config hash for all classification modes so UDPXY, filter DSL,
+            // group-selection, or key-formula changes invalidate HTTP 304 caching.
+            // Smart Filter also includes the local day inside computeM3uRawConfigHash (excluded for
+            // CURATED_PASSTHROUGH so unchanged daily refreshes still get HTTP 304).
+            val configMatches = source.rawLineupDigest.substringAfterLast('|').substringBefore(':') ==
+                computeM3uRawConfigHash(ctx.udpxyBaseUrl?.trim()?.takeIf { it.isNotEmpty() })
             val canUseCache = configMatches && canUseM3uConditionalCache(source, storedSecrets, cipher, hasExistingChannels, keyRotated)
             retryOnTransientStreamAbort {
                 when (

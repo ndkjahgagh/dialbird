@@ -631,7 +631,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                             throw reErr
                         } catch (reErr: Exception) {
                             lastReErr = reErr
-                            if (System.nanoTime() >= reconnectDeadlineNs) break
+                            if (System.nanoTime() - reconnectDeadlineNs >= 0L) break
                             attemptDelayMs = minOf(attemptDelayMs * 2L, 5_000L)
                         }
                     }
@@ -917,7 +917,12 @@ actual open class SmbRecordingStorageBase actual constructor() {
                                 throw e
                             }
                             if (attempt + 1 >= maxAttempts) return@use null
-                            runCatching { Thread.sleep(100L + (attempt * 120L)) }
+                            try {
+                                Thread.sleep(100L + (attempt * 120L))
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                return@use null
+                            }
                         }
                     }
                 } catch (_: Exception) {

@@ -165,7 +165,7 @@ class LanOnboardingServer(
             if (!langTag.isNullOrBlank()) {
                 activeDefaultLang = normalizeLanguageTag(langTag) ?: activeDefaultLang
             }
-            activePin = String.format(Locale.US, "%06d", rng.nextInt(1_000_000))
+            val generatedPin = String.format(Locale.US, "%06d", rng.nextInt(1_000_000))
             synchronized(pinLimiter) {
                 pinLimiter.reset()
             }
@@ -182,7 +182,6 @@ class LanOnboardingServer(
 
             val (ss, fingerprint) = PairingTls.createServer(rotateKey = cloneExportMode, bindAddress = targetAddr)
             ss.reuseAddress = true
-            certificateFingerprint = fingerprint
             try {
                 try {
                     ss.bind(InetSocketAddress(targetAddr, port))
@@ -194,6 +193,8 @@ class LanOnboardingServer(
                 runCatching { ss.close() }
                 throw bindErr
             }
+            activePin = generatedPin
+            certificateFingerprint = fingerprint
             val myGen = ++sessionGeneration
             currentGeneration = myGen
             boundHostIp = ss.inetAddress?.let(::canonicalizeLanIp) ?: canonicalIp
@@ -297,6 +298,8 @@ class LanOnboardingServer(
         isRunning = false
         cloneExportMode = false
         cloneIncludeCredentials = false
+        activePin = ""
+        certificateFingerprint = ""
         discoveryJob?.cancel()
         discoveryJob = null
         discoveryResponder.close()

@@ -618,22 +618,26 @@ class EspnClient(
             }
         }
 
+        // B-M16: Aggregate broadcasts across all competitions on multi-competition events
+        // (e.g. UFC fight cards / F1 race weekends) so main-event channels are not dropped.
         val bcasts = LinkedHashSet<String>()
-        comp?.broadcast?.split('/', ',')?.forEach { part ->
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(part)
-            if (tok.isNotEmpty()) bcasts.add(tok)
-        }
-        comp?.broadcasts?.forEach { bObj ->
-            bObj.names.forEach { n ->
-                val tok = SportsChannelMatcher.normalizeBroadcastToken(n)
+        for (c in ev.competitions) {
+            c.broadcast.split('/', ',').forEach { part ->
+                val tok = SportsChannelMatcher.normalizeBroadcastToken(part)
                 if (tok.isNotEmpty()) bcasts.add(tok)
             }
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(bObj.media?.shortName.orEmpty())
-            if (tok.isNotEmpty()) bcasts.add(tok)
-        }
-        comp?.geoBroadcasts?.forEach { gObj ->
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(gObj.media?.shortName.orEmpty())
-            if (tok.isNotEmpty()) bcasts.add(tok)
+            c.broadcasts.forEach { bObj ->
+                bObj.names.forEach { n ->
+                    val tok = SportsChannelMatcher.normalizeBroadcastToken(n)
+                    if (tok.isNotEmpty()) bcasts.add(tok)
+                }
+                val tok = SportsChannelMatcher.normalizeBroadcastToken(bObj.media?.shortName.orEmpty())
+                if (tok.isNotEmpty()) bcasts.add(tok)
+            }
+            c.geoBroadcasts.forEach { gObj ->
+                val tok = SportsChannelMatcher.normalizeBroadcastToken(gObj.media?.shortName.orEmpty())
+                if (tok.isNotEmpty()) bcasts.add(tok)
+            }
         }
 
         val title = ev.name.trim().ifBlank { ev.shortName.trim() }

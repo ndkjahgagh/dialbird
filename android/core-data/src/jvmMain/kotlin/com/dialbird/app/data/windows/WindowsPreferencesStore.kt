@@ -121,8 +121,20 @@ class WindowsPreferencesStore internal constructor(
         /** [rewrite]: re-write the store (migrate plaintext to DPAPI) and/or restore the sealed marker. */
         class Loaded(val entries: Map<String, StoredEntry>, val rewrite: Boolean) : SealedRead()
         object Tampered : SealedRead()
-        object Unavailable : SealedRead()
+        class Unavailable(val transientIo: Boolean = false) : SealedRead()
     }
+
+    private data class DiskEntriesLoad(
+        val entries: HashMap<String, StoredEntry>,
+        val cacheStamp: Boolean = true,
+    )
+
+    private data class PrefsFileStamp(
+        val lastModifiedNs: Long,
+        val creationTimeNs: Long,
+        val size: Long,
+        val fileKey: Any?,
+    )
 
     /** M39: Three-state read result so transient I/O errors are never mistaken for a missing file. */
     private sealed class DiskPrefsRead {
@@ -141,7 +153,7 @@ class WindowsPreferencesStore internal constructor(
     private val inProcessLock = Any()
     private val listeners = CopyOnWriteArrayList<(Set<String>) -> Unit>()
     private var entries = HashMap<String, StoredEntry>()
-    private var lastLoadedStamp: Pair<Long, Long> = -1L to -1L
+    private var lastLoadedStamp: PrefsFileStamp = UNLOADED_FILE_STAMP
     private var lastStatMonoNs: Long = 0L
     private var lastSeenInProcessGen: Long = -1L
     internal var retryClockNs: () -> Long = System::nanoTime
@@ -233,7 +245,12 @@ class WindowsPreferencesStore internal constructor(
                 return file.readText(Charsets.UTF_8)
             } catch (_: java.io.IOException) {
                 if (attempt + 1 < DISK_READ_MAX_ATTEMPTS) {
-                    runCatching { Thread.sleep(25L * (attempt + 1)) }
+                    try {
+                        Thread.sleep(25L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
                 }
             }
         }
@@ -270,10 +287,10 @@ class WindowsPreferencesStore internal constructor(
         }
 
     /** Current on-disk entries; caller holds the file lock. Returns null on transient unreadable unsealed store. */
-    private fun readDiskEntriesLocked(): HashMap<String, StoredEntry>? {
+    private fun readDiskEntriesLocked(): DiskEntriesLoad? {
         val sealing = seal ?: return when (val status = readStoredFileStatusFromDisk(prefsFile)) {
-            is DiskPrefsRead.Loaded -> HashMap(status.file.entries)
-            DiskPrefsRead.Missing -> HashMap()
+            is DiskPrefsRead.Loaded -> DiskEntriesLoad(HashMap(status.file.entries))
+            DiskPrefsRead.Missing -> DiskEntriesLoad(HashMap())
             DiskPrefsRead.Unreadable -> null
         }
         lastUnprotectFailureNs = null
@@ -289,28 +306,34 @@ class WindowsPreferencesStore internal constructor(
                         )
                     }
                 }
-                HashMap(read.entries)
+                DiskEntriesLoad(HashMap(read.entries))
             }
-            SealedRead.Unavailable -> {
+            is SealedRead.Unavailable -> {
                 lastUnprotectFailureNs = retryClockNs()
-                HashMap(failClosedEntries)
+                DiskEntriesLoad(HashMap(failClosedEntries), cacheStamp = !read.transientIo)
             }
             SealedRead.Tampered -> {
                 System.err.println(
                     "Dialbird: parental controls store ${prefsFile.name} is missing, unreadable or was modified outside " +
                         "Dialbird; Parental Controls stay on and locked.",
                 )
-                HashMap(failClosedEntries)
+                DiskEntriesLoad(HashMap(failClosedEntries))
             }
         }
     }
 
     @OptIn(ExperimentalEncodingApi::class)
     private fun readSealedLocked(sealing: ParentalStoreSeal): SealedRead {
-        val sealed = runCatching { sealing.isSealed() }.getOrDefault(true)
-        val raw = runCatching { if (prefsFile.isFile) readTextWithRetry(prefsFile) else "" }.getOrNull()
-            ?: return SealedRead.Tampered
+        val sealedResult = runCatching { sealing.isSealed() }
+        val sealed = sealedResult.getOrDefault(true)
+        val raw = if (prefsFile.isFile) {
+            runCatching { readTextWithRetry(prefsFile) }.getOrNull()
+                ?: return SealedRead.Unavailable(transientIo = true)
+        } else {
+            ""
+        }
         if (raw.isBlank()) {
+            if (sealedResult.isFailure) return SealedRead.Unavailable(transientIo = true)
             return if (sealed) SealedRead.Tampered else SealedRead.Loaded(emptyMap(), rewrite = false)
         }
         val outer = runCatching { json.decodeFromString(StoredPrefsFile.serializer(), raw) }.getOrNull()
@@ -323,7 +346,8 @@ class WindowsPreferencesStore internal constructor(
                 ?: return SealedRead.Tampered
             // A locked OS keyring and an authentication error can both fail here. Keep access
             // closed and retry the complete authenticated read, never the plaintext fallback.
-            val clear = runCatching { protector.unprotect(bytes) }.getOrNull() ?: return SealedRead.Unavailable
+            val clear = runCatching { protector.unprotect(bytes) }.getOrNull()
+                ?: return SealedRead.Unavailable(transientIo = false)
             val inner = runCatching {
                 json.decodeFromString(StoredPrefsFile.serializer(), clear.decodeToString())
             }.getOrNull() ?: return SealedRead.Tampered
@@ -385,21 +409,34 @@ class WindowsPreferencesStore internal constructor(
         listeners.remove(listener)
     }
 
-    private fun currentFileStamp(): Pair<Long, Long> = try {
+    private fun currentFileStamp(): PrefsFileStamp = try {
         val attrs = Files.readAttributes(prefsPath, BasicFileAttributes::class.java)
-        attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS) to attrs.size()
+        PrefsFileStamp(
+            lastModifiedNs = attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
+            creationTimeNs = attrs.creationTime().to(TimeUnit.NANOSECONDS),
+            size = attrs.size(),
+            fileKey = attrs.fileKey(),
+        )
     } catch (_: NoSuchFileException) {
-        -1L to -1L
+        MISSING_FILE_STAMP
     } catch (_: Throwable) {
-        if (prefsFile.exists()) TimeUnit.MILLISECONDS.toNanos(prefsFile.lastModified()) to prefsFile.length()
-        else -1L to -1L
+        if (prefsFile.exists()) {
+            PrefsFileStamp(
+                lastModifiedNs = TimeUnit.MILLISECONDS.toNanos(prefsFile.lastModified()),
+                creationTimeNs = -1L,
+                size = prefsFile.length(),
+                fileKey = null,
+            )
+        } else {
+            MISSING_FILE_STAMP
+        }
     }
 
     private fun loadCurrentEntriesLocked() {
         WindowsDpapi.withLockedFile(prefsFile) {
             val loaded = readDiskEntriesLocked() ?: return@withLockedFile
-            entries = loaded
-            lastLoadedStamp = currentFileStamp()
+            entries = loaded.entries
+            lastLoadedStamp = if (loaded.cacheStamp) currentFileStamp() else UNLOADED_FILE_STAMP
             lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
             lastStatMonoNs = System.nanoTime()
         }
@@ -466,8 +503,17 @@ class WindowsPreferencesStore internal constructor(
                 val diskEntries: HashMap<String, StoredEntry> = if (sealing != null) {
                     when (val read = readSealedLocked(sealing)) {
                         is SealedRead.Loaded -> HashMap(read.entries)
-                        SealedRead.Unavailable, SealedRead.Tampered -> {
-                            if (read == SealedRead.Unavailable) lastUnprotectFailureNs = retryClockNs()
+                        is SealedRead.Unavailable -> {
+                            lastUnprotectFailureNs = retryClockNs()
+                            // Never overwrite a locked/unreadable parental store on disk or allow remove("verifier") to unseal it.
+                            entries = HashMap(failClosedEntries)
+                            lastLoadedStamp = if (read.transientIo) UNLOADED_FILE_STAMP else currentFileStamp()
+                            lastStatMonoNs = System.nanoTime()
+                            lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
+                            rejectedTampered = true
+                            return@withLockedFile emptySet()
+                        }
+                        SealedRead.Tampered -> {
                             // Never overwrite a tampered parental store on disk or allow remove("verifier") to unseal it.
                             entries = HashMap(failClosedEntries)
                             lastLoadedStamp = currentFileStamp()
@@ -548,6 +594,8 @@ class WindowsPreferencesStore internal constructor(
         internal const val PROTECTION_DPAPI = "dpapi-v1"
         internal const val PROTECTION_AES_GCM = "aes-gcm-v1"
         private const val DISK_READ_MAX_ATTEMPTS = 5
+        private val MISSING_FILE_STAMP = PrefsFileStamp(lastModifiedNs = -1L, creationTimeNs = -1L, size = -1L, fileKey = null)
+        private val UNLOADED_FILE_STAMP = PrefsFileStamp(lastModifiedNs = -2L, creationTimeNs = -2L, size = -2L, fileKey = null)
 
         /** Sentinel verifier that never matches a PIN (no salt), so a tampered store stays locked. */
         internal const val FAIL_CLOSED_VERIFIER = com.dialbird.app.data.config.ParentalControls.INTEGRITY_FAILED_VERIFIER

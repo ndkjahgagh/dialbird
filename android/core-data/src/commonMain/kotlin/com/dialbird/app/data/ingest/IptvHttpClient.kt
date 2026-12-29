@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UxPreferenceKeys
 import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
@@ -329,7 +330,9 @@ object IptvHttpSecurity {
         if (candidate.host.equals(allowedOrigin.host, ignoreCase = true)) {
             // Pin LAN Jellyfin artwork strictly to the configured origin's port key (P1-05),
             // matching LanArtworkOriginPolicy.Pin so a LAN server cannot pivot across local ports.
-            if (StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)) {
+            if (StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host) ||
+                LanHostAddressPolicy.isAllowedLanHostString(allowedOrigin.host)
+            ) {
                 return LanArtworkOriginPolicy.portKey(candidate.port) == LanArtworkOriginPolicy.portKey(allowedOrigin.port)
             }
             return true
@@ -544,7 +547,9 @@ object PublicDohPolicy {
         if (host in DOH_ENDPOINT_HOSTS) return true
         if (DialbirdIpUtils.parseIpLiteralBytes(host) != null) return true
         if ('.' !in host) return true
-        if (StreamUrlResolver.isPrivateLanHostString(host)) return true
+        if (StreamUrlResolver.isPrivateLanHostString(host) ||
+            LanHostAddressPolicy.isAllowedLanHostString(host)
+        ) return true
         return false
     }
 
@@ -743,13 +748,17 @@ object PublicDohResolver {
         // Issue A and AAAA DoH queries concurrently to halve cold DNS latency (P2-25).
         return coroutineScope {
             val aDeferred = async {
-                val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "A")
-                val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: return@async emptyList()
+                val body = runSuspendCatching {
+                    val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "A")
+                    fetcher(url, accept)
+                }.getOrNull() ?: return@async emptyList()
                 PublicDohPolicy.parseDohResponse(provider, body)
             }
             val aaaaDeferred = async {
-                val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "AAAA")
-                val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: return@async emptyList()
+                val body = runSuspendCatching {
+                    val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "AAAA")
+                    fetcher(url, accept)
+                }.getOrNull() ?: return@async emptyList()
                 PublicDohPolicy.parseDohResponse(provider, body)
             }
             (aDeferred.await() + aaaaDeferred.await()).sortedBy { if (it.size == 4) 0 else 1 }

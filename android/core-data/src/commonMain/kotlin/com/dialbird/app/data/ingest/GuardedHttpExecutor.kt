@@ -29,7 +29,18 @@ object GuardedHttpExecutor {
         val lanHost: String,
         val lanPort: Int,
         val leftLan: Boolean = false,
+        val lanIsHttps: Boolean = false,
     )
+
+    /**
+     * Allows a single same-host `http -> https` scheme upgrade on a private-LAN redirect
+     * (e.g. `:80 -> :443`, `:8096 -> :8920`) while keeping cross-port SSRF pivots blocked
+     * when the scheme does not upgrade (or after an HTTPS origin has already been pinned).
+     */
+    internal fun isAllowedLanSchemeUpgrade(
+        pinnedLanIsHttps: Boolean,
+        nextIsHttps: Boolean,
+    ): Boolean = !pinnedLanIsHttps && nextIsHttps
 
     /**
      * Checks a redirect target by the addresses it resolved to, not by how its host is spelled, and returns the
@@ -53,10 +64,17 @@ object GuardedHttpExecutor {
         if (zone.leftLan) {
             throw IOException("Blocked redirect bouncing from public host back into private LAN")
         }
-        if (!nextUrl.host.equals(zone.lanHost, ignoreCase = true) || nextUrl.port != zone.lanPort) {
+        val sameLanHost = nextUrl.host.equals(zone.lanHost, ignoreCase = true)
+        val allowedSchemeUpgrade = sameLanHost &&
+            isAllowedLanSchemeUpgrade(pinnedLanIsHttps = zone.lanIsHttps, nextIsHttps = nextUrl.isHttps)
+        if (!sameLanHost || (nextUrl.port != zone.lanPort && !allowedSchemeUpgrade)) {
             throw IOException("Blocked cross-host/port private-LAN redirect")
         }
-        return zone
+        return if (allowedSchemeUpgrade) {
+            zone.copy(lanPort = nextUrl.port, lanIsHttps = true)
+        } else {
+            zone
+        }
     }
 
     /** Headers for the next hop. Only allowlisted ones survive a change of origin or a downgrade to HTTP. */

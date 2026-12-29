@@ -1200,6 +1200,7 @@ class UserSyncRepository(
                 enabledModulesUpdatedAtMs = latestNow.enabledModulesUpdatedAtMs,
                 channelPrefTombstones = nextCpTombstones,
                 groupPrefTombstones = nextGpTombstones,
+                lastSuccessfulUploadEpochMs = latestNow.lastSuccessfulUploadEpochMs,
             )
         }
 

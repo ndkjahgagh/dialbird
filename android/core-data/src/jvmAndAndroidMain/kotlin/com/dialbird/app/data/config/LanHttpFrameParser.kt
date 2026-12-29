@@ -110,7 +110,7 @@ internal object LanHttpFrameParser {
             var count = 0
             var foundEnd = false
             while (count < MAX_HEADER_BYTES) {
-                if (System.nanoTime() >= deadlineNanos) {
+                if (System.nanoTime() - deadlineNanos >= 0L) {
                     return ParsedHttpHead(statusErrorCode = 408, statusErrorMessage = "Request timed out")
                 }
                 if (input.available() == 0) {
@@ -169,9 +169,10 @@ internal object LanHttpFrameParser {
                 headers[name] = value
             }
 
-            val teRaw = headers["transfer-encoding"]?.lowercase(Locale.US).orEmpty()
+            val teHeader = headers["transfer-encoding"]
+            val teRaw = teHeader?.trim()?.lowercase(Locale.US).orEmpty()
             val lenHdr = headers["content-length"]
-            if (teRaw.isNotEmpty() && lenHdr != null) {
+            if (teHeader != null && lenHdr != null) {
                 return ParsedHttpHead(
                     method = method,
                     path = path,
@@ -181,8 +182,8 @@ internal object LanHttpFrameParser {
                     statusErrorMessage = "Ambiguous Transfer-Encoding and Content-Length",
                 )
             }
-            val isChunked = if (teRaw.isNotEmpty()) {
-                if ("chunked" !in teRaw) {
+            val isChunked = if (teHeader != null) {
+                if (teRaw != "chunked") {
                     return ParsedHttpHead(
                         method = method,
                         path = path,
@@ -315,7 +316,7 @@ internal object LanHttpFrameParser {
         val buf = ByteArrayOutputStream(64)
         var prev = 0
         while (buf.size() < 4096) {
-            if (System.nanoTime() >= deadlineNanos) {
+            if (System.nanoTime() - deadlineNanos >= 0L) {
                 throw SocketTimeoutException("Request read deadline exceeded")
             }
             if (input.available() == 0) {

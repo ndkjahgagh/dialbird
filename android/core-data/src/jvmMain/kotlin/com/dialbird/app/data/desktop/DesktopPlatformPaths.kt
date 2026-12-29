@@ -233,7 +233,7 @@ class DesktopPlatformPaths internal constructor(
                 }
             }
 
-            val userMediaBase = if (explicitDir == null && os == DesktopOs.WINDOWS && packaged) {
+            val userMediaBase = if (explicitDir == null && os == DesktopOs.WINDOWS && (packaged || familyName != null)) {
                 resolveWindowsVideosDialbirdDir(homeDir, env)
             } else {
                 null

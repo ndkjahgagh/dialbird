@@ -340,6 +340,15 @@ class SyncRepository(
             db.runInWriteTransaction {
                 for (srcId in digestsToClear) {
                     db.playlistSourceDao().clearLineupDigest(srcId)
+                    val stored = db.playlistSourceDao().getById(srcId)
+                    if (stored != null && (stored.playlistEtag.isNotEmpty() || stored.playlistLastModified.isNotEmpty())) {
+                        db.playlistSourceDao().upsert(
+                            stored.copy(
+                                playlistEtag = "",
+                                playlistLastModified = "",
+                            ),
+                        )
+                    }
                 }
                 if (totalChanged > 0) {
                     deduplicateLocked(publish = false)

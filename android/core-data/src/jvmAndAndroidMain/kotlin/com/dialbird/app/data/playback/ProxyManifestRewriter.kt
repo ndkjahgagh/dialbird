@@ -1,6 +1,5 @@
 package com.dialbird.app.data.playback
 
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import okhttp3.Response
@@ -10,9 +9,11 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
-import java.io.StringReader
+import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.StringWriter
+import java.io.OutputStream
+import java.io.StringReader
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
@@ -184,10 +185,60 @@ internal class ProxyManifestRewriter(
         return body.takeIf { flushLines() }
     }
 
+    private class DashRewriteBudget {
+        var elementCount: Int = 0
+        var rewrittenUrlCount: Int = 0
+        var rewrittenUrlChars: Long = 0L
+        var exceeded: Boolean = false
+
+        fun consumeElement(): Boolean {
+            if (++elementCount > MAX_DASH_ELEMENTS) {
+                exceeded = true
+                return false
+            }
+            return true
+        }
+
+        fun consumeRewrittenUrl(url: String): Boolean {
+            if (++rewrittenUrlCount > MAX_DASH_REWRITTEN_URLS) {
+                exceeded = true
+                return false
+            }
+            rewrittenUrlChars += url.length.toLong()
+            if (rewrittenUrlChars > MAX_REWRITTEN_BYTES) {
+                exceeded = true
+                return false
+            }
+            return true
+        }
+    }
+
+    private class RewriteBudgetExceededException : RuntimeException()
+
+    private class BoundedUtf8OutputStream(private val maxBytes: Long) : OutputStream() {
+        private val out = ByteArrayOutputStream()
+        private var written: Long = 0L
+
+        override fun write(b: Int) {
+            if (++written > maxBytes) throw RewriteBudgetExceededException()
+            out.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            written += len.toLong()
+            if (written > maxBytes) throw RewriteBudgetExceededException()
+            out.write(b, off, len)
+        }
+
+        fun toUtf8String(): String = String(out.toByteArray(), StandardCharsets.UTF_8)
+    }
+
     /**
      * M03: Rewrites `[playlist]` (PLS) `FileN=` lines through [buildQueryFetchUrl] and drops blocked
      * entries so libmpv never opens upstream or LAN URLs directly outside the proxy.
-     * Returns `null` when no valid playable `FileN=` entry survives policy filtering.
+     * Enforces entry-count and rewritten-byte caps matching [rewriteHlsPlaylistForProxy].
+     * Returns `null` when no valid playable `FileN=` entry survives policy filtering or caps are exceeded.
      */
     fun rewritePlsPlaylistForProxy(
         manifestText: String,
@@ -199,10 +250,19 @@ internal class ProxyManifestRewriter(
             session,
         ),
     ): String? {
-        val lines = manifestText.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').split('\n')
-        val out = ArrayList<String>(lines.size)
+        val lines = manifestText.removePrefix("\uFEFF").lineSequence()
+        val body = okio.Buffer()
+        var emitted = false
         var rewrittenCount = 0
+        fun emitLine(line: String): Boolean {
+            if (emitted) body.writeByte(10)
+            body.writeUtf8(line)
+            if (body.size > MAX_REWRITTEN_BYTES) return false
+            emitted = true
+            return true
+        }
         for (rawLine in lines) {
+            if (rawLine.length > MAX_MANIFEST_LINE_CHARS) return null
             val match = PLS_FILE_LINE_RE.matchEntire(rawLine)
             if (match != null) {
                 val rawUri = match.groupValues[2]
@@ -214,9 +274,9 @@ internal class ProxyManifestRewriter(
                     manifestStillSameOrigin = manifestStillSameOrigin,
                 )
                 if (resolved != null) {
-                    rewrittenCount++
+                    if (++rewrittenCount > MAX_PLS_ENTRIES) return null
                     val proxied = buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)
-                    out.add("File$rewrittenCount=$proxied")
+                    if (!emitLine("File$rewrittenCount=$proxied")) return null
                 }
             } else {
                 val trimmed = rawLine.trim()
@@ -226,12 +286,12 @@ internal class ProxyManifestRewriter(
                 ) {
                     continue
                 }
-                out.add(rawLine)
+                if (!emitLine(rawLine)) return null
             }
         }
         if (rewrittenCount == 0) return null
-        out.add("NumberOfEntries=$rewrittenCount")
-        return out.joinToString("\n")
+        if (!emitLine("NumberOfEntries=$rewrittenCount")) return null
+        return body.readUtf8()
     }
 
     fun rewriteDashManifestForProxy(
@@ -244,6 +304,7 @@ internal class ProxyManifestRewriter(
             session,
         ),
     ): String? {
+        if (manifestText.length.toLong() > MAX_REWRITTEN_BYTES) return null
         val cleanXml = manifestText.trimStart('\uFEFF')
         if (!looksLikeDashMpdBody(cleanXml)) return null
         // Parse exactly the characters checked here, even when the XML declaration names
@@ -281,13 +342,17 @@ internal class ProxyManifestRewriter(
         val root = doc.documentElement ?: return null
         if (!localXmlName(root).equals("MPD", ignoreCase = true)) return null
 
+        val budget = DashRewriteBudget()
         rewriteDashElement(
             element = root,
             parentBaseUrl = manifestBaseUrl,
             session = session,
             parentLeftLanZone = manifestLeftLanZone,
             parentStillSameOrigin = manifestStillSameOrigin,
+            budget = budget,
+            depth = 0,
         )
+        if (budget.exceeded) return null
 
         return try {
             val tf = TransformerFactory.newInstance().apply {
@@ -306,9 +371,9 @@ internal class ProxyManifestRewriter(
                 val hasXmlDecl = cleanXml.trimStart().startsWith("<?xml", ignoreCase = true)
                 setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, if (hasXmlDecl) "no" else "yes")
             }
-            val writer = StringWriter()
-            transformer.transform(DOMSource(doc), StreamResult(writer))
-            writer.toString()
+            val boundedOut = BoundedUtf8OutputStream(MAX_REWRITTEN_BYTES)
+            transformer.transform(DOMSource(doc), StreamResult(boundedOut))
+            boundedOut.toUtf8String()
         } catch (_: Throwable) {
             null
         }
@@ -320,8 +385,14 @@ internal class ProxyManifestRewriter(
         session: OriginBoundPlaybackProxy.ProxySession,
         parentLeftLanZone: Boolean,
         parentStillSameOrigin: Boolean,
+        budget: DashRewriteBudget,
+        depth: Int,
         inheritedUrls: Map<String, String> = emptyMap(),
     ) {
+        if (budget.exceeded || depth > MAX_DASH_DEPTH || !budget.consumeElement()) {
+            budget.exceeded = true
+            return
+        }
         val childElements = ArrayList<Element>()
         val childNodes = element.childNodes
         for (i in 0 until childNodes.length) {
@@ -357,8 +428,10 @@ internal class ProxyManifestRewriter(
         var effectiveStillSameOrigin = parentStillSameOrigin
         var adoptedBase = false
         for (child in childElements) {
+            if (budget.exceeded) return
             val name = localXmlName(child)
             if (name.equals("BaseURL", ignoreCase = true)) {
+                if (!budget.consumeElement()) return
                 val rawBase = child.textContent?.trim().orEmpty()
                 if (rawBase.isEmpty()) continue
                 val resolvedBase = resolvePlaylistEntry(
@@ -375,15 +448,18 @@ internal class ProxyManifestRewriter(
                         effectiveStillSameOrigin = resolvedBase.lineage.stillSameOrigin
                         adoptedBase = true
                     }
-                    child.textContent = buildQueryFetchUrl(
+                    val proxiedBase = buildQueryFetchUrl(
                         session.sessionId,
                         resolvedBase.url.toString(),
                         resolvedBase.lineage,
                     )
+                    if (!budget.consumeRewrittenUrl(proxiedBase)) return
+                    child.textContent = proxiedBase
                 } else {
                     element.removeChild(child)
                 }
             } else if (name.equals("Location", ignoreCase = true)) {
+                if (!budget.consumeElement()) return
                 val rawLoc = child.textContent?.trim().orEmpty()
                 if (rawLoc.isEmpty()) continue
                 val proxiedLoc = rewritePlaylistEntryUri(
@@ -394,6 +470,7 @@ internal class ProxyManifestRewriter(
                     manifestStillSameOrigin = effectiveStillSameOrigin,
                 )
                 if (proxiedLoc != null) {
+                    if (!budget.consumeRewrittenUrl(proxiedLoc)) return
                     child.textContent = proxiedLoc
                 } else {
                     element.removeChild(child)
@@ -402,6 +479,7 @@ internal class ProxyManifestRewriter(
         }
 
         for (attrName in DASH_URL_ATTR_NAMES) {
+            if (budget.exceeded) return
             if (element.hasAttribute(attrName)) {
                 val rawVal = element.getAttribute(attrName).trim()
                 if (rawVal.isNotEmpty()) {
@@ -413,6 +491,7 @@ internal class ProxyManifestRewriter(
                         manifestStillSameOrigin = effectiveStillSameOrigin,
                     )
                     if (proxied != null) {
+                        if (!budget.consumeRewrittenUrl(proxied)) return
                         element.setAttribute(attrName, proxied)
                     } else {
                         element.removeAttribute(attrName)
@@ -422,6 +501,7 @@ internal class ProxyManifestRewriter(
         }
         val attrs = element.attributes
         for (i in attrs.length - 1 downTo 0) {
+            if (budget.exceeded) return
             val attr = attrs.item(i)
             val attrLocal = attr.localName ?: attr.nodeName.substringAfter(':')
             if (attrLocal == "href" && attr.nodeName.contains(":")) {
@@ -435,6 +515,7 @@ internal class ProxyManifestRewriter(
                         manifestStillSameOrigin = effectiveStillSameOrigin,
                     )
                     if (proxied != null) {
+                        if (!budget.consumeRewrittenUrl(proxied)) return
                         attr.nodeValue = proxied
                     } else {
                         element.removeAttributeNode(attr as Attr)
@@ -444,6 +525,7 @@ internal class ProxyManifestRewriter(
         }
 
         for (child in childElements) {
+            if (budget.exceeded) return
             val name = localXmlName(child)
             if (!name.equals("BaseURL", ignoreCase = true) && !name.equals("Location", ignoreCase = true)) {
                 rewriteDashElement(
@@ -452,6 +534,8 @@ internal class ProxyManifestRewriter(
                     session = session,
                     parentLeftLanZone = effectiveLeftLanZone,
                     parentStillSameOrigin = effectiveStillSameOrigin,
+                    budget = budget,
+                    depth = depth + 1,
                     inheritedUrls = rawUrls,
                 )
             }
@@ -575,7 +659,7 @@ internal class ProxyManifestRewriter(
             ProxySsrfPolicy.isEquivalentSessionOrigin(baseOrigin, session)
 
         if (!playlistInLanZone && !resolvedIsLoopback) {
-            if (StreamUrlResolver.isPrivateLanHostString(resolved.host)) {
+            if (ProxySsrfPolicy.isPrivateOrTailscaleHostString(resolved.host)) {
                 return null
             }
             // If this manifest came from outside the LAN zone (e.g. after redirecting to a public CDN),
@@ -618,6 +702,11 @@ internal class ProxyManifestRewriter(
 
     companion object {
         private const val MAX_HLS_ENTRIES = 32_768
+        private const val MAX_PLS_ENTRIES = 32_768
+        private const val MAX_DASH_ELEMENTS = 32_768
+        private const val MAX_DASH_REWRITTEN_URLS = 32_768
+        private const val MAX_DASH_DEPTH = 64
+        private const val MAX_MANIFEST_LINE_CHARS = 64 * 1024
         private const val MAX_REWRITTEN_BYTES = 8L * 1024L * 1024L
         internal const val HLS_SNIFF_BYTES = 1024L
         internal const val HLS_PLAYLIST_CONTENT_TYPE = "application/vnd.apple.mpegurl"
