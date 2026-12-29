@@ -260,7 +260,8 @@ object SharedMpvHdrUtils {
             title = mediaTitle,
             editionTitle = if (metadataJson.isNotEmpty()) metadataJson else audioTrackTitle,
             aspectRatio = aspectRatio,
-            hasImaxMetadataFlag = "imax" in meta || (detailedAtmosLabels && "imax" in atTitle),
+            hasImaxMetadataFlag = PremiumFormatFormatter.hasImaxToken(meta) ||
+                (detailedAtmosLabels && PremiumFormatFormatter.hasImaxToken(atTitle)),
         )
         return objectFormat to imax
     }

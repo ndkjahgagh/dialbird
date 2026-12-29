@@ -660,7 +660,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(21, dbVersion)
+            assertEquals(22, dbVersion)
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->

@@ -74,12 +74,16 @@ object ChannelQualityPeerPolicy {
         }
     }
 
+    /**
+     * Infers a concise resolution / frame-rate badge. [channelFpsTier] is retained for binary/source
+     * compatibility and intentionally ignored so unverified tier metadata never advertises `60fps`.
+     */
     fun inferQualityLabel(
         title: String,
         verifiedHeight: Int = 0,
         verifiedFps: Int = 0,
         channelHeightPx: Int = 0,
-        channelFpsTier: Int = 0,
+        @Suppress("UNUSED_PARAMETER") channelFpsTier: Int = 0,
     ): String {
         val h = estimateHeightPx(title, verifiedHeight, channelHeightPx)
         val resTag = when {
@@ -156,7 +160,6 @@ object ChannelQualityPeerPolicy {
                 verifiedHeight = vStat?.height ?: 0,
                 verifiedFps = vStat?.fps ?: 0,
                 channelHeightPx = ch.heightPx,
-                channelFpsTier = ch.fpsTier,
             )
             GameFeedOption(
                 channelId = ch.channelId,

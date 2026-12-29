@@ -33,7 +33,18 @@ data class VodCatalogItem(
     val streamHeadersRef: String = "",
     /** Provider-declared adult flag (e.g. Xtream `is_adult=1`), enforced by Parental Controls independently of category/title keywords. */
     val isAdult: Boolean = false,
-)
+) {
+    override fun toString(): String =
+        "VodCatalogItem(id=$id, sourceId=$sourceId, kind=$kind, title=$title, categoryId=$categoryId, " +
+            "categoryName=$categoryName, posterUrl=$posterUrl, rating=$rating, year=$year, " +
+            "addedEpochSec=$addedEpochSec, streamRef=${if (streamRef.isNotEmpty()) "[redacted]" else ""}, " +
+            "containerExt=$containerExt, streamUserAgent=$streamUserAgent, " +
+            "streamReferer=${if (streamReferer.isNotEmpty()) "[redacted]" else ""}, " +
+            "stalkerCmd=${if (stalkerCmd.isNotEmpty()) "[redacted]" else ""}, " +
+            "providerItemId=$providerItemId, " +
+            "streamHeadersRef=${if (streamHeadersRef.isNotEmpty()) "[redacted]" else ""}, " +
+            "isAdult=$isAdult)"
+}
 
 data class VodEpisodeItem(
     val id: String,
@@ -51,7 +62,17 @@ data class VodEpisodeItem(
     val stalkerSeriesNum: String = "",
     /** M3U per-entry request headers (`Cookie`, `Origin`) in `StoredStreamHeaders` form (in-memory only, like `streamReferer`). */
     val streamHeadersRef: String = "",
-)
+) {
+    override fun toString(): String =
+        "VodEpisodeItem(id=$id, seasonNumber=$seasonNumber, episodeNumber=$episodeNumber, title=$title, " +
+            "overview=$overview, durationSec=$durationSec, posterUrl=$posterUrl, " +
+            "streamRef=${if (streamRef.isNotEmpty()) "[redacted]" else ""}, " +
+            "containerExt=$containerExt, streamUserAgent=$streamUserAgent, " +
+            "streamReferer=${if (streamReferer.isNotEmpty()) "[redacted]" else ""}, " +
+            "stalkerCmd=${if (stalkerCmd.isNotEmpty()) "[redacted]" else ""}, " +
+            "stalkerSeriesNum=$stalkerSeriesNum, " +
+            "streamHeadersRef=${if (streamHeadersRef.isNotEmpty()) "[redacted]" else ""})"
+}
 
 data class VodDetailInfo(
     val item: VodCatalogItem,

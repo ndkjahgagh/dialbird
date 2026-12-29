@@ -6,7 +6,17 @@ import java.time.format.DateTimeFormatterBuilder
 import java.time.format.FormatStyle
 import java.util.Locale
 
-internal actual fun platformElapsedRealtimeMs(): Long = System.nanoTime() / 1_000_000L
+/**
+ * Monotonic non-negative elapsed milliseconds anchored to JVM process start (+1 ms so `0L`
+ * stays distinguishable as an "unset" sentinel). Signed two's-complement subtraction
+ * `(System.nanoTime() - ELAPSED_ORIGIN_NS)` is wrap-safe across the 64-bit `nanoTime()`
+ * boundary (~292 years of uptime) and never yields negative timestamps on JVMs with a
+ * negative `nanoTime()` origin.
+ */
+private val ELAPSED_ORIGIN_NS: Long = System.nanoTime()
+
+internal actual fun platformElapsedRealtimeMs(): Long =
+    ((System.nanoTime() - ELAPSED_ORIGIN_NS) / 1_000_000L).coerceAtLeast(0L) + 1L
 
 private fun dayFirstLocale(locale: Locale): Boolean {
     val lang = locale.language.lowercase(Locale.ROOT)

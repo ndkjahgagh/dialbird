@@ -146,10 +146,14 @@ class ParsedHttpUrl private constructor(
         }
 
         fun query(raw: String?): Builder = apply {
-            rawEncodedQuery = raw
+            val normalized = raw?.let { q ->
+                require(q.none { it.code < 0x20 || it.code == 0x7F }) { "unexpected control char in query" }
+                if (' ' in q) q.replace(" ", "%20") else q
+            }
+            rawEncodedQuery = normalized
             queryEntries.clear()
-            if (!raw.isNullOrEmpty()) {
-                queryEntries.addAll(parseQueryEntries(raw))
+            if (!normalized.isNullOrEmpty()) {
+                queryEntries.addAll(parseQueryEntries(normalized))
             }
         }
 
@@ -218,8 +222,11 @@ class ParsedHttpUrl private constructor(
 
         fun encodedPath(raw: String): Builder = apply {
             require(raw.startsWith("/")) { "unexpected encodedPath: $raw" }
+            require(raw.none { it.code < 0x20 || it.code == 0x7F }) { "unexpected control char in encodedPath" }
+            require('\\' !in raw && '?' !in raw && '#' !in raw) { "unexpected delimiter in encodedPath" }
+            require(!hasMalformedPercentEscape(raw)) { "malformed percent-escape in encodedPath" }
             encodedPathSegments.clear()
-            encodedPathSegments.addAll(raw.substring(1).split('/'))
+            encodedPathSegments.addAll(normalizeEncodedPathSegments(raw))
         }
 
         fun addQueryParameter(name: String, value: String?): Builder = apply {
@@ -299,6 +306,34 @@ class ParsedHttpUrl private constructor(
                 seg.equals("%2e.", ignoreCase = true) ||
                 seg.equals(".%2e", ignoreCase = true) ||
                 seg.equals("%2e%2e", ignoreCase = true)
+
+        private fun normalizeEncodedPathSegments(rawPath: String): List<String> {
+            val pathPart = rawPath.removePrefix("/")
+            if (pathPart.isEmpty()) return listOf("")
+            val resolvedSegs = mutableListOf<String>()
+            val rawSegs = pathPart.split('/')
+            for ((idx, s) in rawSegs.withIndex()) {
+                val isLast = idx == rawSegs.lastIndex
+                when {
+                    isDotSegment(s) -> {
+                        if (isLast) resolvedSegs.add("")
+                    }
+                    isDotDotSegment(s) -> {
+                        if (resolvedSegs.isNotEmpty()) resolvedSegs.removeAt(resolvedSegs.lastIndex)
+                        if (isLast) resolvedSegs.add("")
+                    }
+                    else -> resolvedSegs.add(s)
+                }
+            }
+            if (resolvedSegs.isEmpty()) resolvedSegs.add("")
+            return resolvedSegs.map { seg ->
+                if (seg.any { it.code < 0x20 || it == ' ' }) {
+                    seg.encodeURLPath(encodeSlash = true, encodeEncoded = false)
+                } else {
+                    seg
+                }
+            }
+        }
 
         private fun canonicalizeHostLiteral(lowerHost: String): String {
             val v4Candidate = if (lowerHost.endsWith('.') && !lowerHost.endsWith("..")) {
@@ -507,30 +542,9 @@ class ParsedHttpUrl private constructor(
             if (rawQuery != null && hasMalformedPercentEscape(rawQuery)) return null
             if (rawFrag != null && hasMalformedPercentEscape(rawFrag)) return null
 
-            val pathPart = rawPath.removePrefix("/")
-            val outSegs = if (pathPart.isNotEmpty()) {
-                val resolvedSegs = mutableListOf<String>()
-                val rawSegs = pathPart.split('/')
-                for ((idx, s) in rawSegs.withIndex()) {
-                    val isLast = idx == rawSegs.lastIndex
-                    when {
-                        isDotSegment(s) -> {
-                            if (isLast) resolvedSegs.add("")
-                        }
-                        isDotDotSegment(s) -> {
-                            if (resolvedSegs.isNotEmpty()) resolvedSegs.removeAt(resolvedSegs.lastIndex)
-                            if (isLast) resolvedSegs.add("")
-                        }
-                        else -> resolvedSegs.add(s)
-                    }
-                }
-                if (resolvedSegs.isEmpty()) resolvedSegs.add("")
-                resolvedSegs.map { seg ->
-                    if (seg.any { it.code < 0x20 || it == ' ' }) seg.encodeURLPath(encodeSlash = true, encodeEncoded = false) else seg
-                }
-            } else {
-                listOf("")
-            }
+            val normalizedQuery = rawQuery?.let { if (' ' in it) it.replace(" ", "%20") else it }
+            val normalizedFrag = rawFrag?.let { if (' ' in it) it.replace(" ", "%20") else it }
+            val outSegs = normalizeEncodedPathSegments(rawPath)
             return buildFromSegments(
                 scheme = scheme,
                 host = hostStr,
@@ -538,8 +552,8 @@ class ParsedHttpUrl private constructor(
                 encUser = encUser,
                 encPass = encPass,
                 encSegs = outSegs,
-                rawQuery = rawQuery,
-                rawFrag = rawFrag,
+                rawQuery = normalizedQuery,
+                rawFrag = normalizedFrag,
             )
         }
 
@@ -609,6 +623,33 @@ fun urlEncodeFormUtf8(raw: String): String {
                     append(hex[b ushr 4])
                     append(hex[b and 0x0F])
                 }
+            }
+        }
+    }
+}
+
+/**
+ * RFC 3986 percent-encoder for individual URL path segments (`' '` -> `%20`, `'+'` -> `%2B`,
+ * leaving only unreserved `ALPHA / DIGIT / "-" / "." / "_" / "~"` unescaped).
+ * Prefer this over [urlEncodeFormUtf8] when interpolating values into URL path segments.
+ */
+fun urlEncodePathSegmentUtf8(raw: String): String {
+    if (raw.isEmpty()) return ""
+    val bytes = raw.encodeToByteArray()
+    val hex = "0123456789ABCDEF"
+    return buildString(bytes.size) {
+        for (byte in bytes) {
+            val b = byte.toInt() and 0xFF
+            val unreserved = (b in 'a'.code..'z'.code) ||
+                (b in 'A'.code..'Z'.code) ||
+                (b in '0'.code..'9'.code) ||
+                b == '-'.code || b == '.'.code || b == '_'.code || b == '~'.code
+            if (unreserved) {
+                append(b.toChar())
+            } else {
+                append('%')
+                append(hex[b ushr 4])
+                append(hex[b and 0x0F])
             }
         }
     }

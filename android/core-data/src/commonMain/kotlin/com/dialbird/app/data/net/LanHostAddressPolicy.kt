@@ -76,7 +76,28 @@ object LanHostAddressPolicy {
     }
 
     /**
-     * Syntactic private-LAN host check (for IP literals, `.local`, and single-label LAN hostnames).
+     * Returns `true` when [host] is a valid Tailscale MagicDNS hostname (`*.ts.net`,
+     * case-insensitive after trimming whitespace and trailing dots, rejecting bare `"ts.net"`).
+     * Intentionally excludes raw RFC 6598 CGNAT IPs (`100.64.0.0/10`) so ISP WAN CGNAT vs
+     * Tailscale NIC routing distinction remains intact.
+     */
+    fun isTailscaleMagicDnsHost(host: String): Boolean {
+        if (host.any { it.code < 0x20 || it.code >= 0x7F }) return false
+        val trimmed = host.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.any { it.isWhitespace() || it == '/' || it == '\\' || it == '@' || it == '?' || it == '#' || it == ':' || it == '[' || it == ']' }
+        ) {
+            return false
+        }
+        var normalized = trimmed.lowercase()
+        while (normalized.endsWith('.')) normalized = normalized.dropLast(1)
+        if (!normalized.endsWith(".ts.net") || normalized.length <= ".ts.net".length) return false
+        return HOSTNAME_RE.matches(normalized)
+    }
+
+    /**
+     * Syntactic private-LAN host check (for IP literals, `.local`/`.lan`/`.home.arpa`/`.internal`,
+     * Tailscale MagicDNS `*.ts.net`, and single-label LAN hostnames).
      * Hosts with DNS resolution additionally check resolved IPs in JVM/Android SMB storage.
      */
     fun isAllowedLanHostString(host: String): Boolean {
@@ -95,7 +116,7 @@ object LanHostAddressPolicy {
             normalized.endsWith(it) && normalized.length > it.length
         }
         val isSingleLabelLan = '.' !in normalized && normalized.any { it in 'a'..'z' }
-        return isLocalMdns || isSingleLabelLan
+        return isLocalMdns || isSingleLabelLan || isTailscaleMagicDnsHost(normalized)
     }
 
     fun isSafeHostString(rawHost: String): Boolean {
@@ -107,12 +128,17 @@ object LanHostAddressPolicy {
             return false
         }
         while (host.endsWith('.')) host = host.dropLast(1)
-        if (host.startsWith("[") && host.endsWith("]") && host.length > 2) {
+        if (host.startsWith("[") || host.endsWith("]")) {
+            if (!host.startsWith("[") || !host.endsWith("]") || host.length <= 2) return false
             host = host.substring(1, host.length - 1)
+            // Brackets are only valid for IPv6 literals; reject bracketed hostnames/IPv4 (e.g. "[localhost.]").
+            if (':' !in host) return false
         }
+        if ('[' in host || ']' in host) return false
         val zoneIdx = host.indexOf('%')
         if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return false
         if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
+        while (host.endsWith('.')) host = host.dropLast(1)
         if (host.isEmpty() || isBlockedHostname(host)) return false
         DialbirdIpUtils.parseFlexibleIpv4Literal(host)?.let { bytes ->
             return !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes)
@@ -120,6 +146,9 @@ object LanHostAddressPolicy {
         if (':' in host) {
             val bytes = DialbirdIpUtils.parseIpv6Literal(host) ?: return false
             return !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes)
+        }
+        parsePlexDirectIpBytes(host)?.let { plexIp ->
+            if (DialbirdIpUtils.isBlockedSpecialAddressBytes(plexIp)) return false
         }
         return true
     }
@@ -280,7 +309,7 @@ object LanHostAddressPolicy {
         val ipBytes = parsePlexDirectIpBytes(host) ?: return url to null
         val ipLiteral = formatIpBytesLiteral(ipBytes) ?: return url to null
         val rewritten = "$scheme://$ipLiteral$portSuffix$tail"
-        val verifyHost = if (scheme.equals("https", ignoreCase = true)) host else null
+        val verifyHost = if (scheme.equals("https", ignoreCase = true)) host.trimEnd('.') else null
         return rewritten to verifyHost
     }
 

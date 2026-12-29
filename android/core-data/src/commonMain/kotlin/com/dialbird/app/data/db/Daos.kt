@@ -10,6 +10,8 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import kotlinx.coroutines.flow.Flow
 import okio.IOException
 
+private const val MAX_EPG_CHANNEL_SEARCH_TOKENS = 8
+
 object FtsQuerySanitizer {
     private val WHITESPACE_RE = Regex("""\s+""")
     private val NEAR_OP_RE = Regex("""^NEAR(?:/\d+)?$""")
@@ -967,6 +969,19 @@ interface EpgProgramDao {
         "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower != '' AND " +
+            "e.tvgIdLower LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' " +
+            "GROUP BY e.tvgIdLower ORDER BY e.tvgIdLower ASC LIMIT :limit"
+    )
+    suspend fun searchEpgTvgIdSubstring(
+        query: String,
+        limit: Int = 80,
+    ): List<EpgChannelOption>
+
+    @Query(
+        "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
             "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower != '' AND e.tvgIdLower = :query " +
             "GROUP BY e.tvgIdLower"
     )
@@ -982,17 +997,33 @@ interface EpgProgramDao {
     suspend fun searchEpgTitleTokens(expression: String, limit: Int): List<EpgChannelOption>
 
     suspend fun searchDistinctEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> {
+        val boundedLimit = limit.coerceAtLeast(0)
+        if (boundedLimit == 0) return emptyList()
         val normalized = query.trim().lowercase()
-        if (normalized.isNotEmpty()) {
-            val exact = exactEpgChannel(normalized)
-            if (exact.isNotEmpty()) return exact.take(limit.coerceAtLeast(0))
-            val tokens = normalized.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
-            if (tokens.isNotEmpty()) {
-                val hits = searchEpgTitleTokens(tokens.joinToString(" ") { "title:" + it + "*" }, limit)
-                if (hits.isNotEmpty()) return hits
+        if (normalized.isEmpty()) {
+            return searchEpgSubstring("", boundedLimit)
+        }
+        val merged = LinkedHashMap<String, EpgChannelOption>(minOf(boundedLimit, 32))
+        fun addAllBounded(items: List<EpgChannelOption>) {
+            for (item in items) {
+                if (merged.size >= boundedLimit) return
+                if (item.tvgId !in merged) merged[item.tvgId] = item
             }
         }
-        return searchEpgSubstring(normalized, limit)
+        addAllBounded(exactEpgChannel(normalized))
+        if (merged.size < boundedLimit) {
+            addAllBounded(searchEpgTvgIdSubstring(normalized, boundedLimit))
+        }
+        // Use Kotlin/Native-safe UnicodeTextUtils.splitAlnum (avoids \p{L}\p{N} Regex crash on Native and per-call regex allocation).
+        val tokens = UnicodeTextUtils.splitAlnum(normalized).distinct().take(MAX_EPG_CHANNEL_SEARCH_TOKENS)
+        if (tokens.isNotEmpty() && merged.size < boundedLimit) {
+            val expression = tokens.joinToString(" ") { "title:$it*" }
+            addAllBounded(searchEpgTitleTokens(expression, boundedLimit))
+        }
+        if (merged.isEmpty() || (tokens.isEmpty() && merged.size < boundedLimit)) {
+            addAllBounded(searchEpgSubstring(normalized, boundedLimit))
+        }
+        return merged.values.toList()
     }
 
     @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId")

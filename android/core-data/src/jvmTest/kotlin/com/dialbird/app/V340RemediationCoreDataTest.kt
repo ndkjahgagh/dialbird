@@ -339,7 +339,7 @@ class V340RemediationCoreDataTest {
                     assertEquals(0L, stmt.getLong(1))
                 }
             }
-            assertEquals(21, userVersion)
+            assertEquals(22, userVersion)
             assertEquals("wal", journalMode)
             assertEquals(-4_000, cacheSize)
             assertEquals(10_000, busyTimeout)

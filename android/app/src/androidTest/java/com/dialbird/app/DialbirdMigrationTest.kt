@@ -441,8 +441,8 @@ class DialbirdMigrationTest {
     }
 
     @Test
-    fun migrateAll_1To21_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
-        val dbName = "dialbird_migration_v1_to_v21_e2e.db"
+    fun migrateAll_1To22_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
+        val dbName = "dialbird_migration_v1_to_v22_e2e.db"
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.deleteDatabase(dbName)
         try {
@@ -479,7 +479,7 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                21,
+                22,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->
@@ -489,6 +489,12 @@ class DialbirdMigrationTest {
                     assertEquals("E2E M3U", c.getString(1))
                     assertEquals("", c.getString(2))
                 }
+                val channelIndexes = HashSet<String>()
+                migrated.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
+                    while (c.moveToNext()) channelIndexes.add(c.getString(0))
+                }
+                assertFalse("index_channels_sourceId" in channelIndexes)
+                assertTrue("index_channels_sourceId_channelId" in channelIndexes)
                 val epgIndexes = HashSet<String>()
                 migrated.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL").use { c ->
                     while (c.moveToNext()) epgIndexes.add(c.getString(0))
@@ -505,7 +511,7 @@ class DialbirdMigrationTest {
                 }
             }
 
-            // Open the fully migrated v21 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
+            // Open the fully migrated v22 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
             val roomDb = Room.databaseBuilder(context, DialbirdDatabase::class.java, dbName)
                 .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
                 .build()
@@ -515,7 +521,7 @@ class DialbirdMigrationTest {
                     assertTrue(sources.any { it.id == "src_e2e" && it.rawLineupDigest == "" })
                     val defaultProfile = roomDb.userProfileDao().getById("default")
                     assertEquals("default", defaultProfile?.id)
-                    // Insert a new v21 EPG row and verify FTS index triggers index it cleanly.
+                    // Insert a new v22 EPG row and verify FTS index triggers index it cleanly.
                     roomDb.epgProgramDao().insertBatch(
                         listOf(
                             com.dialbird.app.data.db.EpgProgramEntity(
@@ -535,7 +541,7 @@ class DialbirdMigrationTest {
                         windowEndSec = 1700010000L,
                         limit = 10,
                     )
-                    assertTrue("Expected FTS trigger to index newly inserted v21 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
+                    assertTrue("Expected FTS trigger to index newly inserted v22 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
                 }
             } finally {
                 roomDb.close()
@@ -839,6 +845,61 @@ class DialbirdMigrationTest {
                 assertEquals(1700007200L, c.getLong(3))
                 assertEquals("Nightly News", c.getString(4))
                 assertEquals(12L, c.getLong(5))
+                assertFalse(c.moveToNext())
+            }
+        }
+    }
+
+    @Test
+    fun migrate21To22() {
+        val dbName = "dialbird_migration_v21_v22_test.db"
+        helper.createDatabase(dbName, 21).use { db ->
+            val v21Indexes = HashSet<String>()
+            db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
+                while (c.moveToNext()) v21Indexes.add(c.getString(0))
+            }
+            assertTrue("index_channels_sourceId" in v21Indexes)
+
+            db.execSQL(
+                """
+                INSERT INTO channels (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                    logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                    catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch21', 'src21', 'ref21', 'espn.us', 'espn.us', 'ESPN', 'ESPN HD', 'Sports', 'Sports', 'visible',
+                    '', 'ESPN', 'ESPN', 'espn:hd', '', 2, 1080, 0,
+                    '', 0, '', '', '', 'espn hd', ' espn hd ', 1
+                )
+                """.trimIndent(),
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            22,
+            true,
+            DialbirdDatabase.MIGRATION_21_22,
+        ).use { dbV22 ->
+            val v22Indexes = HashSet<String>()
+            dbV22.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
+                while (c.moveToNext()) v22Indexes.add(c.getString(0))
+            }
+            assertFalse("index_channels_sourceId" in v22Indexes)
+            assertEquals(
+                setOf(
+                    "index_channels_sourceId_visibility_bucket",
+                    "index_channels_sourceId_channelId",
+                    "index_channels_canonicalKey",
+                    "index_channels_tvgIdLower",
+                ),
+                v22Indexes,
+            )
+
+            dbV22.query("SELECT sourceId, title FROM channels WHERE channelId = 'ch21'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("src21", c.getString(0))
+                assertEquals("ESPN HD", c.getString(1))
                 assertFalse(c.moveToNext())
             }
         }

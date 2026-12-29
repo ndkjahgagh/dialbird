@@ -142,7 +142,7 @@ class Scte35TsScanner(
     private var activePlannedEndMs: Long? = null
     private var activeEventId: Long? = null
     private var baseMediaMs: Long = 0L
-    private var firstPts90k: Long = NO_PTS
+    private var elapsedPts90k: Long = 0L
     private var latestPts90k: Long = NO_PTS
     private var lastPtsElapsedMs: Long = startElapsedMs
     private var scteAssemblers: Array<SectionAssembler>? = null
@@ -247,7 +247,7 @@ class Scte35TsScanner(
         activeEventId = null
         segments.values.filter { it.plannedEndMs != null }.forEach { appendMarker(it.marker(baseMediaMs)) }
         segments.clear()
-        firstPts90k = NO_PTS
+        elapsedPts90k = 0L
         latestPts90k = NO_PTS
         lastPtsElapsedMs = nowElapsedMs
         packetFill = 0
@@ -315,14 +315,8 @@ class Scte35TsScanner(
     }
 
     private fun currentMediaTimeMs(nowElapsedMs: Long): Long {
-        val base = firstPts90k
-        val cur = latestPts90k
-        if (base != NO_PTS && cur != NO_PTS) {
-            val deltaTicks = (cur - base) and PTS_MASK
-            // Guard against backwards jumps (> half the 33-bit wrap period ~13.2h)
-            if (deltaTicks < (PTS_MODULO ushr 1)) {
-                return baseMediaMs + deltaTicks / 90L
-            }
+        if (latestPts90k != NO_PTS) {
+            return baseMediaMs + elapsedPts90k / 90L
         }
         if (sawPts) return baseMediaMs
         return maxOf(baseMediaMs, (nowElapsedMs - startElapsedMs).coerceAtLeast(0L))
@@ -330,13 +324,15 @@ class Scte35TsScanner(
 
     private fun resolveCueTimeMs(splicePts90k: Long?, ptsAdjustment90k: Long, nowElapsedMs: Long): Long {
         val fallbackMs = currentMediaTimeMs(nowElapsedMs)
-        val base = firstPts90k
-        if (base == NO_PTS) return fallbackMs
+        val cur = latestPts90k
+        if (cur == NO_PTS) return fallbackMs
         val rawPts = splicePts90k ?: return fallbackMs
         val adjustedPts = (rawPts + ptsAdjustment90k) and PTS_MASK
-        val deltaTicks = (adjustedPts - base) and PTS_MASK
-        if (deltaTicks >= (PTS_MODULO ushr 1)) return fallbackMs
-        val cueMs = baseMediaMs + deltaTicks / 90L
+        val fwdTicks = (adjustedPts - cur) and PTS_MASK
+        val signedDeltaTicks = if (fwdTicks < (PTS_MODULO ushr 1)) fwdTicks else fwdTicks - PTS_MODULO
+        val cuePts90k = elapsedPts90k + signedDeltaTicks
+        if (cuePts90k < 0L) return fallbackMs
+        val cueMs = baseMediaMs + cuePts90k / 90L
         // Accept splice_time within [-30s, +120s] of current PES timeline (typical SCTE-35 pre-roll is 4-8s).
         return if (cueMs in (fallbackMs - 30_000L).coerceAtLeast(0L)..(fallbackMs + 120_000L)) {
             cueMs
@@ -432,8 +428,8 @@ class Scte35TsScanner(
                     if (pts != NO_PTS) {
                         sawPts = true
                         val prevLatest = latestPts90k
-                        if (firstPts90k == NO_PTS || prevLatest == NO_PTS) {
-                            firstPts90k = pts
+                        if (prevLatest == NO_PTS) {
+                            elapsedPts90k = 0L
                             latestPts90k = pts
                             lastPtsElapsedMs = nowElapsedMs
                         } else {
@@ -444,7 +440,7 @@ class Scte35TsScanner(
                                 if (backTicks > 5L * 90_000L) {
                                     // True backwards PTS reset (e.g. splicer/failover clock reset); re-anchor monotonically.
                                     baseMediaMs = currentMediaTimeMs(nowElapsedMs) + wallStepMs.coerceAtMost(60_000L)
-                                    firstPts90k = pts
+                                    elapsedPts90k = 0L
                                     latestPts90k = pts
                                     lastPtsElapsedMs = nowElapsedMs
                                 }
@@ -453,10 +449,12 @@ class Scte35TsScanner(
                                 if (fwdMs > 300_000L && fwdMs > wallStepMs + 60_000L) {
                                     // Massive forward PTS jump (e.g. unannounced upstream failover to another clock).
                                     baseMediaMs = currentMediaTimeMs(nowElapsedMs) + wallStepMs.coerceAtMost(60_000L)
-                                    firstPts90k = pts
+                                    elapsedPts90k = 0L
                                     latestPts90k = pts
                                     lastPtsElapsedMs = nowElapsedMs
                                 } else {
+                                    // Accumulate 64-bit 90 kHz ticks monotonically so streams >13.25h never wrap back to 0.
+                                    elapsedPts90k += fwdTicks
                                     latestPts90k = pts
                                     lastPtsElapsedMs = nowElapsedMs
                                 }

@@ -120,36 +120,132 @@ internal object WindowsDxgiColorSpace {
         fun CreateDXGIFactory1(iid: Guid.GUID, factory: PointerByReference): Int
     }
 
+    // 0-based COM vtable indices verified against Windows SDK dxgi.h -> dxgi1_6.h:
+    // - IUnknown (3 methods, slots 0..2):
+    //     0=QueryInterface, 1=AddRef, 2=Release
+    // - IDXGIObject : IUnknown (4 methods, slots 3..6):
+    //     3=SetPrivateData, 4=SetPrivateDataInterface, 5=GetPrivateData, 6=GetParent
+    // - IDXGIFactory : IDXGIObject (5 methods, slots 7..11):
+    //     7=EnumAdapters, 8=MakeWindowAssociation, 9=GetWindowAssociation,
+    //     10=CreateSwapChain, 11=CreateSoftwareAdapter
+    // - IDXGIFactory1 : IDXGIFactory (2 methods, slots 12..13):
+    //     12=EnumAdapters1, 13=IsCurrent
+    // - IDXGIAdapter : IDXGIObject (3 methods, slots 7..9):
+    //     7=EnumOutputs, 8=GetDesc, 9=CheckInterfaceSupport
+    // - IDXGIOutput : IDXGIObject (12 methods, slots 7..18):
+    //     7=GetDesc, 8=GetDisplayModeList, 9=FindClosestMatchingMode, 10=WaitForVBlank,
+    //     11=TakeOwnership, 12=ReleaseOwnership, 13=GetGammaControlCapabilities,
+    //     14=SetGammaControl, 15=GetGammaControl, 16=SetDisplaySurface,
+    //     17=GetDisplaySurfaceData, 18=GetFrameStatistics
+    // - IDXGIOutput1 : IDXGIOutput (4 methods, slots 19..22):
+    //     19=GetDisplayModeList1, 20=FindClosestMatchingMode1, 21=GetDisplaySurfaceData1,
+    //     22=DuplicateOutput
+    // - IDXGIOutput2 : IDXGIOutput1 (1 method, slot 23):
+    //     23=SupportsOverlays
+    // - IDXGIOutput3 : IDXGIOutput2 (1 method, slot 24):
+    //     24=CheckOverlaySupport
+    // - IDXGIOutput4 : IDXGIOutput3 (1 method, slot 25):
+    //     25=CheckOverlayColorSpaceSupport
+    // - IDXGIOutput5 : IDXGIOutput4 (1 method, slot 26):
+    //     26=DuplicateOutput1
+    // - IDXGIOutput6 : IDXGIOutput5 (2 methods, slots 27..28):
+    //     27=GetDesc1, 28=CheckHardwareCompositionSupport
+    internal const val IUNKNOWN_QUERY_INTERFACE = 0
+    internal const val IUNKNOWN_RELEASE = 2
+    internal const val IDXGIFACTORY1_ENUM_ADAPTERS1 = 12
+    internal const val IDXGIADAPTER_ENUM_OUTPUTS = 7
+    internal const val IDXGI_OUTPUT6_GET_DESC1 = 27
+
+    // SDK DXGI_OUTPUT_DESC1 layout (dxgi1_6.h):
+    //   0..63   : WCHAR DeviceName[32] (64 bytes)
+    //   64..79  : RECT DesktopCoordinates (16 bytes)
+    //   80..83  : BOOL AttachedToDesktop (4 bytes)
+    //   84..87  : DXGI_MODE_ROTATION Rotation (4 bytes)
+    //   88..    : HMONITOR Monitor (Native.POINTER_SIZE bytes; 88 is already 8-byte aligned)
+    //   88+P    : UINT BitsPerColor (4 bytes)
+    //   92+P    : DXGI_COLOR_SPACE_TYPE ColorSpace (4 bytes)
+    //   96+P..  : Red/Green/BluePrimary[2], WhitePoint[2] (32 bytes) + 3 luminance floats (12 bytes)
+    //   Total   : 152 bytes on x64/arm64 (8-byte struct alignment), 144 bytes on x86 (4-byte alignment)
+    internal const val DXGI_OUTPUT_DESC1_DEVICE_NAME_BYTES = 64
+    internal const val DXGI_OUTPUT_DESC1_ATTACHED_OFFSET = 80L
+    internal const val DXGI_OUTPUT_DESC1_MONITOR_OFFSET = 88L
+    internal const val DXGI_OUTPUT_DESC1_SIZE_X86 = 144L
+    internal const val DXGI_OUTPUT_DESC1_SIZE_X64 = 152L
+
+    private const val E_POINTER = 0x80004003.toInt()
+    private const val IID_IDXGIFACTORY1 = "{770aae78-f26f-4dba-a829-253c83d1b387}"
+    private const val IID_IDXGI_OUTPUT6 = "{068346e8-aaec-4b84-add7-137f513f77a1}"
+    private val EMPTY_ARGS = emptyArray<Any>()
+
     private val api by lazy { Native.load("dxgi", Dxgi::class.java) }
-    private val factoryId = Guid.GUID.fromString("{770aae78-f26f-4dba-a829-253c83d1b387}")
-    private val output6Id = Guid.GUID.fromString("{068346e8-aaec-4b84-add7-137f513f77a1}")
+
+    internal fun dxgiOutputDesc1Size(pointerSize: Int = Native.POINTER_SIZE): Long {
+        val unaligned = DXGI_OUTPUT_DESC1_MONITOR_OFFSET + pointerSize + 4L + 4L + (4L * 2L * 4L) + (3L * 4L)
+        val align = maxOf(4, pointerSize).toLong()
+        return ((unaligned + align - 1L) / align) * align
+    }
+
+    internal fun dxgiOutputDesc1ColorSpaceOffset(pointerSize: Int = Native.POINTER_SIZE): Long =
+        DXGI_OUTPUT_DESC1_MONITOR_OFFSET + pointerSize + 4L
 
     private fun call(instance: Pointer, index: Int, vararg args: Any): Int {
-        val method = instance.getPointer(0).getPointer(index.toLong() * Native.POINTER_SIZE)
+        val vtable = instance.getPointer(0) ?: return E_POINTER
+        val method = vtable.getPointer(index.toLong() * Native.POINTER_SIZE) ?: return E_POINTER
         return Function.getFunction(method, Function.ALT_CONVENTION).invokeInt(arrayOf(instance, *args))
     }
 
-    private inline fun <T> Pointer.releasing(block: (Pointer) -> T): T = try {
+    private inline fun <T> Pointer.releasing(
+        noinline invokeCom: (Pointer, Int, Array<Any>) -> Int,
+        block: (Pointer) -> T,
+    ): T = try {
         block(this)
     } finally {
-        call(this, 2) // IUnknown::Release
+        invokeCom(this, IUNKNOWN_RELEASE, EMPTY_ARGS)
     }
 
     fun find(source: String?): Int? {
         if (source.isNullOrBlank()) return null
         return runCatching {
-            val ref = PointerByReference()
-            if (api.CreateDXGIFactory1(factoryId, ref) < 0) return null
-            ref.value.releasing { factory ->
-                var i = 0
-                while (call(factory, 12, i++, ref) >= 0) { // IDXGIFactory1::EnumAdapters1
-                    ref.value.releasing { adapter ->
-                        var j = 0
-                        while (call(adapter, 7, j++, ref) >= 0) { // IDXGIAdapter::EnumOutputs
-                            ref.value.releasing { output ->
-                                if (call(output, 0, output6Id, ref) >= 0) {
-                                    ref.value.releasing { output6 ->
-                                        colorSpaceFor(output6, source)?.let { return it }
+            val factoryId = Guid.GUID.fromString(IID_IDXGIFACTORY1)
+            val output6Id = Guid.GUID.fromString(IID_IDXGI_OUTPUT6)
+            findWith(
+                source = source,
+                createFactory = { ref -> api.CreateDXGIFactory1(factoryId, ref) },
+                invokeCom = { instance, index, args -> call(instance, index, *args) },
+                output6Iid = output6Id,
+            )
+        }.getOrNull()
+    }
+
+    internal fun findWith(
+        source: String,
+        createFactory: (PointerByReference) -> Int,
+        invokeCom: (Pointer, Int, Array<Any>) -> Int,
+        output6Iid: Any,
+    ): Int? {
+        val ref = PointerByReference()
+        ref.value = null
+        if (createFactory(ref) < 0) return null
+        val factoryPtr = ref.value ?: return null
+        factoryPtr.releasing(invokeCom) { factory ->
+            var i = 0
+            while (true) {
+                ref.value = null
+                if (invokeCom(factory, IDXGIFACTORY1_ENUM_ADAPTERS1, arrayOf(i++, ref)) < 0) break
+                val adapterPtr = ref.value ?: continue
+                adapterPtr.releasing(invokeCom) { adapter ->
+                    var j = 0
+                    while (true) {
+                        ref.value = null
+                        if (invokeCom(adapter, IDXGIADAPTER_ENUM_OUTPUTS, arrayOf(j++, ref)) < 0) break
+                        val outputPtr = ref.value ?: continue
+                        outputPtr.releasing(invokeCom) { output ->
+                            ref.value = null
+                            if (invokeCom(output, IUNKNOWN_QUERY_INTERFACE, arrayOf(output6Iid, ref)) >= 0) {
+                                val output6Ptr = ref.value
+                                if (output6Ptr != null) {
+                                    output6Ptr.releasing(invokeCom) { output6 ->
+                                        colorSpaceFor(output6, source, invokeCom)?.let { return it }
                                     }
                                 }
                             }
@@ -157,18 +253,34 @@ internal object WindowsDxgiColorSpace {
                     }
                 }
             }
-            null
-        }.getOrNull()
+        }
+        return null
     }
 
-    private fun colorSpaceFor(output6: Pointer, source: String): Int? {
-        // SDK DXGI_OUTPUT_DESC1 is 152 bytes on x64 and 144 on x86. ColorSpace follows a
-        // WCHAR[32], RECT, BOOL, rotation, HMONITOR and UINT BitsPerColor.
-        Memory(152L).use { desc ->
-            if (call(output6, 26, desc) < 0) return null // IDXGIOutput6::GetDesc1
-            val name = String(desc.getByteArray(0, 64), Charsets.UTF_16LE).substringBefore('\u0000')
-            if (!name.equals(source, ignoreCase = true) || desc.getInt(80) == 0) return null
-            return desc.getInt(92L + Native.POINTER_SIZE)
+    internal fun parseDesc1ColorSpace(
+        desc: Pointer,
+        source: String,
+        pointerSize: Int = Native.POINTER_SIZE,
+    ): Int? {
+        val name = String(
+            desc.getByteArray(0, DXGI_OUTPUT_DESC1_DEVICE_NAME_BYTES),
+            Charsets.UTF_16LE,
+        ).substringBefore('\u0000')
+        if (!name.equals(source, ignoreCase = true) || desc.getInt(DXGI_OUTPUT_DESC1_ATTACHED_OFFSET) == 0) {
+            return null
+        }
+        return desc.getInt(dxgiOutputDesc1ColorSpaceOffset(pointerSize))
+    }
+
+    private fun colorSpaceFor(
+        output6: Pointer,
+        source: String,
+        invokeCom: (Pointer, Int, Array<Any>) -> Int,
+    ): Int? {
+        Memory(dxgiOutputDesc1Size()).use { desc ->
+            desc.clear()
+            if (invokeCom(output6, IDXGI_OUTPUT6_GET_DESC1, arrayOf<Any>(desc)) < 0) return null
+            return parseDesc1ColorSpace(desc, source)
         }
     }
 }

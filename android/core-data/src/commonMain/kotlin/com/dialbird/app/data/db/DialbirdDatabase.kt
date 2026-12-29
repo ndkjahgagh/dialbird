@@ -54,7 +54,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 21,
+    version = 22,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -472,6 +472,13 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_21_22 = object : Migration(21, 22) {
+            override fun migrate(connection: SQLiteConnection) {
+                // Drop redundant single-column sourceId index covered by (sourceId, channelId) and (sourceId, visibility, bucket).
+                connection.execSQL("DROP INDEX IF EXISTS `index_channels_sourceId`")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -493,6 +500,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_18_19,
             MIGRATION_19_20,
             MIGRATION_20_21,
+            MIGRATION_21_22,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

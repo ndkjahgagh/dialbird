@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -79,8 +80,10 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("21"), texts(db, "PRAGMA user_version"))
-        assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId", "index_channels_sourceId"), channelIndexes(db))
+        assertEquals(listOf("22"), texts(db, "PRAGMA user_version"))
+        val indexes = channelIndexes(db)
+        assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId"), indexes)
+        assertFalse("index_channels_sourceId" in indexes)
 
         val channel = assertNotNull(db.channelDao().getById("ch1"))
         assertEquals("KDFW", channel.callSign)
@@ -103,7 +106,9 @@ class DialbirdDatabaseMigration16To17Test {
     fun newDatabasesHaveTheSameChannelIndexesAsMigratedOnes() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
-            assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId", "index_channels_sourceId"), channelIndexes(db))
+            val indexes = channelIndexes(db)
+            assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId"), indexes)
+            assertFalse("index_channels_sourceId" in indexes)
         } finally {
             db.close()
         }
@@ -155,5 +160,38 @@ class DialbirdDatabaseMigration16To17Test {
         val hits = ArrayList<String>()
         db.searchWinningProgramsLikeStreamed("feed", "src1", listOf("four.us"), minEndSec = 0L) { hits.add(it.title) }
         assertEquals(setOf("First feed again", "Second feed again"), hits.toSet())
+    }
+
+    @Test
+    fun migration21To22DropsRedundantSourceIdIndexAndPreservesChannels() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-mig-21-22-").toFile()
+        val dbFile = dir.resolve("dialbird.db")
+        try {
+            createSchemaDatabase(dbFile, 21) { connection ->
+                val before = HashSet<String>()
+                connection.prepare("PRAGMA index_list(`channels`)").use { while (it.step()) before.add(it.getText(1)) }
+                assertTrue("index_channels_sourceId" in before, "v21 should contain redundant index_channels_sourceId: $before")
+                connection.execSQL(
+                    "INSERT INTO channels (channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
+                        "visibility, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup, " +
+                        "catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder) VALUES " +
+                        "('ch21', 'src21', 'ref21', 'espn.us', 'espn.us', 'ESPN', 'ESPN HD', 'Sports', 'Sports', 'visible', '', 'ESPN', 'ESPN', 'espn:hd', '', 2, 1080, 0, '', 0, '', '', '', 'espn hd', ' espn hd ', 0)",
+                )
+            }
+            val db = DialbirdDatabase.buildJvmDatabase(dbFile)
+            try {
+                assertEquals(listOf("22"), texts(db, "PRAGMA user_version"))
+                val indexes = channelIndexes(db)
+                assertFalse("index_channels_sourceId" in indexes)
+                assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId"), indexes)
+                val migrated = assertNotNull(db.channelDao().getById("ch21"))
+                assertEquals("src21", migrated.sourceId)
+                assertEquals("ESPN HD", migrated.title)
+            } finally {
+                db.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -97,7 +97,6 @@ data class PlaylistSourceEntity(
     indices = [
         Index(value = ["sourceId", "visibility", "bucket"]),
         Index(value = ["sourceId", "channelId"]),
-        Index(value = ["sourceId"]),
         Index(value = ["canonicalKey"]),
         Index(value = ["tvgIdLower"]),
     ],
