@@ -210,8 +210,8 @@ fun AdaptiveDialogScaffold(
         // Keep the action targets intact when the keyboard or a short TV window limits the body.
         val compactHeight = maxHeight < 340.dp
         // Landscape IMEs can leave only 120 dp. Reserve the row and its touch target
-        // before allocating ornamental padding to a pinned header.
-        val shortHeader = maxHeight < 160.dp && title != null && footer == null
+        // before allocating ornamental padding around the dialog body.
+        val shortHeader = maxHeight < 160.dp && footer == null
         val verticalPadding = when {
             shortHeader -> 2.dp
             compactHeight -> 8.dp

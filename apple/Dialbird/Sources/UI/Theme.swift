@@ -524,6 +524,14 @@ struct DialbirdPill: View {
     }
 }
 
+// Auth is also changed by background callbacks from the store. Invalidate views even when
+// the new account uses the same image URL and the card itself has not otherwise changed.
+@MainActor @Observable
+private final class ApplePlexArtworkImageRevision {
+    static let shared = ApplePlexArtworkImageRevision()
+    var value: UInt64 = 0
+}
+
 /// Thread-safe origin-scoped Plex artwork token store so `DialbirdAsyncImage` attaches `X-Plex-Token`
 /// strictly to the active Plex server origin without embedding tokens in image URLs, and purges cached
 /// images/epochs on Home user switch or lock.
@@ -560,22 +568,14 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
 
     private init() {}
 
-    // Auth is also changed by background callbacks from the store. Invalidate views even when
-    // the new account uses the same image URL and the card itself has not otherwise changed.
-    @MainActor @Observable
-    private final class ImageRevision {
-        static let shared = ImageRevision()
-        var value: UInt64 = 0
-    }
-
     @MainActor var observedEpoch: UInt64 {
-        _ = ImageRevision.shared.value
+        _ = ApplePlexArtworkImageRevision.shared.value
         return currentEpoch
     }
 
     private func notifyPrivateImagesChanged() {
         TrickplaySpriteCache.shared.clear()
-        Task { @MainActor in ImageRevision.shared.value &+= 1 }
+        Task { @MainActor in ApplePlexArtworkImageRevision.shared.value &+= 1 }
     }
 
     var currentEpoch: UInt64 {

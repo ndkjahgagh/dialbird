@@ -1,15 +1,20 @@
 package com.dialbird.app.ui.recording
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -37,10 +43,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -188,13 +196,63 @@ internal fun rememberDebouncedFilteredChannels(
 internal fun useInlineRecordingActions(): Boolean {
     val density = LocalDensity.current
     val height = rememberPlatformDialogBoundsPx().second
-    val ime = WindowInsets.ime
-    val inlineActions by remember(height, density, ime) {
+    val insets = WindowInsets.safeDrawing
+    val inlineActions by remember(height, density, insets) {
         androidx.compose.runtime.derivedStateOf {
-            with(density) { (height - ime.getBottom(this)).toDp() < 210.dp + 90.dp * fontScale }
+            with(density) {
+                (height - insets.getTop(this) - insets.getBottom(this)).toDp() < 210.dp + 90.dp * fontScale
+            }
         }
     }
     return inlineActions
+}
+
+@Composable
+internal fun useInlineRecordingHeading(): Boolean {
+    val density = LocalDensity.current
+    val height = rememberPlatformDialogBoundsPx().second
+    val insets = WindowInsets.safeDrawing
+    val inlineHeading by remember(height, density, insets) {
+        androidx.compose.runtime.derivedStateOf {
+            with(density) {
+                (height - insets.getTop(this) - insets.getBottom(this)).toDp() < 160.dp + 56.dp * fontScale
+            }
+        }
+    }
+    return inlineHeading
+}
+
+@Composable
+internal fun RecordingInlineHeader(
+    title: String,
+    dismissEnabled: Boolean,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = DialbirdWhite,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.2).sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+                .semantics { heading() },
+        )
+        DialbirdActionPill(
+            label = stringResource(Res.string.common_close),
+            enabled = dismissEnabled,
+            onClick = onDismiss,
+        )
+    }
+    Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 }
 
 @Composable
@@ -547,8 +605,10 @@ fun RecordDialog(
             }
         }
     }
+    val dialogTitle = stringResource(if (timed) Res.string.guide_schedule_recording else Res.string.recordings_dialog_record_live)
+    val inlineHeading = inlineActions && useInlineRecordingHeading()
     AdaptiveDialogScaffold(
-        title = stringResource(if (timed) Res.string.guide_schedule_recording else Res.string.recordings_dialog_record_live),
+        title = dialogTitle.takeUnless { inlineHeading },
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 560.dp,
         dismissEnabled = !busy,
@@ -559,6 +619,13 @@ fun RecordDialog(
             Modifier.fillMaxWidth().verticalScroll(formScroll),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (inlineHeading) {
+                RecordingInlineHeader(
+                    title = dialogTitle,
+                    dismissEnabled = !busy,
+                    onDismiss = { if (!busy) onDismiss() },
+                )
+            }
             Text(channel.title, color = DialbirdAccentText)
             ClubhouseTextField(
                 value = title,

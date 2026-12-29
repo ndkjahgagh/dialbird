@@ -45,6 +45,17 @@ class RecordingFocusDeviceTest : DialogStoreDeviceFixture() {
         mount(tv = true, fontScale = 1.3f) {
             RecordingsScreen(store.uiState.collectAsState().value, store, TimeZone.getTimeZone("UTC"))
         }
+        ensureNonTouchMode()
+    }
+
+    private fun ensureNonTouchMode() {
+        compose.waitForIdle()
+        val inTouchMode = compose.runOnIdle { compose.activity.window.decorView.isInTouchMode }
+        if (inTouchMode) {
+            // Phone emulators boot in touch mode, where non-text buttons ignore requestFocus().
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+            compose.waitForIdle()
+        }
     }
 
     private fun button(label: String) = hasText(label) and hasClickAction()
@@ -55,6 +66,7 @@ class RecordingFocusDeviceTest : DialogStoreDeviceFixture() {
     }
 
     private fun press(target: SemanticsMatcher) {
+        ensureNonTouchMode()
         awaitNode(target).requestFocus().assertIsFocused().assertIsDisplayed().assertIsEnabled()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
     }

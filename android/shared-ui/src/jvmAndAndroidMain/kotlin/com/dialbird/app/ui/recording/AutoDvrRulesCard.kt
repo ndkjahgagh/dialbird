@@ -519,15 +519,18 @@ internal fun AddAutoDvrRuleDialog(
         }
     }
 
+    val dialogTitle = stringResource(
+        when {
+            pickingChannel -> Res.string.recordings_choose_channel
+            initialRule != null -> Res.string.recordings_auto_dvr_edit_title
+            else -> Res.string.recordings_auto_dvr_dialog_title
+        },
+    )
+    val inlineHeading = !pickingChannel && inlineActions && useInlineRecordingHeading()
+
     // Keep the channel picker in this scaffold so platforms have only one active dialog.
     AdaptiveDialogScaffold(
-        title = stringResource(
-            when {
-                pickingChannel -> Res.string.recordings_choose_channel
-                initialRule != null -> Res.string.recordings_auto_dvr_edit_title
-                else -> Res.string.recordings_auto_dvr_dialog_title
-            },
-        ),
+        title = dialogTitle.takeUnless { inlineHeading },
         onDismissRequest = { if (pickingChannel) pickingChannel = false else onDismiss() },
         maxWidth = 560.dp,
         initialFocusRequester = if (pickingChannel) channelSearchFocus else returnFocus ?: typeFocus.first(),
@@ -555,6 +558,13 @@ internal fun AddAutoDvrRuleDialog(
                 modifier = Modifier.fillMaxWidth().verticalScroll(formScroll),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (inlineHeading) {
+                    RecordingInlineHeader(
+                        title = dialogTitle,
+                        dismissEnabled = true,
+                        onDismiss = onDismiss,
+                    )
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(stringResource(Res.string.recordings_auto_dvr_type_label), color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(

@@ -415,10 +415,23 @@ class SplitSetupDeviceTest {
                 onCatchupOffsetSaved = { _, minutes -> catchup = minutes },
             )
         }
+        fun settleIme() {
+            instrumentation.uiAutomation.waitForIdle(250, 3_000)
+            compose.waitForIdle()
+        }
+        fun submitSave() {
+            settleIme()
+            if (compose.onAllNodes(hasText("Done") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()) {
+                activate(compose.onNode(hasText("Done") and hasClickAction()).performScrollTo())
+                compose.waitUntil(5_000) { !keyboardVisible() }
+                settleIme()
+            }
+            activate(compose.onNode((hasText("Save & Sync Source") or hasText("Save")) and hasClickAction()).performScrollTo())
+        }
         compose.onNode(hasSetTextAction() and hasText("Playlist URL or document"))
             .performScrollTo().performTextReplacement("https://example.invalid/fixture.m3u")
+        settleIme()
         activate(compose.onNodeWithText("Advanced options").performScrollTo())
-        val save = compose.onNodeWithText("Save & Sync Source")
         for ((label, error) in listOf(
             "EPG Offset (min)" to "EPG offset must be whole minutes (-720 to 720).",
             "Catch-Up Offset (min)" to "Catch-up offset must be whole minutes (-720 to 720).",
@@ -435,9 +448,10 @@ class SplitSetupDeviceTest {
                     compose.waitUntil(5_000) { keyboardVisible() }
                 }
                 field.performTextReplacement(invalid)
+                settleIme()
                 activate(compose.onNodeWithText("Hide advanced options").performScrollTo())
                 field.assertDoesNotExist()
-                activate(save.performScrollTo())
+                submitSave()
                 compose.waitUntil(5_000) { compose.onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
                 compose.waitForIdle()
                 assertTrue(saved.isEmpty())
@@ -447,7 +461,7 @@ class SplitSetupDeviceTest {
                 compose.onNodeWithText(error).assertDoesNotExist()
             }
         }
-        activate(save.performScrollTo())
+        submitSave()
         compose.waitUntil(5_000) { saved.isNotEmpty() }
         assertEquals(listOf(30), saved)
         assertEquals(30, catchup)

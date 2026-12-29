@@ -117,6 +117,10 @@ class RecordingFormDeviceTest : DialogStoreDeviceFixture() {
             if (remote) compose.mainClock.advanceTimeByFrame()
             compose.onAllNodes(editing).fetchSemanticsNodes().isNotEmpty() && keyboardVisible()
         }
+        if (!remote) {
+            instrumentation.uiAutomation.waitForIdle(250, 3_000)
+            compose.waitForIdle()
+        }
         compose.onNode(editing).performTextReplacement(value)
         if (remote) compose.mainClock.advanceTimeBy(350L)
         val changed = dialog and editable and hasText(value)
@@ -167,7 +171,11 @@ class RecordingFormDeviceTest : DialogStoreDeviceFixture() {
             compose.mainClock.advanceTimeBy(400L)
             action.assertIsFocused()
         }
-        if (!remote) action.performScrollTo()
+        if (!remote) {
+            instrumentation.uiAutomation.waitForIdle(250, 3_000)
+            compose.waitForIdle()
+            action.performScrollTo()
+        }
         action.assertIsDisplayed().assertIsEnabled()
         val node = action.fetchSemanticsNode()
         assertEquals("$label clipped vertically", node.size.height.toFloat(), node.boundsInWindow.height, 1f)
