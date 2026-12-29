@@ -1,6 +1,7 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.LanSetupUiState
+import com.dialbird.app.LocalizedCloneImportException
 import com.dialbird.app.data.config.CloneClientErrorCode
 import com.dialbird.app.data.config.CloneClientException
 import com.dialbird.app.data.config.DiscoveredCloneTv
@@ -280,8 +281,8 @@ class LanOnboardingController(
         typedVerificationCode: String? = null,
     ): String {
         val st = ui.value
-        check(!ControllerAccessPolicy.isMutationBlocked(st) && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
-            str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT)
+        if (ControllerAccessPolicy.isMutationBlocked(st) || ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+            throw LocalizedCloneImportException(str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT))
         }
         // H02: When a Security Code (SAS) is supplied (probed TV flow), enforce exact prefix match before
         // releasing the pairing PIN to the network.
@@ -301,6 +302,13 @@ class LanOnboardingController(
                 )
             }
         } catch (err: CloneClientException) {
+            if (err.code == CloneClientErrorCode.SERVER_REJECTED) {
+                val rawMessage = err.message?.takeIf { it.isNotBlank() }
+                if (rawMessage != null) {
+                    throw IllegalStateException(rawMessage, err)
+                }
+                throw LocalizedCloneImportException(str(VmStringKey.TV_CLONE_ERR_FAILED), err)
+            }
             val localized = when (err.code) {
                 CloneClientErrorCode.INVALID_HOST -> str(VmStringKey.TV_CLONE_ERR_HOST)
                 CloneClientErrorCode.INVALID_PORT -> str(VmStringKey.TV_CLONE_ERR_PORT)
@@ -311,10 +319,9 @@ class LanOnboardingController(
                 CloneClientErrorCode.RESPONSE_TOO_LARGE -> str(VmStringKey.TV_CLONE_ERR_TOO_LARGE)
                 CloneClientErrorCode.EMPTY_RESPONSE -> str(VmStringKey.TV_CLONE_ERR_EMPTY)
                 CloneClientErrorCode.NETWORK_ERROR -> str(VmStringKey.TV_CLONE_ERR_NETWORK)
-                CloneClientErrorCode.SERVER_REJECTED ->
-                    err.message?.takeIf { it.isNotBlank() } ?: str(VmStringKey.TV_CLONE_ERR_FAILED)
+                CloneClientErrorCode.SERVER_REJECTED -> str(VmStringKey.TV_CLONE_ERR_FAILED)
             }
-            throw IllegalStateException(localized, err)
+            throw LocalizedCloneImportException(localized, err)
         }
         return this.host.importBackupJson(rawJson, allowPlaintextCredentials = true)
     }

@@ -95,7 +95,6 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val slotDecoderOverrides = ConcurrentHashMap<Int, VideoDecoderMode>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
     @Volatile var autoEmitReadyOnOpen: Boolean = false
-    @Volatile var autoMaterializeRequests: Boolean = false
     @Volatile var openedBackend: String = ""
     @Volatile var ownsCapacityLeaseFlag: Boolean = false
 
@@ -159,7 +158,6 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             val gen = prepGenCounter.incrementAndGet()
             openCalls.add(OpenCall(slotId, request, config))
-            val effectiveRequest = if (autoMaterializeRequests) request.materializeAsync() else request
             val initialStatus = if (autoEmitReadyOnOpen) SlotPlaybackStatus.READY else SlotPlaybackStatus.BUFFERING
             slotPlaybackSpeeds[slotId] = 1f
             slotLoudnessModes[slotId] = config.loudnessMode
@@ -182,7 +180,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                     isBuffering = !autoEmitReadyOnOpen,
                     firstFrameRendered = autoEmitReadyOnOpen,
                     prepGen = gen,
-                    currentStreamUrl = effectiveRequest.url,
+                    currentStreamUrl = request.url,
                     preferExtensionAudio = config.preferExtensionAudio,
                     hasMediaItem = true,
                     activeEngineBackend = openedBackend,

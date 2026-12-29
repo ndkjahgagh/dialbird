@@ -2572,61 +2572,64 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 ),
             )
         }
-        val httpClient = IptvHttpClient(
-            IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder()
-                .addInterceptor { chain ->
-                    val req = chain.request()
-                    val seasonId = req.url.queryParameter("SeasonId").orEmpty()
-                    when (req.url.encodedPath) {
-                        "/Users/jf-user-1/Items/show-1" ->
-                            jsonResponse(req, 200, """{"Id":"show-1","Name":"Dark Harbor","Type":"Series"}""")
-                        "/Shows/show-1/Seasons" -> jsonResponse(
-                            req,
-                            200,
-                            """{"Items":[{"Id":"season-1","Name":"Season 1","Type":"Season"},{"Id":"season-4","Name":"Season 4","Type":"Season"}]}""",
-                        )
-                        "/Shows/show-1/Episodes" -> jsonResponse(
-                            req,
-                            200,
-                            """{"Items":[{"Id":"ep-of-$seasonId","Name":"Episode","Type":"Episode","SeriesId":"show-1","SeasonId":"$seasonId"}]}""",
-                        )
-                        else -> jsonResponse(req, 404, "{}")
-                    }
+        val rawOkClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val seasonId = req.url.queryParameter("SeasonId").orEmpty()
+                when (req.url.encodedPath) {
+                    "/Users/jf-user-1/Items/show-1" ->
+                        jsonResponse(req, 200, """{"Id":"show-1","Name":"Dark Harbor","Type":"Series"}""")
+                    "/Shows/show-1/Seasons" -> jsonResponse(
+                        req,
+                        200,
+                        """{"Items":[{"Id":"season-1","Name":"Season 1","Type":"Season"},{"Id":"season-4","Name":"Season 4","Type":"Season"}]}""",
+                    )
+                    "/Shows/show-1/Episodes" -> jsonResponse(
+                        req,
+                        200,
+                        """{"Items":[{"Id":"ep-of-$seasonId","Name":"Episode","Type":"Episode","SeriesId":"show-1","SeasonId":"$seasonId"}]}""",
+                    )
+                    else -> jsonResponse(req, 404, "{}")
                 }
-                .build(),
-        )
+            }
+            .build()
+        val httpClient = IptvHttpClient(rawOkClient)
         val series = JellyfinItem(id = "show-1", name = "Dark Harbor", type = "Series", libraryViewName = "Shows")
         val watched = JellyfinItem(
             id = "s4e2", name = "Episode", type = "Episode", seriesId = "show-1", seasonId = "season-4", libraryViewName = "Shows",
         )
-        withStore(secretStore = secretStore, httpClient = httpClient) { store, _, _ ->
-            suspend fun openWith(resume: List<JellyfinItem>, nextUp: List<JellyfinItem>): Pair<String?, List<String>> {
-                store.mutableUiState.update { cur ->
-                    cur.copy(
-                        jellyfin = cur.jellyfin.copy(
-                            enabled = true,
-                            isConfigured = true,
-                            serverUrl = jfBase,
-                            userId = "jf-user-1",
-                            resumeItems = resume,
-                            nextUpItems = nextUp,
-                        ),
-                    )
+        try {
+            withStore(secretStore = secretStore, httpClient = httpClient) { store, _, _ ->
+                suspend fun openWith(resume: List<JellyfinItem>, nextUp: List<JellyfinItem>): Pair<String?, List<String>> {
+                    store.mutableUiState.update { cur ->
+                        cur.copy(
+                            jellyfin = cur.jellyfin.copy(
+                                enabled = true,
+                                isConfigured = true,
+                                serverUrl = jfBase,
+                                userId = "jf-user-1",
+                                resumeItems = resume,
+                                nextUpItems = nextUp,
+                            ),
+                        )
+                    }
+                    store.openJellyfinDetail(series)
+                    val loaded = withTimeout(5_000) {
+                        store.uiState.first { !it.jellyfin.isLoadingDetail && it.jellyfin.detailEpisodes.isNotEmpty() }
+                    }.jellyfin
+                    return loaded.selectedSeasonId to loaded.detailEpisodes.map { it.id }
                 }
-                store.openJellyfinDetail(series)
-                val loaded = withTimeout(5_000) {
-                    store.uiState.first { !it.jellyfin.isLoadingDetail && it.jellyfin.detailEpisodes.isNotEmpty() }
-                }.jellyfin
-                return loaded.selectedSeasonId to loaded.detailEpisodes.map { it.id }
-            }
 
-            val earlier = watched.copy(id = "s1e3", seasonId = "season-1", lastPlayedEpochMs = 1_000L)
-            assertEquals(
-                "season-4" to listOf("ep-of-season-4"),
-                openWith(resume = listOf(earlier, watched.copy(lastPlayedEpochMs = 2_000L)), nextUp = emptyList()),
-            )
-            assertEquals("season-4" to listOf("ep-of-season-4"), openWith(resume = emptyList(), nextUp = listOf(watched)))
-            assertEquals("season-1" to listOf("ep-of-season-1"), openWith(resume = emptyList(), nextUp = emptyList()))
+                val earlier = watched.copy(id = "s1e3", seasonId = "season-1", lastPlayedEpochMs = 1_000L)
+                assertEquals(
+                    "season-4" to listOf("ep-of-season-4"),
+                    openWith(resume = listOf(earlier, watched.copy(lastPlayedEpochMs = 2_000L)), nextUp = emptyList()),
+                )
+                assertEquals("season-4" to listOf("ep-of-season-4"), openWith(resume = emptyList(), nextUp = listOf(watched)))
+                assertEquals("season-1" to listOf("ep-of-season-1"), openWith(resume = emptyList(), nextUp = emptyList()))
+            }
+        } finally {
+            rawOkClient.shutdownForTest()
         }
     }
 }

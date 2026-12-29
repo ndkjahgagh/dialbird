@@ -158,15 +158,51 @@ sealed interface ActivePlaybackTarget {
         val episodeQueue: List<VodEpisodeItem> = emptyList(),
     ) : ActivePlaybackTarget
 
-    data class JellyfinItemTarget(
+    class JellyfinItemTarget(
         val item: JellyfinItem,
         val plan: JellyfinPlaybackPlan,
         val usingTranscode: Boolean = false,
+        nextEpisode: JellyfinItem? = null,
+        episodeQueue: List<JellyfinItem> = emptyList(),
+    ) : ActivePlaybackTarget {
         // Filled in place when the season list lands after playback has started. Recovery, Up Next and
         // Cast compare targets by identity, so replacing the active target would cancel them.
-        @Volatile var nextEpisode: JellyfinItem? = null,
-        @Volatile var episodeQueue: List<JellyfinItem> = emptyList(),
-    ) : ActivePlaybackTarget
+        // Kept outside equals()/hashCode() so mutating them never invalidates hashed collections (VM-M-24).
+        @Volatile var nextEpisode: JellyfinItem? = nextEpisode
+        @Volatile var episodeQueue: List<JellyfinItem> = episodeQueue
+
+        fun copy(
+            item: JellyfinItem = this.item,
+            plan: JellyfinPlaybackPlan = this.plan,
+            usingTranscode: Boolean = this.usingTranscode,
+            nextEpisode: JellyfinItem? = this.nextEpisode,
+            episodeQueue: List<JellyfinItem> = this.episodeQueue,
+        ): JellyfinItemTarget = JellyfinItemTarget(
+            item = item,
+            plan = plan,
+            usingTranscode = usingTranscode,
+            nextEpisode = nextEpisode,
+            episodeQueue = episodeQueue,
+        )
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is JellyfinItemTarget) return false
+            return item == other.item &&
+                plan == other.plan &&
+                usingTranscode == other.usingTranscode
+        }
+
+        override fun hashCode(): Int {
+            var result = item.hashCode()
+            result = 31 * result + plan.hashCode()
+            result = 31 * result + usingTranscode.hashCode()
+            return result
+        }
+
+        override fun toString(): String =
+            "JellyfinItemTarget(item=$item, plan=$plan, usingTranscode=$usingTranscode)"
+    }
 
     data class PlexItemTarget(
         val item: PlexMediaItem,
@@ -638,6 +674,12 @@ class LocalizedBackupRestoreException(
     message: String,
     cause: Throwable? = null,
 ) : IllegalArgumentException(message, cause)
+
+/** User-facing localized error thrown during LAN TV clone import (`UI-38`). */
+class LocalizedCloneImportException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 data class GuideCombinedSearchResult(
     val programHits: List<EpgSearchResult> = emptyList(),

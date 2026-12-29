@@ -260,8 +260,9 @@ class WindowsDisplayAfrManager(
             restoreBaselineLocked()
             cachedModeKey = null
             cachedModes = emptyList()
-            // A transient failure during close still needs the shutdown retry.
-            hookToRemove = if (appliedMode == null && pendingRecovery == null) shutdownHook else null
+            // A transient failure restoring an active mode during close still needs the shutdown retry;
+            // pendingRecovery is already persisted on disk and the shutdown hook only restores appliedMode.
+            hookToRemove = if (appliedMode == null) shutdownHook else null
             if (hookToRemove != null) shutdownHook = null
         }
         if (hookToRemove != null) {

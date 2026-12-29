@@ -35,10 +35,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.DialbirdStore
@@ -492,13 +494,14 @@ fun WatchNowHomeScreen(
                 ?: availablePreview12.firstOrNull()
         }
     } else null
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val newHome = if (reimagined) remember(
         owner, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress, localResume,
-        featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, viewModel,
+        featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, viewModel, isRtl,
     ) {
         buildHomeFeed(
             viewModel, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress,
-            localResume, featuredLive, availablePreview12, favorites, state.watchedThresholdPercent,
+            localResume, featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, isRtl,
         )
     } else null
     val newHomeHasEntry = newHome != null && (
@@ -711,7 +714,7 @@ fun WatchNowHomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             items(smartContinuePreview12, key = { "simple_ucw:${it.source}:${it.key}" }, contentType = { "vod_poster" }) { item ->
-                                val episode = item.plexItem?.episodeCaption()
+                                val episode = item.plexItem?.episodeCaption(isRtl = isRtl)
                                 val wide = episode != null || item.jellyfinItem?.type.equals("Episode", true)
                                 val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state)
                                 VodPosterCardBase(

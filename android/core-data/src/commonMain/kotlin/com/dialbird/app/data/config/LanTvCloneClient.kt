@@ -70,7 +70,10 @@ object LanTvCloneClient : LanTvCloneClientBase() {
     const val MIN_SAS_ENTRY_CHARS = 16
     private val SAS_SEPARATORS = setOf('-', ':', '.', '·', '‐', '‑', '‒', '–', '—', '−')
     private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
-    internal const val MAX_RESPONSE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES + 512 * 1024
+    // Escaping a MAX_BACKUP_BYTES (2 MiB) JSON string inside {"ok":true,"backupJson":"..."}
+    // inflates quotes, backslashes, and HTML-safe escapes; allow 4 MiB on the wire across all
+    // platforms (JVM/Android/Apple) while still enforcing ConfigBackupCodec.MAX_BACKUP_BYTES decoded.
+    internal const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
     internal val json = Json { ignoreUnknownKeys = true }
 
     fun normalizeFingerprintHex(raw: String): String =

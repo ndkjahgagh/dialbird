@@ -58,6 +58,7 @@ internal class DispatcharrDvrDelegate(
         dispatcharrRefreshJob = null
         rawDispatcharrRecordings = emptyList()
         dispatcharrConfiguredCache.clear()
+        ctx.dispatcharrDvrClient.clearCachedLogins()
         currentPlayback = null
         openPlaybackGen.incrementAndGet()
         ctx.ui.update {
@@ -130,7 +131,10 @@ internal class DispatcharrDvrDelegate(
     private fun tokenRefreshCallback(sourceId: String, initialSecrets: SourceSecrets): TokenRefreshTracker =
         TokenRefreshTracker(sourceId, initialSecrets)
 
+    fun evictCachedLogins(baseUrl: String) = ctx.dispatcharrDvrClient.evictCachedLogins(baseUrl)
+
     fun invalidateDispatcharrCredentialCache(sourceId: String? = null) {
+        if (sourceId == null) ctx.dispatcharrDvrClient.clearCachedLogins()
         val stateSources = ctx.ui.value.sources
         val candidateIds = buildSet {
             if (sourceId != null) {

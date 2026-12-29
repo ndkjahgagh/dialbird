@@ -807,7 +807,7 @@ extension ApplePlayerSlotHandle {
                        let desc = descs.first,
                        let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
                        asbd.mChannelsPerFrame > 0 {
-                        let ch = Int32(asbd.mChannelsPerFrame)
+                        let ch = Int32(clamping: asbd.mChannelsPerFrame)
                         trackChannelsByIndex[tIdx] = ch
                         if let lang = (try? await aTrack.load(.languageCode))?.lowercased(), !lang.isEmpty,
                            trackChannelsByLang[lang] == nil {
@@ -822,7 +822,7 @@ extension ApplePlayerSlotHandle {
                    let desc = descs.first,
                    let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
                    asbd.mChannelsPerFrame > 0 {
-                    selectedItemChannels = Int32(asbd.mChannelsPerFrame)
+                    selectedItemChannels = Int32(clamping: asbd.mChannelsPerFrame)
                 }
                 guard self.isCurrentGeneration(expectedGeneration) else { return }
                 for (idx, opt) in audioGroup.options.enumerated() {

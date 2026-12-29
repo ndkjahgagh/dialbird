@@ -255,7 +255,7 @@ fun TvCloneImportDialog(
                                     localizeBackupValidationError(error, fallbackRes = Res.string.err_backup_invalid_json)
                                 is com.dialbird.app.LocalizedBackupRestoreException ->
                                     error.message?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
-                                is IllegalStateException ->
+                                is com.dialbird.app.LocalizedCloneImportException ->
                                     error.message?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
                                 else -> getString(Res.string.tv_clone_err_import_failed)
                             }

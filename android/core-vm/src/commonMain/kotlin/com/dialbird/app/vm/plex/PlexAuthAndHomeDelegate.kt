@@ -35,10 +35,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal enum class PlexCredentialReadStatus {
+    OK,
+    CORRUPT,
+    UNAVAILABLE,
+}
+
+internal data class PlexCredentialReadResult(
+    val status: PlexCredentialReadStatus,
+    val config: PlexConfig? = null,
+)
+
 /** The playback getter must remain non-throwing across Swift. Mutations need to
- * distinguish an unavailable credential from a genuinely new connection. */
+ * distinguish an unavailable credential from a corrupt payload or a genuinely new connection. */
 internal interface CheckedPlexSecretStore : PlexSecretStore {
     fun readPlexConfigOrNull(): PlexConfig?
+
+    fun readPlexConfigChecked(): PlexCredentialReadResult =
+        readPlexConfigOrNull()?.let { PlexCredentialReadResult(PlexCredentialReadStatus.OK, it) }
+            ?: PlexCredentialReadResult(PlexCredentialReadStatus.UNAVAILABLE, null)
 }
 
 /**
@@ -86,11 +101,24 @@ internal class PlexAuthAndHomeDelegate(
     private var rosterJob: Job? = null
     private var rosterRequestGen: Long = 0L
 
-    private suspend fun readCredentials(pinAttempt: Long? = null): PlexConfig? {
+    private suspend fun readCredentials(
+        pinAttempt: Long? = null,
+        recoverCorruptAsEmpty: Boolean = false,
+    ): PlexConfig? {
         val store = ctx.secretStore
-        val config = runSuspendCatching {
-            if (store is CheckedPlexSecretStore) store.readPlexConfigOrNull() else store.getPlexConfig()
+        val result = runSuspendCatching {
+            if (store is CheckedPlexSecretStore) {
+                store.readPlexConfigChecked()
+            } else {
+                PlexCredentialReadResult(PlexCredentialReadStatus.OK, store.getPlexConfig())
+            }
         }.getOrNull()
+        val config = when {
+            result == null -> null
+            result.status == PlexCredentialReadStatus.OK -> result.config
+            recoverCorruptAsEmpty && result.status == PlexCredentialReadStatus.CORRUPT -> PlexConfig()
+            else -> null
+        }
         if (config == null) reportCredentialFailure(pinAttempt)
         return config
     }
@@ -301,7 +329,9 @@ internal class PlexAuthAndHomeDelegate(
             )
         }
         pinAuthJob = ctx.scope.launch {
-            val existingCfg = withContext(ctx.ioDispatcher) { readCredentials(attemptGen) } ?: return@launch
+            val existingCfg = withContext(ctx.ioDispatcher) {
+                readCredentials(attemptGen, recoverCorruptAsEmpty = true)
+            } ?: return@launch
             val clientId = existingCfg.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
             val plexClient = ctx.getOrCreateClient()
             val pinRes = withContext(ctx.ioDispatcher) {
@@ -461,7 +491,7 @@ internal class PlexAuthAndHomeDelegate(
                         var retired: RetiredPlexPlayback? = null
                         val saved = ctx.configMutex.withLock {
                             if (!isAttemptCurrent()) return@withLock null
-                            val prev = readCredentials(attemptGen) ?: return@withLock null
+                            val prev = readCredentials(attemptGen, recoverCorruptAsEmpty = true) ?: return@withLock null
                             val oauthResetSmb = prev.isConfigured && (
                                 prev.accountToken.trim() != polled.authToken.trim() ||
                                     (prev.serverMachineId.isNotBlank() && !prev.serverMachineId.equals(primaryServer.clientIdentifier, ignoreCase = true))
@@ -1284,7 +1314,9 @@ internal class PlexAuthAndHomeDelegate(
         )
         // M87: When already configured and the change would reset identity/routes, verify reachability AND
         // token authentication BEFORE overwriting the working Plex configuration and SMB credentials.
-        val preCheckPrev = withContext(ctx.ioDispatcher) { readCredentials() } ?: return false
+        val preCheckPrev = withContext(ctx.ioDispatcher) {
+            readCredentials(recoverCorruptAsEmpty = true)
+        } ?: return false
         if (preCheckPrev.isConfigured) {
             val preTokenChanged = cleanToken != preCheckPrev.accountToken.trim() &&
                 (preCheckPrev.serverAccessToken.trim().isEmpty() || cleanToken != preCheckPrev.serverAccessToken.trim())
@@ -1327,7 +1359,7 @@ internal class PlexAuthAndHomeDelegate(
                     withContext(ctx.mainImmediate) { ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)) }
                     return@withLock null
                 }
-                val prev = readCredentials() ?: return@withLock null
+                val prev = readCredentials(recoverCorruptAsEmpty = true) ?: return@withLock null
                 val clientId = prev.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
                 val prevAcctTok = prev.accountToken.trim()
                 val prevSrvTok = prev.serverAccessToken.trim()

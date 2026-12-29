@@ -75,6 +75,20 @@ struct AppleCaptionStyle: Equatable {
 }
 
 enum AppleMpvOptionBuilder {
+    static func mpvHttpHeaders(from headers: [String: String]) -> (userAgent: String, headerFields: [String]) {
+        let stripCrlf: (String) -> String = { raw in
+            raw.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+        }
+        let headerFields = headers
+            .filter { $0.key.lowercased() != "user-agent" }
+            .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+            .map { "\(stripCrlf($0.key)): \(stripCrlf($0.value))" }
+        let userAgent = headers
+            .first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }
+            .map { stripCrlf($0.value) } ?? ""
+        return (userAgent: userAgent, headerFields: headerFields)
+    }
+
     static func mpvSubColorString(textColorArgb: Int32) -> String {
         let argb = UInt32(bitPattern: textColorArgb)
         return String(format: "#%08X", argb)

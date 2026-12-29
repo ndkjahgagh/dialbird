@@ -134,7 +134,10 @@ internal class GmsUnattendedCastSession(
                 runCatching {
                     sessions.addSessionManagerListener(sessionListener, CastSession::class.java)
                     observe(session)
-                }.onFailure { close() }
+                }.onFailure {
+                    close()
+                    onFinished(false)
+                }
             }
         }
     }

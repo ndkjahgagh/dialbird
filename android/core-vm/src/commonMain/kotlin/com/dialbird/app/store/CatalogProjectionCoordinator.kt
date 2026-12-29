@@ -1293,9 +1293,14 @@ internal class CatalogProjectionCoordinator(
         }
         if (store.resolvedReminderAlarms.deliversWithoutAppCode) {
             observed += store.jobs.launchTracked(store.parentScope) {
-                store.uiState.map { st ->
-                    listOf(st.parent, st.activeProfile, st.channelPrefs, st.sources, st.catalogRevision, st.reminders)
-                }.distinctUntilChanged().collect { store.reminders.reconcileDeliveryAccess() }
+                combine(
+                    store.uiState.map { st ->
+                        listOf(st.parent, st.activeProfile, st.channelPrefs, st.sources, st.catalogRevision, st.reminders)
+                    }.distinctUntilChanged(),
+                    SyncRepository.epgRevision,
+                ) { snapshot, epgRev -> snapshot to epgRev }
+                    .distinctUntilChanged()
+                    .collect { store.reminders.reconcileDeliveryAccess() }
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {

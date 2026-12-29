@@ -509,6 +509,7 @@ internal fun VirtualizedTimelineEpgView(
             edgeRestoreRequester = edgeRestoreRequester,
             rowJumpState = rowJumpState,
             rowJumpFocusRequester = rowJumpFocusRequester,
+            onTimeJump = currentOnTimeJump,
             onModalRestoreConsumed = onModalRestoreConsumed,
         )
 

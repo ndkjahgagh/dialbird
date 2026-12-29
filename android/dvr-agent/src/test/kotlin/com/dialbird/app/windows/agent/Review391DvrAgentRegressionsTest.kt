@@ -3,7 +3,9 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -11,17 +13,29 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.vm.core.DvrScheduleUnavailableException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -31,16 +45,27 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.system.exitProcess
 
 /**
- * Dialbird 3.9.1 adversarial review regression tests (`DSK-9`, `DSK-10`, `DSK-22`, `DSK-23`, `DSK-33`).
+ * Dialbird 3.9.1 adversarial review regression tests (`REG-01`, `DSK-7`, `DSK-9`, `DSK-10`,
+ * `DSK-20`, `DSK-22`, `DSK-23`, `DSK-33`).
  */
 class Review391DvrAgentRegressionsTest {
 
@@ -712,6 +737,312 @@ class Review391DvrAgentRegressionsTest {
             )
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    // ---- REG-01: acquireRecordingLock holds a real OS kernel lock across processes -----------------------
+
+    private fun runCrossProcessLockProbe(lockFile: File): Int {
+        val javaBin = File(
+            File(System.getProperty("java.home"), "bin"),
+            if (File.separatorChar == '\\') "java.exe" else "java",
+        )
+        val child = ProcessBuilder(
+            javaBin.absolutePath,
+            "-cp",
+            System.getProperty("java.class.path"),
+            RecordingLockKernelProbeMain::class.java.name,
+            lockFile.absolutePath,
+        ).redirectErrorStream(true).start()
+        try {
+            val output = child.inputStream.bufferedReader().use { it.readText() }
+            assertTrue("Cross-process lock probe timed out: $output", child.waitFor(20, TimeUnit.SECONDS))
+            val exitCode = child.exitValue()
+            assertTrue(
+                "Unexpected lock probe exit code $exitCode; output=$output",
+                exitCode == RecordingLockKernelProbeMain.EXIT_HELD || exitCode == RecordingLockKernelProbeMain.EXIT_ACQUIRED,
+            )
+            return exitCode
+        } finally {
+            child.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun reg01_windowsRecordingStorageAcquireRecordingLockHoldsKernelLockAcrossProcesses() {
+        val tempDir = Files.createTempDirectory("dialbird-reg01-lock-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val recId = "rec_reg01_kernel_lock"
+        var acquiredLock: WindowsRecordingStorage.ActiveRecordingLock? = null
+        try {
+            val result = WindowsRecordingStorage.acquireRecordingLock(paths, recId)
+            assertTrue("Expected Acquired lock result, got $result", result is WindowsRecordingStorage.RecordingLockAcquireResult.Acquired)
+            acquiredLock = (result as WindowsRecordingStorage.RecordingLockAcquireResult.Acquired).lock
+
+            val lockFile = WindowsRecordingStorage.lockFileForRecording(paths, recId)
+            assertTrue("Expected lock file to exist on disk", lockFile.isFile)
+
+            // A separate JVM process MUST observe the OS kernel lock as held (would fail on Linux/macOS
+            // if acquireRecordingLock opened and closed a 2nd FD on the locked inode via Files.readAllBytes).
+            assertEquals(
+                "Child JVM must observe kernel lock held by parent process (REG-01)",
+                RecordingLockKernelProbeMain.EXIT_HELD,
+                runCrossProcessLockProbe(lockFile),
+            )
+            assertFalse(
+                "deleteRecordingLockIfIdle must not delete an actively held lock file",
+                WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, recId),
+            )
+            assertTrue("Held lock file must still exist", lockFile.isFile)
+
+            // Releasing the lock must release the OS kernel lock so another process can immediately acquire it.
+            acquiredLock.close()
+            acquiredLock = null
+
+            assertEquals(
+                "Child JVM must acquire lock cleanly after parent releases it",
+                RecordingLockKernelProbeMain.EXIT_ACQUIRED,
+                runCrossProcessLockProbe(lockFile),
+            )
+            assertTrue(
+                "deleteRecordingLockIfIdle must delete an idle unheld lock file",
+                WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, recId),
+            )
+            assertFalse("Idle lock file should be removed", lockFile.exists())
+        } finally {
+            runCatching { acquiredLock?.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // ---- DSK-7: --recover finalization latch & daemon shutdown waits for unfinished NonCancellable finalizers
+
+    @Test
+    fun dsk7_recoverRegistersFinalizationLatchAndDaemonShutdownAwaitsUnfinishedFinalizers() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-dsk7-shutdown-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths)
+        ModuleGatingPolicy.persistModules(prefs, EnabledAppModules(iptvLive = true, dvrRecordings = true))
+        val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val releaseFinalizer = CompletableDeferred<Unit>()
+        try {
+            // 1. --recover CLI runs with a registered finalization latch, recovers orphaned ACTIVE row, and exits cleanly.
+            val now = System.currentTimeMillis()
+            val seedDb = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+            try {
+                seedDb.recordingDao().upsert(
+                    sampleRecording(
+                        id = "rec_dsk7_orphan",
+                        startMs = now - 600_000L,
+                        endMs = now - 60_000L,
+                        status = Recording.ACTIVE,
+                    ),
+                )
+            } finally {
+                seedDb.close()
+            }
+
+            val customLatch = CountDownLatch(1)
+            val foreignLatch = CountDownLatch(1)
+            WindowsDvrExecutor.registerRecordFinalizationLatch(customLatch)
+            WindowsDvrExecutor.clearRecordFinalizationLatch(foreignLatch)
+            WindowsDvrExecutor.clearRecordFinalizationLatch(customLatch)
+
+            val recoverExit = DvrAgentRunner.runCli(
+                args = arrayOf("--recover", "--data-dir", tempDir.absolutePath, "--no-toasts"),
+                registerConfiguredSecrets = false,
+            )
+            assertEquals("--recover must exit 0 after recovering orphaned recording", 0, recoverExit)
+            val verifyDb = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+            try {
+                val recovered = verifyDb.recordingDao().find("rec_dsk7_orphan")
+                assertNotNull(recovered)
+                assertNotEquals("Orphaned ACTIVE row must be finalized by --recover", Recording.ACTIVE, recovered!!.status)
+            } finally {
+                verifyDb.close()
+            }
+
+            // 2. Non-shutdown-hook daemon exit with a slow NonCancellable finalizer:
+            //    stopActiveCapturesAndDrainJobs reports it unfinished; finishDaemonShutdown writes recovery.pending
+            //    and defers DB/lock close + mainCleanedUpLatch until the NonCancellable finalizer actually finishes.
+            val finalizerEntered = CompletableDeferred<Unit>()
+            val capturingJob = workerScope.launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        finalizerEntered.complete(Unit)
+                        releaseFinalizer.await()
+                    }
+                }
+            }
+            val stopCapturesCalled = AtomicBoolean(false)
+            val scopeCancelled = AtomicBoolean(false)
+            val unfinished = DvrAgentRunner.stopActiveCapturesAndDrainJobs(
+                stopCaptures = { stopCapturesCalled.set(true) },
+                recoverJob = null,
+                activeJobsProvider = { listOf(capturingJob) },
+                cancelScope = {
+                    scopeCancelled.set(true)
+                    workerScope.cancel()
+                },
+                graceBeforeCancelMs = 20L,
+                graceAfterCancelMs = 40L,
+            )
+            assertTrue(stopCapturesCalled.get())
+            assertTrue(scopeCancelled.get())
+            finalizerEntered.await()
+            assertEquals("Still-running NonCancellable finalizer must be reported unfinished", listOf(capturingJob), unfinished)
+
+            val pendingRecovery = File(tempDir, "daemon-state/recovery.pending")
+            val cleanupClosed = AtomicBoolean(false)
+            val mainCleanedUpLatch = CountDownLatch(1)
+            DvrAgentRunner.finishDaemonShutdown(unfinished, pendingRecovery) {
+                cleanupClosed.set(true)
+                mainCleanedUpLatch.countDown()
+            }
+
+            assertTrue("recovery.pending must be persisted before waiting on finalizer", pendingRecovery.isFile)
+            assertEquals("recover-interrupted", pendingRecovery.readText(Charsets.UTF_8).trim())
+            assertFalse("DB/lock close must stay deferred while NonCancellable finalizer runs", cleanupClosed.get())
+            assertEquals(1L, mainCleanedUpLatch.count)
+
+            releaseFinalizer.complete(Unit)
+            assertTrue(
+                "mainCleanedUpLatch must release as soon as unfinished finalizer completes (DSK-7)",
+                mainCleanedUpLatch.await(5, TimeUnit.SECONDS),
+            )
+            assertTrue("DB/lock cleanup callback must have executed once finalizer finished", cleanupClosed.get())
+        } finally {
+            releaseFinalizer.complete(Unit)
+            withContext(NonCancellable) {
+                workerScope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // ---- DSK-20: Same-second equal-length TLS key vault replacement detected cleanly ---------------------
+
+    @Test
+    fun dsk20_sameSecondEqualLengthTlsKeyVaultReplacementDetectedByStamperAndRunningServer() {
+        val tempDir = Files.createTempDirectory("dialbird-dsk20-vault-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val server = LanDvrCompanionServer(
+            paths = paths,
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            requestedPort = 0,
+            allowLoopback = true,
+            scheduleWindowsTasks = false,
+        )
+        try {
+            // 1. Direct CachedVaultFileStamper proof: exact same-second mtime + exact equal-length + same-inode
+            //    in-place replacement inside RECENT_MTIME_HASH_WINDOW_MS triggers SHA-256 recompute & stamp change.
+            val syntheticVault = File(tempDir, "synthetic-tls.vault")
+            val fixedMs = 1_750_000_000_000L
+            val clockMs = AtomicLong(fixedMs + 250L)
+            syntheticVault.writeText("VAULT_PAYLOAD_AAA", Charsets.UTF_8)
+            Files.setLastModifiedTime(syntheticVault.toPath(), FileTime.fromMillis(fixedMs))
+
+            val stamper = AgentConfiguredSecretsRegistrar.CachedVaultFileStamper(
+                file = syntheticVault,
+                nowMsProvider = clockMs::get,
+            )
+            val stamp1 = stamper.currentStamp()
+            assertNotNull(stamp1)
+            assertEquals(1, stamper.hashComputeCount)
+
+            // Overwrite in-place with identical 17-byte length and restore the exact same whole-second mtime.
+            FileOutputStream(syntheticVault, false).use { out ->
+                out.write("VAULT_PAYLOAD_BBB".toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            Files.setLastModifiedTime(syntheticVault.toPath(), FileTime.fromMillis(fixedMs))
+            assertEquals(stamp1!!.length, syntheticVault.length())
+
+            val stamp2 = stamper.currentStamp()
+            assertNotNull(stamp2)
+            assertEquals("Same-second equal-length edit must re-hash inside 2s window", 2, stamper.hashComputeCount)
+            assertNotEquals("SHA-256 stamp must differ after same-second equal-length replacement", stamp1, stamp2)
+            assertNotEquals(stamp1.sha256Hex, stamp2!!.sha256Hex)
+
+            // Once mtime ages past RECENT_MTIME_HASH_WINDOW_MS with unchanged metadata, cached stamp is reused.
+            clockMs.set(fixedMs + AgentConfiguredSecretsRegistrar.RECENT_MTIME_HASH_WINDOW_MS + 1_000L)
+            val stamp3 = stamper.currentStamp()
+            assertEquals(stamp2, stamp3)
+            assertEquals("Unchanged file outside 2s window must reuse cached stamp without re-hashing", 2, stamper.hashComputeCount)
+
+            // 2. End-to-end LanDvrCompanionServer.isIdentityCurrent() proof: replacing tlsKeysFile in-place
+            //    with a newly rotated companion identity while preserving the exact same inode (fileKey) and
+            //    lastModifiedTime still reports stale.
+            runBlocking { seedCompanionOwner(paths) }
+            server.start()
+
+            val desktopPaths = paths.asDesktopPaths()
+            val tlsKeysFile = desktopPaths.tlsKeysFile
+            assertTrue(tlsKeysFile.isFile)
+            val origBytes = tlsKeysFile.readBytes()
+
+            // Generate a fresh companion identity encrypted with the same vault key, then restore origBytes
+            // in-place so the server caches the exact inode & mtime of tlsKeysFile before same-second replacement.
+            val appStore = WindowsTlsKeyStore(desktopPaths)
+            appStore.delete(PairingTls.COMPANION_ALIAS)
+            appStore.registerGlobally()
+            forgetCachedCompanionServerIdentity()
+            PairingTls.loadOrCreateCompanionServerIdentity()
+            val rotatedBytes = tlsKeysFile.readBytes()
+
+            FileOutputStream(tlsKeysFile, false).use { out ->
+                out.write(origBytes)
+                out.flush()
+            }
+            val origModifiedTime = Files.getLastModifiedTime(tlsKeysFile.toPath())
+            assertTrue("Server serving original identity must report current", server.isIdentityCurrent())
+
+            // Overwrite the exact same file in-place (preserving fileKey/inode) and restore exact original mtime.
+            FileOutputStream(tlsKeysFile, false).use { out ->
+                out.write(rotatedBytes)
+                out.flush()
+            }
+            Files.setLastModifiedTime(tlsKeysFile.toPath(), origModifiedTime)
+
+            assertFalse(
+                "Running companion server must detect same-second TLS key vault replacement (DSK-20)",
+                server.isIdentityCurrent(),
+            )
+        } finally {
+            server.close()
+            forgetCachedCompanionServerIdentity()
+            tempDir.deleteRecursively()
+        }
+    }
+}
+
+object RecordingLockKernelProbeMain {
+    const val EXIT_ACQUIRED = 10
+    const val EXIT_HELD = 20
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        if (args.isEmpty()) exitProcess(2)
+        val path = Path.of(args[0])
+        try {
+            FileChannel.open(path, StandardOpenOption.WRITE).use { ch ->
+                val lock = try {
+                    ch.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    null
+                }
+                if (lock != null) {
+                    runCatching { lock.release() }
+                    exitProcess(EXIT_ACQUIRED)
+                } else {
+                    exitProcess(EXIT_HELD)
+                }
+            }
+        } catch (_: IOException) {
+            // On Windows, opening/locking a region exclusively locked by another process can throw IOException.
+            exitProcess(EXIT_HELD)
         }
     }
 }

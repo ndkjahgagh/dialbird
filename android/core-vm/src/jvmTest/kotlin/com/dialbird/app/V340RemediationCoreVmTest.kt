@@ -2012,6 +2012,7 @@ class V340RemediationCoreVmTest {
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
         val parentScope = CoroutineScope(SupervisorJob() + testDispatcher)
         var store: DialbirdStore? = null
+        var mockOkClient: okhttp3.OkHttpClient? = null
         try {
             db.userProfileDao().upsert(
                 UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", plexHomeUserUuid = "u-owner"),
@@ -2111,7 +2112,7 @@ class V340RemediationCoreVmTest {
             // 2. VodDownloadController.upsertPlexSmartRule(enabled = true) triggers evaluatePlexSmartRules
             secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = false))
             val payloadBytes = "SMART_RULE_EPISODE_PAYLOAD".encodeToByteArray()
-            val mockOkClient = IptvHttpClient.createGuardedClient(
+            val smartOkClient = IptvHttpClient.createGuardedClient(
                 upstreamDns = object : Dns {
                     override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("192.168.0.50"))
                 },
@@ -2159,6 +2160,7 @@ class V340RemediationCoreVmTest {
                     }
                 }
                 .build()
+                .also { mockOkClient = it }
 
             val controllerUiFlow = MutableStateFlow(
                 MainUiState(
@@ -2175,7 +2177,7 @@ class V340RemediationCoreVmTest {
                 override val value: MainUiState get() = controllerUiFlow.value
                 override fun update(transform: (MainUiState) -> MainUiState) = controllerUiFlow.update(transform)
             }
-            val mockIptvHttp = IptvHttpClient(mockOkClient)
+            val mockIptvHttp = IptvHttpClient(smartOkClient)
             val vodController = VodDownloadController(
                 parent = parentScope,
                 ui = controllerUi,
@@ -2225,6 +2227,7 @@ class V340RemediationCoreVmTest {
                 store = store,
                 onBeforeJoin = { withContext(testDispatcher) { store?.onCleared() } },
             )
+            mockOkClient?.shutdownForTest()
             tempDir.deleteRecursively()
         }
     }

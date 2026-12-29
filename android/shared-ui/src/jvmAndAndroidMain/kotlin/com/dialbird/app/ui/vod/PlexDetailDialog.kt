@@ -161,7 +161,13 @@ internal fun PlexDetailDialog(
     val playableTarget = remember(loadedTarget, chosenPartId) {
         chosenPartId?.let { loadedTarget?.withSelectedVersion(it) } ?: loadedTarget
     }
-    val versions = remember(playableTarget) { playableTarget?.let(::plexVersionChoices).orEmpty() }
+    val mbpsUnitPattern = stringResource(Res.string.settings_unit_mbps_fmt, "\u0000")
+    val formatMbps: (String) -> String = remember(mbpsUnitPattern, isRtl) {
+        { value -> LocaleFormatters.isolateLtr(mbpsUnitPattern.replace("\u0000", value), isRtl) }
+    }
+    val versions = remember(playableTarget, activeLocale, formatMbps) {
+        playableTarget?.let { plexVersionChoices(it, activeLocale, formatMbps) }.orEmpty()
+    }
     // Track ids belong to one file and mean nothing in another version.
     val targetPartId = playableTarget?.primaryPart?.id
     val streams = playableTarget?.primaryPart?.streams.orEmpty()
@@ -251,8 +257,8 @@ internal fun PlexDetailDialog(
         )
     }
 
-    val badges = remember(playableTarget, activeLocale) {
-        playableTarget?.let { plexFormatBadges(it, activeLocale) }.orEmpty()
+    val badges = remember(playableTarget, activeLocale, formatMbps) {
+        playableTarget?.let { plexFormatBadges(it, activeLocale, formatMbps) }.orEmpty()
     }
     val seriesKey = when {
         item.type.equals("show", ignoreCase = true) -> item.ratingKey
@@ -980,13 +986,14 @@ private fun plexDownloadModeLabelRes(mode: PlexDownloadMode) = when (mode) {
     PlexDownloadMode.TRANSCODED_480P_2M -> Res.string.plex_download_480p
 }
 
+@Composable
 private fun formatBytesHumanReadable(bytes: Long, locale: Locale, isRtl: Boolean): String {
     val numberLocale = LocaleFormatters.westernDigitLocale(locale)
     val mb = bytes / (1024.0 * 1024.0)
     val formatted = if (mb >= 1024.0) {
-        String.format(numberLocale, "%.1f GB", mb / 1024.0)
+        stringResource(Res.string.settings_unit_gb_fmt, String.format(numberLocale, "%.1f", mb / 1024.0))
     } else {
-        String.format(numberLocale, "%.0f MB", mb.coerceAtLeast(1.0))
+        stringResource(Res.string.settings_unit_mb_fmt, String.format(numberLocale, "%.0f", mb.coerceAtLeast(1.0)))
     }
     return LocaleFormatters.isolateLtr(formatted, isRtl)
 }

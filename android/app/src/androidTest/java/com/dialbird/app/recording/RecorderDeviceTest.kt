@@ -23,9 +23,11 @@ import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
+import androidx.room.useWriterConnection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -99,6 +101,19 @@ class RecorderDeviceTest {
 
     private fun adjacentRecordings(delaySecondAlarm: Boolean) = runBlocking {
         val db = DialbirdDatabase.getInstance(context)
+        val seededDefaultProfile = db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID) == null
+        if (seededDefaultProfile) {
+            // W5-LA-01: On a pristine fresh install MainActivity halts on the age gate before
+            // creating the default profile; seed it so ExternalProfilePolicy stays fail-closed
+            // in production while this test remains self-contained on a freshly wiped device.
+            db.userProfileDao().upsert(
+                UserProfileEntity(
+                    id = UserProfileEntity.DEFAULT_ID,
+                    name = "Default",
+                    isKidsProfile = false,
+                ),
+            )
+        }
         val source = "rec-test-" + UUID.randomUUID()
         val alternate = "$source-alternate"
         val now = System.currentTimeMillis()
@@ -257,6 +272,16 @@ class RecorderDeviceTest {
                 // on API 31–36 AppOpsService immediately terminates the app/instrumentation process,
                 // aborting scenario.close() and subsequent tests (see FutureAlarmRetentionTest.kt).
                 cleanup { scenario.close() }
+                if (seededDefaultProfile) {
+                    cleanup {
+                        db.useWriterConnection { connection ->
+                            connection.usePrepared("DELETE FROM user_profiles WHERE id = ?") { statement ->
+                                statement.bindText(1, UserProfileEntity.DEFAULT_ID)
+                                statement.step()
+                            }
+                        }
+                    }
+                }
             }
             if (cleanupErrors.isNotEmpty()) {
                 val primary = testFailure ?: cleanupErrors.removeAt(0)

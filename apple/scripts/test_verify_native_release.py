@@ -486,6 +486,30 @@ class AppleNativeReleaseTest(unittest.TestCase):
         inv_path.write_text(json.dumps(inv), encoding="utf-8")
         verify_static(fixture)
 
+    def test_verify_static_accepts_str_path_and_checks_plural_loc_keys(self):
+        # APL-L-13 / APL-I-2: verify_static must accept a plain str path (not only Path)
+        # and inspect pluralLoc("...") calls in Swift sources.
+        repo_apple = Path(__file__).resolve().parents[1]
+        repo_summary = verify_static(str(repo_apple))
+        self.assertGreater(repo_summary["xcstrings_keys"], 100)
+        self.assertEqual(repo_summary["topshelf_keys"], 4)
+
+        fixture = self._make_static_apple_fixture()
+        sample_swift = fixture / "Dialbird/Sources/Sample.swift"
+        sample_swift.write_text(
+            'let x = loc("nav_tv_guide")\nlet p = pluralLoc("nav_favorites", count: 2)\n',
+            encoding="utf-8",
+        )
+        fixture_summary = verify_static(str(fixture))
+        self.assertEqual(fixture_summary["swift_keys"], 2)
+
+        sample_swift.write_text(
+            'let x = loc("nav_tv_guide")\nlet p = pluralLoc("missing_plural_key_xyz", count: 2)\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Missing Apple localization keys.*missing_plural_key_xyz"):
+            verify_static(str(fixture))
+
 
 if __name__ == "__main__":
     unittest.main()

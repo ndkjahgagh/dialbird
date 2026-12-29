@@ -2,15 +2,37 @@ package com.dialbird.app
 
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.room.InvalidationTracker
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.CustomSeedImporter
 import com.dialbird.app.data.config.CustomSeedRecoveryStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.AutoDvrRuleDao
+import com.dialbird.app.data.db.ChannelDao
+import com.dialbird.app.data.db.ChannelPrefDao
 import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramDao
+import com.dialbird.app.data.db.ExtraEpgSourceDao
+import com.dialbird.app.data.db.FavoriteDao
+import com.dialbird.app.data.db.GroupPrefDao
+import com.dialbird.app.data.db.MultiViewPresetDao
+import com.dialbird.app.data.db.MyTeamDao
+import com.dialbird.app.data.db.PlaybackProgressDao
+import com.dialbird.app.data.db.PlaylistSourceDao
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.PlexDownloadRuleDao
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxDao
+import com.dialbird.app.data.db.RecentChannelDao
+import com.dialbird.app.data.db.ReminderDao
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.SportsReplayDao
+import com.dialbird.app.data.db.UserProfileDao
+import com.dialbird.app.data.db.VodDownloadDao
+import com.dialbird.app.data.db.VodMetadataCacheDao
+import com.dialbird.app.recording.RecordingDao
 import com.dialbird.app.testing.DialbirdGlobalStateRule
 import com.dialbird.app.testing.InMemorySharedPreferences
 import kotlinx.coroutines.runBlocking
@@ -325,6 +347,38 @@ class CustomSeedApplierTest {
         assertEquals(0, dbOpens.get())
     }
 
+    private class UninvokedDialbirdDatabase(
+        private val onDbAccess: () -> Unit,
+    ) : DialbirdDatabase() {
+        private fun unexpected(): Nothing {
+            onDbAccess()
+            throw AssertionError("DialbirdDatabase must not be mutated before CustomSeedRecoveryStore check")
+        }
+
+        override fun createInvalidationTracker(): InvalidationTracker = unexpected()
+        override fun clearAllTables(): Unit = unexpected()
+        override fun playlistSourceDao(): PlaylistSourceDao = unexpected()
+        override fun recordingDao(): RecordingDao = unexpected()
+        override fun channelDao(): ChannelDao = unexpected()
+        override fun epgProgramDao(): EpgProgramDao = unexpected()
+        override fun sportsReplayDao(): SportsReplayDao = unexpected()
+        override fun favoriteDao(): FavoriteDao = unexpected()
+        override fun recentChannelDao(): RecentChannelDao = unexpected()
+        override fun groupPrefDao(): GroupPrefDao = unexpected()
+        override fun channelPrefDao(): ChannelPrefDao = unexpected()
+        override fun reminderDao(): ReminderDao = unexpected()
+        override fun myTeamDao(): MyTeamDao = unexpected()
+        override fun playbackProgressDao(): PlaybackProgressDao = unexpected()
+        override fun multiViewPresetDao(): MultiViewPresetDao = unexpected()
+        override fun extraEpgSourceDao(): ExtraEpgSourceDao = unexpected()
+        override fun autoDvrRuleDao(): AutoDvrRuleDao = unexpected()
+        override fun userProfileDao(): UserProfileDao = unexpected()
+        override fun vodDownloadDao(): VodDownloadDao = unexpected()
+        override fun vodMetadataCacheDao(): VodMetadataCacheDao = unexpected()
+        override fun plexOfflineProgressOutboxDao(): PlexOfflineProgressOutboxDao = unexpected()
+        override fun plexDownloadRuleDao(): PlexDownloadRuleDao = unexpected()
+    }
+
     @Test
     fun applyIfNeededSuspendUsesOpenerOverrideAndRejectsNonRecoverableSecretStore() = runBlocking {
         val ctx = ContextWrapper(null)
@@ -345,27 +399,38 @@ class CustomSeedApplierTest {
             ),
         )
 
-        // 2. Non-CustomSeedRecoveryStore fails closed before mutating prefs or DB.
+        // 2. A secretStore that implements SourceSecretProvider WITHOUT CustomSeedRecoveryStore must be
+        //    rejected inside CustomSeedImporter.applyPayloadSuspend BEFORE touching any DAO or prefs.
+        //    (Note: InMemorySecretStore implements CustomSeedRecoveryStore, so delegate ONLY SourceSecretProvider.)
         CustomSeedApplier.seedAssetOpenerOverride = { ByteArrayInputStream(validJson) }
-        val nonRecoverableStore = InMemorySecretStore()
+        val backingSecrets = InMemorySecretStore()
+        val nonRecoverableStore: SourceSecretProvider = object : SourceSecretProvider by backingSecrets {}
         var dbProviderInvoked = false
+        var dbAccessed = false
+        val stubDb = UninvokedDialbirdDatabase { dbAccessed = true }
         try {
             CustomSeedApplier.applyIfNeededSuspend(
                 context = ctx,
                 prefs = prefs,
                 dbProvider = {
                     dbProviderInvoked = true
-                    error("Fake DB unavailable on pure JVM")
+                    stubDb
                 },
                 secretStore = nonRecoverableStore,
                 expectSeedAsset = true,
             )
-            fail("Expected failure when secretStore does not support CustomSeedRecoveryStore")
-        } catch (_: IllegalStateException) {
-            // Expected fail-closed rejection (either from CustomSeedImporter or fake dbProvider)
+            fail("Expected failure when secretStore does not implement CustomSeedRecoveryStore")
+        } catch (err: IllegalStateException) {
+            assertTrue(
+                "Expected CustomSeedImporter recovery-store rejection, got: ${err.message}",
+                err.message.orEmpty().contains("cannot recover an interrupted seed import", ignoreCase = true),
+            )
         }
-        assertTrue("Expected valid seed to pass parsing/validation and reach commit handoff", dbProviderInvoked)
+        assertTrue("Expected valid seed to pass parsing/validation and invoke dbProvider", dbProviderInvoked)
+        assertFalse("Non-recoverable secretStore must fail before touching any DB DAO", dbAccessed)
+        assertEquals("", backingSecrets.getSecrets("s1").playlistUrl)
         assertFalse(prefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false))
         assertNull(prefs.getString(CustomSeedImporter.PREF_SEED_APPLIED_ID, null))
+        assertNull(prefs.getString(CustomSeedApplier.PREF_SEED_SHA256, null))
     }
 }

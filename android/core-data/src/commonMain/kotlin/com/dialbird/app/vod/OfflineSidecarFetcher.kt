@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.HttpBufferedResponse
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.data.platformNormalizeNfkd
@@ -560,7 +561,8 @@ internal object OfflineSidecarFetcher {
                 val normalizedSubUrl = normalizePlexSubtitleDownloadUrl(rawUrl, sub.codec)
                 val parsed = normalizedSubUrl.toParsedHttpUrlOrNull() ?: return@mapIndexed sub
                 if (!StreamUrlResolver.isSafeHttpUrl(normalizedSubUrl)) return@mapIndexed sub
-                val isLan = StreamUrlResolver.isPrivateLanHostString(parsed.host)
+                val isLan = StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
+                    LanHostAddressPolicy.isAllowedLanHostString(parsed.host)
                 val isSameTrustedOrigin = effectiveTrustedOrigin != null &&
                     isStrictSameOrigin(normalizedSubUrl, effectiveTrustedOrigin)
                 // All private-LAN sidecar fetches MUST match trustedOriginUrl strictly (block LAN pivots).
@@ -613,7 +615,10 @@ internal object OfflineSidecarFetcher {
                 .takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
         if (candidatePoster != null) {
             val parsed = candidatePoster.toParsedHttpUrlOrNull()
-            val isLan = parsed != null && StreamUrlResolver.isPrivateLanHostString(parsed.host)
+            val isLan = parsed != null && (
+                StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
+                    LanHostAddressPolicy.isAllowedLanHostString(parsed.host)
+                )
             val isSameTrustedOrigin = parsed != null &&
                 effectiveTrustedOrigin != null &&
                 isStrictSameOrigin(candidatePoster, effectiveTrustedOrigin)

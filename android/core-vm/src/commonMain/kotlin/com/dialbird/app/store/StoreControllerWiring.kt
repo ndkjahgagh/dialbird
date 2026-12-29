@@ -913,6 +913,9 @@ internal fun DialbirdStore.createSync(): SourceSyncController = SourceSyncContro
         override fun onSourceSecretsChanged(sourceId: String?) {
             dvr.invalidateDispatcharrCredentialCache(sourceId)
         }
+        override fun evictDispatcharrLogins(baseUrl: String) {
+            dvr.evictDispatcharrLogins(baseUrl)
+        }
     },
     playback = playbackHost,
     platform = resolvedSourceSyncPlatform,

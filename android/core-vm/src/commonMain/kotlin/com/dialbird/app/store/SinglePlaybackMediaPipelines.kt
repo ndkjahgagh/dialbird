@@ -527,7 +527,7 @@ internal class SinglePlaybackMediaPipelines(
         if (!st.enabledModules.iptvVod || !st.iptvVodEnabled) return ""
         val effectiveCategory = store.resolveVodCategoryName(item, st)
         val effectiveRating = iptvVodParentalRating(item, st)
-        if (!OfflineDownloadPolicy.allowsEnqueue(effectiveCategory, effectiveRating, st)) {
+        if (!OfflineDownloadPolicy.allowsEnqueue(effectiveCategory, effectiveRating, st, isAdult = item.isAdult)) {
             store.showToast(store.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }

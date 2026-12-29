@@ -104,6 +104,8 @@ class DvrController(
     fun visibleDispatcharrRecordings(state: MainUiState): List<DispatcharrServerRecording> =
         dispatcharr.visibleDispatcharrRecordings(state)
 
+    fun evictDispatcharrLogins(baseUrl: String) = dispatcharr.evictCachedLogins(baseUrl)
+
     override fun onCleared() {
         super.onCleared()
         autoDvr.cancelEvaluation()

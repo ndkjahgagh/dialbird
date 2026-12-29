@@ -2308,6 +2308,9 @@
     <string name="settings_unit_ms_fmt">%1$s ms</string>
     <string name="settings_unit_bytes_fmt">%1$s o</string>
     <string name="settings_unit_kib_fmt">%1$s Kio</string>
+    <string name="settings_unit_kb_fmt">%1$s Ko</string>
+    <string name="settings_unit_mb_fmt">%1$s Mo</string>
+    <string name="settings_unit_gb_fmt">%1$s Go</string>
     <string name="settings_unit_percent_fmt">%1$s %</string>
     <string name="settings_score_out_of_100_fmt">%1$d/100</string>
     <string name="plex_profile_pin_protected_label">%1$s (PIN requis)</string>

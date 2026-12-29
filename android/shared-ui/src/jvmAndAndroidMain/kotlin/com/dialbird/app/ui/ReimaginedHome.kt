@@ -120,9 +120,10 @@ internal fun buildHomeFeed(
     channels: List<ChannelEntity>,
     favorites: List<ChannelEntity>,
     watchedThreshold: Int,
+    isRtl: Boolean = false,
 ): HomeFeed {
     fun plexTile(media: PlexMediaItem, resume: Boolean): HomeTile {
-        val episode = media.episodeCaption()
+        val episode = media.episodeCaption(isRtl = isRtl)
         val detail: () -> Unit = {
             store.selectOnDemandSource("plex")
             store.selectSection(NavSection.VOD_LIBRARY)
@@ -137,7 +138,9 @@ internal fun buildHomeFeed(
     }
 
     fun jellyfinTile(media: JellyfinItem): HomeTile {
-        val episode = media.seasonNumber?.let { season -> media.episodeNumber?.let { "S${season}E$it" } }
+        val episode = media.seasonNumber?.let { season ->
+            media.episodeNumber?.let { LocaleFormatters.isolateLtr("S${season}E$it", isRtl) }
+        }
         return HomeTile(
             "jellyfin:${media.id}", media.seriesName.ifBlank { media.name },
             if (media.seriesName.isNotBlank()) listOfNotNull(episode, media.name).joinToString(" · ")
@@ -408,8 +411,31 @@ private fun HomeTile.artwork(
                 title, url, if (jellyfin != null) jfLoader else loader, w, h, cache, Modifier.fillMaxSize(),
             )
         } else if (channel != null) {
-            Box(Modifier.padding(bottom = if (protectBottomEdge) 8.dp else 0.dp)) {
-                ChannelBadgeOrLogo(channel, size = if (hero) 96.dp else 50.dp)
+            val palette = LocalDialbirdColors.current
+            val pillShape = RoundedCornerShape(if (hero) 20.dp else 14.dp)
+            // LA-04b: Give dark monochrome station logos a subtle light-backed pill + neutral slate backing
+            // on dark TV Home cards so dark ink (e.g. black KFAA 29) and white ink both stay crisp and readable.
+            Box(
+                modifier = Modifier
+                    .padding(bottom = if (protectBottomEdge) 8.dp else 0.dp)
+                    .then(
+                        if (palette.isDark) {
+                            Modifier
+                                .clip(pillShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .border(1.dp, Color.White.copy(alpha = 0.20f), pillShape)
+                                .padding(if (hero) 10.dp else 6.dp)
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                ChannelBadgeOrLogo(
+                    channel = channel,
+                    size = if (hero) 96.dp else 50.dp,
+                    logoBackingOverride = if (palette.isDark) Color(0xFF7D899B) else null,
+                )
             }
         } else if (!hero) {
             Text(takeGraphemes(title, 1), color = LocalDialbirdColors.current.textMuted, fontSize = 32.sp, fontWeight = FontWeight.Bold)

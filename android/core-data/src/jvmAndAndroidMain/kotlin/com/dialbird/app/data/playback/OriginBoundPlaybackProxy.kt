@@ -921,7 +921,7 @@ class OriginBoundPlaybackProxy internal constructor(
                     val nextSameOrigin = stillSameOrigin &&
                         ProxySsrfPolicy.isEquivalentSessionOrigin(nextOrigin, session)
                     val nextIsPrivateLanLiteral = !nextIsLoopback &&
-                        StreamUrlResolver.isPrivateLanHostString(resolvedNext.host)
+                        ProxySsrfPolicy.isPrivateOrTailscaleHostString(resolvedNext.host)
                     if (nextIsPrivateLanLiteral) {
                         if (!session.allowPrivateLan ||
                             session.effectiveOriginZone() != OriginIpZone.PRIVATE_LAN ||

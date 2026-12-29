@@ -995,14 +995,22 @@ class SourceSyncControllerTest {
     }
 
     /** "s1" is an enabled playlist, "s2" a disabled one, and "x" an extra guide that has never been synced. */
-    private fun withExtraGuide(blockFirstGuide: Boolean, block: suspend (ExtraGuideEnv) -> Unit) = runBlocking {
+    private fun withExtraGuide(
+        blockFirstGuide: Boolean,
+        concurrentMainThreads: Int = 1,
+        block: suspend (ExtraGuideEnv) -> Unit,
+    ) = runBlocking {
         val dir = Files.createTempDirectory("dialbird-extra-guide-resume-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        val threadNum = java.util.concurrent.atomic.AtomicInteger(0)
-        val mainExec = Executors.newFixedThreadPool(2) { r ->
-            Thread(r, "src-sync-extraguide-main-${threadNum.incrementAndGet()}").apply { isDaemon = true }
+        val (mainExec, mainDisp) = if (concurrentMainThreads <= 1) {
+            newDaemonSingleThreadDispatcher("src-sync-extraguide-main")
+        } else {
+            val idx = java.util.concurrent.atomic.AtomicInteger(0)
+            val exec = Executors.newFixedThreadPool(concurrentMainThreads) { r ->
+                Thread(r, "src-sync-extraguide-main-${idx.incrementAndGet()}").apply { isDaemon = true }
+            }
+            exec to exec.asCoroutineDispatcher()
         }
-        val mainDisp = mainExec.asCoroutineDispatcher()
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
         var okClient: okhttp3.OkHttpClient? = null
         var controller: SourceSyncController? = null
@@ -1172,7 +1180,11 @@ class SourceSyncControllerTest {
     }
 
     @Test
-    fun aFinishedExtraGuideDownloadIsNotRepeatedWhenItsFollowUpWorkIsCancelled() = withExtraGuide(blockFirstGuide = false) { e ->
+    fun aFinishedExtraGuideDownloadIsNotRepeatedWhenItsFollowUpWorkIsCancelled() = withExtraGuide(
+        blockFirstGuide = false,
+        // onDvrEval blocks its mainImmediate worker on a CountDownLatch to hold syncJob active while toggleSourceEnabled runs.
+        concurrentMainThreads = 2,
+    ) { e ->
         val release = java.util.concurrent.CountDownLatch(1)
         e.host.onDvrEval = { release.await(15, java.util.concurrent.TimeUnit.SECONDS) }
         try {

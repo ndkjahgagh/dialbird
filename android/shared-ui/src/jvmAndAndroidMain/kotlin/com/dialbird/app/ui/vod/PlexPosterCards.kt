@@ -36,7 +36,11 @@ fun plexPlaybackModeLabelRes(mode: PlexPlaybackMode): StringResource = when (mod
 }
 
 /** Extracts concise media capability badges (`4K`, `DV`, `HDR10`, `TrueHD`, `DTS-HD`, `PGS`, `ASS`, bitrate). */
-fun plexFormatBadges(item: PlexMediaItem, locale: Locale = Locale.getDefault()): List<String> {
+fun plexFormatBadges(
+    item: PlexMediaItem,
+    locale: Locale = Locale.getDefault(),
+    formatMbps: (String) -> String = { "$it Mbps" },
+): List<String> {
     val badges = LinkedHashSet<String>()
     val ver = item.primaryMedia
     val part = item.primaryPart
@@ -68,12 +72,12 @@ fun plexFormatBadges(item: PlexMediaItem, locale: Locale = Locale.getDefault()):
         if (ver.bitrateKbps >= 1_000) {
             val numberLocale = LocaleFormatters.westernDigitLocale(locale)
             val mbps = (ver.bitrateKbps / 1_000.0)
-            val formatted = if (mbps >= 10.0) {
-                String.format(numberLocale, "%d Mbps", mbps.toInt())
+            val formattedNumber = if (mbps >= 10.0) {
+                String.format(numberLocale, "%d", mbps.toInt())
             } else {
-                String.format(numberLocale, "%.1f Mbps", mbps)
+                String.format(numberLocale, "%.1f", mbps)
             }
-            badges.add(formatted)
+            badges.add(formatMbps(formattedNumber))
         }
     }
     return badges.toList()
@@ -87,12 +91,16 @@ internal data class PlexVersionChoice(
     val needsNumber: Boolean,
 )
 
-internal fun plexVersionChoices(item: PlexMediaItem): List<PlexVersionChoice> {
+internal fun plexVersionChoices(
+    item: PlexMediaItem,
+    locale: Locale = Locale.getDefault(),
+    formatMbps: (String) -> String = { "$it Mbps" },
+): List<PlexVersionChoice> {
     val described = item.selectableVersions.mapNotNull { version ->
         val partId = version.startPart?.id ?: return@mapNotNull null
         // The format badges name no resolution below 720p.
         val lowResolution = "${version.height}p".takeIf { version.height in 1 until 700 && version.width < 1200 }
-        partId to (listOfNotNull(lowResolution) + plexFormatBadges(item.withSelectedVersion(partId))).joinToString(" · ")
+        partId to (listOfNotNull(lowResolution) + plexFormatBadges(item.withSelectedVersion(partId), locale, formatMbps)).joinToString(" · ")
     }
     return described.mapIndexed { index, (partId, details) ->
         PlexVersionChoice(

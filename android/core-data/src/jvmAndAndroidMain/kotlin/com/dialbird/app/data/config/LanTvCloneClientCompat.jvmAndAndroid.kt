@@ -25,7 +25,7 @@ internal actual fun platformDecimalDigitOrNull(ch: Char): Int? =
 // Escaping a MAX_BACKUP_BYTES (2 MiB) JSON string inside {"ok":true,"backupJson":"..."}
 // inflates quotes, backslashes, and HTML-safe escapes; allow up to 4 MiB on the wire while
 // still enforcing ConfigBackupCodec.MAX_BACKUP_BYTES on the decoded backupJson payload.
-private const val MAX_CLONE_ENVELOPE_BYTES = 4 * 1024 * 1024
+private const val MAX_CLONE_ENVELOPE_BYTES = LanTvCloneClient.MAX_RESPONSE_BYTES
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class LanTvCloneClientBase actual constructor() {

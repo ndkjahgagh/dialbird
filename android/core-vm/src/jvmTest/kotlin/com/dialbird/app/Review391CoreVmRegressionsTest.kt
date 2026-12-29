@@ -1358,4 +1358,80 @@ class Review391CoreVmRegressionsTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun reg02_creatingAndEditingNonKidsAdultAndDefaultProfilesPreservesGroupAndCountryFilters() = runIsolatedStoreTest { store, db, _, _, _, _ ->
+        store.profileController.initialize()
+        val adultGroups = """["Sports","News"]"""
+        val adultCountries = """{"mode":"INCLUDE_ONLY","includeUntagged":false,"allowedCountries":["US","UK"]}"""
+
+        // 1. Creating a non-Kids adult profile with allowedGroupsJson & countryFilterJson must persist both.
+        val createdAdult = store.createProfile(
+            name = "Adult Filtered",
+            avatarColor = "#38BDF8",
+            isKidsProfile = false,
+            allowedGroupsJson = adultGroups,
+            countryFilterJson = adultCountries,
+        )
+        assertFalse(createdAdult.isKidsProfile)
+        assertEquals(adultGroups, createdAdult.allowedGroupsJson)
+        assertEquals(adultCountries, createdAdult.countryFilterJson)
+        val persistedAdult = db.userProfileDao().getById(createdAdult.id)
+        assertNotNull(persistedAdult)
+        assertEquals(adultGroups, persistedAdult.allowedGroupsJson)
+        assertEquals(adultCountries, persistedAdult.countryFilterJson)
+
+        // 2. Editing an adult profile with isKidsProfile = false (as Android/TV/Desktop ProfileEditorDialog
+        //    always passes) to rename or recolor must preserve its saved group & country filters.
+        val renamedAdult = store.updateProfile(
+            profileId = createdAdult.id,
+            name = "Adult Renamed",
+            avatarColor = "#F97316",
+            isKidsProfile = false,
+        )
+        assertNotNull(renamedAdult)
+        assertEquals("Adult Renamed", renamedAdult.name)
+        assertEquals(adultGroups, renamedAdult.allowedGroupsJson)
+        assertEquals(adultCountries, renamedAdult.countryFilterJson)
+        val persistedAfterRename = db.userProfileDao().getById(createdAdult.id)
+        assertEquals(adultGroups, persistedAfterRename?.allowedGroupsJson)
+        assertEquals(adultCountries, persistedAfterRename?.countryFilterJson)
+
+        // 3. Updating Default admin profile with isKidsProfile = false must also save and preserve both filters.
+        val defaultGroups = """["Movies","Local"]"""
+        val defaultCountries = """{"mode":"INCLUDE_ONLY","includeUntagged":false,"allowedCountries":["CA"]}"""
+        val updatedDefault = store.updateProfile(
+            profileId = UserProfileEntity.DEFAULT_ID,
+            isKidsProfile = false,
+            allowedGroupsJson = defaultGroups,
+            countryFilterJson = defaultCountries,
+        )
+        assertNotNull(updatedDefault)
+        assertFalse(updatedDefault.isKidsProfile)
+        assertEquals(defaultGroups, updatedDefault.allowedGroupsJson)
+        assertEquals(defaultCountries, updatedDefault.countryFilterJson)
+
+        val renamedDefault = store.updateProfile(
+            profileId = UserProfileEntity.DEFAULT_ID,
+            name = "Home Default",
+            isKidsProfile = false,
+        )
+        assertNotNull(renamedDefault)
+        assertEquals(defaultGroups, renamedDefault.allowedGroupsJson)
+        assertEquals(defaultCountries, renamedDefault.countryFilterJson)
+        val persistedDefault = db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+        assertEquals(defaultGroups, persistedDefault?.allowedGroupsJson)
+        assertEquals(defaultCountries, persistedDefault?.countryFilterJson)
+
+        // 4. Explicit clearAllowedGroups / clearCountryFilter flags still clear both cleanly.
+        val clearedAdult = store.updateProfile(
+            profileId = createdAdult.id,
+            isKidsProfile = false,
+            clearAllowedGroups = true,
+            clearCountryFilter = true,
+        )
+        assertNotNull(clearedAdult)
+        assertNull(clearedAdult.allowedGroupsJson)
+        assertNull(clearedAdult.countryFilterJson)
+    }
 }

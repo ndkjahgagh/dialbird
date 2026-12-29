@@ -18,6 +18,7 @@ import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
@@ -65,7 +66,7 @@ object WindowsRecordingStorage {
     private val lockCheckMutex = Any()
     private val companionVaultLocks = ConcurrentHashMap<String, Any>()
     private val lockTokenRandom = SecureRandom()
-    private const val LOCK_TOKEN_BYTES = 16
+    private const val POSIX_PROBE_MAX_SIZE = 4096
     private const val MAX_POSIX_LOCK_ACQUIRE_ATTEMPTS = 5
     private val companionJson = Json { ignoreUnknownKeys = true }
     private val MEDIA_BYTE_EXTENSIONS = setOf("ts", "mp4", "m4s")
@@ -176,6 +177,11 @@ object WindowsRecordingStorage {
                         StandardOpenOption.CREATE,
                         StandardOpenOption.WRITE,
                     )
+                    val openedPathKey = if (!isWindows) {
+                        readPosixRegularFileAttributes(lockPath)?.fileKey()
+                    } else {
+                        null
+                    }
                     lock = try {
                         channel.tryLock()
                     } catch (_: OverlappingFileLockException) {
@@ -193,7 +199,7 @@ object WindowsRecordingStorage {
                         activeInProcessLocks.remove(key)
                         return RecordingLockAcquireResult.AlreadyHeld
                     }
-                    if (!isWindows && !verifyPosixLockPathIdentity(channel, lockPath)) {
+                    if (!isWindows && !verifyPosixLockPathIdentity(channel, lockPath, openedPathKey)) {
                         // Another process unlinked/replaced the lock inode before tryLock() completed; retry on the new path.
                         runCatching { lock.release() }
                         runCatching { channel.close() }
@@ -216,20 +222,62 @@ object WindowsRecordingStorage {
     }
 
     /**
-     * On POSIX (Linux/macOS), verifies that our locked [FileChannel] still backs the directory entry at
-     * [lockPath] by writing a unique token to the locked descriptor and reading [lockPath] back from disk.
-     * Prevents split-inode dual-capture races if another process unlinked the old inode between `open()` and `tryLock()`.
+     * Reads regular-file metadata via `lstat()` (`NOFOLLOW_LINKS`) without opening a file descriptor.
+     * Safe to invoke while holding a POSIX `fcntl(F_SETLK)` lock on [lockPath].
      */
-    private fun verifyPosixLockPathIdentity(channel: FileChannel, lockPath: Path): Boolean {
-        val token = ByteArray(LOCK_TOKEN_BYTES).also { lockTokenRandom.nextBytes(it) }
-        channel.position(0L)
-        val buf = ByteBuffer.wrap(token)
-        while (buf.hasRemaining()) {
-            channel.write(buf)
+    private fun readPosixRegularFileAttributes(lockPath: Path): BasicFileAttributes? =
+        runCatching {
+            Files.readAttributes(lockPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull()?.takeIf { it.isRegularFile }
+
+    private fun nextPosixProbeSize(excluding: Long): Int {
+        var candidate = 1 + lockTokenRandom.nextInt(POSIX_PROBE_MAX_SIZE)
+        if (candidate.toLong() == excluding) {
+            candidate = (candidate % POSIX_PROBE_MAX_SIZE) + 1
         }
-        channel.truncate(token.size.toLong())
-        val onDisk = runCatching { Files.readAllBytes(lockPath) }.getOrNull()
-        return onDisk != null && onDisk.contentEquals(token)
+        return candidate
+    }
+
+    private fun setChannelExactSize(channel: FileChannel, size: Int) {
+        channel.truncate(0L)
+        channel.position((size - 1).toLong())
+        val marker = ByteBuffer.wrap(byteArrayOf(0x5A))
+        while (marker.hasRemaining()) {
+            channel.write(marker)
+        }
+    }
+
+    /**
+     * On POSIX (Linux/macOS), verifies that our locked [FileChannel] still backs the exact inode at
+     * [lockPath] using `lstat()` (`BasicFileAttributes.fileKey()` + size checks) — NEVER opening or
+     * closing a second FD on [lockPath], because closing any FD to an inode releases all POSIX
+     * `fcntl(F_SETLK)` kernel locks held by the process on that inode (`REG-01`).
+     */
+    private fun verifyPosixLockPathIdentity(
+        channel: FileChannel,
+        lockPath: Path,
+        expectedFileKey: Any? = null,
+    ): Boolean {
+        val before = readPosixRegularFileAttributes(lockPath) ?: return false
+        val key = before.fileKey()
+        if (key != null && expectedFileKey != null && key != expectedFileKey) {
+            return false
+        }
+        val probe1 = nextPosixProbeSize(excluding = before.size())
+        setChannelExactSize(channel, probe1)
+        val after1 = readPosixRegularFileAttributes(lockPath) ?: return false
+        if (after1.fileKey() != key || after1.size() != probe1.toLong()) {
+            return false
+        }
+        val probe2 = nextPosixProbeSize(excluding = probe1.toLong())
+        setChannelExactSize(channel, probe2)
+        val after2 = readPosixRegularFileAttributes(lockPath) ?: return false
+        if (after2.fileKey() != key || after2.size() != probe2.toLong()) {
+            return false
+        }
+        channel.truncate(0L)
+        val after3 = readPosixRegularFileAttributes(lockPath) ?: return false
+        return after3.fileKey() == key && after3.size() == 0L
     }
 
     fun tryAcquireRecordingLock(paths: WindowsPlatformPaths, recordingId: String): ActiveRecordingLock? =
@@ -324,15 +372,16 @@ object WindowsRecordingStorage {
             if (!com.sun.jna.Platform.isWindows()) {
                 return try {
                     FileChannel.open(lockPath, StandardOpenOption.WRITE).use { channel ->
+                        val openedPathKey = readPosixRegularFileAttributes(lockPath)?.fileKey()
                         val lock = try {
                             channel.tryLock()
                         } catch (_: OverlappingFileLockException) {
                             null
                         } ?: return false
                         try {
-                            // Verify our locked inode is still the path entry and unlink while STILL holding
-                            // the flock so no concurrent acquirer can lock an unlinked inode unnoticed.
-                            if (!verifyPosixLockPathIdentity(channel, lockPath)) {
+                            // Verify our locked inode is still the path entry via lstat() (never opening a 2nd FD)
+                            // and unlink while STILL holding the kernel lock.
+                            if (!verifyPosixLockPathIdentity(channel, lockPath, openedPathKey)) {
                                 false
                             } else {
                                 Files.deleteIfExists(lockPath)
@@ -435,14 +484,28 @@ object WindowsRecordingStorage {
                 return block()
             }
             val opLockFile = File(parent, ".${vaultFile.name}.op.lock")
-            return FileChannel.open(
-                opLockFile.toPath(),
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-            ).use { channel ->
-                channel.lock().use {
-                    block()
+            val openedLock = try {
+                val ch = FileChannel.open(
+                    opLockFile.toPath(),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                )
+                try {
+                    ch to ch.lock()
+                } catch (t: Throwable) {
+                    runCatching { ch.close() }
+                    throw t
                 }
+            } catch (e: IOException) {
+                if (createDir) throw e
+                return block()
+            }
+            val (channel, fileLock) = openedLock
+            return try {
+                block()
+            } finally {
+                runCatching { fileLock.release() }
+                runCatching { channel.close() }
             }
         }
     }

@@ -102,6 +102,8 @@ interface SourceSyncHost {
     fun onGuideHealthUpdated() {}
     /** Notify dependents (e.g. Dispatcharr DVR caches) when secrets change or a source is disabled/deleted. */
     fun onSourceSecretsChanged(sourceId: String? = null) {}
+    /** Evict cached Dispatcharr DVR JWT logins for [baseUrl] when credentials change or a source is removed/disabled. */
+    fun evictDispatcharrLogins(baseUrl: String) {}
     fun recordSyncEvent(completed: Boolean) {}
 }
 
@@ -1891,6 +1893,20 @@ class SourceSyncController(
         )
     }
 
+    private fun evictDispatcharrLogins(vararg secretSnapshots: SourceSecrets?) {
+        for (snapshot in secretSnapshots) {
+            if (snapshot == null) continue
+            val normalizedBase = DispatcharrConfig.fromSecrets(snapshot)?.baseUrl
+            if (!normalizedBase.isNullOrBlank()) {
+                host.evictDispatcharrLogins(normalizedBase)
+            }
+            val rawUrl = snapshot.dispatcharrUrl.trim()
+            if (rawUrl.isNotEmpty() && !rawUrl.equals(normalizedBase, ignoreCase = true)) {
+                host.evictDispatcharrLogins(rawUrl)
+            }
+        }
+    }
+
     private suspend fun persistMetadataOnlyLocked(
         existing: PlaylistSourceEntity,
         source: PlaylistSourceEntity,
@@ -1940,6 +1956,7 @@ class SourceSyncController(
             if (secretsChanged) {
                 refreshActiveConfiguredSecrets()
                 if (diff.dvrApiSecretsChanged) {
+                    evictDispatcharrLogins(previous, cleanIncomingSecrets)
                     host.onSourceSecretsChanged(source.id)
                 }
             }
@@ -2071,6 +2088,7 @@ class SourceSyncController(
                         }
                         if (newFilter != null) writeSourceFilter(source.id, newFilter)
                         refreshActiveConfiguredSecrets()
+                        evictDispatcharrLogins(previous, mergedSecrets)
                         host.onSourceSecretsChanged(source.id)
                         // M25: Invalidate cached IPTV VOD catalog & UI state on source edit.
                         host.clearVodSourceCache(source.id)
@@ -2223,6 +2241,7 @@ class SourceSyncController(
                             }
                             if (newFilter != null) writeSourceFilter(source.id, newFilter)
                             refreshActiveConfiguredSecrets()
+                            evictDispatcharrLogins(previous, mergedSecrets)
                             host.onSourceSecretsChanged(source.id)
                             // M25: Invalidate cached IPTV VOD catalog & UI state on source edit.
                             host.clearVodSourceCache(source.id)
@@ -2326,12 +2345,16 @@ class SourceSyncController(
                         if (srcChannelIds.isEmpty()) emptyList()
                         else db.reminderDao().getPending().filter { it.channelId in srcChannelIds }.map { it.reminderId }
                     }
+                    val prevSecrets = withContext(ioDispatcher) {
+                        runCatching { secretStore.getSecrets(sourceId) }.getOrNull()
+                    }
                     val cancelledBookings = syncRepository.deleteSource(sourceId, host::onSourceProgressRemoved)
                     withContext(ioDispatcher) {
                         cancelledBookings.forEach { id -> runCatching { platform.cancelRecordingAlarm(id) } }
                     }
                     remindersToCancel.forEach(platform::cancelReminderAlarm)
                     withContext(ioDispatcher) { refreshActiveConfiguredSecrets() }
+                    evictDispatcharrLogins(prevSecrets)
                     host.onSourceSecretsChanged(sourceId)
                 }
             } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -2415,6 +2438,12 @@ class SourceSyncController(
             if (blockedByParental) {
                 showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                 return@launch
+            }
+            if (!enabled && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) {
+                val prevSecrets = withContext(ioDispatcher) {
+                    runCatching { secretStore.getSecrets(source.id) }.getOrNull()
+                }
+                evictDispatcharrLogins(prevSecrets)
             }
             host.onSourceSecretsChanged(source.id)
             if (!enabled) {

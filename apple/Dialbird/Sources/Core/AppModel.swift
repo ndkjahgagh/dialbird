@@ -218,6 +218,8 @@ final class AppModel {
     private var lastJellyfinArtworkSignature: String?
     private var lastShelfChannels: AppleTopShelfChannels?
     @ObservationIgnored private var pendingVodDeepLink: PendingVodDeepLink?
+    @ObservationIgnored private var pendingVodDeepLinkHeldByProfilePicker: Bool = false
+    @ObservationIgnored private var pendingVodDeepLinkRequestedJellyfinLoad: Bool = false
 
     var store: DialbirdStore { container.store }
 
@@ -537,21 +539,21 @@ final class AppModel {
         let targetId = query["id"] ?? url.pathComponents.dropFirst().first ?? ""
         switch host {
         case "channel":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             if !targetId.isEmpty { store.handleDeepLinkChannel(channelId: targetId) }
         case "replay":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             if !targetId.isEmpty { store.handleDeepLinkReplay(replayId: targetId) }
         case "recording":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             if !targetId.isEmpty { store.handleDeepLinkRecording(recordingId: targetId) }
         case "catchup":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             if let ch = query["channelId"], let startSec = query["startSec"].flatMap(Int64.init) {
                 store.handleDeepLinkCatchup(channelId: ch, startEpochSec: startSec)
             }
         case "plex":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             let segments = url.pathComponents.filter { $0 != "/" }
             let machineId = query["serverMachineId"] ?? (segments.count >= 2 ? segments[0] : _latestUiState.plex.serverMachineId)
             let ratingKey = query["ratingKey"] ?? (segments.count >= 2 ? segments[1] : targetId)
@@ -559,19 +561,23 @@ final class AppModel {
                 store.openPlexDeepLink(serverMachineId: machineId, ratingKey: ratingKey)
             }
         case "offline_vod":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             if !targetId.isEmpty {
                 store.handleDeepLinkOfflineVod(downloadId: targetId)
             }
         case "jellyfin":
             if !targetId.isEmpty {
+                pendingVodDeepLinkHeldByProfilePicker = false
+                pendingVodDeepLinkRequestedJellyfinLoad = false
                 pendingVodDeepLink = .jellyfin(
                     targetId: targetId,
                     enqueuedUptime: ProcessInfo.processInfo.systemUptime
                 )
-                if !tryFulfillPendingVodDeepLink(with: _latestUiState) {
+                if !tryFulfillPendingVodDeepLink(with: _latestUiState),
+                   !_latestUiState.isProfileSelectionRequired {
                     _ = store.refreshUnifiedContinueWatching()
                     if _latestUiState.jellyfin.isConfigured && _latestUiState.jellyfin.resumeItems.isEmpty {
+                        pendingVodDeepLinkRequestedJellyfinLoad = true
                         store.loadJellyfinHome(forceRefresh: false)
                     }
                 }
@@ -579,46 +585,73 @@ final class AppModel {
         case "vod", "iptv_vod":
             let key = query["key"] ?? targetId
             if !key.isEmpty {
+                pendingVodDeepLinkHeldByProfilePicker = false
+                pendingVodDeepLinkRequestedJellyfinLoad = false
                 pendingVodDeepLink = .iptvVod(
                     key: key,
                     enqueuedUptime: ProcessInfo.processInfo.systemUptime
                 )
-                if !tryFulfillPendingVodDeepLink(with: _latestUiState) {
+                if !tryFulfillPendingVodDeepLink(with: _latestUiState),
+                   !_latestUiState.isProfileSelectionRequired {
                     _ = store.refreshUnifiedContinueWatching()
                 }
             }
         case "home":
-            pendingVodDeepLink = nil
+            clearPendingVodDeepLink()
             store.selectSection(section: .home)
         default:
             break
         }
     }
 
+    private func clearPendingVodDeepLink() {
+        pendingVodDeepLink = nil
+        pendingVodDeepLinkHeldByProfilePicker = false
+        pendingVodDeepLinkRequestedJellyfinLoad = false
+    }
+
     @discardableResult
     private func tryFulfillPendingVodDeepLink(with st: MainUiState) -> Bool {
-        guard let pending = pendingVodDeepLink else { return false }
-        if ProcessInfo.processInfo.systemUptime - pending.enqueuedUptime > 30.0 {
-            pendingVodDeepLink = nil
+        guard var pending = pendingVodDeepLink else { return false }
+        // D-17 / APL-M-10: hold deep links while PIN-gated profile selection is required
+        // instead of discarding them; reset the 30 s freshness window once profile unlock completes.
+        if st.isProfileSelectionRequired {
+            pendingVodDeepLinkHeldByProfilePicker = true
+            return false
+        }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if pendingVodDeepLinkHeldByProfilePicker {
+            pendingVodDeepLinkHeldByProfilePicker = false
+            switch pending {
+            case .jellyfin(let targetId, _):
+                pending = .jellyfin(targetId: targetId, enqueuedUptime: nowUptime)
+            case .iptvVod(let key, _):
+                pending = .iptvVod(key: key, enqueuedUptime: nowUptime)
+            }
+            pendingVodDeepLink = pending
+            _ = store.refreshUnifiedContinueWatching()
+        }
+        if nowUptime - pending.enqueuedUptime > 30.0 {
+            clearPendingVodDeepLink()
             return false
         }
         let externalRules = ParentalGate.shared.forExternalLauncher(rules: st.effectiveParentRules)
         switch pending {
         case .jellyfin(let targetId, _):
-            if !st.enabledModules.jellyfin || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
-                pendingVodDeepLink = nil
+            if !st.enabledModules.jellyfin || (externalRules.restricted && externalRules.lockReplays) {
+                clearPendingVodDeepLink()
                 store.selectSection(section: .settings)
                 return true
             }
             if let cw = st.unifiedContinueWatching.first(where: {
                 $0.source == .jellyfin && ($0.jellyfinItem?.id == targetId || $0.key == "jellyfin:\(targetId)")
             }) {
-                pendingVodDeepLink = nil
+                clearPendingVodDeepLink()
                 store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
                 return true
             }
             if let item = st.jellyfin.resumeItems.first(where: { $0.id == targetId }) {
-                pendingVodDeepLink = nil
+                clearPendingVodDeepLink()
                 store.openJellyfinPlayback(
                     item: item,
                     nextEpisode: nil,
@@ -629,17 +662,23 @@ final class AppModel {
                 )
                 return true
             }
+            // APL-M-10: Cold-launch deep link may arrive before jellyfin.isConfigured hydrates;
+            // trigger loadJellyfinHome once hydration completes so resumeItems populate.
+            if st.jellyfin.isConfigured && st.jellyfin.resumeItems.isEmpty && !pendingVodDeepLinkRequestedJellyfinLoad {
+                pendingVodDeepLinkRequestedJellyfinLoad = true
+                store.loadJellyfinHome(forceRefresh: false)
+            }
             return false
         case .iptvVod(let key, _):
-            if !st.enabledModules.iptvVod || (externalRules.restricted && externalRules.lockReplays) || st.isProfileSelectionRequired {
-                pendingVodDeepLink = nil
+            if !st.enabledModules.iptvVod || (externalRules.restricted && externalRules.lockReplays) {
+                clearPendingVodDeepLink()
                 store.selectSection(section: .settings)
                 return true
             }
             if let cw = st.unifiedContinueWatching.first(where: {
                 $0.source == .iptvVod && ($0.key == key || $0.progressEntity?.itemId == key)
             }) {
-                pendingVodDeepLink = nil
+                clearPendingVodDeepLink()
                 store.openUnifiedContinueWatchingItem(item: cw, startOver: false)
                 return true
             }

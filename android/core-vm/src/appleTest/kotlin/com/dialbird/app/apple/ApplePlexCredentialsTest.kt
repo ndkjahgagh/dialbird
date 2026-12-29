@@ -1,6 +1,7 @@
 package com.dialbird.app.apple
 
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.vm.plex.PlexCredentialReadStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -97,20 +98,54 @@ class ApplePlexCredentialsTest {
         assertEquals(saved, keychain.stored)
         assertEquals(original, store.readPlexConfigOrNull())
         assertEquals(original, store.getPlexConfig())
+    }
 
-        // Corrupt JSON in an accessible Keychain still blocks edits, while explicit clearPlexConfig()
-        // deletes the corrupt entry and unblocks fresh Plex sign-in (VM-H-14).
-        keychain.stored = "{broken"
-        val corruptStore = AppleSecretStore(keychain)
-        assertNull(corruptStore.readPlexConfigOrNull())
-        val corruptFallback = corruptStore.getPlexConfig()
+    @Test
+    fun corruptKeychainJsonAllowsSetPlexConfigAndReauthRecoveryWhileUnavailableStillFailsClosed() {
+        val keychain = Keychain()
+        keychain.stored = "{broken-json"
+        val store = AppleSecretStore(keychain)
+
+        // Corrupt JSON in an accessible Keychain returns null from readPlexConfigOrNull(),
+        // reports CORRUPT from readPlexConfigChecked(), and returns locked/unconfigured fallback from
+        // getPlexConfig(), while allowing direct setPlexConfig() overwrite for sign-in / manual setup recovery (VM-H-14).
+        assertEquals(PlexCredentialReadStatus.CORRUPT, store.readPlexConfigChecked().status)
+        assertNull(store.readPlexConfigOrNull())
+        val corruptFallback = store.getPlexConfig()
         assertFalse(corruptFallback.isConfigured)
         assertTrue(corruptFallback.homeSessionLocked)
-        assertFailsWith<IllegalStateException> { corruptStore.setPlexConfig(PlexConfig()) }
-        corruptStore.clearPlexConfig()
+
+        val reauthed = original.copy(accountToken = "fresh-signin-token", serverName = "RecoveredPlex")
+        store.setPlexConfig(reauthed)
+        assertEquals(PlexCredentialReadStatus.OK, store.readPlexConfigChecked().status)
+        assertEquals(reauthed, store.readPlexConfigOrNull())
+        assertEquals(reauthed, store.getPlexConfig())
+        assertEquals(reauthed, AppleSecretStore(keychain).getPlexConfig())
+
+        // Corrupt JSON also remains cleanly removable via explicit clearPlexConfig().
+        keychain.stored = "{corrupt-again"
+        val resetStore = AppleSecretStore(keychain)
+        assertNull(resetStore.readPlexConfigOrNull())
+        resetStore.clearPlexConfig()
         assertNull(keychain.stored)
-        assertEquals(PlexConfig(), corruptStore.readPlexConfigOrNull())
-        corruptStore.setPlexConfig(original)
-        assertEquals(original, corruptStore.getPlexConfig())
+        assertEquals(PlexConfig(), resetStore.readPlexConfigOrNull())
+        resetStore.setPlexConfig(original)
+        assertEquals(original, resetStore.getPlexConfig())
+
+        // Contrast: unavailable/locked Keychain (failed == true) must still fail closed on BOTH
+        // setPlexConfig() and clearPlexConfig() without overwriting stored credentials.
+        val savedValid = keychain.stored
+        val attemptsBeforeLock = keychain.attempts
+        keychain.unavailable = true
+        val lockedStore = AppleSecretStore(keychain)
+        assertEquals(PlexCredentialReadStatus.UNAVAILABLE, lockedStore.readPlexConfigChecked().status)
+        assertNull(lockedStore.readPlexConfigOrNull())
+        val lockedFallback = lockedStore.getPlexConfig()
+        assertFalse(lockedFallback.isConfigured)
+        assertTrue(lockedFallback.homeSessionLocked)
+        assertFailsWith<IllegalStateException> { lockedStore.setPlexConfig(reauthed) }
+        assertFailsWith<IllegalStateException> { lockedStore.clearPlexConfig() }
+        assertEquals(attemptsBeforeLock, keychain.attempts)
+        assertEquals(savedValid, keychain.stored)
     }
 }

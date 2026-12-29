@@ -809,6 +809,7 @@ fun OnDemandScreen(
                 categoryName = viewModel.resolveVodCategoryName(detail.item, state),
                 contentRating = detail.item.rating,
                 state = state,
+                isAdult = detail.item.isAdult,
             ),
             isInWatchlist = vodInWatchlist,
             onToggleWatchlist = {

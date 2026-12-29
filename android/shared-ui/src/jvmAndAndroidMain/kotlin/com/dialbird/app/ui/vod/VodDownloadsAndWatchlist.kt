@@ -106,6 +106,33 @@ internal fun vodDownloadStatusLabel(status: String): String = when (status) {
     else -> status
 }
 
+@Composable
+internal fun formatLocalizedDownloadBytes(
+    bytes: Long,
+    locale: Locale = rememberActiveDialbirdLocale(),
+): String {
+    val numberLocale = LocaleFormatters.westernDigitLocale(locale)
+    val b = bytes.coerceAtLeast(0L)
+    return when {
+        b >= 1_073_741_824L -> stringResource(
+            Res.string.settings_unit_gb_fmt,
+            String.format(numberLocale, "%.2f", b / 1_073_741_824.0),
+        )
+        b >= 1_048_576L -> stringResource(
+            Res.string.settings_unit_mb_fmt,
+            String.format(numberLocale, "%.1f", b / 1_048_576.0),
+        )
+        b >= 1_024L -> stringResource(
+            Res.string.settings_unit_kb_fmt,
+            String.format(numberLocale, "%.0f", b / 1_024.0),
+        )
+        else -> stringResource(
+            Res.string.settings_unit_bytes_fmt,
+            String.format(numberLocale, "%d", b),
+        )
+    }
+}
+
 internal fun formatDownloadBytes(bytes: Long, locale: Locale = Locale.getDefault()): String {
     val numberLocale = LocaleFormatters.westernDigitLocale(locale)
     val b = bytes.coerceAtLeast(0L)
@@ -344,7 +371,8 @@ internal fun VodDownloadsBody(
         if (state != null && directoryBytes != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
             item(key = "vod_downloads_quota_summary", contentType = "vod_downloads_quota") {
                 val capLabel = if (storageCapGb > 0) {
-                    LocaleFormatters.isolateLtr(String.format(numberLocale, "%d GB", storageCapGb), isRtl)
+                    val formattedGb = String.format(numberLocale, "%d", storageCapGb)
+                    LocaleFormatters.isolateLtr(stringResource(Res.string.settings_unit_gb_fmt, formattedGb), isRtl)
                 } else {
                     stringResource(Res.string.settings_offline_max_storage_unlimited)
                 }
@@ -354,7 +382,7 @@ internal fun VodDownloadsBody(
                     text = stringResource(
                         Res.string.vod_downloads_quota_summary,
                         stringResource(Res.string.settings_offline_max_storage_title),
-                        LocaleFormatters.isolateLtr(formatDownloadBytes(totalUsedBytes, activeLocale), isRtl),
+                        LocaleFormatters.isolateLtr(formatLocalizedDownloadBytes(totalUsedBytes, activeLocale), isRtl),
                         capLabel,
                     ),
                     style = TabularTextStyle,
@@ -376,9 +404,11 @@ internal fun VodDownloadsBody(
             val progressText = if (dl.totalBytes > 0L) {
                 val pct = ((dl.bytesDownloaded * 100L) / dl.totalBytes).coerceIn(0L, 100L).toInt()
                 val pctLabel = stringResource(Res.string.common_percent_value, pct)
-                "${formatDownloadBytes(dl.bytesDownloaded, activeLocale)} / ${formatDownloadBytes(dl.totalBytes, activeLocale)} · $pctLabel"
+                val downloadedLabel = LocaleFormatters.isolateLtr(formatLocalizedDownloadBytes(dl.bytesDownloaded, activeLocale), isRtl)
+                val totalLabel = LocaleFormatters.isolateLtr(formatLocalizedDownloadBytes(dl.totalBytes, activeLocale), isRtl)
+                "$downloadedLabel / $totalLabel · $pctLabel"
             } else if (dl.bytesDownloaded > 0L) {
-                formatDownloadBytes(dl.bytesDownloaded, activeLocale)
+                LocaleFormatters.isolateLtr(formatLocalizedDownloadBytes(dl.bytesDownloaded, activeLocale), isRtl)
             } else {
                 ""
             }
@@ -567,7 +597,7 @@ internal fun VodDownloadsBody(
         val details = listOfNotNull(
             target.title.takeIf { it.isNotBlank() },
             target.subtitle.takeIf { it.isNotBlank() },
-            sizeBytes?.let { LocaleFormatters.isolateLtr(formatDownloadBytes(it, activeLocale), isRtl) },
+            sizeBytes?.let { LocaleFormatters.isolateLtr(formatLocalizedDownloadBytes(it, activeLocale), isRtl) },
         ).joinToString(" · ")
         DialbirdConfirmDialog(
             title = stringResource(

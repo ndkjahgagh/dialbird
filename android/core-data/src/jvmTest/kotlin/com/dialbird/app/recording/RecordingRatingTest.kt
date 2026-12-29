@@ -8,13 +8,13 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.resolveSchemaFile
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -67,7 +67,7 @@ class RecordingRatingTest {
 
     @Test
     fun migration16To17KeepsRecordingsAndLeavesTheirRatingBlank() {
-        val schema = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/16.json").readText()
+        val schema = resolveSchemaFile(16).readText()
         val table = Json.parseToJsonElement(schema).jsonObject["database"]!!.jsonObject["entities"]!!.jsonArray
             .first { it.jsonObject["tableName"]!!.jsonPrimitive.content == "recordings" }.jsonObject
         BundledSQLiteDriver().open(":memory:").use { db ->

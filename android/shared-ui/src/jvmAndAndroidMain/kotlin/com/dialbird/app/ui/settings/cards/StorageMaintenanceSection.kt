@@ -38,7 +38,7 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
-import com.dialbird.app.ui.vod.formatDownloadBytes
+import com.dialbird.app.ui.vod.formatLocalizedDownloadBytes
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -224,26 +224,32 @@ internal fun StorageMaintenanceSection(
 }
 
 @Composable
+private fun formatStorageBreakdownSize(
+    bytes: Long,
+    activeLocale: java.util.Locale,
+    isRtl: Boolean,
+): String = LocaleFormatters.bidiWrap(formatLocalizedDownloadBytes(bytes, activeLocale), isRtl)
+
+@Composable
 private fun StorageBreakdownRows(breakdown: StorageBreakdown) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val activeLocale = rememberActiveDialbirdLocale()
-    fun size(bytes: Long): String = LocaleFormatters.bidiWrap(formatDownloadBytes(bytes, activeLocale), isRtl)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        StorageRow(Res.string.settings_storage_database, size(breakdown.databaseBytes + breakdown.walBytes))
-        StorageRow(Res.string.settings_storage_artwork, size(breakdown.artworkCacheBytes))
-        StorageRow(Res.string.settings_storage_playback, size(breakdown.playbackCacheBytes))
-        StorageRow(Res.string.settings_storage_downloads, size(breakdown.offlineDownloadsBytes))
-        StorageRow(Res.string.settings_storage_recordings, size(breakdown.recordingsBytes))
-        StorageRow(Res.string.settings_storage_total, size(breakdown.totalAppManagedBytes))
+        StorageRow(Res.string.settings_storage_database, formatStorageBreakdownSize(breakdown.databaseBytes + breakdown.walBytes, activeLocale, isRtl))
+        StorageRow(Res.string.settings_storage_artwork, formatStorageBreakdownSize(breakdown.artworkCacheBytes, activeLocale, isRtl))
+        StorageRow(Res.string.settings_storage_playback, formatStorageBreakdownSize(breakdown.playbackCacheBytes, activeLocale, isRtl))
+        StorageRow(Res.string.settings_storage_downloads, formatStorageBreakdownSize(breakdown.offlineDownloadsBytes, activeLocale, isRtl))
+        StorageRow(Res.string.settings_storage_recordings, formatStorageBreakdownSize(breakdown.recordingsBytes, activeLocale, isRtl))
+        StorageRow(Res.string.settings_storage_total, formatStorageBreakdownSize(breakdown.totalAppManagedBytes, activeLocale, isRtl))
         if (breakdown.usableDiskBytes >= 0L) {
-            StorageRow(Res.string.settings_storage_free, size(breakdown.usableDiskBytes))
+            StorageRow(Res.string.settings_storage_free, formatStorageBreakdownSize(breakdown.usableDiskBytes, activeLocale, isRtl))
         }
         if (breakdown.shouldSuggestVacuum) {
             Text(
-                text = stringResource(Res.string.settings_storage_compact_hint, size(breakdown.freelistBytes)),
+                text = stringResource(Res.string.settings_storage_compact_hint, formatStorageBreakdownSize(breakdown.freelistBytes, activeLocale, isRtl)),
                 color = DialbirdTextMuted,
                 fontSize = 13.sp,
             )

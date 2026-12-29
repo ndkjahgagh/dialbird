@@ -328,23 +328,18 @@ class SmbLoopbackHttpProxyTest {
             proxy2.close()
 
             assertTrue(sessionClosed2.await(2, TimeUnit.SECONDS))
-            // Idle socket that never sent a request must also see EOF/reset when proxy closes active sockets.
+            // Idle socket that never sent a request must see prompt EOF or abrupt SocketException
+            // teardown (never a read timeout) when proxy closes active sockets, regardless of OS locale.
             try {
                 assertEquals(-1, idleSock.getInputStream().read())
-            } catch (reset: java.net.SocketException) {
-                val msg = reset.message.orEmpty()
-                assertTrue(
-                    "Expected abrupt socket teardown on close, got: $msg",
-                    msg.contains("reset", ignoreCase = true) ||
-                        msg.contains("forcibly closed", ignoreCase = true) ||
-                        msg.contains("abort", ignoreCase = true) ||
-                        msg.contains("closed", ignoreCase = true) ||
-                        msg.contains("broken pipe", ignoreCase = true),
-                )
+            } catch (timeout: java.net.SocketTimeoutException) {
+                throw AssertionError("Idle socket timed out instead of being closed by proxy.close()", timeout)
+            } catch (_: java.net.SocketException) {
+                // Abrupt TCP RST/abort on proxy close is expected; exception message text is OS-locale-dependent.
             }
-            val deadline = System.currentTimeMillis() + 2_000L
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L)
             while ((proxy2.availableStreamPermits() < 1 || proxy2.activeSocketCount() > 0) &&
-                System.currentTimeMillis() < deadline
+                System.nanoTime() < deadlineNs
             ) {
                 Thread.sleep(20L)
             }

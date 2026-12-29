@@ -414,6 +414,7 @@ internal fun resolveChannelLogoPlateColor(
 fun ChannelBadgeOrLogo(
     channel: ChannelEntity,
     size: Dp = 44.dp,
+    logoBackingOverride: Color? = null,
 ) {
     // A group often covers a whole lineup. Prefer the station's own initials for missing artwork.
     val code = channel.callSign.ifBlank { channel.network }.ifBlank { channel.title }
@@ -424,7 +425,7 @@ fun ChannelBadgeOrLogo(
     val plate = resolveChannelLogoPlateColor(colors, onVideo)
     val border = if (onVideo) colors.overlayBorder else colors.cardDivider
     // Keep the normal plate around an inset, neutral backing for white and dark logo ink.
-    val backing = if (!colors.isDark && !onVideo) colors.fieldOutline else plate
+    val backing = logoBackingOverride ?: if (!colors.isDark && !onVideo) colors.fieldOutline else plate
     if (logoUrl.isEmpty()) {
         LocalVectorBadge(code = code, size = size)
         return

@@ -592,8 +592,8 @@ class ProfileController(
             avatarColor = cleanColor,
             isKidsProfile = isKidsProfile,
             pinHash = cleanPinHash,
-            allowedGroupsJson = if (isKidsProfile) allowedGroupsJson?.trim()?.takeIf { it.isNotEmpty() } else null,
-            countryFilterJson = if (isKidsProfile) countryFilterJson?.trim()?.takeIf { it.isNotEmpty() } else null,
+            allowedGroupsJson = allowedGroupsJson?.trim()?.takeIf { it.isNotEmpty() },
+            countryFilterJson = countryFilterJson?.trim()?.takeIf { it.isNotEmpty() },
             createdAtEpochMs = nowMs(),
             plexHomeUserUuid = plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() },
         )
@@ -695,21 +695,16 @@ class ProfileController(
             } else {
                 isKidsProfile ?: existing.isKidsProfile
             }
-            val clearKidsOnlyFilters = isKidsProfile == false
             val nextAllowedGroups = when {
-                clearKidsOnlyFilters || clearAllowedGroups -> null
+                clearAllowedGroups -> null
                 allowedGroupsJson != null -> allowedGroupsJson.trim().takeIf { it.isNotEmpty() }
                 else -> existing.allowedGroupsJson
             }
-            val nextCountryFilter = if (clearKidsOnlyFilters) {
-                null
-            } else {
-                mergeCountryFilterJson(
-                    existingJson = existing.countryFilterJson,
-                    incomingJson = countryFilterJson,
-                    clearCountryFilter = clearCountryFilter,
-                )
-            }
+            val nextCountryFilter = mergeCountryFilterJson(
+                existingJson = existing.countryFilterJson,
+                incomingJson = countryFilterJson,
+                clearCountryFilter = clearCountryFilter,
+            )
             val nextPlexHomeUserUuid = when {
                 clearPlexHomeUserUuid -> null
                 plexHomeUserUuid != null -> plexHomeUserUuid.trim().takeIf { it.isNotEmpty() }

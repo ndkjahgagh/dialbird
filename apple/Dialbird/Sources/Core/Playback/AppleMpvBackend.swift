@@ -511,12 +511,9 @@ extension ApplePlayerSlotHandle {
             profileOptions: profile.options,
             omitStreamLavfO: needsAuthProxy
         )
-        let headerFields = effectiveMpvHeaders
-            .filter { $0.key.lowercased() != "user-agent" }
-            .map { "\(Self.stripCrlf($0.key)): \(Self.stripCrlf($0.value))" }
-        let userAgentValue = effectiveMpvHeaders
-            .first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }
-            .map { Self.stripCrlf($0.value) } ?? ""
+        let mpvHeaders = AppleMpvOptionBuilder.mpvHttpHeaders(from: effectiveMpvHeaders)
+        let headerFields = mpvHeaders.headerFields
+        let userAgentValue = mpvHeaders.userAgent
         let startPositionMs = overrideStartPositionMs ?? config.startPositionMs?.int64Value
 
         stateLock.lock()

@@ -63,6 +63,10 @@ internal class PipWindowController(
     private var videoBounds: Rect? = null
     private var lastFullWindowBounds: Rect? = null
     private var pendingBgAudioAttemptId: Long = 0L
+    internal var lastAppliedPipParams: PictureInPictureParams? = null
+        private set
+    internal var lastAppliedSourceRectHint: Rect? = null
+        private set
     private var savedPlayer: PlatformSavedRecordingPlayer? = null
     private var savedOwnerId: String? = null
     private var savedPlayerObserverJob: Job? = null
@@ -154,7 +158,12 @@ internal class PipWindowController(
                 Intent.ACTION_SCREEN_OFF -> {
                     // Pre-promote while a visible PiP or split-screen window is still STARTED,
                     // before onStop() transitions the process out of foreground on API 31–36.
-                    maybePrePromoteBackgroundAudio(screenOffOverride = true)
+                    // Never start FGS from a stopped activity or when MediaPlaybackService is already running (REG-03).
+                    if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                        !MediaPlaybackService.isRunning
+                    ) {
+                        maybePrePromoteBackgroundAudio(screenOffOverride = true)
+                    }
                 }
             }
         }
@@ -413,7 +422,7 @@ internal class PipWindowController(
         return lastFullWindowBounds?.takeIf { !it.isEmpty }?.let(::Rect)
     }
 
-    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams? {
+    private fun buildPipParams(autoEnter: Boolean): Pair<PictureInPictureParams, Rect?>? {
         if (!isPipEnabledForCurrentDevice()) return null
         val sp = viewModel.uiState.value.singlePlayer
         val recording = savedPlayer?.state?.value
@@ -446,26 +455,35 @@ internal class PipWindowController(
             videoWidth = activeVideoBounds?.width() ?: 0,
             videoHeight = activeVideoBounds?.height() ?: 0,
         )
-        builder.setSourceRectHint(if (useVideo) activeVideoBounds else fullBounds)
+        val sourceRect = if (useVideo) activeVideoBounds else fullBounds
+        builder.setSourceRectHint(sourceRect)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoEnter)
             builder.setSeamlessResizeEnabled(true)
         }
-        return builder.build()
+        return builder.build() to sourceRect?.let(::Rect)
     }
 
     fun updatePipParams() {
         if (!hasPipFeature) return
         if (isPipEnabledForCurrentDevice()) {
             val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canAutoEnter()
-            val params = buildPipParams(autoEnter) ?: return
+            val (params, sourceRect) = buildPipParams(autoEnter) ?: return
             val applied = runCatching { activity.setPictureInPictureParams(params) }.isSuccess
+            if (applied) {
+                lastAppliedPipParams = params
+                lastAppliedSourceRectHint = sourceRect
+            }
             automaticEntryArmed = applied && autoEnter
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
+                val fallbackBounds = fullWindowBounds()
                 val builder = PictureInPictureParams.Builder().setAutoEnterEnabled(false)
-                fullWindowBounds()?.let { builder.setSourceRectHint(it) }
-                activity.setPictureInPictureParams(builder.build())
+                fallbackBounds?.let { builder.setSourceRectHint(it) }
+                val params = builder.build()
+                activity.setPictureInPictureParams(params)
+                lastAppliedPipParams = params
+                lastAppliedSourceRectHint = fallbackBounds?.let(::Rect)
             }
         }
     }
@@ -476,10 +494,15 @@ internal class PipWindowController(
             if (!canUseSavedPlayer()) return
         } else if (!viewModel.uiState.value.singlePlayer.isSinglePlayerOpen || !viewModel.canEnterPictureInPicture()) return
         viewModel.relockForPictureInPicture()
+        val built = buildPipParams(autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canAutoEnter()) ?: return
+        val (params, sourceRect) = built
         val accepted = runCatching {
-            val params = buildPipParams(autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && canAutoEnter()) ?: return
             activity.enterPictureInPictureMode(params)
         }.getOrDefault(false)
+        if (accepted) {
+            lastAppliedPipParams = params
+            lastAppliedSourceRectHint = sourceRect
+        }
         manualEntryAccepted = accepted && !activity.isInPictureInPictureMode
     }
 

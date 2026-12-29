@@ -20,6 +20,7 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
@@ -549,7 +550,8 @@ class JellyfinClient(
     ): JellyfinPlaybackPlan {
         val base = normalizeServerUrl(config.serverUrl)
         val parsedBase = base.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host) ||
+            LanHostAddressPolicy.isAllowedLanHostString(parsedBase.host)
         val route = resolveNetworkRoute(base, isLocalTransport = isLocalNetwork)
         val effectiveBitrate = maxBitrateOverrideBps ?: resolveEffectiveMaxBitrateBps(
             route = route,
@@ -891,7 +893,8 @@ class JellyfinClient(
         bodyJson: String? = null,
     ): Pair<String, ParsedHttpUrl> {
         val parsedBase = serverBase.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin URL")
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host) ||
+            LanHostAddressPolicy.isAllowedLanHostString(parsedBase.host)
         val authHeader = buildAuthorizationHeader(
             deviceName = deviceName,
             deviceId = deviceId.ifBlank { "dialbird" },
@@ -1076,7 +1079,8 @@ class JellyfinClient(
                     null -> JellyfinNetworkRoute.AUTO
                 }
             }
-            val isLanHost = StreamUrlResolver.isPrivateLanHostString(parsed.host)
+            val isLanHost = StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
+                LanHostAddressPolicy.isAllowedLanHostString(parsed.host)
             return if (isLanHost && isLocalTransport != false) {
                 JellyfinNetworkRoute.LOCAL_LAN
             } else {

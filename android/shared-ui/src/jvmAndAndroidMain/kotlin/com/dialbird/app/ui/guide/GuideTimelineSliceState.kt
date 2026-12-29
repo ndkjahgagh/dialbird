@@ -447,6 +447,7 @@ internal fun BindGuideTimelineFocusEffects(
     edgeRestoreRequester: FocusRequester,
     rowJumpState: GuideRowJumpFocusState,
     rowJumpFocusRequester: FocusRequester,
+    onTimeJump: (Int) -> Unit = { windowStep.intValue = it },
     onModalRestoreConsumed: () -> Unit,
 ) {
     // The target is set when opening a dialog. Only the dismissal sequence triggers a return.
@@ -497,7 +498,7 @@ internal fun BindGuideTimelineFocusEffects(
             guideRestoreStep(restoreTime, end, slotFloorSec, currentStepOffset, slotCount)
         } else currentStepOffset
         if (step != null && step != currentStepOffset) {
-            windowStep.intValue = step
+            onTimeJump(step)
             return@LaunchedEffect // Restart after the new window is composed.
         }
         val channelOnly = step == null || modalTarget?.originType == GuideFocusOriginType.CHANNEL

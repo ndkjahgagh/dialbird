@@ -534,7 +534,7 @@ internal fun OnDemandSettingsCard(
                         stringResource(Res.string.settings_offline_max_storage_unlimited)
                     } else {
                         val formattedGb = String.format(LocaleFormatters.westernDigitLocale(activeLocale), "%d", gb)
-                        LocaleFormatters.isolateLtr("$formattedGb GB", isRtl)
+                        LocaleFormatters.isolateLtr(stringResource(Res.string.settings_unit_gb_fmt, formattedGb), isRtl)
                     }
                     DialbirdActionPill(
                         label = label,

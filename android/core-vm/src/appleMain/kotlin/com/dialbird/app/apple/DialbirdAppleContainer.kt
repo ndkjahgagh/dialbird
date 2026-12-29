@@ -99,6 +99,8 @@ import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.platformOsBootCount
 import com.dialbird.app.vm.core.platformOsElapsedRealtimeMs
 import com.dialbird.app.vm.plex.CheckedPlexSecretStore
+import com.dialbird.app.vm.plex.PlexCredentialReadResult
+import com.dialbird.app.vm.plex.PlexCredentialReadStatus
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
@@ -392,35 +394,53 @@ internal class AppleSecretStore(
     private var cachedPlexConfig: PlexConfig? = null
     private var plexReadFailed = false
 
-    private fun readPlexLocked(): PlexConfig? {
-        cachedPlexConfig?.let { return it }
+    private fun readPlexStatusLocked(): PlexCredentialReadResult {
+        cachedPlexConfig?.let { return PlexCredentialReadResult(PlexCredentialReadStatus.OK, it) }
         val result = keychain.readCredential(schema.plexKey)
-        if (result.failed) return null
+        if (result.failed) {
+            plexReadFailed = true
+            return PlexCredentialReadResult(PlexCredentialReadStatus.UNAVAILABLE, null)
+        }
         val raw = result.value
-        val config = if (raw == null) PlexConfig() else decodeConfigOrNull(PlexConfig.serializer(), raw) ?: return null
+        if (raw == null) {
+            val empty = PlexConfig()
+            cachedPlexConfig = empty
+            plexReadFailed = false
+            return PlexCredentialReadResult(PlexCredentialReadStatus.OK, empty)
+        }
+        val config = decodeConfigOrNull(PlexConfig.serializer(), raw)
+        if (config == null) {
+            // Accessible Keychain holds corrupt unreadable JSON: keep readPlexConfigOrNull() null,
+            // but clear plexReadFailed so sign-in / manual setup / setPlexConfig() can overwrite and recover (VM-H-14).
+            plexReadFailed = false
+            return PlexCredentialReadResult(PlexCredentialReadStatus.CORRUPT, null)
+        }
         cachedPlexConfig = config
-        return config
+        plexReadFailed = false
+        return PlexCredentialReadResult(PlexCredentialReadStatus.OK, config)
     }
 
-    override fun readPlexConfigOrNull(): PlexConfig? = synchronized(lock) {
-        readPlexLocked().also { plexReadFailed = it == null }
+    override fun readPlexConfigChecked(): PlexCredentialReadResult = synchronized(lock) {
+        readPlexStatusLocked()
     }
 
-    // A caller may have prepared a change from the locked fallback. Require a
-    // successful fresh read before accepting edits, even if storage has recovered.
-    private fun requireReadablePlexItem() {
-        check(!plexReadFailed && readPlexLocked() != null) { "Plex credentials unavailable" }
-    }
+    override fun readPlexConfigOrNull(): PlexConfig? = readPlexConfigChecked().config
 
     // Swift playback callbacks require a non-throwing, non-null getter. Never cache
     // this locked fallback or use it to prepare an edit.
     override fun getPlexConfig(): PlexConfig = readPlexConfigOrNull() ?: PlexConfig(homeSessionLocked = true)
 
     override fun setPlexConfig(config: PlexConfig) = synchronized(lock) {
-        requireReadablePlexItem()
+        // A caller may have prepared an edit from the locked fallback after a transient Keychain failure;
+        // require a fresh read before accepting edits after unavailability, while allowing accessible
+        // corrupt JSON to be overwritten cleanly to avoid re-auth deadlock (VM-H-14).
+        check(!plexReadFailed) { "Plex credentials unavailable" }
+        val status = readPlexStatusLocked().status
+        check(status != PlexCredentialReadStatus.UNAVAILABLE) { "Plex credentials unavailable" }
         val raw = encodeConfig(PlexConfig.serializer(), config)
         check(keychain.updateCredential(schema.plexKey, raw)) { "Plex credential write failed" }
         cachedPlexConfig = config
+        plexReadFailed = false
     }
 
     override fun clearPlexConfig() = synchronized(lock) {
