@@ -703,6 +703,15 @@ tasks.withType<Test>().configureEach {
     inputs.file(stagedDesktopNotices)
     systemProperty("dialbird.test.stagedNotices", stagedDesktopNotices.get().asFile.absolutePath)
     systemProperty("file.encoding", "UTF-8")
+    if (providers.gradleProperty("dialbird.testHeadless").orNull == "true") {
+        systemProperty("java.awt.headless", "true")
+    }
+    if (System.getenv("CI") == "true" && desktopHostOs.isMacOsX) {
+        testLogging {
+            events("started", "passed", "skipped", "failed")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.SHORT
+        }
+    }
     resolveCachedMpvDir(OperatingSystem.current())?.let { dir ->
         systemProperty("dialbird.mpv.dir", dir.absolutePath)
     }

@@ -337,6 +337,7 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --max-workers=2 --stacktrace --continue \
+            -Pdialbird.testHeadless=true \
             :core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest \
             :core-vm:jvmTest :shared-ui:jvmTest \
             :dvr-agent:jar :dvr-agent:test :app-desktop:jar :app-desktop:check

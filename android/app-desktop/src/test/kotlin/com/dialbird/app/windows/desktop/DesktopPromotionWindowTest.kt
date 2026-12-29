@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop
 
+import com.sun.jna.Platform
 import java.awt.EventQueue
 import java.awt.Frame
 import java.awt.GraphicsEnvironment
@@ -84,7 +85,9 @@ class DesktopPromotionWindowTest {
     }
 
     private fun withMainWindow(block: (MainFrame) -> Unit) {
-        assumeTrue(!GraphicsEnvironment.isHeadless())
+        // Headless runners and macOS AppKit cannot synchronously round-trip ICONIFIED/MAXIMIZED_BOTH Frame states
+        // on the EDT without stalling AppKit/WindowServer; real AWT Frame promotion is covered on Windows/X11.
+        assumeTrue(!GraphicsEnvironment.isHeadless() && !Platform.isMac())
         val frame = onEdt { MainFrame() }
         try {
             onEdt {
@@ -105,8 +108,9 @@ class DesktopPromotionWindowTest {
     }
 
     private fun <T> onEdt(block: () -> T): T {
+        if (EventQueue.isDispatchThread()) return block()
         val task = FutureTask { block() }
-        EventQueue.invokeAndWait(task)
-        return task.get()
+        EventQueue.invokeLater(task)
+        return task.get(5, TimeUnit.SECONDS)
     }
 }
