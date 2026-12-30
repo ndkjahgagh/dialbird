@@ -563,16 +563,19 @@ class WindowsRecordingScheduler(
                 // Interrupted captures briefly become Scheduled again while waiting
                 // to resume. Cancel only the remaining window, never the saved part.
                 val cancelSchedule = item.status == Recording.SCHEDULED
-                val deleteMedia = !cancelSchedule && !forceRemoveRowOnly
                 val keepCapturedPart = cancelSchedule && when {
                     target.isSmbStored -> true
                     target.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED ->
                         DesktopRecordingRecovery.checkRecoverableMedia(target, paths, prefs, smbSecretStore::getSmbDvrConfig) !=
                             DesktopRecordingRecovery.MediaCheck.ABSENT
-                    else -> WindowsRecordingStorage.hasLocalMediaParts(target, paths, prefs)
+                    else -> WindowsRecordingStorage.hasLocalMediaParts(target, paths, prefs) ||
+                        WindowsRecordingStorage.localMediaBytes(target, paths, prefs) >= Recording.MIN_VALID_TS_BYTES
                 }
+                // Clear unusable staging remnants of ordinary bookings, but never the
+                // retained recording or any files on a list-only confirmation.
+                val deleteLocal = !forceRemoveRowOnly && !keepCapturedPart
                 val smbRel = target.smbRelativePath?.takeIf { it.isNotBlank() }
-                if (smbRel != null && deleteMedia) {
+                if (smbRel != null && !cancelSchedule && !forceRemoveRowOnly) {
                     val cfg = smbSecretStore.getSmbDvrConfig()
                     if (!cfg.isConfigured) {
                         if (claimedDeleting) {
@@ -615,7 +618,7 @@ class WindowsRecordingScheduler(
                     }
                 }
 
-                if (deleteMedia && !WindowsRecordingStorage.deleteLocalMediaResult(target, paths, prefs)) {
+                if (deleteLocal && !WindowsRecordingStorage.deleteLocalMediaResult(target, paths, prefs)) {
                     if (claimedDeleting) {
                         withContext(NonCancellable) { dao.releaseDeleting(target.id, rollbackStatus) }
                     }
