@@ -32,8 +32,12 @@ class AndroidLgplSourcesTest(unittest.TestCase):
                 sources.main()
             offer = (assets / "licenses" / sources.OFFER).read_bytes()
             with ZipFile(companion) as source:
-                self.assertIn("scripts/publish-armv7-generation.py", source.namelist())
-                self.assertIn("scripts/armv7-dovi.Cargo.lock", source.namelist())
+                # Independent of SCRIPTS so a shared omission by build and offer fails.
+                for path in ("scripts/publish-armv7-generation.py", "scripts/armv7-dovi.Cargo.lock",
+                             "scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl.ps1",
+                             "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/gpl-prohibited-markers.json",
+                             "app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json"):
+                    self.assertEqual(source.read(path), (sources.ANDROID / path).read_bytes())
                 with ZipFile(io.BytesIO(source.read("sources/libplacebo.zip"))) as placebo:
                     self.assertIn("3rdparty/glad/source.c", placebo.namelist())
                     self.assertIn("3rdparty/fast_float/source.c", placebo.namelist())

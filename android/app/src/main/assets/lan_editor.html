@@ -221,6 +221,7 @@ var DEFAULT_I18N={
   enableBtn:'Enable',
   removeBtn:'Remove',
   removeQuestion:'Remove this XMLTV guide? This cannot be undone.',
+  discardQuestion:'Reloading the catalog will discard unsaved channel edits. Continue?',
   languageQuestion:'Changing language reloads the editor. Unsaved edits, probe results and undo history will be lost. Continue?',
   addedEpg:'Added EPG',
   doneLabel:'Done',
@@ -360,6 +361,10 @@ async function loadCatalog(){
   var btn=document.getElementById('loadBtn');btn.disabled=true;busy=true;
   try{
     var d=await api('/api/editor/catalog');
+    collectChannelDrafts();
+    if(channelDrafts.size&&!window.confirm(T.discardQuestion))return;
+    channelDrafts.clear();
+    document.getElementById('chBody').innerHTML='';
     replaceCatalog(d);
     showStatus(true,fmt(T.loadedSummary,{channels:CAT.channels.length,groups:CAT.groups.length}));
   }catch(e){showStatus(false,e.message||e);}
@@ -460,11 +465,35 @@ function hydrateBackupSelect(sel){
   sel.appendChild(frag);
   sel.value=curId;
 }
-function renderChannels(savedId){
-  var keep=Object.create(null);
-  if(savedId)document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
-    if(row.dataset.id!==savedId)keep[row.dataset.id]=row;
+// Keep only edited fields. Bulk edits and undo still update the rest of each row.
+var channelDrafts=new Map();
+var channelFields=['ct','cg','tvg','bk','fav','vis'];
+function readChannelFields(row){
+  var values={};
+  channelFields.forEach(function(key){
+    var el=row.querySelector('.'+key);
+    values[key]=el.type==='checkbox'?el.checked:el.value;
   });
+  return values;
+}
+function collectChannelDrafts(){
+  document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
+    if(!row.originalFields)return;
+    var values=readChannelFields(row),draft={};
+    channelFields.forEach(function(key){
+      if(values[key]!==row.originalFields[key])draft[key]=values[key];
+    });
+    if(Object.keys(draft).length)channelDrafts.set(row.dataset.id,draft);
+    else channelDrafts.delete(row.dataset.id);
+  });
+}
+function renderChannels(savedId,submitted){
+  collectChannelDrafts();
+  var saved=channelDrafts.get(savedId);
+  if(saved&&submitted){
+    Object.keys(saved).forEach(function(key){if(saved[key]===submitted[key])delete saved[key];});
+    if(!Object.keys(saved).length)channelDrafts.delete(savedId);
+  }
   var list=filteredChannels(),maxPg=Math.max(0,Math.ceil(list.length/PG_SIZE)-1);
   if(chPage>maxPg)chPage=maxPg;if(chPage<0)chPage=0;
   var slice=list.slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
@@ -485,9 +514,17 @@ function renderChannels(savedId){
       '<td><input class="vis" aria-label="'+esc(T.colShow+' · '+(c.customTitle||c.title))+'" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
       '<td><button class="sec" aria-label="'+esc(T.colSave+' · '+(c.customTitle||c.title))+'" onclick="saveChannelRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
-  if(savedId)document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
-    var draft=keep[row.dataset.id];
-    if(draft)row.replaceWith(draft);
+  document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
+    if(!row.querySelector)return;
+    row.originalFields=readChannelFields(row);
+    var draft=channelDrafts.get(row.dataset.id);
+    if(!draft)return;
+    Object.keys(draft).forEach(function(key){
+      var el=row.querySelector('.'+key);
+      if(key==='bk')el.innerHTML=backupOptions(draft[key]);
+      else if(el.type==='checkbox')el.checked=draft[key];
+      else el.value=draft[key];
+    });
   });
 }
 function pushUndo(lbl,chPatches,grpPatches,priorGroups){
@@ -503,6 +540,7 @@ async function saveChannelRow(btn){
   if(busy)return;
   var tr=btn.closest('tr'),id=tr.dataset.id,orig=CAT.channels.find(function(x){return x.channelId===id;});
   if(!orig)return;
+  var submitted=readChannelFields(tr);
   var patch={channelId:id,customTitle:tr.querySelector('.ct').value.trim(),customGroup:tr.querySelector('.cg').value.trim(),customTvgId:tr.querySelector('.tvg').value.trim(),backupChannelId:tr.querySelector('.bk').value,favorite:tr.querySelector('.fav').checked,hidden:!tr.querySelector('.vis').checked};
   var prev={channelId:id,customTitle:orig.customTitle||'',customGroup:orig.customGroup||'',customTvgId:orig.customTvgId||'',backupChannelId:orig.backupChannelId||'',favorite:!!orig.favorite,hidden:!!orig.hidden};
   if(patch.backupChannelId===prev.backupChannelId){
@@ -516,7 +554,7 @@ async function saveChannelRow(btn){
     pushUndo(T.editPrefix+(orig.customTitle||orig.title),[prev],[],oldCustomGroup!==patch.customGroup?CAT.groups:null);
     Object.assign(orig,patch);
     if(oldCustomGroup!==patch.customGroup){rebuildGroupsFromChannels();fillFilters();renderGroups();}
-    renderChannels(id);renderDups();
+    renderChannels(id,submitted);renderDups();
     showStatus(true,T.savedPrefix+(orig.customTitle||orig.title));
   }catch(e){showStatus(false,e.message||e);}
   finally{busy=false;btn.disabled=false;}

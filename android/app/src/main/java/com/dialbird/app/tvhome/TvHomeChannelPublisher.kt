@@ -234,6 +234,7 @@ object TvHomeChannelPublisher {
         channelsByIdOverride: Map<String, ChannelEntity>? = null,
         channelsByFeedKey: Map<String, List<ChannelEntity>>? = null,
         channelsByNormTitle: Map<String, List<ChannelEntity>>? = null,
+        canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean = { false },
     ) = TvWatchNextPublisher.publishWatchNext(
         context = context,
         progressItems = progressItems,
@@ -244,6 +245,7 @@ object TvHomeChannelPublisher {
         channelsByIdOverride = channelsByIdOverride,
         channelsByFeedKey = channelsByFeedKey,
         channelsByNormTitle = channelsByNormTitle,
+        canPublishDownload = canPublishDownload,
     )
 
     suspend fun clearPlexWatchNext(context: Context) = TvWatchNextPublisher.clearPlexWatchNext(context)

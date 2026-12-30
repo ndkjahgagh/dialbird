@@ -134,7 +134,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 internal val CastSessionUiState.allowsCastSeeking: Boolean
-    get() = isConnected && !isLive && canSeek
+    get() = isConnected && hasActiveMedia && !isLive && canSeek
 
 internal fun shouldCollapseCast(dx: Float, dy: Float, speed: Float, density: Float, released: Boolean): Boolean =
     released && dy > abs(dx) && (dy > 140f * density || (dy > 48f * density && speed > 900f * density))
@@ -509,7 +509,7 @@ fun CastMiniControllerBar(
                 }
                 CastChevronGlyph(tint = DialbirdTextMuted, pointUp = true, size = 12.dp)
             }
-            if (castState.activeTitle.isNotBlank()) {
+            if (castState.hasActiveMedia) {
                 if (compactIcons) {
                     val fg = palette.onAccent
                     var playPauseFocused by remember { mutableStateOf(false) }
@@ -632,10 +632,10 @@ fun CastRemotePlayerOverlay(
     val seekMinus15Label = stringResource(R.string.player_seek_minus_15s)
     val seekPlus15Label = stringResource(R.string.player_seek_plus_15s)
     val safeVolume = DialbirdCastController.sanitizeVolume(castState.volume, fallback = 1.0)
-    val effectiveTitle = channelTitle.ifBlank { castState.activeTitle }.ifBlank { stringResource(R.string.cast_ready_to_cast) }
-    val effectiveSubtitle = channelSubtitle.ifBlank { castState.activeSubtitle }
+    val effectiveTitle = channelTitle.takeIf { castState.hasActiveMedia }.orEmpty().ifBlank { castState.activeTitle }.ifBlank { stringResource(R.string.cast_ready_to_cast) }
+    val effectiveSubtitle = channelSubtitle.takeIf { castState.hasActiveMedia }.orEmpty().ifBlank { castState.activeSubtitle }
 
-    val isLive = castState.isLive
+    val isLive = castState.hasActiveMedia && castState.isLive
     val canSeek = castState.allowsCastSeeking
     val currentClose = rememberUpdatedState(onCloseToMiniController)
     val reportedVolume = if (castState.isMuted) 0f else safeVolume.toFloat()
@@ -815,7 +815,7 @@ fun CastRemotePlayerOverlay(
                     }
 
                     // UI-P0-06: Isolated leaf timeline slider so 1s progress ticks never recompose the entire remote overlay
-                    if (!isLive) {
+                    if (castState.hasActiveMedia && !isLive) {
                         key(castState.deviceId, castState.activeTitle, canSeek) {
                             CastTimelineScrubSection(
                                 fallbackProgress = progress,
@@ -828,37 +828,39 @@ fun CastRemotePlayerOverlay(
                         }
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
+                    if (castState.hasActiveMedia) {
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
-                    // Primary transport buttons (LTR order: -15s left, Play/Pause center, +15s right)
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (canSeek) {
-                                DialbirdActionPill(seekMinus15Label) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSeekRelative(-15_000L)
+                        // Primary transport buttons (LTR order: -15s left, Play/Pause center, +15s right)
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (canSeek) {
+                                    DialbirdActionPill(seekMinus15Label) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSeekRelative(-15_000L)
+                                    }
                                 }
-                            }
-                            DialbirdActionPill(
-                                label = stringResource(if (castState.isPaused) R.string.common_play else R.string.common_pause),
-                                selected = true,
-                                accentTint = DialbirdGold,
-                                leadingIcon = { fg ->
-                                    if (castState.isPaused) DialbirdPlayGlyph(fg, size = 14.dp)
-                                    else DialbirdPauseGlyph(fg, size = 14.dp)
-                                },
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onTogglePlayPause()
-                                },
-                            )
-                            if (canSeek) {
-                                DialbirdActionPill(seekPlus15Label) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSeekRelative(15_000L)
+                                DialbirdActionPill(
+                                    label = stringResource(if (castState.isPaused) R.string.common_play else R.string.common_pause),
+                                    selected = true,
+                                    accentTint = DialbirdGold,
+                                    leadingIcon = { fg ->
+                                        if (castState.isPaused) DialbirdPlayGlyph(fg, size = 14.dp)
+                                        else DialbirdPauseGlyph(fg, size = 14.dp)
+                                    },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onTogglePlayPause()
+                                    },
+                                )
+                                if (canSeek) {
+                                    DialbirdActionPill(seekPlus15Label) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSeekRelative(15_000L)
+                                    }
                                 }
                             }
                         }

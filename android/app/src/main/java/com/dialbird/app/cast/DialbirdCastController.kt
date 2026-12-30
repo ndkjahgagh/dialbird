@@ -256,6 +256,9 @@ class DialbirdCastController(
 
         _state.update { cur ->
             cur.copy(
+                hasActiveMedia = expectingLoadStart || playerState == MediaStatus.PLAYER_STATE_PLAYING ||
+                    playerState == MediaStatus.PLAYER_STATE_PAUSED || playerState == MediaStatus.PLAYER_STATE_BUFFERING ||
+                    playerState == MediaStatus.PLAYER_STATE_LOADING,
                 activeTitle = meta?.getString(MediaMetadata.KEY_TITLE).orEmpty().ifBlank { cur.activeTitle },
                 activeSubtitle = meta?.getString(MediaMetadata.KEY_SUBTITLE).orEmpty().ifBlank { cur.activeSubtitle },
                 isLive = if (info != null) streamIsLive else cur.isLive,
@@ -282,7 +285,17 @@ class DialbirdCastController(
             when (idleReason) {
                 MediaStatus.IDLE_REASON_FINISHED -> {
                     if (wasActive && !expectingLoadStart) {
+                        // Save progress before retiring this load. A multi-part callback can
+                        // synchronously start a new load on the same receiver.
+                        val finishedGeneration = loadGeneration
                         onMediaEnded?.invoke()
+                        if (finishedGeneration == loadGeneration) {
+                            loadGeneration++
+                            stoppedUntilNextLoad = true
+                            expectedLoadRef = null
+                            _state.update { it.withoutFinishedMedia() }
+                            _progress.value = CastPlaybackProgress()
+                        }
                     }
                 }
                 MediaStatus.IDLE_REASON_ERROR -> {
@@ -309,6 +322,7 @@ class DialbirdCastController(
                         awaitingResumeHydration = false
                         _state.update { cur ->
                             cur.copy(
+                                hasActiveMedia = false,
                                 activeTitle = "",
                                 activeSubtitle = "",
                                 activeArtworkUrl = "",
@@ -330,6 +344,7 @@ class DialbirdCastController(
                         awaitingResumeHydration = false
                         _state.update { cur ->
                             cur.copy(
+                                hasActiveMedia = false,
                                 activeTitle = "",
                                 activeSubtitle = "",
                                 activeArtworkUrl = "",
@@ -598,6 +613,7 @@ class DialbirdCastController(
                 connectionState = CastConnectionState.DISCONNECTED,
                 deviceName = "",
                 deviceId = "",
+                hasActiveMedia = false,
                 activeTitle = "",
                 activeSubtitle = "",
                 activeArtworkUrl = "",
@@ -669,6 +685,7 @@ class DialbirdCastController(
 
         _state.update { cur ->
             cur.copy(
+                hasActiveMedia = true,
                 activeTitle = payload.title,
                 activeSubtitle = payload.subtitle,
                 activeArtworkUrl = payload.artworkUrl,
@@ -705,6 +722,7 @@ class DialbirdCastController(
                             expectingLoadStart = false
                             _state.update { cur ->
                                 cur.copy(
+                                    hasActiveMedia = false,
                                     activeTitle = "",
                                     activeSubtitle = "",
                                     activeArtworkUrl = "",
@@ -799,6 +817,7 @@ class DialbirdCastController(
         awaitingResumeHydration = false
         _state.update {
             it.copy(
+                hasActiveMedia = false,
                 activeTitle = "",
                 activeSubtitle = "",
                 activeArtworkUrl = "",
@@ -963,3 +982,8 @@ class DialbirdRouteControllerDialogFragment : MediaRouteControllerDialogFragment
             }
     }
 }
+
+internal fun CastSessionUiState.withoutFinishedMedia(): CastSessionUiState = copy(
+    hasActiveMedia = false, activeTitle = "", activeSubtitle = "", activeArtworkUrl = "",
+    isLive = false, isPaused = false, isBuffering = false, canSeek = false, errorReason = CastErrorReason.NONE,
+)

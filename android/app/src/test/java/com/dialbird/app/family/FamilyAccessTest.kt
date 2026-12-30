@@ -18,6 +18,22 @@ class FamilyAccessTest {
         assertEquals(AgeResult.ADULT, classifyBirthYear("1950", 2026))
     }
 
+    @Test fun returningFromPickerExpiresManagementBeforeOpeningMainApp() {
+        val session = FamilySession()
+        assertFalse(session.requiresTimeout)
+        session.checkingPin = true
+        assertTrue(session.requiresTimeout)
+        session.stoppedAt = 1000L
+        session.gateAuthorized = true
+        session.checkingPin = false
+        assertTrue(session.requiresTimeout)
+        assertFalse(session.adult)
+        assertTrue(session.canManage(120999L))
+        assertFalse(session.canManage(121000L))
+        session.gateAuthorized = false
+        assertFalse(session.canManage(2000L))
+    }
+
     @Test fun aNewSessionIsRestrictedAndAnIdleSessionMustRelock() {
         val session = FamilySession()
         assertFalse(session.adult)

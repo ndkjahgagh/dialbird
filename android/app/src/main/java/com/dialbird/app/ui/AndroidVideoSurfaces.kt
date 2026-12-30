@@ -66,6 +66,7 @@ import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.mediaTrackOptions
 import com.dialbird.app.player.PgsMergeSubtitleParserFactory
 import com.dialbird.app.player.TextCue
+import com.dialbird.app.player.toMedia3TextCue
 import com.dialbird.app.player.VideoAspectMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -872,14 +873,7 @@ fun AndroidPlatformSubtitleOverlay(
     val textMedia3Cues = remember(cues) {
         cues.mapNotNull { tc ->
             if (tc.text.isEmpty()) return@mapNotNull null
-            Cue.Builder()
-                .setText(tc.text)
-                .apply {
-                    tc.line?.let { setLine(it, Cue.LINE_TYPE_FRACTION) }
-                    tc.position?.let { setPosition(it) }
-                    tc.size?.let { setSize(it) }
-                }
-                .build()
+            tc.toMedia3TextCue()
         }
     }
     val bitmaps = remember(cues, nativeSnapshot.generation) {

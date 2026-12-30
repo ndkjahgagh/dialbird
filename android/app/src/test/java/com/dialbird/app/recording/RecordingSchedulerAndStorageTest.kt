@@ -24,6 +24,39 @@ import java.util.concurrent.atomic.AtomicReference
 
 class RecordingSchedulerAndStorageTest {
     @Test
+    fun listOnlyRemovalKeepsTheLocalIdentityAndDetachesExternalParts() {
+        val original = Recording(channelId = "ch", sourceId = "src", channelTitle = "Channel", groupKey = "",
+            feedKey = "", title = "Film", startMs = 1L, endMs = 2L, status = Recording.DELETING)
+        for (row in listOf(original.copy(smbRelativePath = "film.ts", smbTargetId = "nas"),
+            original.copy(safDocumentUri = "content://usb/film"))) {
+            val kept = RecordingScheduler.retainedLocalPart(row)
+            assertEquals(original.id, kept.id)
+            assertEquals(Recording.PARTIAL, kept.status)
+            assertNull(kept.safDocumentUri)
+            assertNull(kept.smbRelativePath)
+            assertNull(kept.smbTargetId)
+        }
+    }
+
+    @Test
+    fun boundedBroadcastRetriesOnlyFailureAndTimeout() = runBlocking {
+        val retries = mutableListOf<Int>()
+        var completed = 0
+        for (attempt in 0..2) {
+            RecordingAlarmReceiver.launchBoundedBroadcast(
+                scope = this, timeoutMs = 75L, onFinish = {}, onFailure = { retries += attempt },
+            ) {
+                if (attempt == 0) error("transient read")
+                if (attempt == 1) delay(5_000)
+                completed++
+            }.join()
+        }
+        assertEquals(listOf(0, 1), retries)
+        assertEquals(1, completed)
+        assertEquals(3, (0..10).mapNotNull { RecordingScheduler.nextAlarmRetryMs(it) }.size)
+    }
+
+    @Test
     fun deniedExactAccessArmsBothFutureStartsWithoutReplacingEither() {
         val scheduled = mutableMapOf<String, Long>()
         val future = mapOf("first" to 600_000L, "second" to 1_200_000L)

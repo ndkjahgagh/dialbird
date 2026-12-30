@@ -42,6 +42,7 @@ internal suspend fun FocusRequester.requestFamilyFocus(fallback: FocusRequester?
 
 @Composable
 internal fun isFamilyTelevision(): Boolean =
+    com.dialbird.app.ui.theme.LocalIsTvDevice.current ||
     LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
 
 // A TV IME can trap D-pad focus inside an EditText even after Back has hidden it.

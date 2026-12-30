@@ -137,11 +137,11 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     // an access screen over a still-interactive adult playback session.
     private fun restartIfStale(incoming: Intent? = null): Boolean {
         if (restarting) return true
-        if (!family.adult) {
+        if (!family.requiresTimeout) {
             family.stoppedAt = null
             return false
         }
-        if (!isTvDevice && com.dialbird.app.player.MediaPlaybackService.isRunning) {
+        if (family.adult && !isTvDevice && com.dialbird.app.player.MediaPlaybackService.isRunning) {
             family.stoppedAt = null
             return false
         }
@@ -301,8 +301,18 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                     LocalIsTvDevice provides isTvDevice,
                     LocalMotionEnabled provides motionEnabledState.value,
                 ) {
-                    DialbirdAppTheme(locale = locale) {
+                    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+                    val palette = if (dark) com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+                        else com.dialbird.app.ui.theme.CinemaGlassLightPalette
+                    LaunchedEffect(palette) {
+                        window.setBackgroundDrawable(palette.canvas.toArgb().toDrawable())
+                        val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+                        ctrl.isAppearanceLightStatusBars = !dark
+                        ctrl.isAppearanceLightNavigationBars = !dark
+                    }
+                    DialbirdAppTheme(palette = palette, locale = locale) {
                         FamilyEntry(
+                            session = family,
                             startInLibrary = intent.getBooleanExtra("com.dialbird.app.SHOW_OFFLINE_LIBRARY", false),
                             onOpen = {
                                 if (!family.adult && !isFinishing && !restarting) {
@@ -674,7 +684,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onStop() {
         if (!playerStarted) {
-            if (family.adult && !isChangingConfigurations && !isFinishing && !restarting && !isInPictureInPictureMode) {
+            if (family.requiresTimeout && !isChangingConfigurations && !isFinishing && !restarting && !isInPictureInPictureMode) {
                 family.stoppedAt = android.os.SystemClock.elapsedRealtime()
             }
             super.onStop()

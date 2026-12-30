@@ -28,6 +28,7 @@ import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.followRuleId
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -92,13 +93,25 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: UserProfileEntity.DEFAULT_ID
-                val ownerProfileId = ReminderScheduler.readReminderOwnerProfile(context, reminderId)
+                val followId = reminder.followRuleId()
+                val ownerProfileId = if (followId != null) {
+                    val owners = com.dialbird.app.data.config.UxPreferencesStore.activeFollowAlertOwnersOrNull(
+                        com.dialbird.app.data.config.AndroidSharedPreferencesStore(prefs),
+                    )
+                    checkNotNull(owners) { "Could not read follow rules" }[followId]
+                        ?: return@withTimeoutOrNull reminder to ReminderDeliveryDecision.MARK_FIRED_SKIP
+                } else {
+                    // Only legacy unowned reminders default to the Default profile.
+                    ReminderScheduler.readReminderOwnerProfile(context, reminderId)
+                }
                 // Exceptions must reach the worker retry path. Only a successful empty
                 // lookup is evidence that a source, preference or profile disappeared.
                 val activeProfile = db.userProfileDao().getById(savedProfileId)
                 val ownerProfile = if (ownerProfileId == savedProfileId) activeProfile else {
                     db.userProfileDao().getById(ownerProfileId)
-                        ?: db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+                }
+                if (ownerProfile == null && ownerProfileId != UserProfileEntity.DEFAULT_ID) {
+                    return@withTimeoutOrNull reminder to ReminderDeliveryDecision.MARK_FIRED_SKIP
                 }
                 val rawRules = ParentalControls(context).rules()
                 val channel = if (reminder.channelId.isNotBlank()) {

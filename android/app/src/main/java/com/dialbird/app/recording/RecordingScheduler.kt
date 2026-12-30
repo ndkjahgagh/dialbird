@@ -146,9 +146,11 @@ object RecordingScheduler {
     // Request code 0 preserves the identity of starts already scheduled on older installs.
     private const val START_REQUEST = 0
     private const val FINALIZATION_REQUEST = 1
+    private const val RETRY_REQUEST = 2
+    internal const val EXTRA_RETRY = "recording_retry"
 
     internal fun cancelAlarmForRecording(context: Context, recordingId: String) {
-        for (request in intArrayOf(START_REQUEST, FINALIZATION_REQUEST)) {
+        for (request in intArrayOf(START_REQUEST, FINALIZATION_REQUEST, RETRY_REQUEST)) {
             val existingAlarm = PendingIntent.getBroadcast(
                 context,
                 request,
@@ -432,6 +434,37 @@ object RecordingScheduler {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    internal fun nextAlarmRetryMs(attempt: Int): Long? = when (attempt) {
+        0 -> 5_000L
+        1 -> 15_000L
+        2 -> 45_000L
+        else -> null
+    }
+
+    /** Separate identity so a late retry never replaces a new start or finalization alarm. */
+    @android.annotation.SuppressLint("ScheduleExactAlarm")
+    internal fun retryFailedAlarm(context: Context, intent: Intent) {
+        if (intent.action != START || !isDvrModuleEnabled(context)) return
+        val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() } ?: intent.data?.schemeSpecificPart ?: return
+        val attempt = intent.getIntExtra(EXTRA_RETRY, 0)
+        val delayMs = nextAlarmRetryMs(attempt) ?: return
+        val pending = PendingIntent.getBroadcast(
+            context, RETRY_REQUEST, alarmIntent(context, id).putExtra(EXTRA_RETRY, attempt + 1),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val manager = context.getSystemService(AlarmManager::class.java) ?: return
+        val at = android.os.SystemClock.elapsedRealtime() + delayMs
+        if (hasExactAccess(context)) {
+            try {
+                manager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending)
+                return
+            } catch (_: SecurityException) {
+                // Exact alarm access changed during recovery.
+            }
+        }
+        manager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending)
+    }
+
     internal enum class BootOrAlarmRecoveryAction {
         EXPIRE,
         WAIT_FOR_FOREGROUND,
@@ -595,6 +628,7 @@ object RecordingScheduler {
         val trimmedToRearm = ArrayList<Recording>()
         val priorTrimSnapshots = ArrayList<Recording>()
         db.runInWriteTransaction {
+            requireCurrentAutoDvrRule(db)
             for (trim in trims) {
                 val cur = dao.find(trim.recordingId) ?: continue
                 if (cur.status != Recording.SCHEDULED) continue
@@ -719,12 +753,24 @@ object RecordingScheduler {
         if (complete) clearRepair()
     }
 
+    // Keep the original id so the local directory stays playable and survives orphan sweeps.
+    internal fun retainedLocalPart(current: Recording): Recording = current.copy(
+        status = Recording.PARTIAL,
+        detail = "",
+        detailCode = RecordingDetailCodes.PARTIAL,
+        smbRelativePath = null,
+        smbTargetId = null,
+        safDocumentUri = null,
+        adMarkersJson = null,
+    )
+
     suspend fun remove(
         context: Context,
         item: Recording,
         forceRemoveRowOnly: Boolean = false,
     ): RecordingRemoveResult = withContext(Dispatchers.IO) {
-        val dao = DialbirdDatabase.getInstance(context).recordingDao()
+        val db = DialbirdDatabase.getInstance(context)
+        val dao = db.recordingDao()
         val deferred = kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>()
         val existingInFlight = inFlightDeletions.putIfAbsent(item.id, deferred)
         if (existingInFlight != null) {
@@ -747,7 +793,9 @@ object RecordingScheduler {
                 priorStatus = current.status
                 // Atomically claim durable DELETING state BEFORE touching storage so RecordingService
                 // and RecordingAlarmReceiver can never admit this recording concurrently.
-                val claimed = if (current.status == Recording.DELETING) {
+                val claimed = if (item.status == Recording.SCHEDULED) {
+                    dao.claimScheduledCancellation(current.id) == 1
+                } else if (current.status == Recording.DELETING) {
                     true
                 } else if (isExpiredSharedNasActive) {
                     dao.claimDeletingExpiredSharedNas(current.id) == 1
@@ -799,6 +847,18 @@ object RecordingScheduler {
                             withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }
                         preDeleteError
+                    } else if (forceRemoveRowOnly && current.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
+                        current.mediaParts(context).any { it.isFile && it.length() > 0L }
+                    ) {
+                        withContext(NonCancellable) {
+                            db.runInWriteTransaction {
+                                check(dao.find(current.id)?.status == Recording.DELETING)
+                                dao.upsert(retainedLocalPart(current))
+                            }
+                        }
+                        claimedDeleting = false
+                        cancelAlarmForRecording(context, current.id)
+                        RecordingRemoveResult.Removed
                     } else if (
                         run {
                             val shouldDismiss = priorStatus == Recording.SCHEDULED &&
@@ -816,12 +876,9 @@ object RecordingScheduler {
                         }
                         RecordingRemoveResult.BlockedActive
                     } else {
-                        // M48: Delete app-private internal recording parts EVEN when forceRemoveRowOnly
-                        // is set (which only skips unreachable external SMB/SAF media) so split
-                        // recordings never permanently orphan gigabytes in noBackupFilesDir.
                         claimedDeleting = false
                         cancelAlarmForRecording(context, current.id)
-                        if (current.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
+                        if (!forceRemoveRowOnly && current.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
                             runCatching { current.directory(context) }.getOrNull()
                                 ?.takeIf { it.exists() }
                                 ?.let { localDir -> runCatching { localDir.deleteRecursively() } }
@@ -1144,6 +1201,7 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
         val pending = goAsync()
         launchBoundedBroadcast(
             onFinish = { pending.finish() },
+            onFailure = { RecordingScheduler.retryFailedAlarm(appContext, intent) },
         ) {
             if (intent.action == RecordingScheduler.START) {
                 val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
@@ -1205,16 +1263,21 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
             scope: CoroutineScope = alarmScope,
             timeoutMs: Long = BROADCAST_TIMEOUT_MS,
             onFinish: () -> Unit,
+            onFailure: () -> Unit = {},
             block: suspend () -> Unit,
         ): Job = scope.launch {
             try {
-                withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
-                    block()
+                val completed = try {
+                    withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                        block()
+                        true
+                    } == true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Prevent background alarm failures from crashing the broadcast process.
+                if (!completed) runCatching { onFailure() }
             } finally {
                 onFinish()
             }

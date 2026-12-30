@@ -134,7 +134,8 @@ class PeriodicSyncWorker(
         var summary: SyncSummary? = null
         var didIptvWrite = false
         if (flags.iptvLive && !skipIptvOnRetry) {
-            val iptvOutcome = runIptvSyncPass(prefs, db, creds, plexCfg)
+            val iptvOutcome = runSuspendCatching { runIptvSyncPass(prefs, db, creds, plexCfg) }
+                .getOrElse { return if (runAttemptCount < 3) Result.retry() else Result.failure() }
             summary = iptvOutcome.summary
             didIptvWrite = iptvOutcome.didWriteDb
             if (isStopped) return Result.retry()
@@ -270,8 +271,8 @@ class PeriodicSyncWorker(
         val flags = readModuleFlags(prefs)
         // P25: Check per-source staleness before downloading playlists/EPG so sources that were
         // recently synced in the foreground are not redundantly re-downloaded on WorkManager tick.
-        val enabledPlaylists = runSuspendCatching { db.playlistSourceDao().getEnabled() }.getOrDefault(emptyList())
-        val enabledExtraEpgs = runSuspendCatching { db.extraEpgSourceDao().getEnabled() }.getOrDefault(emptyList())
+        val enabledPlaylists = db.playlistSourceDao().getEnabled()
+        val enabledExtraEpgs = db.extraEpgSourceDao().getEnabled()
         val intervalHours = BackgroundSyncPolicy.clampIntervalHours(
             prefs.getInt("epg_refresh_hours", BackgroundSyncPolicy.DEFAULT_INTERVAL_HOURS),
         )
@@ -385,7 +386,7 @@ class PeriodicSyncWorker(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: UserProfileEntity.DEFAULT_ID
-        val allProfiles = runSuspendCatching { db.userProfileDao().getAll() }.getOrDefault(emptyList())
+        val allProfiles = db.userProfileDao().getAll()
         val activeProfile = allProfiles.firstOrNull { it.id == savedProfileId }
             ?: db.userProfileDao().getById(savedProfileId)
             ?: allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
@@ -424,7 +425,8 @@ class PeriodicSyncWorker(
                             enabled = true,
                         )
                     }
-                val autoDvrRules = db.autoDvrRuleDao().getEnabled() + followAutoRecordRules
+                val persistedRules = db.autoDvrRuleDao().getEnabled()
+                val autoDvrRules = persistedRules + followAutoRecordRules
                 if (autoDvrRules.isNotEmpty()) {
                     val nowSec = System.currentTimeMillis() / 1000L
                     val allSources = db.playlistSourceDao().getAll().also { cachedAllSources = it }
@@ -505,6 +507,7 @@ class PeriodicSyncWorker(
                     )
                     val evalResult = AutoDvrRuleEvaluator.evaluateAndSchedule(
                         guideDb = db,
+                        persistedRules = persistedRules.toSet(),
                         context = applicationContext,
                         rules = autoDvrRules,
                         upcomingPrograms = shiftedPrograms,
@@ -532,7 +535,7 @@ class PeriodicSyncWorker(
                     if (evalResult.scheduledCount > 0) autoDvrScheduled = true
                 }
             }
-            autoDvrPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            autoDvrPass.getOrThrow()
         }
         val didWriteDb = didLegacyMigration ||
             summary.syncedSources > 0 ||

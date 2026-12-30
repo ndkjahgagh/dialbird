@@ -13,6 +13,10 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -53,10 +57,21 @@ internal fun familyPlaybackProgress(positionMs: Int, durationMs: Int): Float =
 @Composable
 internal fun FamilyPlayer(clip: FamilyClip, onClose: () -> Unit) {
     BackHandler { onClose() }
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val player = remember(clip, context) { OfflinePlayback(context, clip) }
-    val focus = initialLibraryFocus(player.failed)
+    var controlsVisible by remember(player) { mutableStateOf(true) }
+    var activity by remember(player) { mutableIntStateOf(0) }
+    val timeout = com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs(6_000)
+    val focus = initialLibraryFocus(player.failed to controlsVisible)
+    LaunchedEffect(player, activity, player.playing, timeout) {
+        controlsVisible = true
+        if (player.playing) {
+            delay(timeout)
+            controlsVisible = false
+        }
+    }
     DisposableEffect(player, lifecycle) {
         player.view.holder.addCallback(player)
         lifecycle.addObserver(player)
@@ -74,25 +89,47 @@ internal fun FamilyPlayer(clip: FamilyClip, onClose: () -> Unit) {
     }
 
     Column(
-        Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().padding(12.dp)
-            .onPreviewKeyEvent { player.handleKey(it.nativeKeyEvent) },
+        Modifier.fillMaxSize().background(Color.Black)
+            .then(if (controlsVisible) Modifier.background(palette.canvas).safeDrawingPadding().padding(12.dp) else Modifier)
+            .pointerInput(player) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (!controlsVisible) event.changes.forEach { it.consume() }
+                        activity++
+                    }
+                }
+            }
+            .onPreviewKeyEvent {
+                val key = it.nativeKeyEvent
+                if (key.action == AndroidKey.ACTION_DOWN) activity++
+                player.handleKey(key) || (!controlsVisible && key.keyCode in setOf(
+                    AndroidKey.KEYCODE_DPAD_CENTER, AndroidKey.KEYCODE_ENTER, AndroidKey.KEYCODE_DPAD_LEFT,
+                    AndroidKey.KEYCODE_DPAD_RIGHT, AndroidKey.KEYCODE_DPAD_UP, AndroidKey.KEYCODE_DPAD_DOWN,
+                ))
+            },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.weight(1f).fillMaxWidth().background(Color.Black)
+                .then(if (controlsVisible) Modifier else Modifier.focusRequester(focus).focusable()),
+            contentAlignment = Alignment.Center,
+        ) {
             if (player.failed) {
                 Text(stringResource(R.string.family_lib_error), color = Color.White)
             } else {
                 AndroidView(factory = { player.view }, modifier = Modifier.aspectRatio(player.ratio).clipToBounds())
             }
         }
+        if (!controlsVisible) return@Column
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(familyTime(player.position / 1000), color = Color.White, style = TabularTextStyle, maxLines = 1)
+                Text(familyTime(player.position / 1000), color = palette.textPrimary, style = TabularTextStyle, maxLines = 1)
                 LinearProgressIndicator(
                     progress = { familyPlaybackProgress(player.position, player.duration) },
                     modifier = Modifier.weight(1f),
                 )
-                Text(familyTime(player.duration / 1000), color = Color.White, style = TabularTextStyle, maxLines = 1)
+                Text(familyTime(player.duration / 1000), color = palette.textPrimary, style = TabularTextStyle, maxLines = 1)
             }
         }
         val backLabel = stringResource(R.string.family_lib_back)

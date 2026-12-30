@@ -68,6 +68,7 @@ class FamilyEntryDeviceTest {
 
     private fun mount(
         tv: Boolean = false,
+        normalMode: Boolean = false,
         keyboardOnly: Boolean = false,
         isolatedPreferences: SharedPreferences? = null,
         light: Boolean = false,
@@ -98,7 +99,7 @@ class FamilyEntryDeviceTest {
             val hostDevice = LocalConfiguration.current
             val device = remember(hostDevice, tv, touch) {
                 Configuration(hostDevice).apply {
-                    uiMode = if (tv) Configuration.UI_MODE_TYPE_TELEVISION else Configuration.UI_MODE_TYPE_NORMAL
+                    uiMode = if (tv && !normalMode) Configuration.UI_MODE_TYPE_TELEVISION else Configuration.UI_MODE_TYPE_NORMAL
                     touchscreen = if (touch) Configuration.TOUCHSCREEN_FINGER else Configuration.TOUCHSCREEN_NOTOUCH
                     navigation = if (tv) Configuration.NAVIGATION_DPAD else Configuration.NAVIGATION_NONAV
                     keyboard = if (tv) Configuration.KEYBOARD_NOKEYS else Configuration.KEYBOARD_QWERTY
@@ -115,6 +116,7 @@ class FamilyEntryDeviceTest {
             CompositionLocalProvider(
                 LocalContext provides context,
                 LocalConfiguration provides device,
+                com.dialbird.app.ui.theme.LocalIsTvDevice provides tv,
                 LocalInputModeManager provides input,
                 LocalDensity provides Density(LocalDensity.current.density, fontScale = if (touch) 2f else 1f),
             ) {
@@ -224,7 +226,7 @@ class FamilyEntryDeviceTest {
     @Test fun tvRejectedPinClearsDigitsAndReopensFocusedRetryInLightTheme() = withIsolatedGate { prefs ->
         val enrolled = kotlin.random.Random.nextInt(1000, 10000).toString()
         assertEquals(PinResult.GRANTED, runBlocking { FamilyLock(prefs).check(enrolled, enrolling = true) })
-        mount(tv = true, isolatedPreferences = prefs, light = true)
+        mount(tv = true, normalMode = true, isolatedPreferences = prefs, light = true)
         compose.onNodeWithText("Family PIN").assertIsFocused().performKeyInput { pressKey(Key.Zero) }
         val dialog = hasAnyAncestor(isDialog())
         compose.onNode(dialog and hasText("1")).assertIsFocused().performKeyInput {

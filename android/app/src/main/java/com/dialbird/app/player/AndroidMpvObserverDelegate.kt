@@ -656,7 +656,10 @@ internal class AndroidMpvObserverDelegate(
             publishSlotState(holder)
             listeners.forEach { it.onFirstVideoFrame(holder.slotId, holder.streamUrl) }
         }
-        val action = holder.videoOutputGuard.sample(SystemClock.elapsedRealtime(), effectiveToken, true)
+        val action = holder.videoOutputGuard.sample(
+            SystemClock.elapsedRealtime(), effectiveToken, true,
+            isLive = holder.isLive, positionMs = holder.lastKnownPositionMs, durationMs = holder.lastKnownDurationMs,
+        )
         if (action == VideoOutputGuard.Action.NONE) return
         listeners.forEach { it.onVideoStall(holder.slotId, holder.channelId) }
         if (!canWatchOutput(holder) || holder.outputEpoch != epoch) return

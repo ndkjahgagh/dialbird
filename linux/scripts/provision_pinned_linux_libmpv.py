@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -78,12 +77,34 @@ def verify_library_bytes(
             raise ValueError(f"{filename}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _validate_destination(output_dir: Path, expected: set[str]) -> None:
+    """Only refresh a dedicated library closure. Never clean a shared directory."""
+    library_name = re.compile(r"lib[\w.+-]+\.so(?:\.\d+)*")
+    if not expected or not all(library_name.fullmatch(name) for name in expected):
+        raise ValueError("Invalid library filename in Linux inventory")
+    if not output_dir.name or output_dir.name == ".." or _linked(output_dir):
+        raise ValueError(f"Unsafe or linked output directory: {output_dir}")
+    if not output_dir.exists():
+        return
+    if not output_dir.is_dir() or output_dir.resolve() in (Path.cwd(), *Path.cwd().parents):
+        raise ValueError(f"Unsafe output directory: {output_dir}")
+    for entry in output_dir.iterdir():
+        # Only the dedicated mpv-lgpl cache may contain obsolete shared libraries.
+        cache_lib = output_dir.name == DEFAULT_OUTPUT_DIR.name and library_name.fullmatch(entry.name)
+        if _linked(entry) or not entry.is_file() or not (entry.name in expected or cache_lib):
+            raise ValueError(f"Unrecognized entry {entry} in output directory. Choose an empty --output-dir.")
+
+
 def is_output_dir_verified(
     pin: dict,
     output_dir: Path,
     forbidden_markers: tuple[bytes, ...],
 ) -> bool:
-    if not output_dir.is_dir():
+    if not output_dir.is_dir() or _linked(output_dir):
         return False
     expected = {item["filename"]: item for item in pin["native_libraries"]}
     # Reject any unexpected files, symlinks, or directories (e.g. rogue/stale *.so*).
@@ -137,6 +158,7 @@ def provision_from_portable(
             )
 
     expected_libs = {item["filename"]: item for item in pin["native_libraries"]}
+    _validate_destination(output_dir, set(expected_libs))
     extracted: dict[str, bytes] = {}
     try:
         with tarfile.open(portable_tar_gz, "r:gz") as archive:
@@ -164,23 +186,33 @@ def provision_from_portable(
     if missing:
         raise ValueError(f"Portable tarball missing pinned Linux libraries: {missing}")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    # Remove any unexpected files, symlinks, or subdirectories not in the pinned closure.
-    for existing in list(output_dir.iterdir()):
-        if existing.name not in expected_libs:
-            if existing.is_dir() and not existing.is_symlink():
-                shutil.rmtree(existing)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".dialbird-stage-") as tmp:
+        staged = Path(tmp) / "libraries"
+        staged.mkdir()
+        for filename, data in extracted.items():
+            (staged / filename).write_bytes(data)
+        if not is_output_dir_verified(pin, staged, markers):
+            raise ValueError("Staged Linux library verification failed")
+        _validate_destination(output_dir, set(expected_libs))
+        # Keep the previous directory outside the packaged closure, including any
+        # obsolete .so files. Never recursively delete a user-supplied path.
+        previous = None
+        if output_dir.exists():
+            if any(output_dir.iterdir()):
+                backup = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=".dialbird-previous-"))
+                previous = backup / "libraries"
+                output_dir.rename(previous)
+                print(f"Previous Linux libraries preserved in {previous}", file=sys.stderr)
             else:
-                existing.unlink()
-
-    staged: list[Path] = []
-    for filename in sorted(extracted):
-        target = output_dir / filename
-        tmp = output_dir / f".{filename}.tmp.{os.getpid()}"
-        tmp.write_bytes(extracted[filename])
-        tmp.replace(target)
-        staged.append(target)
-    return staged
+                output_dir.rmdir()
+        try:
+            staged.rename(output_dir)
+        except OSError:
+            if previous is not None and not output_dir.exists():
+                previous.rename(output_dir)
+            raise
+    return [output_dir / filename for filename in sorted(extracted)]
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -202,7 +234,8 @@ def download_file(url: str, dest: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pin", type=Path, default=DEFAULT_PIN_PATH)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
+                        help="Dedicated, unlinked directory for the pinned shared libraries only")
     parser.add_argument("--from-portable", type=Path, default=None)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--skip-archive-hash", action="store_true")
@@ -217,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_only:
         print(f"Linux LGPL closure missing or unverified in {args.output_dir}", file=sys.stderr)
         return 1
+
+    try:
+        _validate_destination(args.output_dir, {item["filename"] for item in pin["native_libraries"]})
+    except ValueError as exc:
+        print(f"ERROR (verification): {exc}", file=sys.stderr)
+        return EXIT_VERIFICATION_ERROR
 
     if args.from_portable is not None:
         _, expected_sha = find_baseline_portable_artifact(pin)

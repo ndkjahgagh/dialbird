@@ -38,11 +38,22 @@ function probe() {
     window.loadCatalog = originalLoad;
     window.epgAdd = originalAdd;
     check(loaded === 1 && added === 1, 'PIN and XMLTV Enter submissions');
-    CAT.channels = Array.from({length: 5}, (_, i) => ({
+    CAT.channels = Array.from({length: 42}, (_, i) => ({
       channelId: String(i), title: (rtl ? 'القناة الرياضية ' : 'Sports channel ') + i,
       sourceName: 'Local', rawGroup: 'Sample', hidden: false
     }));
     fillFilters();
+    renderChannels();
+    one('#chBody .ct').value = 'Evening News';
+    one('#chBody .fav').checked = true;
+    one('#nextPg').click();
+    check(chPage === 1, 'reached the next channel page');
+    one('#prevPg').click();
+    check(one('#chBody .ct').value === 'Evening News', 'paging keeps unsaved titles');
+    one('#chSearch').value = CAT.channels[0].title;
+    one('#chSearch').dispatchEvent(new Event('input'));
+    check(one('#chBody .ct').value === 'Evening News' && one('#chBody .fav').checked, 'search preserves edits');
+    one('#chSearch').value = '';
     renderChannels();
     const first = one('#tab-ch');
     first.focus();

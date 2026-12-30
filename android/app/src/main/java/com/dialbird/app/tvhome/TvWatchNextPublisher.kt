@@ -99,10 +99,8 @@ internal object TvWatchNextPublisher {
         val isRestricted = !TvHomeChannelPublisher.mayKeepUnresolvedCard(activeProfile, rules)
         return items.filter { item ->
             if (item.itemType.equals("offline_vod", ignoreCase = true)) {
-                val dl = vodDownloadsById[item.itemId]
-                if (dl == null) {
-                    return@filter !isRestricted
-                }
+                val dl = vodDownloadsById[item.itemId] ?: return@filter false
+                if (dl.status != VodDownloadEntity.STATUS_COMPLETED || dl.localPath.isBlank()) return@filter false
                 if (dl.profileId != activeProfile.id) return@filter false
                 val category = dl.subtitle
                 val allowedByParent = ParentalGate.allowsVodCategory(category, rules)
@@ -237,6 +235,7 @@ internal object TvWatchNextPublisher {
         channelsByIdOverride: Map<String, ChannelEntity>? = null,
         channelsByFeedKey: Map<String, List<ChannelEntity>>? = null,
         channelsByNormTitle: Map<String, List<ChannelEntity>>? = null,
+        canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean = { false },
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
@@ -298,7 +297,9 @@ internal object TvWatchNextPublisher {
                 ).filter { item ->
                     if (!item.itemType.equals("offline_vod", ignoreCase = true)) return@filter true
                     // Match excludeIptvVod=true semantics: never publish IPTV-origin offline_vod here.
-                    offlineSourceTypes[item.itemId] != "iptv"
+                    val download = vodDownloadsById[item.itemId] ?: return@filter false
+                    offlineSourceTypes[item.itemId] != "iptv" && canPublishDownload(download) &&
+                        java.io.File(download.localPath).isFile
                 }
                 val dismissedMap = TvHomeDismissalStore.readDismissedMap(
                     appContext,

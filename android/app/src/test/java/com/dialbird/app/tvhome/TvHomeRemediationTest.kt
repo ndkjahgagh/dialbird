@@ -354,6 +354,10 @@ class TvHomeRemediationTest {
             sourceTypes = mapOf("s1" to "M3U_PLAYLIST"),
         )
         assertEquals(listOf("catchup:ok"), adultRestricted.map { it.itemKey })
+        val orphan = items.single { it.itemType == "offline_vod" }
+        assertTrue(TvWatchNextPublisher.filterWatchNextForProfile(
+            listOf(orphan), adultProfile, ParentRules(), channelsById, emptyMap(), emptyMap(),
+        ).isEmpty())
     }
 
     private fun watchNextRow(id: Long, providerId: String, type: Int?, channelId: String? = null) =

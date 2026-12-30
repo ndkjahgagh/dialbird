@@ -29,6 +29,34 @@ import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 
+internal fun toTextCue(cue: Cue, bitmapId: Long?): TextCue = TextCue(
+    bitmapId = bitmapId,
+    text = cue.text?.toString().orEmpty(),
+    line = cue.line.takeIf { it != Cue.DIMEN_UNSET },
+    position = cue.position.takeIf { it != Cue.DIMEN_UNSET },
+    size = cue.size.takeIf { it != Cue.DIMEN_UNSET },
+    lineType = cue.lineType.takeIf { it != Cue.TYPE_UNSET },
+    lineAnchor = cue.lineAnchor.takeIf { it != Cue.TYPE_UNSET },
+    positionAnchor = cue.positionAnchor.takeIf { it != Cue.TYPE_UNSET },
+    textAlignment = cue.textAlignment?.name,
+    multiRowAlignment = cue.multiRowAlignment?.name,
+    verticalType = cue.verticalType.takeIf { it != Cue.TYPE_UNSET },
+)
+
+internal fun TextCue.toMedia3TextCue(): Cue = Cue.Builder()
+    .setText(text)
+    .apply {
+        this@toMedia3TextCue.line?.let { setLine(it, this@toMedia3TextCue.lineType ?: Cue.LINE_TYPE_FRACTION) }
+        this@toMedia3TextCue.lineAnchor?.let { setLineAnchor(it) }
+        this@toMedia3TextCue.position?.let { setPosition(it) }
+        this@toMedia3TextCue.positionAnchor?.let { setPositionAnchor(it) }
+        this@toMedia3TextCue.size?.let { setSize(it) }
+        this@toMedia3TextCue.verticalType?.let { setVerticalType(it) }
+        this@toMedia3TextCue.textAlignment?.let { setTextAlignment(android.text.Layout.Alignment.valueOf(it)) }
+        this@toMedia3TextCue.multiRowAlignment?.let { setMultiRowAlignment(android.text.Layout.Alignment.valueOf(it)) }
+    }
+    .build()
+
 /** Small FIFO of bitmap payloads for the shared presentation queue. Guarded by the bridge lock. */
 internal class SubtitleBitmapHistory<T : Any>(
     private val maxPixels: Long = 2 * PgsMergeSubtitleParserFactory.MAX_MERGED_PIXELS,
@@ -506,14 +534,6 @@ class AndroidMedia3PlaybackEngine(
             mainHandler.post(block)
         }
     }
-
-    private fun toTextCue(cue: Cue, bitmapId: Long?): TextCue = TextCue(
-        bitmapId = bitmapId,
-        text = cue.text?.toString().orEmpty(),
-        line = cue.line.takeIf { it != Cue.DIMEN_UNSET },
-        position = cue.position.takeIf { it != Cue.DIMEN_UNSET },
-        size = cue.size.takeIf { it != Cue.DIMEN_UNSET },
-    )
 
     private fun toSlotPlaybackStatus(playbackState: Int, hasError: Boolean): SlotPlaybackStatus = when {
         hasError -> SlotPlaybackStatus.ERROR

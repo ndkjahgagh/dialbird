@@ -137,6 +137,36 @@ class LinuxLgplScriptsTest(unittest.TestCase):
         rc = provisioner.main(["--pin", str(self.pin_path), "--output-dir", str(out_dir), "--from-portable", str(self.portable_tar)])
         self.assertEqual(rc, 0)
         self.assertFalse(rogue.exists())
+        self.assertEqual(next(self.root.glob(".dialbird-previous-*/libraries/libstale.so.9")).read_bytes(), b"stale")
+
+    def test_custom_output_preserves_unrelated_files_and_directories(self):
+        dest = self.root / "custom"
+        child = dest / "unrelated"
+        child.mkdir(parents=True)
+        for sentinel in (dest / "notes.txt", child / "keep.txt", dest / "libother.so.1"):
+            sentinel.write_bytes(b"preserve")
+        args = ["--pin", str(self.pin_path), "--output-dir", str(dest), "--from-portable", str(self.portable_tar)]
+        self.assertEqual(provisioner.main(args), provisioner.EXIT_VERIFICATION_ERROR)
+        for sentinel in (dest / "notes.txt", child / "keep.txt", dest / "libother.so.1"):
+            self.assertEqual(sentinel.read_bytes(), b"preserve")
+        self.assertFalse((dest / "libmpv.so.2").exists())
+
+    def test_linked_output_is_never_treated_as_a_cache(self):
+        dest = self.root / "target"
+        linked = self.root / "linked"
+        provisioner.provision_from_portable(self.pin, self.portable_tar, dest)
+        try:
+            linked.symlink_to(dest, target_is_directory=True)
+        except OSError as exc:
+            if sys.platform != "win32" or not hasattr(Path, "is_junction"):
+                self.skipTest(f"Cannot create test symlink: {exc}")
+            # Unprivileged Windows builders can create directory junctions.
+            import _winapi
+            _winapi.CreateJunction(str(dest), str(linked))
+        self.assertFalse(provisioner.is_output_dir_verified(self.pin, linked, ()))
+        with self.assertRaisesRegex(ValueError, "linked output"):
+            provisioner.provision_from_portable(self.pin, self.portable_tar, linked)
+        self.assertEqual((dest / "libmpv.so.2").read_bytes(), self.mpv_bytes)
 
     def test_provision_rejects_gpl_tainted_libmpv_and_hash_mismatch(self):
         bad_mpv = self.mpv_bytes.replace(b"-Dgpl=false", b"-Dgpl=true ")
@@ -185,6 +215,23 @@ class LinuxLgplScriptsTest(unittest.TestCase):
                 recipe_text,
                 f"Missing pinned SHA-256 for {archive['filename']} in build_linux_lgpl_mpv.sh",
             )
+
+    def test_new_recipe_needs_a_separately_reviewed_inventory(self):
+        current_recipe = (SCRIPT_DIR / "build_linux_lgpl_mpv.sh").read_bytes()
+        fresh = self.root / "new-build.zip"
+        destination = self.root / "new-release.zip"
+        with zipfile.ZipFile(self.sources_zip) as zin, zipfile.ZipFile(fresh, "w") as zout:
+            for name in zin.namelist():
+                zout.writestr(name, current_recipe if name == "build_linux_lgpl_mpv.sh" else zin.read(name))
+        with self.assertRaisesRegex(ValueError, "build recipe hash mismatch"):
+            restamper.restamp_linux_sources(fresh, destination, "3.9.0", pin_path=self.pin_path)
+        self.assertFalse(destination.exists())
+        reviewed = self.root / "new-reviewed-pin.json"
+        self.pin["build_recipe"]["sha256"] = _sha256(current_recipe)
+        reviewed.write_text(json.dumps(self.pin), encoding="utf-8")
+        restamper.restamp_linux_sources(fresh, destination, "3.9.0", pin_path=reviewed)
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(archive.read("build_linux_lgpl_mpv.sh"), current_recipe)
 
     def test_restamp_linux_sources_updates_version_and_passes_verify_sources(self):
         dst_zip = self.root / "DialbirdDesktop-3.9.0-linux-x86_64-lgpl-sources.zip"

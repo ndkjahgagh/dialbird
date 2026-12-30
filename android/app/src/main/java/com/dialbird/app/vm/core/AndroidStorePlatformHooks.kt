@@ -133,6 +133,7 @@ class AndroidTvHomeHook(
         channelsByIdOverride: Map<String, ChannelEntity>?,
         channelsByFeedKey: Map<String, List<ChannelEntity>>?,
         channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+        canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
     ) {
         TvHomeChannelPublisher.publishWatchNext(
             context = app,
@@ -144,6 +145,7 @@ class AndroidTvHomeHook(
             channelsByIdOverride = channelsByIdOverride,
             channelsByFeedKey = channelsByFeedKey,
             channelsByNormTitle = channelsByNormTitle,
+            canPublishDownload = canPublishDownload,
         )
     }
 }
@@ -586,7 +588,7 @@ class AndroidVodDownloadPlatformHost(
             com.dialbird.app.vm.VodTransferRegistry(
                 CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
             ).also { registry ->
-                VodDownloadService.registerTimeoutListener { _, _ -> registry.timeoutHandler?.invoke() }
+                VodDownloadService.registerTimeoutListener { _, _ -> registry.handleServiceTimeout() }
             }
         }
     }

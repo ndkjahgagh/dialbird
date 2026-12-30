@@ -18,6 +18,7 @@ COMPONENTS = {**INVENTORY["lgpl_components"], "libmpv-android-lgpl": {
     "upstream": RECIPE["recipe_repo"], "revision": RECIPE["recipe_commit"],
 }}
 SCRIPTS = ("scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl.ps1",
+           "scripts/gpl-prohibited-markers.json",
            "scripts/publish-armv7-generation.py", "scripts/armv7-dovi.Cargo.lock",
            "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/android_lgpl_sources.py",
            "app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json",

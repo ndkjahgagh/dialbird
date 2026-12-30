@@ -8,6 +8,28 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class VideoOutputGuardTest {
+    @Test fun readyTileKeepsFirstFrameDeadlineAcrossBufferingAndSuspendsWhileHidden() {
+        val window = TileStartupWindow(0L, 8_000L)
+        assertEquals(TileStartupWindow.Action.RECHECK, window.poll(1_000L, true))
+        assertEquals(TileStartupWindow.Action.RECHECK, window.poll(7_000L, true))
+        assertEquals(TileStartupWindow.Action.RECHECK, window.poll(69_000L, true, visible = false))
+        assertEquals(TileStartupWindow.Action.RECHECK, window.poll(70_000L, true))
+        assertEquals(TileStartupWindow.Action.RECHECK, window.poll(77_999L, true))
+        assertEquals(TileStartupWindow.Action.ESCALATE, window.poll(78_000L, true))
+    }
+
+    @Test fun advancingClosingAudioDoesNotTriggerDecoderRestart() {
+        fun afterTwelveSeconds(live: Boolean, start: Long, advances: Boolean): Action {
+            val guard = VideoOutputGuard()
+            guard.sample(0L, 77L, true, live, start, 300_000L)
+            return guard.sample(12_000L, 77L, true, live, start + if (advances) 12_000L else 0L, 300_000L)
+        }
+        assertEquals(Action.NONE, afterTwelveSeconds(false, 265_000L, true))
+        assertEquals(Action.RESTART, afterTwelveSeconds(false, 265_000L, false))
+        assertEquals(Action.RESTART, afterTwelveSeconds(true, 265_000L, true))
+        assertEquals(Action.RESTART, afterTwelveSeconds(false, 100_000L, true))
+    }
+
     @Test
     fun retryBelongsOnlyToTheFrozenTileAndRepeatedFreezeIsTerminal() {
         val frozen = VideoOutputGuard()

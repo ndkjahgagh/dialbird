@@ -63,7 +63,17 @@ class CastRemoteControlsTest {
         assertFalse(DialbirdCastController.canSeekMedia(true, 50_000L, true, true))
         assertFalse(DialbirdCastController.canSeekMedia(false, 50_000L, false, true))
         assertFalse(DialbirdCastController.canSeekMedia(false, 50_000L, true, false))
-        val vod = CastSessionUiState(connectionState = CastConnectionState.CONNECTED, isLive = false, canSeek = true)
+        val vod = CastSessionUiState(
+            connectionState = CastConnectionState.CONNECTED, isLive = false, canSeek = true, hasActiveMedia = true,
+            activeTitle = "Movie", activeSubtitle = "Part 1", activeArtworkUrl = "art",
+        )
+        val finished = vod.withoutFinishedMedia()
+        assertTrue(finished.isConnected)
+        assertFalse(finished.hasActiveMedia)
+        assertFalse(finished.allowsCastSeeking)
+        assertEquals("", finished.activeTitle)
+        assertEquals("", finished.activeSubtitle)
+        assertEquals("", finished.activeArtworkUrl)
         assertTrue(vod.allowsCastSeeking)
         assertFalse(vod.copy(isLive = true).allowsCastSeeking)
         assertFalse(vod.copy(canSeek = false).allowsCastSeeking)

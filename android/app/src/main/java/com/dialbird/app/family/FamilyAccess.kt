@@ -29,6 +29,12 @@ internal class FamilySession : ViewModel() {
     // Configuration changes retain the gate result. Process death, task removal or a
     // fresh intent in another task cannot use an extra or saved state to grant access.
     var adult = false
+    // The gate also protects Choices, PIN setup and Manage before opening the main app.
+    var gateAuthorized = false
+    var checkingPin = false
+    val requiresTimeout get() = adult || gateAuthorized || checkingPin
+
+    fun canManage(now: Long): Boolean = gateAuthorized && !stale(now)
     var pendingLaunch = false
     var stoppedAt: Long? = null
 

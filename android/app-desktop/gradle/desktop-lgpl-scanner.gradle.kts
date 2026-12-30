@@ -464,26 +464,61 @@ fun finalizeStagedLinuxMpvDir(dir: File, pinned: Boolean) {
     runLinuxNativeClosure("--verify", dir.absolutePath)
 }
 
+fun relocatedMacDependency(dir: File, aliases: Map<String, String>, dep: String): String {
+    if (dep.startsWith("/System/") || dep.startsWith("/usr/lib/")) return dep
+    val target = aliases[dep.substringAfterLast('/')]?.let { File(dir, it) }
+    if (target == null || !target.isFile || Files.isSymbolicLink(target.toPath())) {
+        throw GradleException("REFUSING TO PACKAGE: unstaged non-system dependency $dep in $dir")
+    }
+    return "@loader_path/${target.name}"
+}
+
+val checkMacMpvRelocation = tasks.register("checkMacMpvRelocation") {
+    group = "verification"
+    description = "Checks a flat macOS library closure with nested and renamed dependencies."
+    doLast {
+        val dir = temporaryDir
+        val leaf = "libcodec.1.dylib"
+        val aliases = mapOf(leaf to leaf, "libcodec.dylib" to leaf)
+        val target = File(dir, leaf)
+        target.writeText("fixture")
+        val flat = "@loader_path/$leaf"
+        check(relocatedMacDependency(dir, aliases, flat) == flat)
+        check(relocatedMacDependency(dir, aliases, "@loader_path/lib/libcodec.dylib") == flat)
+        check(relocatedMacDependency(dir, aliases, "@rpath/$leaf") == flat)
+        val system = "/usr/lib/libSystem.B.dylib"
+        check(relocatedMacDependency(dir, aliases, system) == system)
+        check(runCatching { relocatedMacDependency(dir, aliases, "@loader_path/absent.dylib") }.exceptionOrNull() is GradleException)
+        check(target.delete())
+        check(runCatching { relocatedMacDependency(dir, aliases, flat) }.exceptionOrNull() is GradleException)
+    }
+}
+tasks.named("check") { dependsOn(checkMacMpvRelocation) }
+
 fun finalizeStagedMacMpvDir(dir: File) {
     val initialDylibs = dir.listFiles { f -> f.isFile && f.name.endsWith(".dylib") && !Files.isSymbolicLink(f.toPath()) }
         ?.sortedBy { it.name }
         .orEmpty()
     if (initialDylibs.isEmpty()) return
 
-    val depRegex = Regex("""^\s+(\S+)\s+\(compatibility version""")
+    val depRegex = Regex("""^\s+(.+?)\s+\(compatibility version""")
     val canonicalDylibs = ArrayList<File>()
+    val stagedNames = mutableMapOf<String, String>()
     for (dylib in initialDylibs) {
         val idLines = runBoundedToolOutput(listOf("otool", "-D", dylib.absolutePath))
             ?: throw GradleException("otool -D failed for ${dylib.absolutePath}")
         val idPath = idLines.drop(1).firstOrNull { it.isNotBlank() }?.trim()
         val leafName = idPath?.substringAfterLast('/')?.takeIf { it.endsWith(".dylib") } ?: dylib.name
+        // Gradle flattens the discovered files. A dependency can name either
+        // the original file or its install ID, even if already loader-relative.
+        for (alias in setOf(dylib.name, leafName)) {
+            if (stagedNames.putIfAbsent(alias, leafName) != null) {
+                throw GradleException("REFUSING TO PACKAGE: ambiguous macOS dylib name $alias")
+            }
+        }
         val targetFile = if (leafName != dylib.name) {
             val renamed = File(dir, leafName)
-            if (!renamed.exists()) {
-                Files.move(dylib.toPath(), renamed.toPath())
-            } else {
-                dylib.delete()
-            }
+            Files.move(dylib.toPath(), renamed.toPath())
             renamed
         } else {
             dylib
@@ -492,7 +527,6 @@ fun finalizeStagedMacMpvDir(dir: File) {
         canonicalDylibs.add(targetFile)
     }
 
-    val stagedLeafNames = canonicalDylibs.map { it.name }.toSet()
     for (dylib in canonicalDylibs) {
         runBoundedToolOutput(listOf("install_name_tool", "-id", "@loader_path/${dylib.name}", dylib.absolutePath))
             ?: throw GradleException("install_name_tool -id failed for ${dylib.absolutePath}")
@@ -500,12 +534,9 @@ fun finalizeStagedMacMpvDir(dir: File) {
             ?: throw GradleException("otool -L failed for ${dylib.absolutePath}")
         for (line in depsLines.drop(1)) {
             val dep = depRegex.find(line)?.groupValues?.get(1) ?: continue
-            if (dep.startsWith("/System/") || dep.startsWith("/usr/lib/") || dep.startsWith("@loader_path/")) continue
-            val depLeaf = dep.substringAfterLast('/')
-            if (depLeaf !in stagedLeafNames) {
-                throw GradleException("REFUSING TO PACKAGE: macOS dylib ${dylib.name} references unstaged non-system dependency $dep")
-            }
-            runBoundedToolOutput(listOf("install_name_tool", "-change", dep, "@loader_path/$depLeaf", dylib.absolutePath))
+            val relocated = relocatedMacDependency(dir, stagedNames, dep)
+            if (dep == relocated) continue
+            runBoundedToolOutput(listOf("install_name_tool", "-change", dep, relocated, dylib.absolutePath))
                 ?: throw GradleException("install_name_tool -change failed for ${dylib.absolutePath} ($dep)")
         }
         runBoundedToolOutput(listOf("codesign", "-f", "-s", "-", dylib.absolutePath))
@@ -517,7 +548,7 @@ fun finalizeStagedMacMpvDir(dir: File) {
             ?: throw GradleException("Post-relocation otool -L failed for ${dylib.absolutePath}")
         for (line in verifyLines.drop(1)) {
             val dep = depRegex.find(line)?.groupValues?.get(1) ?: continue
-            if (!dep.startsWith("/System/") && !dep.startsWith("/usr/lib/") && !dep.startsWith("@loader_path/")) {
+            if (relocatedMacDependency(dir, stagedNames, dep) != dep) {
                 throw GradleException("REFUSING TO PACKAGE: Non-relocatable dependency '$dep' remains in ${dylib.name}")
             }
         }

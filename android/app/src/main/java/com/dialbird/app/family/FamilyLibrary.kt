@@ -81,7 +81,7 @@ fun FamilyLibrary(onPlayDemo: () -> Unit, onAdultAction: () -> Unit, onPrivacy: 
 
 // This composable is mounted only after the host has verified the adult action.
 @Composable
-fun ManageFamilyLibrary(onDone: () -> Unit) {
+fun ManageFamilyLibrary(canManage: () -> Boolean = { true }, onDone: () -> Unit) {
     BackHandler { onDone() }
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -110,7 +110,7 @@ fun ManageFamilyLibrary(onDone: () -> Unit) {
     LaunchedEffect(context) { change(0) { FamilyMedia.list(context) } }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val uri = result.data?.data
-        if (result.resultCode == Activity.RESULT_OK && uri != null) {
+        if (result.resultCode == Activity.RESULT_OK && uri != null && canManage()) {
             scope.launch { change(R.string.family_lib_added) { FamilyMedia.add(context, uri) } }
         }
     }

@@ -63,7 +63,12 @@ private fun needsEntryFocus(): Boolean {
 }
 
 @Composable
-internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: () -> Unit) {
+internal fun FamilyEntry(
+    startInLibrary: Boolean,
+    onOpen: () -> Unit,
+    onExit: () -> Unit,
+    session: FamilySession? = null,
+) {
     val palette = LocalDialbirdColors.current
     val context = LocalContext.current.applicationContext
     val prefs = remember { context.getSharedPreferences("family_access", Context.MODE_PRIVATE) }
@@ -100,6 +105,7 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun child() {
+        session?.gateAuthorized = false
         confirmation = ""
         page = Page.LIBRARY
     }
@@ -162,7 +168,10 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
             onCancel = { child() },
         )
         Page.DENIED -> FamilyVerificationFailed { child() }
-        Page.MANAGE -> ManageFamilyLibrary(onDone = { child() })
+        Page.MANAGE -> ManageFamilyLibrary(
+            canManage = { session?.canManage(android.os.SystemClock.elapsedRealtime()) != false },
+            onDone = { child() },
+        )
         Page.DEMO -> OfflineFamilyDemo(onExit = { back() })
         Page.PRIVACY -> FamilyPrivacy(onDismiss = { back() })
         else -> key(page) {
@@ -183,7 +192,10 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
                             prefs.edit { putBoolean("offline_library", true) }
                             child()
                         }
-                        AgeResult.ADULT -> page = Page.CHOICES
+                        AgeResult.ADULT -> {
+                            session?.gateAuthorized = true
+                            page = Page.CHOICES
+                        }
                     }
                     return
                 }
@@ -202,10 +214,12 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
                     return
                 }
                 busy = true
+                session?.checkingPin = true
                 scope.launch {
                     try {
                         when (lock.check(digits, enrolling = thisPage == Page.CONFIRM)) {
                             PinResult.GRANTED -> {
+                                session?.gateAuthorized = true
                                 confirmation = ""
                                 page = if (thisPage == Page.CONFIRM) Page.MANAGE else Page.CHOICES
                             }
@@ -218,6 +232,7 @@ internal fun FamilyEntry(startInLibrary: Boolean, onOpen: () -> Unit, onExit: ()
                     } catch (_: Exception) {
                         error = R.string.fam_error
                     } finally {
+                        session?.checkingPin = false
                         busy = false
                     }
                 }

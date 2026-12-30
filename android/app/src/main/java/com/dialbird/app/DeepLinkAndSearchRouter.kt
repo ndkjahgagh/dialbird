@@ -488,23 +488,7 @@ internal class DeepLinkAndSearchRouter(
                 }
             }
 
-            if (readyState.showOnDemandTab) {
-                if (readyState.enabledModules.plex && readyState.plex.isConfigured) {
-                    vm.selectSection(NavSection.VOD_LIBRARY)
-                    vm.searchPlex(q)
-                    return@launch
-                }
-                if (readyState.enabledModules.jellyfin && readyState.jellyfin.isConfigured) {
-                    vm.selectSection(NavSection.VOD_LIBRARY)
-                    vm.updateJellyfinSearchQuery(q)
-                    return@launch
-                }
-                if (readyState.enabledModules.iptvVod && readyState.iptvVodEnabled) {
-                    vm.selectSection(NavSection.VOD_LIBRARY)
-                    vm.updateIptvVodSearchQuery(q)
-                    return@launch
-                }
-            }
+            if (vm.store.openOnDemandSearch(q)) return@launch
 
             if (isTvDevice) {
                 vm.store.openChannelSearch(q)

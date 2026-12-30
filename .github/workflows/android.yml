@@ -199,12 +199,16 @@ jobs:
           persist-credentials: false
 
       - name: Android release publication regression (PowerShell 7)
-        run: ./scripts/Test-PublishVerifiedRelease.ps1
+        run: |
+          ./scripts/Test-PublishVerifiedRelease.ps1
+          ../windows/scripts/Test-WindowsPackaging.ps1
 
       - name: Android release publication regression (Windows PowerShell 5.1)
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/Test-PublishVerifiedRelease.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File ../windows/scripts/Test-WindowsPackaging.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache pinned Windows LGPL libmpv

@@ -18,15 +18,20 @@ import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.recording.StreamCapacity
 
 /** Count only consecutive samples with a selected video track and enough buffered media. */
-internal class TileStartupWindow(private val startedMs: Long, private val timeoutMs: Long) {
+internal class TileStartupWindow(private var startedMs: Long, private val timeoutMs: Long) {
     enum class Action { RECHECK, STOP, ESCALATE }
     private var readySinceMs: Long? = null
 
-    fun poll(nowMs: Long, ready: Boolean): Action {
+    fun poll(nowMs: Long, ready: Boolean, visible: Boolean = true): Action {
+        if (!visible) {
+            readySinceMs = null
+            startedMs = nowMs
+            return Action.RECHECK
+        }
         if (!ready) readySinceMs = null
         if (ready && readySinceMs == null) readySinceMs = nowMs
         if (ready && nowMs - checkNotNull(readySinceMs) >= timeoutMs) return Action.ESCALATE
-        if (nowMs - startedMs >= 60_000L + timeoutMs) return Action.STOP
+        if (!ready && nowMs - startedMs >= 60_000L + timeoutMs) return Action.STOP
         return Action.RECHECK
     }
 }
@@ -403,7 +408,7 @@ internal object SlotWatchdogController {
     }
 
     /**
-     * `M128`: Bounded watchdog for Multi-View tiles stuck in `STATE_BUFFERING` with buffered
+     * `M128`: Bounded watchdog for Multi-View tiles in BUFFERING or READY with buffered
      * video data and no rendered first frame (e.g., a silently wedged HW decoder after `prepare()`
      * or `rebindTileOutput()`), escalating to software decoding instead of spinning for 10 minutes.
      */
@@ -431,10 +436,13 @@ internal object SlotWatchdogController {
                 if (isPoolReleased() || !isSlotCurrent(index, slot) || slot.released ||
                     !slot.isMultiViewMode || slot.prepGen != gen || slot.firstFrameRendered) return
                 val player = slot.player
-                if (!player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) return
+                if (player.playbackState != Player.STATE_BUFFERING && player.playbackState != Player.STATE_READY) return
+                val view = validTileView(slot)
+                val visible = view != null && view.width > 0 && view.height > 0 && player.playWhenReady &&
+                    player.surfaceSize.width != 0 && player.surfaceSize.height != 0
                 val ready = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
                     player.totalBufferedDuration >= 1_000L
-                when (window.poll(SystemClock.elapsedRealtime(), ready)) {
+                when (window.poll(SystemClock.elapsedRealtime(), ready, visible)) {
                     TileStartupWindow.Action.STOP -> return
                     TileStartupWindow.Action.RECHECK -> {
                         slot.tileNoFrameRunnable = this
@@ -635,7 +643,11 @@ internal object SlotWatchdogController {
                 } else {
                     combinedToken?.takeIf { it > 0 || slot.videoOutputGuard.attemptedRestart }
                 }
-                val action = slot.videoOutputGuard.sample(nowMs, count, eligible)
+                val action = slot.videoOutputGuard.sample(
+                    nowMs, count, eligible,
+                    isLive = slot.isLiveStream || slot.isMultiViewMode, positionMs = player.currentPosition,
+                    durationMs = player.duration,
+                )
                 if (action == VideoOutputGuard.Action.NONE) {
                     val pollDelayMs = if (slot.isMultiViewMode) 1_000L else 2_000L
                     mainHandler.postDelayed(this, pollDelayMs)
