@@ -117,7 +117,8 @@ class AdaptiveDialogWindowTest {
         field.assertIsDisplayed().performTextReplacement(url)
         compose.onNodeWithText(error).assertDoesNotExist()
         save.performScrollTo().assertIsDisplayed().performClick()
-        compose.waitUntil(5_000) { dismissed }
+        // The asynchronous validator calls onDismiss on the UI thread.
+        compose.waitUntil(5_000) { compose.runOnIdle { dismissed } }
         compose.runOnIdle { assertEquals(listOf(url), saved) }
     }
 

@@ -64,7 +64,6 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -574,11 +573,11 @@ class Patch390CoreVmSuiteTest {
 
     @Test
     fun rd17_setHideUnstartedEpisodeSpoilersRepublishesWatchNext() {
-        val watchNextPublishes = AtomicInteger(0)
+        // Publish the count and its payload together. An independent counter can
+        // become visible while the background callback is still mapping the keys.
         val lastPublishedKeys = CopyOnWriteArrayList<List<String>>()
         val plexPlatform = object : PlexPlatform {
             override fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig, activeBaseUrl: String) {
-                watchNextPublishes.incrementAndGet()
                 lastPublishedKeys.add(items.map { it.ratingKey })
             }
         }
@@ -625,21 +624,22 @@ class Patch390CoreVmSuiteTest {
             store.setHideUnstartedEpisodeSpoilers(true)
             assertTrue(
                 "Enabling hideUnstartedEpisodeSpoilers must republish Watch Next",
-                awaitCondition { watchNextPublishes.get() == 1 },
+                awaitCondition { lastPublishedKeys.size == 1 },
             )
             assertEquals(listOf("ep-99"), lastPublishedKeys.last())
 
             // Setting the same value again must be a no-op.
             store.setHideUnstartedEpisodeSpoilers(true)
             delay(80L)
-            assertEquals(1, watchNextPublishes.get())
+            assertEquals(1, lastPublishedKeys.size)
 
             // Toggling back off must republish Watch Next again.
             store.setHideUnstartedEpisodeSpoilers(false)
             assertTrue(
                 "Disabling hideUnstartedEpisodeSpoilers must republish Watch Next",
-                awaitCondition { watchNextPublishes.get() == 2 },
+                awaitCondition { lastPublishedKeys.size == 2 },
             )
+            assertEquals(listOf("ep-99"), lastPublishedKeys.last())
         }
     }
 }
