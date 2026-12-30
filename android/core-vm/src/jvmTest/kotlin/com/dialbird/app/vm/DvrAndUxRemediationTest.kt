@@ -36,6 +36,7 @@ import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
+import com.dialbird.app.vm.dvr.removeObsoleteRecordingProgress
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.KeyTokenStrings
@@ -375,6 +376,18 @@ class DvrAndUxRemediationTest {
                     profileId = "prof_other",
                 ),
             )
+            val retained = recItem.copy(status = Recording.PARTIAL)
+            db.recordingDao().upsert(retained)
+            assertNull(db.removeObsoleteRecordingProgress(recItem.copy(status = Recording.SCHEDULED)))
+            assertEquals(20_000L, db.playbackProgressDao().getByKey(progKey, "prof_other")?.positionMs)
+            // List-only removal of the external prefix changes both profiles' playback offsets.
+            val split = retained.copy(safDocumentUri = "content://disconnected/first.ts")
+            val cleared = checkNotNull(db.removeObsoleteRecordingProgress(split))
+            assertEquals(setOf("prof_other", UserProfileEntity.DEFAULT_ID), cleared.map { it.profileId }.toSet())
+            assertNull(db.playbackProgressDao().getByKey(progKey, UserProfileEntity.DEFAULT_ID))
+            assertNull(db.playbackProgressDao().getByKey(progKey, "prof_other"))
+            db.recordingDao().deleteIdle(retained.id)
+            cleared.forEach { db.playbackProgressDao().upsert(it) }
             created.removeRecording(recItem)
             withTimeout(5_000) {
                 while (db.playbackProgressDao().getByKey(progKey, "prof_other") != null) delay(10)

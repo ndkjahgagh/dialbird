@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
@@ -35,6 +36,23 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+/**
+ * A recovered schedule retains its original timeline when only future capture is cancelled.
+ * Detaching an inaccessible external prefix from a split recording changes the timeline,
+ * so its old resume positions must still be cleared. Null suppresses sync tombstones.
+ */
+internal suspend fun DialbirdDatabase.removeObsoleteRecordingProgress(item: Recording): List<PlaybackProgressEntity>? =
+    runInWriteTransaction {
+        if (item.status == Recording.SCHEDULED && recordingDao().find(item.id)?.status == Recording.PARTIAL) {
+            return@runInWriteTransaction null
+        }
+        val key = PlaybackProgressEntity.buildKey("recording", item.id)
+        val dao = playbackProgressDao()
+        val previous = dao.getAllAcrossProfiles().filter { it.itemKey == key }
+        dao.deleteByKeyAllProfiles(key)
+        previous
+    }
 
 /** Local DVR scheduling, removal, trash, padding/SAF prefs, and shared NAS library sync. */
 internal class LocalDvrDelegate(
@@ -514,19 +532,9 @@ internal class LocalDvrDelegate(
         }
     }
 
-    private suspend fun deleteRecordingProgressAllProfiles(recordingId: String) {
-        val itemKey = PlaybackProgressEntity.buildKey("recording", recordingId)
-        val deletedRows = ctx.db.runInWriteTransaction {
-            // Cancellation or a list-only removal can retain the playable part of a recording.
-            // Keep its progress (and avoid syncing a deletion) in the same database snapshot.
-            if (ctx.db.recordingDao().find(recordingId)?.status == Recording.PARTIAL) {
-                return@runInWriteTransaction null
-            }
-            val dao = ctx.db.playbackProgressDao()
-            val existing = dao.getAllAcrossProfiles().filter { it.itemKey == itemKey }
-            dao.deleteByKeyAllProfiles(itemKey)
-            existing
-        } ?: return
+    private suspend fun deleteRecordingProgressAllProfiles(item: Recording) {
+        val deletedRows = ctx.db.removeObsoleteRecordingProgress(item) ?: return
+        val itemKey = PlaybackProgressEntity.buildKey("recording", item.id)
         val activeProfileId = ctx.ui.value.activeProfile.id
         var recordedActive = false
         for (row in deletedRows) {
@@ -548,7 +556,7 @@ internal class LocalDvrDelegate(
             when (val res = ctx.platform.removeRecording(item, forceRemoveRowOnly = false)) {
                 is RecordingRemoveResult.Removed -> {
                     withContext(ctx.ioDispatcher) {
-                        deleteRecordingProgressAllProfiles(item.id)
+                        deleteRecordingProgressAllProfiles(item)
                     }
                 }
                 is RecordingRemoveResult.BlockedActive -> {
@@ -588,7 +596,7 @@ internal class LocalDvrDelegate(
             val res = ctx.platform.removeRecording(pending.recording, forceRemoveRowOnly = true)
             if (res is RecordingRemoveResult.Removed) {
                 withContext(ctx.ioDispatcher) {
-                    deleteRecordingProgressAllProfiles(pending.recording.id)
+                    deleteRecordingProgressAllProfiles(pending.recording)
                 }
             } else if (res is RecordingRemoveResult.BlockedActive) {
                 ctx.showToast(ctx.str(VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE))
