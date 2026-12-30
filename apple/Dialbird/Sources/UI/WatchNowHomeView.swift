@@ -673,7 +673,7 @@ struct WatchNowHomeView: View {
     private func unifiedContinueWatchingCard(_ item: UnifiedContinueWatchingItem) -> some View {
         let pct = min(1.0, max(0.0, Double(item.completionPercent) / 100.0))
         let copyGroup = model.catalogSlice.unifiedWorkCopyGroups.first { group in
-            group.copies.contains { $0.underlyingItem?.key == item.key || $0.itemId == item.itemId }
+            group.copies.contains { $0.underlyingItem?.key == item.key || $0.copyKey == item.key }
         }
         DialbirdSurfaceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {

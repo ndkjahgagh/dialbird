@@ -12,40 +12,39 @@ final class Wave3BAppleRemediationTests: XCTestCase {
 
     // MARK: - P05: Plex Detail Stream Selection Policy
 
-    func testP05UntouchedPlexDetailSelectionHighlightsDefaultWithoutMutatingOverride() {
-        func makeStream(id: Int64, type: Int32, selected: Bool, lang: String, title: String) -> PlexMediaStream {
-            PlexMediaStream(
-                id: id,
-                streamType: type,
-                codec: type == 2 ? "eac3" : "srt",
-                displayTitle: title,
-                extendedDisplayTitle: title,
-                language: lang,
-                languageCode: lang,
-                selected: selected,
-                default: selected,
-                forced: false,
-                key: "",
-                channels: type == 2 ? 6 : 0,
-                bitDepth: 0,
-                profile: "",
-                dolbyVisionProfile: nil,
-                dolbyVisionBlPresent: false,
-                dolbyVisionElPresent: false,
-                dolbyVisionRpuPresent: false,
-                colorTransfer: "",
-                colorSpace: "",
-                index: nil,
-                hearingImpaired: false,
-                title: title,
-                languageTag: lang
-            )
+    func testP05UntouchedPlexDetailSelectionHighlightsDefaultWithoutMutatingOverride() throws {
+        let json = """
+        {
+          "MediaContainer": {
+            "Metadata": [
+              {
+                "ratingKey": "42",
+                "key": "/library/metadata/42",
+                "type": "movie",
+                "title": "Movie",
+                "Media": [
+                  {
+                    "id": 1,
+                    "Part": [
+                      {
+                        "id": 10,
+                        "key": "/library/parts/10/a.mkv",
+                        "Stream": [
+                          {"id": 101, "streamType": 2, "codec": "eac3", "displayTitle": "English Stereo", "language": "English", "languageCode": "eng", "selected": false, "default": false, "channels": 2},
+                          {"id": 102, "streamType": 2, "codec": "eac3", "displayTitle": "English 5.1", "language": "English", "languageCode": "eng", "selected": true, "default": true, "channels": 6}
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
         }
-
-        let audioStreams = [
-            makeStream(id: 101, type: 2, selected: false, lang: "en", title: "English Stereo"),
-            makeStream(id: 102, type: 2, selected: true, lang: "en", title: "English 5.1"),
-        ]
+        """
+        let movie = try XCTUnwrap(PlexClient.Companion.shared.parseMetadataListResponse(rawJson: json).first)
+        let audioStreams = try XCTUnwrap(movie.primaryPart?.streams.filter { $0.isAudio })
+        XCTAssertEqual(audioStreams.map(\.id), [101, 102])
         // Untouched explicitAudioId remains nil, while visually highlighting the server-selected default.
         let explicitAudioId: Int64? = nil
         XCTAssertEqual(
@@ -380,7 +379,7 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             errorCode: .none,
             errorMessage: nil,
             prepGen: 1,
-            currentStreamUrl: "https://media.example/video.m3u8",
+            currentStreamUrl: "https://example.invalid/video.m3u8",
             preferExtensionAudio: false,
             hasMediaItem: true,
             hasMediaSession: true,
