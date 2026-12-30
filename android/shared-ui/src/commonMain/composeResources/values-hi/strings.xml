@@ -1305,7 +1305,6 @@
     <string name="recordings_auto_dvr_subtitle">अपनी टीमों, कीवर्ड या चैनलों से मेल खाने वाले आगामी मैच और शो स्वतः शेड्यूल करें।</string>
     <string name="recordings_auto_dvr_my_teams">मेरी टीमें ऑटो-रिकॉर्ड करें</string>
     <string name="recordings_auto_dvr_add_rule">नियम जोड़ें</string>
-    <string name="recordings_auto_dvr_empty">अभी कोई ऑटो-रिकॉर्ड नियम नहीं है। अपनी पसंदीदा टीमें जोड़ें या कस्टम नियम बनाएं।</string>
     <string name="recordings_auto_dvr_dialog_title">ऑटो-रिकॉर्ड नियम जोड़ें</string>
     <string name="recordings_auto_dvr_type_label">नियम प्रकार</string>
     <string name="recordings_auto_dvr_type_team">टीम</string>
@@ -2405,4 +2404,12 @@
     <string name="settings_network_diagnostics_title">नेटवर्क जाँच</string>
     <string name="settings_network_diagnostics_subtitle">सेवा प्रदाता, DNS सेटिंग, कनेक्शन की गति और चैनलों की स्थिरता जाँचें।</string>
     <string name="settings_title_optimizer_reset_confirm">क्या आप शब्दों और टैग की अपनी सूची की जगह डिफ़ॉल्ट सूची इस्तेमाल करना चाहते हैं? आपके बदलाव मिट जाएँगे।</string>
+    <string name="plex_subtitles_use_saved">सहेजा गया विकल्प इस्तेमाल करें</string>
+    <string name="settings_vacuum_memory_caution">मेमोरी कम है। डेटाबेस को छोटा करने से प्लेबैक धीमा हो सकता है। जारी रखें?</string>
+    <string name="player_skip_recap">सारांश छोड़ें</string>
+    <string name="player_skip_preview">झलक छोड़ें</string>
+    <string name="player_skip_commercial">विज्ञापन छोड़ें</string>
+    <string name="player_skip_segment">खंड छोड़ें</string>
+    <string name="guide_filters_count">फ़िल्टर (%1$d)</string>
+    <string name="nav_recordings_compact">रिकॉर्ड</string>
 </resources>

@@ -1282,7 +1282,6 @@
     <string name="recordings_auto_dvr_subtitle">自动预约符合您关注球队、关键词或频道的即将播出比赛和节目。</string>
     <string name="recordings_auto_dvr_my_teams">自动录制我的球队</string>
     <string name="recordings_auto_dvr_add_rule">添加规则</string>
-    <string name="recordings_auto_dvr_empty">尚无自动录制规则。添加您喜欢的球队或创建自定义规则。</string>
     <string name="recordings_auto_dvr_dialog_title">添加自动录制规则</string>
     <string name="recordings_auto_dvr_type_label">规则类型</string>
     <string name="recordings_auto_dvr_type_team">球队</string>
@@ -2369,4 +2368,12 @@
     <string name="settings_network_diagnostics_title">网络诊断</string>
     <string name="settings_network_diagnostics_subtitle">检查服务提供商、DNS 设置、连接速度和频道稳定性。</string>
     <string name="settings_title_optimizer_reset_confirm">要用默认列表替换自定义词语和标签列表吗？你所做的更改将丢失。</string>
+    <string name="plex_subtitles_use_saved">使用已保存的选择</string>
+    <string name="settings_vacuum_memory_caution">可用内存不足。压缩数据库可能导致播放变慢。要继续吗？</string>
+    <string name="player_skip_recap">跳过回顾</string>
+    <string name="player_skip_preview">跳过预告</string>
+    <string name="player_skip_commercial">跳过广告</string>
+    <string name="player_skip_segment">跳过片段</string>
+    <string name="guide_filters_count">筛选 (%1$d)</string>
+    <string name="nav_recordings_compact">录像</string>
 </resources>

@@ -14,6 +14,7 @@ import coil3.size.Precision
 import coil3.size.Size
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,11 +24,15 @@ import okhttp3.HttpUrl
 import okio.Path.Companion.toOkioPath
 import java.io.File
 
-open class JvmPlatformArtworkHost(
-    private val cacheRootDir: File? = null,
+open class JvmPlatformArtworkHost internal constructor(
+    private val cacheRootDir: File?,
+    cleanupDispatcher: CoroutineDispatcher,
+    private val retireDirectory: (File, File) -> Boolean,
 ) : PlatformArtworkHost {
+    constructor(cacheRootDir: File? = null) : this(cacheRootDir, Dispatchers.IO, File::renameTo)
+
     private val cacheLock = Any()
-    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cleanupScope = CoroutineScope(SupervisorJob() + cleanupDispatcher)
 
     @Volatile
     private var defaultLoaderRef: ImageLoader? = null
@@ -42,6 +47,7 @@ open class JvmPlatformArtworkHost(
     private var jellyfinCacheDirRef: File? = null
 
     private var jellyfinCacheGeneration: Long = 0L
+    private val retiring = mutableSetOf<File>()
 
     companion object {
         private const val JELLYFIN_CACHE_DIR_NAME = "jellyfin_image_cache_v2"
@@ -76,13 +82,21 @@ open class JvmPlatformArtworkHost(
     }
 
     private fun purgeDirectoryAsync(dir: File): Boolean {
+        if (dir in retiring) return false
         if (!dir.exists()) return true
         val parent = dir.parentFile ?: return false
         val staged = File(parent, "${dir.name}_purge_${System.nanoTime()}")
-        val renamed = dir.renameTo(staged)
+        val renamed = retireDirectory(dir, staged)
         val targetToDelete = if (renamed) staged else dir
+        // A failed rename leaves a deletion targeting the live path. Reserve it
+        // across shutdown/reconnect, even while the last file is being removed.
+        if (!renamed) retiring.add(dir)
         cleanupScope.launch {
             runCatching { targetToDelete.deleteRecursively() }
+        }.invokeOnCompletion {
+            if (!renamed) synchronized(cacheLock) {
+                if (!dir.exists()) retiring.remove(dir)
+            }
         }
         return renamed
     }
@@ -102,7 +116,12 @@ open class JvmPlatformArtworkHost(
     private fun sweepStalePurgeDirsAsync(base: File, keepDirName: String? = null) {
         cleanupScope.launch {
             runCatching {
-                base.listFiles()?.forEach { child ->
+                // A new generation is published under this same lock. Observe
+                // its owner together with the directory listing before deleting.
+                val candidates = synchronized(cacheLock) {
+                    base.listFiles()?.filterNot { it == jellyfinCacheDirRef }.orEmpty()
+                }
+                candidates.forEach { child ->
                     if (child.name == keepDirName || child == jellyfinCacheDirRef) return@forEach
                     if (child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_purge_") ||
                         child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_g")
@@ -151,11 +170,6 @@ open class JvmPlatformArtworkHost(
     override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader? {
         if (allowedOrigin == null) return null
         if (!StreamUrlResolver.isSafeHttpUrl(allowedOrigin.toString())) return null
-        val cur = jellyfinLoaderRef
-        val curOrigin = jellyfinOriginRef
-        if (cur != null && curOrigin != null && IptvHttpClient.sameOrigin(curOrigin, allowedOrigin)) {
-            return cur
-        }
         synchronized(cacheLock) {
             val lockedCur = jellyfinLoaderRef
             val lockedOrigin = jellyfinOriginRef
@@ -183,7 +197,9 @@ open class JvmPlatformArtworkHost(
                 }
             } else {
                 sweepStalePurgeDirsAsync(baseRoot, keepDirName = defaultCacheDir.name)
-                defaultCacheDir
+                if (defaultCacheDir in retiring) {
+                    File(baseRoot, "${JELLYFIN_CACHE_DIR_NAME}_g${++jellyfinCacheGeneration}_${System.nanoTime()}")
+                } else defaultCacheDir
             }
             val created = ImageLoader.Builder(PlatformContext.INSTANCE)
                 .components {

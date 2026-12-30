@@ -127,7 +127,7 @@ internal fun JellyfinConfigDialog(
                     serverUrl = it
                     serverScan.cancel()
                 },
-                enabled = !busy,
+                enabled = !busy && jellyfinState.quickConnectCode.isBlank(),
                 singleLine = true,
                 forceLtr = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),

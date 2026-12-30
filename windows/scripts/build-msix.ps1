@@ -107,7 +107,7 @@ if ($hasAllReleaseSourceParams) {
     if (-not (Test-Path -LiteralPath $ReleaseSourceMaterialsZip -PathType Leaf)) {
         throw "REFUSING TO PACKAGE: Companion Windows LGPL source materials archive not found: $ReleaseSourceMaterialsZip"
     }
-    $materialsFullPath = [System.IO.Path]::GetFullPath($ReleaseSourceMaterialsZip)
+    $materialsFullPath = (Get-Item -LiteralPath $ReleaseSourceMaterialsZip -Force).FullName
 }
 
 $hasAzureDlib = -not [string]::IsNullOrWhiteSpace($AzureSigningDlibPath)
@@ -155,6 +155,27 @@ if (-not $SkipTimestamp -and $signingModeCount -eq 1 -and -not $CreateTempSelfSi
 if ([string]::IsNullOrWhiteSpace($OutputMsixPath)) {
     $OutputMsixPath = Join-Path $distDir "DialbirdDesktop.msix"
 }
+
+# Resolve from the caller's PowerShell location before changing directories,
+# signing, or staging any bytes. Recheck file identities at promotion time.
+$outputFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputMsixPath)
+$pythonExe = Get-ReleasePython
+$pathArguments = @("-B", (Join-Path $scriptDir "verify_windows_lgpl_release.py"))
+if (-not $SkipMsixPack) { $pathArguments += @("--package-output", $outputFullPath) }
+if (-not [string]::IsNullOrWhiteSpace($OutputPortableZipPath)) {
+    $portableFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPortableZipPath)
+    $pathArguments += @("--package-output", $portableFullPath)
+}
+foreach ($inputPath in @($materialsFullPath, $CertPfxPath, $AzureSigningDlibPath, $AzureSigningMetadataPath)) {
+    if (-not [string]::IsNullOrWhiteSpace($inputPath)) {
+        $pathArguments += @("--package-input", $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($inputPath))
+    }
+}
+function Assert-DialbirdPackagePaths {
+    $check = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $pathArguments
+    if ($check.ExitCode -ne 0) { throw "REFUSING TO PACKAGE: $($check.Output)" }
+}
+Assert-DialbirdPackagePaths
 
 $jdkHome = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME "bin\jpackage.exe"))) {
     $env:JAVA_HOME
@@ -214,6 +235,14 @@ $signToolExe = Find-WinSdkTool "signtool.exe" (Join-Path $windowsDir ".tools\win
 if ($signingModeCount -gt 0 -and -not $signToolExe) {
     throw "SignTool.exe not found but signing was requested."
 }
+
+function Get-DialbirdSigningStore {
+    param([string]$StoreThumbprint, [string]$RequestedScope)
+    # Both temporary and imported certificates are created under CurrentUser.
+    if ([string]::IsNullOrWhiteSpace($StoreThumbprint)) { return "CurrentUser" }
+    return $RequestedScope
+}
+$signingStore = Get-DialbirdSigningStore -StoreThumbprint $CertThumbprint -RequestedScope $CertStoreScope
 
 function Invoke-DialbirdSignTool {
     param(
@@ -567,7 +596,6 @@ $publisherExplicit = $PSBoundParameters.ContainsKey("Publisher")
 
 $txId = [System.Guid]::NewGuid().ToString("N")
 $stagedMsixPath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.msix"
-$outputFullPath = [System.IO.Path]::GetFullPath($OutputMsixPath)
 $outputParent = Split-Path -Parent $outputFullPath
 function Publish-VerifiedOutputs {
     param([object[]]$Outputs, [string]$Transaction)
@@ -578,6 +606,7 @@ function Publish-VerifiedOutputs {
         foreach ($directory in $directories) {
             $locks += Enter-ReleasePublishLock -Directory $directory
         }
+        Assert-DialbirdPackagePaths
         foreach ($product in $Outputs) {
             $dest = $product.Destination
             $source = $product.Source
@@ -694,7 +723,6 @@ try {
     $stagedNoticesPath = Join-Path $dstLicenses "THIRD-PARTY-NOTICES.txt"
     $appVersionShort = $Version -replace '^(\d+\.\d+\.\d+)\.\d+$', '$1'
     # Fail closed: Python 3 is always required so LGPL & release media verifiers are never skipped (VP0-11).
-    $pythonExe = Get-ReleasePython
     if (-not $SkipStaticGuards) {
         Write-Host "Running static LGPL, version-drift & 7-locale parity guard..."
         $ciGuardsPy = Join-Path $androidDir "scripts\ci_guards.py"
@@ -795,7 +823,7 @@ try {
                 Invoke-DialbirdSignTool `
                     -FilePath $exePath `
                     -Thumbprint $signThumbprint `
-                    -StoreScope $CertStoreScope `
+                    -StoreScope $signingStore `
                     -AzureDlibPath $AzureSigningDlibPath `
                     -AzureMetadataPath $AzureSigningMetadataPath `
                     -Rfc3161TimestampUrl $effectiveTimestampUrl
@@ -805,13 +833,9 @@ try {
 
     # Optional Portable ZIP output (built from the same LGPL-verified, pre-signed layout BEFORE adding MSIX-only AppxManifest/Assets).
     if (-not [string]::IsNullOrWhiteSpace($OutputPortableZipPath)) {
-        $portableFullPath = [System.IO.Path]::GetFullPath($OutputPortableZipPath)
         $portableParent = Split-Path -Parent $portableFullPath
         if (-not [string]::IsNullOrWhiteSpace($portableParent)) {
             New-Item -ItemType Directory -Path $portableParent -Force | Out-Null
-        }
-        if (-not $SkipMsixPack -and $portableFullPath -eq $outputFullPath) {
-            throw "Portable and MSIX output paths must be different"
         }
         # Staging beside the destination keeps each promotion on one volume.
         $stagedPortablePath = Join-Path $portableParent ".DialbirdDesktop.$txId.staged.zip"
@@ -912,7 +936,7 @@ try {
             Invoke-DialbirdSignTool `
                 -FilePath $stagedMsixPath `
                 -Thumbprint $signThumbprint `
-                -StoreScope $CertStoreScope `
+                -StoreScope $signingStore `
                 -AzureDlibPath $AzureSigningDlibPath `
                 -AzureMetadataPath $AzureSigningMetadataPath `
                 -Rfc3161TimestampUrl $effectiveTimestampUrl

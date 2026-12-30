@@ -159,6 +159,14 @@ fun OnDemandScreen(
     val showWatchlistTab = !mods.isPlexOnly && (activeWatchlist.isNotEmpty() || state.unifiedContinueWatching.isNotEmpty())
     var userSelectedDownloads by rememberSaveable { mutableStateOf(false) }
     var watchlistTabSelected by rememberSaveable { mutableStateOf(false) }
+    var handledSearchRevision by rememberSaveable { mutableStateOf(0L) }
+    LaunchedEffect(state.onDemandSearchRevision) {
+        if (state.onDemandSearchRevision != handledSearchRevision) {
+            handledSearchRevision = state.onDemandSearchRevision
+            userSelectedDownloads = false
+            watchlistTabSelected = false
+        }
+    }
     // With no library source, Downloads is only a fallback. It must not be saved as the viewer's choice.
     val downloadsTabSelected = !mods.isPlexOnly && (userSelectedDownloads || (totalSources == 0 && !watchlistTabSelected))
     LaunchedEffect(showWatchlistTab) {
@@ -755,6 +763,7 @@ fun OnDemandScreen(
                 )
             },
             isInWatchlist = jfInWatchlist,
+            watchedThresholdPercent = state.watchedThresholdPercent,
             hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
             canToggleWatched = !state.isMutationRestricted,
             onToggleWatched = { targetItem, watched -> viewModel.setJellyfinItemWatched(targetItem, watched) },

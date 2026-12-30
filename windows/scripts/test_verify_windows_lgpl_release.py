@@ -24,6 +24,7 @@ from verify_windows_lgpl_release import (
     verify_inventory,
     verify_local,
     verify_materials,
+    verify_package_paths,
     verify_msix,
 )
 
@@ -39,6 +40,21 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_preflight_preserves_source_bytes_for_output_aliases(self):
+        source = self.root / "release-source.zip"
+        source.write_bytes(b"only copy of LGPL sources")
+        digest = hashlib.sha256(source.read_bytes()).digest()
+        alias = self.root / "linked.msix"
+        alias.hardlink_to(source)
+        for output in (source, self.root / "RELEASE-SOURCE.ZIP", self.root / "docs" / ".." / source.name, alias):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "distinct paths"):
+                verify_package_paths([source], [output])
+            self.assertEqual(digest, hashlib.sha256(source.read_bytes()).digest())
+        archive = self.root / "app.zip"
+        with self.assertRaisesRegex(ValueError, "distinct paths"):
+            verify_package_paths([source], [archive, self.root / "APP.ZIP"])
+        self.assertEqual(main(["--package-input", str(source), "--package-output", str(archive)]), 0)
 
     def make_fixture(self, extra_dll_bytes=b"", omit_marker=None):
         components = {

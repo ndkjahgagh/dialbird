@@ -27,6 +27,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.focus.focusProperties
 import com.dialbird.app.ui.PlatformSystemInfo
 import kotlinx.coroutines.Dispatchers
@@ -381,8 +384,16 @@ internal fun PlayerRadioStationOverlay(
     subtitle: String,
     isTvDevice: Boolean,
     compact: Boolean,
+    idle: Boolean = false,
 ) {
-    Box(Modifier.fillMaxSize().background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 1f)), contentAlignment = Alignment.Center) {
+    // Keep the audio session alive. Never dim video, PiP, or another Multi-View tile.
+    val opacity = animateFloatAsState(if (idle) 0f else 1f, tween(if (idle) 700 else 0))
+    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black))
+    Box(
+        Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }
+            .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 1f)),
+        contentAlignment = Alignment.Center,
+    ) {
         if (compact) {
             ChannelBadgeOrLogo(activeChannel, size = 40.dp)
             return@Box

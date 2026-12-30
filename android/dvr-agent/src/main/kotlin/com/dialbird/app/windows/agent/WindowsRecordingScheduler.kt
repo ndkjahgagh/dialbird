@@ -191,6 +191,7 @@ class WindowsRecordingScheduler(
                 var inProgressReleased = false
                 try {
                     db.runInWriteTransaction {
+                        com.dialbird.app.recording.requireCurrentAutoDvrRule(db)
                         previousOwnRow = dao.find(updated.id)
                         for (trim in trims) {
                             val cur = dao.find(trim.recordingId) ?: continue
@@ -525,6 +526,9 @@ class WindowsRecordingScheduler(
         try {
             val dao = dbProvider().recordingDao()
             val current = dao.find(item.id)
+            if (current == null && item.status == Recording.SCHEDULED) {
+                return@withContext RecordingRemoveResult.BlockedActive
+            }
             val isExpiredSharedNasActive = current != null &&
                 current.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
                 current.status == Recording.ACTIVE &&
@@ -539,6 +543,7 @@ class WindowsRecordingScheduler(
             if (current != null) {
                 priorStatus = current.status
                 val claimed = when {
+                    item.status == Recording.SCHEDULED -> dao.claimScheduledCancellation(current.id) == 1
                     // Holding the OS recording lock proves no other process is concurrently deleting or capturing
                     // this recording, so an existing DELETING row is a crashed prior delete safe to finish.
                     current.status == Recording.DELETING -> true
@@ -568,7 +573,7 @@ class WindowsRecordingScheduler(
                         )
                     }
                     val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
-                    if (!target.smbTargetId.isNullOrBlank() && target.smbTargetId != currentTarget) {
+                    if (!target.matchesSmbConfig(cfg)) {
                         if (claimedDeleting) {
                             withContext(NonCancellable) { dao.releaseDeleting(target.id, rollbackStatus) }
                         }

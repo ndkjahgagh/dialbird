@@ -279,7 +279,8 @@ internal fun findGuideRecording(
         if (recStart >= progEnd || recEnd <= progStart || recEnd <= recStart) continue
         val exact = recStart == progStart && recEnd == progEnd
         val sameTitle = program.title.isNotBlank() && rec.title.trim().equals(program.title.trim(), ignoreCase = true)
-        if (!exact && !(sameTitle && midpoint in recStart until recEnd)) continue
+        val joinedLive = rec.status == Recording.ACTIVE && recStart >= progStart && recEnd == progEnd
+        if (!exact && !(sameTitle && (joinedLive || midpoint in recStart until recEnd))) continue
         when (rec.status) {
             Recording.ACTIVE -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, local = rec)
             Recording.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, local = rec)
@@ -292,8 +293,16 @@ internal fun findGuideRecording(
     val serverId = mappedId ?: channel.title.trim().takeIf { it.isNotEmpty() }?.let {
         index.byName[channel.sourceId to it.lowercase()]
     } ?: return scheduled
-    for (rec in index.byId[channel.sourceId to serverId].orEmpty()) {
-        if (midpoint !in rec.startEpochSec until rec.endEpochSec) continue
+    // Dispatcharr includes padding in the interval. Mere overlap cannot authorize cancellation.
+    val serverMatches = index.byId[channel.sourceId to serverId].orEmpty().filter { rec ->
+        val exact = rec.startEpochSec == progStart && rec.endEpochSec == progEnd
+        val sameTitle = program.title.isNotBlank() && rec.title.trim().equals(program.title.trim(), ignoreCase = true)
+        val coversAiring = rec.startEpochSec <= progStart && rec.endEpochSec >= progEnd
+        val middle = rec.startEpochSec + (rec.endEpochSec - rec.startEpochSec) / 2
+        (exact || (sameTitle && coversAiring && middle in progStart until progEnd)) &&
+            (rec.status == DispatcharrRecordingStatus.SCHEDULED || rec.status == DispatcharrRecordingStatus.RECORDING)
+    }
+    serverMatches.singleOrNull()?.let { rec ->
         when (rec.status) {
             DispatcharrRecordingStatus.RECORDING -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, server = rec)
             DispatcharrRecordingStatus.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, server = rec)

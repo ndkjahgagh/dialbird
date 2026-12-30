@@ -67,7 +67,13 @@ fun plexFormatBadges(
             "ac3" in audioCodec -> badges.add("AC3")
             "aac" in audioCodec -> badges.add("AAC")
         }
-        if (streams.any { it.isSubtitle && it.isImageSubtitle }) badges.add("PGS")
+        for (stream in streams) {
+            if (!stream.isSubtitle) continue
+            when (stream.codec.lowercase(Locale.ROOT)) {
+                "pgs", "hdmv_pgs_subtitle" -> badges.add("PGS")
+                "dvd_subtitle", "vobsub" -> badges.add("VobSub")
+            }
+        }
         if (streams.any { it.isSubtitle && it.isAssSubtitle }) badges.add("ASS")
         if (ver.bitrateKbps >= 1_000) {
             val numberLocale = LocaleFormatters.westernDigitLocale(locale)

@@ -241,6 +241,7 @@ internal fun MultiViewGridTile(
     overlayStartInset: Dp = 0.dp,
     overlayEndInset: Dp = 0.dp,
     overlayBottomInset: Dp = 0.dp,
+    tileChromeVisible: Boolean = true,
     showHudInlineFullscreen: Boolean = true,
     compactBadge: Boolean = false,
     tileFocusRequester: FocusRequester,
@@ -258,8 +259,9 @@ internal fun MultiViewGridTile(
     val shape = if (isTv) MvTileShapeTv else MvTileShapeHandheld
     val cornerDp = if (isTv) 0.dp else 6.dp
     // Keep the outer keyboard focus stroke independent of the selected audio source.
-    val borderColor = if (dpadFocused) Color.White else CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.80f)
-    val borderWidthDp = if (dpadFocused) 3.dp else 1.dp
+    val showFocus = dpadFocused && (tileChromeVisible || errorMessage != null)
+    val borderColor = if (showFocus) Color.White else CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.80f)
+    val borderWidthDp = if (showFocus) 3.dp else 1.dp
     val surfaceConfig = resolveTileSurfaceConfig(
         isTv = isTv,
         pipPair = pipPair,
@@ -327,15 +329,16 @@ internal fun MultiViewGridTile(
                 val innerSize = Size((size.width - innerInset * 2f).coerceAtLeast(0f), (size.height - innerInset * 2f).coerceAtLeast(0f))
                 val innerCr = CornerRadius((cornerPx - innerInset).coerceAtLeast(0f))
                 val innerSepColor = Color(0xE6000000)
-                val audioStroke = if (isAudioPlaying) Stroke(width = 2.dp.toPx()) else null
-                val audioInset = sw + (if (dpadFocused) innerSw else 0f) + (audioStroke?.width ?: 0f) / 2f
+                val audioStroke = if (isAudioPlaying) Stroke(width = (if (tileChromeVisible) 2.dp else 1.dp).toPx()) else null
+                val audioTint = if (tileChromeVisible) speakerFill else speakerFill.copy(alpha = 0.30f)
+                val audioInset = sw + (if (showFocus) innerSw else 0f) + (audioStroke?.width ?: 0f) / 2f
                 val audioOrigin = Offset(audioInset, audioInset)
                 val audioBounds = Size((size.width - 2 * audioInset).coerceAtLeast(0f), (size.height - 2 * audioInset).coerceAtLeast(0f))
                 val audioCr = CornerRadius((cornerPx - audioInset).coerceAtLeast(0f))
                 onDrawWithContent {
                     drawContent()
                     if (!isZoomedOutHidden) {
-                        if (dpadFocused) {
+                        if (showFocus) {
                             if (cornerPx > 0f) {
                                 drawRoundRect(innerSepColor, innerOrigin, innerSize, innerCr, style = innerStroke)
                             } else {
@@ -348,7 +351,7 @@ internal fun MultiViewGridTile(
                             drawRect(borderColor, outerOrigin, outerSize, style = outerStroke)
                         }
                         if (audioStroke != null && audioBounds.width > 0f && audioBounds.height > 0f) {
-                            drawRoundRect(speakerFill, audioOrigin, audioBounds, audioCr, style = audioStroke)
+                            drawRoundRect(audioTint, audioOrigin, audioBounds, audioCr, style = audioStroke)
                         }
                     }
                 }
@@ -475,7 +478,7 @@ internal fun MultiViewGridTile(
 
         // UI-P0-09: Keep inline Fullscreen pill strictly for touch devices so TV D-pad never bounces into a nested pill.
         // Anchored TopEnd (and hidden while top HUD already shows Fullscreen) so the bottom scorebug strip stays slim on 2x2 phones.
-        if (!isTv && !isZoomedOutHidden && isFocusedTile && errorMessage == null && showHudInlineFullscreen) {
+        if (tileChromeVisible && !isTv && !isZoomedOutHidden && isFocusedTile && errorMessage == null && showHudInlineFullscreen) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -490,7 +493,7 @@ internal fun MultiViewGridTile(
             }
         }
 
-        if (!isZoomedOutHidden && errorMessage == null) {
+        if (tileChromeVisible && !isZoomedOutHidden && errorMessage == null) {
             Row(
                 modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
                     .background(ModernTileScrim)

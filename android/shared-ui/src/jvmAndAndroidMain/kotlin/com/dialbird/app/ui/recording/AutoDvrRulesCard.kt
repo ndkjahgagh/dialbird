@@ -89,7 +89,7 @@ internal fun AutoDvrRulesCard(
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
             )
-            Text(
+            if (rules.isNotEmpty()) Text(
                 text = stringResource(Res.string.recordings_auto_dvr_subtitle),
                 color = DialbirdTextMuted,
                 fontSize = 13.sp,
@@ -99,7 +99,7 @@ internal fun AutoDvrRulesCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DialbirdActionPill(
+            if (hasFavoriteTeams) DialbirdActionPill(
                 label = stringResource(Res.string.recordings_auto_dvr_my_teams),
                 selected = true,
                 accentTint = DialbirdGold,
@@ -112,13 +112,7 @@ internal fun AutoDvrRulesCard(
                 onClick = onAddRule,
             )
         }
-        if (rules.isEmpty()) {
-            Text(
-                text = stringResource(Res.string.recordings_auto_dvr_empty),
-                color = DialbirdTextSubtle,
-                fontSize = 12.sp,
-            )
-        } else {
+        if (rules.isNotEmpty()) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 rules.forEach { rule ->

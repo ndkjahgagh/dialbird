@@ -331,7 +331,6 @@ fun RecordDialog(
     var postPaddingMin by remember { mutableIntStateOf(uiState.dvrPostPaddingMin) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var confirmPreemption by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     val canServerRecord = remember(channel.channelId, uiState.dispatcharrDvrPrivilegesBySource, uiState.sources) {
@@ -360,6 +359,9 @@ fun RecordDialog(
     val followUnavailable = stringResource(Res.string.recordings_unavailable_title) + " · " +
         stringResource(Res.string.recordings_play_chase_play)
     var followCapture by remember(channel.channelId, canFollow) { mutableStateOf(false) }
+    var confirmPreemption by remember(
+        channel.channelId, targetingServer, timed, startMs, minutes, prePaddingMin, postPaddingMin, followCapture,
+    ) { mutableStateOf(false) }
     var exact by remember(platformUi) { mutableStateOf(platformUi.hasExactAlarmPermission()) }
     var hasNotificationPermission by remember(platformUi) { mutableStateOf(platformUi.hasNotificationPermission()) }
     var notifyPromptCount by remember { mutableIntStateOf(0) }
@@ -467,9 +469,9 @@ fun RecordDialog(
                     stringResource(
                         when {
                             !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
+                            confirmPreemption && !followCapture -> Res.string.recordings_stop_and_record
                             timed -> Res.string.recordings_schedule_action
                             followCapture -> Res.string.recordings_watch_capture
-                            confirmPreemption -> Res.string.recordings_stop_and_record
                             else -> Res.string.recordings_record_now
                         }
                     ),

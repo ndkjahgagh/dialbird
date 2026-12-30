@@ -1397,7 +1397,6 @@
     <string name="recordings_auto_dvr_subtitle">جدولة المباريات والبرامج القادمة تلقائيًا وفق فرقك أو الكلمات المفتاحية أو القنوات.</string>
     <string name="recordings_auto_dvr_my_teams">تسجيل فرقي تلقائيًا</string>
     <string name="recordings_auto_dvr_add_rule">إضافة قاعدة</string>
-    <string name="recordings_auto_dvr_empty">لا توجد قواعد تسجيل تلقائي بعد. أضف فرقك المفضلة أو أنشئ قاعدة مخصصة.</string>
     <string name="recordings_auto_dvr_dialog_title">إضافة قاعدة تسجيل تلقائي</string>
     <string name="recordings_auto_dvr_type_label">نوع القاعدة</string>
     <string name="recordings_auto_dvr_type_team">فريق</string>
@@ -2549,4 +2548,12 @@
     <string name="settings_network_diagnostics_title">تشخيص الشبكة</string>
     <string name="settings_network_diagnostics_subtitle">تحقق من موفر الخدمة وإعدادات DNS وسرعة الاتصال واستقرار القنوات.</string>
     <string name="settings_title_optimizer_reset_confirm">هل تريد استبدال قائمتك المخصصة للكلمات والوسوم بالقائمة الافتراضية؟ ستفقد تغييراتك.</string>
+    <string name="plex_subtitles_use_saved">استخدام الاختيار المحفوظ</string>
+    <string name="settings_vacuum_memory_caution">الذاكرة المتاحة منخفضة. قد يؤدي ضغط قاعدة البيانات إلى إبطاء التشغيل. هل تريد المتابعة؟</string>
+    <string name="player_skip_recap">تخطي الملخص</string>
+    <string name="player_skip_preview">تخطي المعاينة</string>
+    <string name="player_skip_commercial">تخطي الإعلان</string>
+    <string name="player_skip_segment">تخطي المقطع</string>
+    <string name="guide_filters_count">تصفية (%1$d)</string>
+    <string name="nav_recordings_compact">تسجيلات</string>
 </resources>

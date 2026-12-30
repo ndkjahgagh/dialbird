@@ -1151,6 +1151,11 @@ class DialbirdStore(
     fun liveMatchOptionsForTilePicker(): List<GameEventItem> = multiView.liveMatchOptionsForTilePicker()
     fun assignLiveMatchToTile(slotIndex: Int, game: GameEventItem, feedIndex: Int = 0): Boolean =
         multiView.assignLiveMatchToTile(slotIndex, game, feedIndex)
+    fun pickLiveMatchToTile(slotIndex: Int, game: GameEventItem, feedIndex: Int, onAccepted: () -> Unit) =
+        multiView.pickLiveMatchToTile(slotIndex, game, feedIndex, onAccepted)
+    fun pickChannelToTile(slotIndex: Int, channel: ChannelEntity, onAccepted: () -> Unit) =
+        multiView.pickChannelToTile(slotIndex, channel, onAccepted)
+    fun cancelTilePick(slotIndex: Int) = multiView.cancelTilePick(slotIndex)
     fun assignChannelToTile(slotIndex: Int, channel: ChannelEntity): Boolean =
         multiView.assignChannelToTile(slotIndex, channel)
 
@@ -1317,6 +1322,29 @@ class DialbirdStore(
     // ==================== ON-DEMAND: IPTV VOD, JELLYFIN & PLEX ====================
 
     fun jellyfinServerOrigin(): ParsedHttpUrl? = jellyfin.jellyfinServerOrigin()
+    /** Select the searched source even when a different provider or local shelf is still open. */
+    fun openOnDemandSearch(query: String): Boolean {
+        val st = uiStateHolder.value
+        if (!st.showOnDemandTab || query.isBlank()) return false
+        val sourceKey = when {
+            st.enabledModules.plex && st.plex.isConfigured -> "plex"
+            st.enabledModules.jellyfin && st.jellyfin.isConfigured -> "jellyfin"
+            st.enabledModules.iptvVod && st.iptvVodEnabled ->
+                st.vodCapableSources.firstOrNull { it.id == st.iptvVod.selectedSourceId }?.id
+                    ?: st.vodCapableSources.firstOrNull()?.id ?: return false
+            else -> return false
+        }
+        selectOnDemandSource(sourceKey)
+        selectSection(NavSection.VOD_LIBRARY)
+        when (sourceKey) {
+            "plex" -> searchPlex(query)
+            "jellyfin" -> updateJellyfinSearchQuery(query)
+            else -> updateIptvVodSearchQuery(query)
+        }
+        uiStateHolder.update { it.copy(onDemandSearchRevision = it.onDemandSearchRevision + 1) }
+        return true
+    }
+
     fun selectOnDemandSource(sourceKey: String) = singlePlayback.mediaPipelines.selectOnDemandSource(sourceKey)
     fun ensureOnDemandTabLoaded() = singlePlayback.mediaPipelines.ensureOnDemandTabLoaded()
     fun selectIptvVodSource(sourceId: String) = vod.selectIptvVodSource(sourceId)

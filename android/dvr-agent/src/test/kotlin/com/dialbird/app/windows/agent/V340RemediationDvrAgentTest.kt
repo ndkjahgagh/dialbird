@@ -627,7 +627,7 @@ class V340RemediationDvrAgentTest {
             parentFile.mkdirs()
             writeText("stub")
         }
-        val scope = schedulerRootDigest(paths)
+        val scope = schedulerRootDigest(paths, legacy = true)
         val winTasks = linkedSetOf(
             "\\Dialbird\\$scope\\DVR_rec_future",
             "\\Dialbird\\$scope\\DVR_rec_missed",
@@ -648,7 +648,7 @@ class V340RemediationDvrAgentTest {
                     }
                     "/Query" in cmd && "/TN" in cmd -> {
                         val tn = cmd[cmd.indexOf("/TN") + 1]
-                        if (tn in winTasks) Result.success("SUCCESS")
+                        if (tn in winTasks) Result.success(if ("/XML" in cmd) "<Task><Enabled>true</Enabled></Task>" else "SUCCESS")
                         else Result.failure(IllegalStateException("ERROR: The system cannot find the file specified."))
                     }
                     "/Create" in cmd && "/TN" in cmd -> {

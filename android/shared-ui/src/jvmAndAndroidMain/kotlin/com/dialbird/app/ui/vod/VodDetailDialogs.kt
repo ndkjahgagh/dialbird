@@ -110,6 +110,11 @@ private fun RevealSeriesAction(
     }
 }
 
+internal fun canResumeDetail(positionMs: Long, durationMs: Long, thresholdPercent: Int): Boolean =
+    positionMs >= 5_000L && !UxPersonalizationAndDiagnosticsController.hasReachedWatchedThreshold(
+        positionMs, durationMs, thresholdPercent,
+    )
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun JellyfinDetailDialog(
@@ -127,6 +132,7 @@ internal fun JellyfinDetailDialog(
     canDownloadItem: (JellyfinItem) -> Boolean = { true },
     isInWatchlist: Boolean = false,
     hideUnstartedEpisodeSpoilers: Boolean = false,
+    watchedThresholdPercent: Int = 90,
     canToggleWatched: Boolean = false,
     onToggleWatched: (suspend (JellyfinItem, Boolean) -> Boolean)? = null,
     onToggleWatchlist: () -> Unit = {},
@@ -191,7 +197,7 @@ internal fun JellyfinDetailDialog(
     val movieFooter: (@Composable () -> Unit)? = if (!isSeries) {
         {
             VodMovieActionFooter(
-                hasResume = item.resumePositionMs >= 5_000L,
+                hasResume = canResumeDetail(item.resumePositionMs, item.durationMs, watchedThresholdPercent),
                 existingDownload = downloadsByItem[item.id],
                 canDownload = canDownloadItem(item),
                 isInWatchlist = isInWatchlist,
@@ -356,7 +362,7 @@ internal fun JellyfinDetailDialog(
                         val epCode = if (ep.seasonNumber != null && ep.episodeNumber != null) {
                             "${LocaleFormatters.isolateLtr("S${ep.seasonNumber}E${ep.episodeNumber}", isRtl)} · "
                         } else ""
-                        val hasResume = ep.resumePositionMs >= 5_000L
+                        val hasResume = canResumeDetail(ep.resumePositionMs, ep.durationMs, watchedThresholdPercent)
                         val epFrac = if (ep.durationMs > 0L && hasResume) {
                             (ep.resumePositionMs.toFloat() / ep.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
@@ -493,7 +499,7 @@ internal fun IptvVodDetailDialog(
         {
             val prog = findIptvVodProgress(progressByKey, item.id)
             VodMovieActionFooter(
-                hasResume = prog != null && prog.positionMs >= 5_000L,
+                hasResume = prog != null && canResumeDetail(prog.positionMs, prog.durationMs, watchedThresholdPercent),
                 existingDownload = downloadsByItem[item.id],
                 canDownload = canDownload,
                 isInWatchlist = isInWatchlist,

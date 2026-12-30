@@ -85,6 +85,7 @@ internal fun PlayerProgressPollerLeaf(
         ) && (!sp.isLiveStream || liveTimeshiftSec > 0 || sp.isPaused)
 
     val pollKey = remember(
+        progressState,
         playerPoolRevision,
         sp.activeChannelId,
         sp.activeEpisodeId,
@@ -97,6 +98,7 @@ internal fun PlayerProgressPollerLeaf(
         needsProgressPolling,
     ) {
         listOf(
+            progressState,
             playerPoolRevision,
             sp.activeChannelId,
             sp.activeEpisodeId,

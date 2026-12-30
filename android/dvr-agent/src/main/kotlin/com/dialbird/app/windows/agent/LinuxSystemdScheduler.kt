@@ -209,6 +209,25 @@ class LinuxSystemdScheduler(
         }
     }
 
+    private fun ownsLegacyService(file: File): Boolean {
+        val dir = quoteSystemdExecArg(paths.rootDir.absolutePath)
+        return file.isFile && file.useLines { lines ->
+            lines.singleOrNull { it.startsWith("ExecStart=") }?.contains(" --data-dir $dir --") == true
+        }
+    }
+
+    override fun retireLegacyRegistrations(keep: Set<String>) {
+        val prefix = "dialbird-dvr-" + schedulerRootDigest(paths, legacy = true) + "-DVR_"
+        unitDir.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.extension == "service" }.forEach {
+            val name = it.nameWithoutExtension
+            val id = name.removePrefix(prefix)
+            if (id !in keep && WindowsTaskScheduler.isValidRecordingId(id) &&
+                ownsLegacyService(it) && !WindowsRecordingStorage.isRecordingLockHeld(paths, id) &&
+                !isServiceUnitActive(name)
+            ) deleteTask(name)
+        }
+    }
+
     override fun registerLogonRecoveryTask(): Result<String> {
         val resolved = resolveAgentCommand()
         val execArgs = buildList {
@@ -231,6 +250,15 @@ class LinuxSystemdScheduler(
             DesktopSchedulerProcessRunner.writeBytesAtomic(dir, recoveryFile, recoveryFile.name, serviceContent.toByteArray(StandardCharsets.UTF_8))
             runSystemctl("systemctl", "--user", "daemon-reload").getOrThrow()
             runSystemctl("systemctl", "--user", "enable", "$recoveryUnit.service").getOrThrow()
+            runCatching {
+                val old = "dialbird-dvr-recovery-" + schedulerRootDigest(paths, legacy = true)
+                val file = serviceUnitFile(old)
+                // Do not stop a running daemon during its own upgrade.
+                if (ownsLegacyService(file) && runSystemctl("systemctl", "--user", "disable", "$old.service").isSuccess) {
+                    file.delete()
+                    runSystemctl("systemctl", "--user", "daemon-reload")
+                }
+            }
             recoveryUnit
         }.onFailure {
             if (prevBytes != null) {

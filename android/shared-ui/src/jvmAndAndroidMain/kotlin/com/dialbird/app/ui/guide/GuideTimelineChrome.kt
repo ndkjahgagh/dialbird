@@ -618,10 +618,7 @@ internal fun GuideGroupedProgramsDialog(
                 val eligibility = resolveGuideProgramReplayEligibility(channel, prog, curNow, allowCatchup, syntheticEligible)
                 val canReplay = eligibility == GuideProgramReplayEligibility.DIRECT || eligibility == GuideProgramReplayEligibility.SYNTHETIC
                 val range = remember(prog.startEpochSec, prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
-                    LocaleFormatters.bidiWrap(
-                        "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale)}",
-                        isRtl,
-                    )
+                    formatGuideDetailRange(prog.startEpochSec, prog.endEpochSec, activeTimeZone, activeLocale, use24HourTime, isRtl)
                 }
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().then(if (index == 0) Modifier.focusRequester(first) else Modifier),

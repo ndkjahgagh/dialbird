@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -152,7 +153,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     var playing by remember(state.activeProfile.id) { mutableStateOf<Recording?>(null) }
     var lastPlayedId by remember { mutableStateOf<String?>(null) }
     var playFromStart by remember { mutableStateOf(false) }
-    var remove by remember { mutableStateOf<Recording?>(null) }
+    var remove by remember(state.activeProfile.id) { mutableStateOf<Recording?>(null) }
     var moreItem by remember { mutableStateOf<Recording?>(null) }
     val owner = state.activeProfile.id
     var removeServer by remember(owner) { mutableStateOf<DispatcharrServerRecording?>(null) }
@@ -230,6 +231,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             removeServer = null
             removeRule = null
             target = null
+        }
+        remove?.let { pending ->
+            if (state.recordings.none { it.id == pending.id && it.status == pending.status }) remove = null
         }
         val activeRec = playing
         if (activeRec != null && !viewModel.canAccessRecording(activeRec)) {
@@ -471,6 +475,21 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 )
             }
         }
+        if (accessibleReady && serverRecordingsReady && hiddenIds != null &&
+            allowed.isEmpty() && serverRecordings.isEmpty() && trashed.isEmpty()
+        ) {
+            item(key = "rec_empty", contentType = "rec_empty") {
+                val canGuide = state.enabledModules.iptvLive && state.visibleChannels.isNotEmpty()
+                Box(Modifier.widthIn(max = 600.dp)) {
+                    DialbirdInfoCard(
+                        stringResource(Res.string.recordings_empty_title),
+                        stringResource(Res.string.recordings_empty_body),
+                        actionLabel = if (canGuide) stringResource(Res.string.nav_tv_guide) else null,
+                        onAction = if (canGuide) ({ viewModel.selectSection(com.dialbird.app.NavSection.TV_GUIDE) }) else null,
+                    )
+                }
+            }
+        }
         if (!state.isMutationRestricted) {
             item(key = "auto_dvr_rules_card", contentType = "auto_dvr_rules") {
                 val latestRules by rememberUpdatedState(state.autoDvrRules)
@@ -532,16 +551,6 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     body = stringResource(Res.string.recordings_alarm_card_body),
                     actionLabel = stringResource(Res.string.recordings_open_android_settings),
                     onAction = { openAlarmSettings() },
-                )
-            }
-        }
-        if (accessibleReady && serverRecordingsReady && hiddenIds != null &&
-            allowed.isEmpty() && serverRecordings.isEmpty() && trashed.isEmpty()
-        ) {
-            item(key = "rec_empty", contentType = "rec_empty") {
-                DialbirdInfoCard(
-                    stringResource(Res.string.recordings_empty_title),
-                    stringResource(Res.string.recordings_empty_body),
                 )
             }
         }
@@ -720,7 +729,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         )
     }
     // UI-P2-05 / D02: DialbirdConfirmDialog with explicit irreversible copy and safe initial TV focus on Keep.
-    remove?.let { item ->
+    remove?.takeIf { pending ->
+        !mutationRestricted && state.recordings.any { it.id == pending.id && it.status == pending.status }
+    }?.let { item ->
         val isScheduled = item.status == Recording.SCHEDULED
         DialbirdConfirmDialog(
             title = stringResource(
@@ -750,7 +761,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             stringResource(Res.string.recordings_delete_nas_mismatch_body)
         } else {
             val storageName = when (pending.storageLabel) {
-                "SMB" -> stringResource(Res.string.recordings_badge_nas_smb)
+                "SMB", "NAS" -> stringResource(Res.string.recordings_badge_nas_smb)
                 "SAF" -> stringResource(Res.string.recordings_badge_external_saf)
                 else -> stringResource(Res.string.recordings_badge_internal)
             }

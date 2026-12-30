@@ -22,7 +22,11 @@ import java.util.Locale
 import kotlin.math.abs
 
 /** What the daemon records without the GUI: enabled Auto-DVR rules plus the owner's auto-recorded followed programmes. */
-internal class DaemonRecordingRules(val owner: UserProfileEntity?, val rules: List<AutoDvrRuleEntity>)
+internal class DaemonRecordingRules(
+    val owner: UserProfileEntity?,
+    val rules: List<AutoDvrRuleEntity>,
+    val persistedRules: Set<AutoDvrRuleEntity>,
+)
 
 internal suspend fun loadDaemonRecordingRules(prefs: PreferencesStore, db: DialbirdDatabase): DaemonRecordingRules {
     val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
@@ -46,7 +50,8 @@ internal suspend fun loadDaemonRecordingRules(prefs: PreferencesStore, db: Dialb
                 postPaddingMinutes = prefs.getInt("dvr_post_padding_min", 15),
             )
         }
-    return DaemonRecordingRules(owner, db.autoDvrRuleDao().getEnabled() + followAutoRecordRules)
+    val persisted = db.autoDvrRuleDao().getEnabled()
+    return DaemonRecordingRules(owner, persisted + followAutoRecordRules, persisted.toSet())
 }
 
 /**
@@ -152,6 +157,7 @@ class DaemonAutoDvrEvaluator(
         runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
         return AutoDvrRuleEvaluator.evaluateAndSchedule(
             guideDb = db,
+            persistedRules = recordingRules.persistedRules,
             rules = rules,
             upcomingPrograms = programs,
             channels = channels,

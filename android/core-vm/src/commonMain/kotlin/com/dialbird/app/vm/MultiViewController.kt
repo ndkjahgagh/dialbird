@@ -1611,10 +1611,14 @@ class MultiViewController(
      * currently has empty / fewer tiles than the layout capacity ("Choose Channels" empty state).
      */
     fun addOrSwapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) {
+        addOrSwapTile(tileIndex, newChannel, null)
+    }
+
+    private fun addOrSwapTile(tileIndex: Int, newChannel: ChannelEntity, onAccepted: (() -> Unit)?) {
         val state = ui.value
         val curTiles = state.multiView.tileChannels
         if (tileIndex in curTiles.indices) {
-            swapMultiViewTile(tileIndex, newChannel)
+            swapTile(tileIndex, newChannel, null, onAccepted)
             return
         }
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
@@ -1627,7 +1631,12 @@ class MultiViewController(
             val expectedGen = multiViewHydrateGen.get()
             tileHydrateJobs.remove(tileIndex)?.cancel()
             tileHydrateJobs[tileIndex] = scope.launch {
-                val hydrated = withContext(ioDispatcher) { store.channelById(newChannel.channelId) } ?: return@launch
+                val hydrated = com.dialbird.app.data.config.runSuspendCatching {
+                    withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
+                }.getOrNull() ?: run {
+                    toasts.showToast(strings.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
+                    return@launch
+                }
                 ensureActive()
                 if (multiViewHydrateGen.get() != expectedGen) return@launch
                 val cur = ui.value
@@ -1636,7 +1645,7 @@ class MultiViewController(
                     cur.isProfileSelectionRequired
                 ) return@launch
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                addOrSwapMultiViewTile(tileIndex, hydrated)
+                addOrSwapTile(tileIndex, hydrated, onAccepted)
             }
             return
         }
@@ -1647,7 +1656,7 @@ class MultiViewController(
         }
         val dupIndex = curTiles.indexOfFirst { existing -> isSameMultiViewFeed(existing, newChannel) }
         if (dupIndex >= 0) {
-            focusMultiViewTile(dupIndex)
+            if (onAccepted == null) focusMultiViewTile(dupIndex)
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, newChannel.title, dupIndex + 1))
             return
         }
@@ -1673,13 +1682,22 @@ class MultiViewController(
                 return
             }
         }
-        assignMultiViewChannels(requested)
+        fun accepted() {
+            if (ui.value.multiView.tileChannels.size > curTiles.size) {
+                if (onAccepted != null) focusMultiViewTile(curTiles.size)
+                onAccepted?.invoke()
+            }
+        }
+        if (assignMultiViewChannelsInternal(requested, sportsOnly = false, onHydratedSuccess = ::accepted)) accepted()
     }
 
     fun swapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) =
         swapTile(tileIndex, newChannel, clearedChannelId = null)
 
-    private fun swapTile(tileIndex: Int, newChannel: ChannelEntity, clearedChannelId: String?) {
+    private fun swapTile(
+        tileIndex: Int, newChannel: ChannelEntity, clearedChannelId: String?,
+        onAccepted: (() -> Unit)? = null,
+    ) {
         val state = ui.value
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
             state.cast.isConnectingOrConnected || state.activeSection != NavSection.MULTI_VIEW ||
@@ -1699,7 +1717,10 @@ class MultiViewController(
                     throw c
                 } catch (_: Exception) {
                     null
-                } ?: return@launch
+                } ?: run {
+                    toasts.showToast(strings.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
+                    return@launch
+                }
                 ensureActive()
                 if (multiViewHydrateGen.get() != expectedGen) return@launch
                 val cur = ui.value
@@ -1708,14 +1729,14 @@ class MultiViewController(
                     cur.isProfileSelectionRequired
                 ) return@launch
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                swapMultiViewTile(tileIndex, hydrated)
+                swapTile(tileIndex, hydrated, null, onAccepted)
             }
             return
         }
         val cur = state.multiView.tileChannels
         val dupIndex = cur.indexOfFirst { existing -> isSameMultiViewFeed(existing, newChannel) }
         if (dupIndex >= 0 && dupIndex != tileIndex) {
-            focusMultiViewTile(dupIndex)
+            if (onAccepted == null) focusMultiViewTile(dupIndex)
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, newChannel.title, dupIndex + 1))
             return
         }
@@ -1726,12 +1747,13 @@ class MultiViewController(
         }
         if (state.effectiveParentRules.restricted && resolvedChannel.channelId != clearedChannelId) {
             launchBroadcastCheck(tileHydrateJobs, tileIndex, resolvedChannel) { allowed ->
-                if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId)
+                if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId, onAccepted)
                 else if (canPlayTiles(ui.value)) toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
             }
             return
         }
         applyTileSwap(state, tileIndex, resolvedChannel)
+        onAccepted?.invoke()
     }
 
     private fun tileSwapCandidates(
@@ -1959,14 +1981,21 @@ class MultiViewController(
 
     /** In-tile live match picker helper: assigns a live sports game feed directly to [slotIndex]. */
     fun assignLiveMatchToTile(slotIndex: Int, game: GameEventItem, feedIndex: Int = 0): Boolean {
+        var accepted = false
+        pickLiveMatchToTile(slotIndex, game, feedIndex) { accepted = true }
+        return accepted
+    }
+
+    /** Notify the picker only after the tile has committed, including a deferred Room lookup. */
+    fun pickLiveMatchToTile(slotIndex: Int, game: GameEventItem, feedIndex: Int, onAccepted: () -> Unit) {
         val state = ui.value
         if (!state.enabledModules.effectiveSports || state.effectiveParentRules.restricted ||
             !game.isLive || game.isCompleted
-        ) return false
+        ) return
         val budget = state.multiViewBudget
-        if (!budget.isMultiViewSupported) return false
+        if (!budget.isMultiViewSupported) return
         val cap = maxTilesForEffectiveLayout(budget, state.multiView.layout)
-        if (slotIndex !in 0 until cap) return false
+        if (slotIndex !in 0 until cap) return
         val orderedFeeds = buildList {
             game.feeds.getOrNull(feedIndex)?.let(::add)
             for (f in game.feeds) {
@@ -1981,17 +2010,25 @@ class MultiViewController(
             host.enabledChannel(pId, state)?.takeIf {
                 pId !in state.unhealthyChannelIds && host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs)
             }
-        } ?: return false
-        addOrSwapMultiViewTile(slotIndex, channel)
-        return true
+        } ?: return
+        addOrSwapTile(slotIndex, channel, onAccepted)
     }
 
     fun assignChannelToTile(slotIndex: Int, channel: ChannelEntity): Boolean {
+        var accepted = false
+        pickChannelToTile(slotIndex, channel) { accepted = true }
+        return accepted
+    }
+
+    fun pickChannelToTile(slotIndex: Int, channel: ChannelEntity, onAccepted: () -> Unit) {
         val state = ui.value
         val cap = maxTilesForEffectiveLayout(state.multiViewBudget, state.multiView.layout)
-        if (!state.multiViewBudget.isMultiViewSupported || slotIndex !in 0 until cap) return false
-        addOrSwapMultiViewTile(slotIndex, channel)
-        return true
+        if (!state.multiViewBudget.isMultiViewSupported || slotIndex !in 0 until cap) return
+        addOrSwapTile(slotIndex, channel, onAccepted)
+    }
+
+    fun cancelTilePick(slotIndex: Int) {
+        tileHydrateJobs.remove(slotIndex)?.cancel()
     }
 
     private fun failMultiViewTileUnavailable(

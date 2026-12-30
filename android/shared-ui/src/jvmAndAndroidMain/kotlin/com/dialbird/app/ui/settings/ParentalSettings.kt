@@ -608,7 +608,7 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
                 }
             }
             if (groupMode) {
-                items(groups, key = { it.first }, contentType = { "parent_group" }) { (group, grpLabel) ->
+                items(groups, key = { "group:${it.first}" }, contentType = { "parent_group" }) { (group, grpLabel) ->
                     val locked = group in rules.groups
                     DialbirdActionPill(
                         stringResource(if (locked) Res.string.parental_locked_item else Res.string.parental_allowed_item, grpLabel),
@@ -622,7 +622,7 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
                     }
                 }
             } else {
-                items(channels, key = { it.channelId }, contentType = { "parent_ch" }) { ch ->
+                items(channels, key = { "channel:${it.channelId}" }, contentType = { "parent_ch" }) { ch ->
                     val locked = rules.isChannelLocked(ch, siblingIdsByCanonicalKey)
                     DialbirdActionPill(
                         stringResource(if (locked) Res.string.parental_locked_item else Res.string.parental_allowed_item, ch.title),

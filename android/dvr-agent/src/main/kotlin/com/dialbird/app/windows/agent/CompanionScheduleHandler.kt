@@ -1543,7 +1543,7 @@ internal class CompanionScheduleHandler(
                             return
                         }
                         val currentTarget = SmbRecordingStorage.computeTargetId(smbCfg)
-                        if (!current.smbTargetId.isNullOrBlank() && current.smbTargetId != currentTarget) {
+                        if (!current.matchesSmbConfig(smbCfg)) {
                             runBlocking { dao.releaseDeleting(id, rollbackStatus) }
                             CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording belongs to a different NAS share")
                             return

@@ -371,7 +371,6 @@ private fun HomeTile.resolveArtworkUrlAndCache(
 }
 
 private fun HomeTile.hasHeroVisual(state: MainUiState, program: EpgProgramEntity?, jfLoader: ImageLoader?): Boolean {
-    if (channel != null) return true
     return resolveArtworkUrlAndCache(state, program, jfLoader, 320, 180).first.isNotBlank()
 }
 
@@ -419,7 +418,7 @@ private fun HomeTile.artwork(
                 modifier = Modifier
                     .padding(bottom = if (protectBottomEdge) 8.dp else 0.dp)
                     .then(
-                        if (palette.isDark) {
+                        if (palette.isDark && channel.logoUrl.isNotBlank()) {
                             Modifier
                                 .clip(pillShape)
                                 .background(Color.White.copy(alpha = 0.14f))
@@ -513,7 +512,8 @@ private fun HomeFeature(
             tv -> (maxWidth * .242f).coerceIn(196.dp, 465.dp)
             else -> (maxWidth * .29f).coerceIn(245.dp, 508.dp)
         }
-        val typeSize = (maxWidth.value * if (tv) .049f else .055f).coerceIn(32f, 92f)
+        val typeSize = (maxWidth.value * if (tv) .049f else .055f)
+            .coerceIn(if (compact && !hasHeroVisual) 26f else 32f, if (hasHeroVisual) 92f else 52f)
         val synopsisSize = (maxWidth.value * .014f).coerceIn(15f, 23f).sp
         if (hasHeroVisual) {
             val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
@@ -546,6 +546,9 @@ private fun HomeFeature(
             verticalArrangement = Arrangement.spacedBy(if (tv) 5.dp else 8.dp, Alignment.CenterVertically),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!hasHeroVisual && tile.channel != null) {
+                    ChannelBadgeOrLogo(tile.channel, size = if (compact) 34.dp else 44.dp)
+                }
                 if (live) Text(
                     stringResource(Res.string.common_live),
                     Modifier.background(palette.liveGreen, RoundedCornerShape(4.dp))
@@ -572,6 +575,15 @@ private fun HomeFeature(
             )
             if (meta.isNotBlank()) Text(meta, color = palette.textPrimary, fontWeight = FontWeight.SemiBold,
                 fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!hasHeroVisual && program != null && tile.channel != null) {
+                HomeMediaCardProgressBar(program, 0L, 0L, now, Modifier.widthIn(max = 420.dp))
+                val schedule = state.epgByChannelId[tile.channel.channelId].orEmpty()
+                val next = remember(program, schedule) { schedule.firstOrNull { it.startEpochSec >= program.endEpochSec } }
+                if (next != null) Text(
+                    stringResource(Res.string.vod_next_up_badge) + "  ·  " + next.title,
+                    color = palette.textMuted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (synopsis.isNotBlank() && scale < 1.45f) Text(
                 synopsis, color = palette.textPrimary, fontSize = synopsisSize,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,

@@ -203,6 +203,7 @@ fun MultiViewScreen(
     var swapTargetTileIndex by remember { mutableStateOf<Int?>(null) }
     var liveMatchTargetTileIndex by remember { mutableStateOf<Int?>(null) }
     var showControlsHud by remember { mutableStateOf(true) }
+    var showTileNavigation by remember { mutableStateOf(false) }
     val hudKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
     fun bumpHudTimer() { hudKeepAlive.trySend(Unit) }
     val toolbarScroll = rememberScrollState()
@@ -318,6 +319,7 @@ fun MultiViewScreen(
     val hudTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(5_000)
     LaunchedEffect(
         showControlsHud,
+        showTileNavigation,
         toolbarHasFocus,
         toolbarScroll.isScrollInProgress,
         mv.tileChannels.size,
@@ -327,7 +329,7 @@ fun MultiViewScreen(
         liveMatchTargetTileIndex,
         hudTimeoutMs,
     ) {
-        if (showControlsHud && !toolbarHasFocus && !toolbarScroll.isScrollInProgress &&
+        if ((showControlsHud || showTileNavigation) && !toolbarHasFocus && !toolbarScroll.isScrollInProgress &&
             mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog &&
             swapTargetTileIndex == null && liveMatchTargetTileIndex == null
         ) {
@@ -336,6 +338,7 @@ fun MultiViewScreen(
                 val signal = awaitKeepAliveOrDelay(hudTimeoutMs, hudKeepAlive)
                 if (signal == null) {
                     showControlsHud = false
+                    showTileNavigation = false
                     break
                 }
             }
@@ -441,7 +444,27 @@ fun MultiViewScreen(
                     else -> Modifier
                 },
             )
+            .pointerInput(hudKeepAlive, noMvModalOpen) {
+                if (!noMvModalOpen) return@pointerInput
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        // Desktop relayout after Escape can emit a stationary pointer move.
+                        val moved = event.type == PointerEventType.Move &&
+                            event.changes.any { it.position != it.previousPosition }
+                        if (moved || event.type == PointerEventType.Scroll) {
+                            showControlsHud = true
+                            bumpHudTimer()
+                        }
+                    }
+                }
+            }
             .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && !showControlsHud && (ev.isDpadLeftKey() || ev.isDpadRightKey())) {
+                    // Reveal tile focus without opening the toolbar on horizontal navigation.
+                    showTileNavigation = true
+                    bumpHudTimer()
+                }
                 if (shouldWakeMultiViewHud(ev, showControlsHud)) {
                     mvFlags.suppressHudOnNextTileFocus = false
                     showControlsHud = true
@@ -625,6 +648,7 @@ fun MultiViewScreen(
                                 compactBadge = tileRect != null && with(density) {
                                     tileRect.width.toDp() - leftInset - rightInset < 220.dp * fontScale
                                 },
+                                tileChromeVisible = showControlsHud || showTileNavigation,
                                 showHudInlineFullscreen = !showControlsHud && !isPipSecondary,
                                 tileFocusRequester = tileFocus[i],
                                 onFocusTile = {
@@ -970,11 +994,13 @@ fun MultiViewScreen(
                 slotIndex = liveMatchSlot,
                 games = liveMatches,
                 onSelectGame = { game ->
-                    restoreTileFocus = true
-                    liveMatchTargetTileIndex = null
-                    viewModel.assignLiveMatchToTile(liveMatchSlot, game)
+                    viewModel.pickLiveMatchToTile(liveMatchSlot, game, 0) {
+                        restoreTileFocus = true
+                        liveMatchTargetTileIndex = null
+                    }
                 },
                 onDismiss = {
+                    viewModel.cancelTilePick(liveMatchSlot)
                     restoreTileFocus = true
                     liveMatchTargetTileIndex = null
                 },

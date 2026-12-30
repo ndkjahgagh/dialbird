@@ -54,6 +54,7 @@ class MultiViewTileInputTest {
         val focus = FocusRequester()
         var selected by mutableStateOf(false)
         var hudVisible by mutableStateOf(false)
+        var chromeVisible by mutableStateOf(true)
         var selections = 0
         var promotions = 0
         setContent {
@@ -67,6 +68,7 @@ class MultiViewTileInputTest {
                         isAudioPlaying = selected,
                         errorMessage = null,
                         showHudInlineFullscreen = !hudVisible,
+                        tileChromeVisible = chromeVisible,
                         tileFocusRequester = focus,
                         onFocusTile = {
                             selections++
@@ -105,8 +107,11 @@ class MultiViewTileInputTest {
         waitForIdle()
         assertEquals(1, promotions)
 
-        // When the toolbar times out, the inline Fullscreen button appears inside the tile.
-        runOnIdle { hudVisible = false }
+        // Idle chrome cannot add a focusable action on top of the video.
+        runOnIdle { hudVisible = false; chromeVisible = false }
+        waitForIdle()
+        onNode(hasClickAction() and hasAnyAncestor(hasTestTag("tile"))).assertDoesNotExist()
+        runOnIdle { chromeVisible = true }
         waitForIdle()
         val fullscreen = onNode(hasClickAction() and hasAnyAncestor(hasTestTag("tile")))
         fullscreen.requestFocus()

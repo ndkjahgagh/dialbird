@@ -847,6 +847,7 @@ data class MainUiState(
     val iptvVodEnabled: Boolean = false,
     val multiViewSmartScaling: Boolean = true,
     val selectedOnDemandSourceKey: String = "",
+    val onDemandSearchRevision: Long = 0L,
     val sourceCatchupOffsets: Map<String, Int> = emptyMap(),
     val jellyfin: JellyfinUiState = JellyfinUiState(),
     val iptvVod: IptvVodUiState = IptvVodUiState(),

@@ -160,6 +160,49 @@ class LiveTvTexansSearchTest {
     }
 
     @Test
+    fun favoritesOnlyFiltersBothDirectoryShelvesBeforeTheResultCap() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        val source = PlaylistSourceEntity(
+            id = "source", name = "Lineup", enabled = true, sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+        )
+        val channels = (10..59).map { n ->
+            ChannelEntity(
+                channelId = "feed-$n", sourceId = source.id, tvgId = "local", tvgIdLower = "local",
+                title = "Station $n", streamRef = "https://example.invalid/$n", visibility = "visible",
+            )
+        }
+        val program = EpgProgramEntity(
+            sourceId = source.id, tvgIdLower = "local", title = "Finals",
+            startEpochSec = now - 600L, endEpochSec = now + 3600L,
+            normBlob = SmartChannelMapper.normalizeSearchBlob("Finals"),
+        )
+        withStore(autoStartStartupLoads = false, seedDb = { db ->
+            db.playlistSourceDao().upsert(source)
+            db.channelDao().insertBatch(channels)
+            db.epgProgramDao().insertBatch(listOf(program))
+        }) { store, _, _ ->
+            store.catalogProjection.reloadCatalogFromDb()
+            withTimeout(10_000) { store.uiState.first { it.visibleChannels.size == channels.size } }
+            val favorite = channels.last().channelId
+            store.mutableUiState.update { it.copy(favoriteChannelIds = setOf(favorite)) }
+            store.setDirectorySearchQuery("finals")
+            suspend fun results() = withTimeout(10_000) {
+                store.uiState.first { it.directorySearchQuery == "finals" && it.ftsSearchChannelIds != null }
+            }
+            val initial = results()
+            assertEquals(30, initial.epgSearchResults.size)
+            assertTrue(initial.epgSearchResults.none { it.channel.channelId == favorite })
+            store.catalog.setDirectoryFavoritesOnly(true)
+            val filtered = results()
+            assertEquals(listOf(favorite), filtered.epgSearchResults.map { it.channel.channelId })
+            assertEquals(listOf(favorite), filtered.liveNowSearchResults.map { it.channel.channelId })
+            store.catalog.setDirectoryFavoritesOnly(false)
+            assertEquals(30, results().epgSearchResults.size)
+        }
+    }
+
+    @Test
     fun searchesAcrossMultipleLocalFeedsAndUsesDisplayTime() = runBlocking {
         val now = System.currentTimeMillis() / 1000L
         val src = PlaylistSourceEntity(

@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -139,6 +140,7 @@ internal fun BoxScope.PlayerVideoOverlaysHost(
                 activeLocale = activeLocale,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .alpha(if (uiState.dimIdleOverlays) 0.40f else 1f)
                     .padding(18.dp),
             )
         }
@@ -214,6 +216,7 @@ internal fun BoxScope.PlayerVideoOverlaysHost(
                 useLibassForAss = state.useLibassForAss,
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .alpha(if (uiState.dimIdleOverlays) 0.40f else 1f)
                     .padding(
                         start = if (state.isTvDevice) 14.dp else 12.dp,
                         top = if (reserveBars) measuredTopOsdDp + 4.dp else 16.dp,
@@ -470,6 +473,7 @@ internal fun BoxScope.PlayerControlsHost(
                 showCastPicker = showCastPicker,
                 onBumpOsdTimer = uiState::bumpOsdTimer,
                 onHeightMeasured = { if (uiState.topOsdHeightPx != it) uiState.topOsdHeightPx = it },
+                modifier = Modifier.alpha(if (uiState.dimIdleOverlays) 0.45f else 1f),
             )
         },
     ) {
@@ -505,6 +509,9 @@ internal fun BoxScope.PlayerControlsHost(
             osdChaptersFocus = focusRequesters.osdChapters,
             onBumpOsdTimer = uiState::bumpOsdTimer,
             onRememberFocusTarget = { flags.lastOsdFocusTarget = it },
+            modifier = Modifier.alpha(if (uiState.dimIdleOverlays) 0.45f else 1f),
+            moreControlsExpanded = uiState.moreControlsExpanded,
+            onToggleMore = { uiState.moreControlsExpanded = !uiState.moreControlsExpanded },
             onSeekTo = { targetMs ->
                 sessionState.markSubtitleSeekDiscontinuity()
                 viewModel.seekToSinglePlayer(targetMs)

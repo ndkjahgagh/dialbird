@@ -149,9 +149,21 @@ internal class SourceEditorFormState(
     var nameEditedByUser by mutableStateOf(false)
     var showAdvanced by mutableStateOf(false)
     var priority by mutableIntStateOf(existing?.priority ?: 10)
-    var maxConnections by mutableIntStateOf(
+    private var limitChosen = existing != null || existingSecrets.configuredMaxConnections != null
+    private var streamLimit by mutableIntStateOf(
         (existingSecrets.configuredMaxConnections ?: existing?.maxConnections ?: 1).coerceAtLeast(1),
     )
+    var maxConnections: Int
+        get() = streamLimit
+        set(value) {
+            limitChosen = true
+            streamLimit = value
+        }
+
+    fun applyDiscoveredTunerCount(count: Int) {
+        if (!limitChosen && count > 0) streamLimit = count.coerceAtMost(5)
+    }
+
     var includeUnmatched by mutableStateOf(existing?.includeUnmatchedGroups ?: false)
     var includeSportsVod by mutableStateOf(existing?.includeSportsReplayVod ?: true)
     var userAgent by mutableStateOf(existing?.userAgent.orEmpty())

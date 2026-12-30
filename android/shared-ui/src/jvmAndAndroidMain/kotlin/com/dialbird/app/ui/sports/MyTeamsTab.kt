@@ -810,8 +810,12 @@ private fun TeamScheduleDialog(
     // UI-P2-01: Derive team schedule & kickoff statuses from ticking LocalMinuteClockEpoch instead of stale remember(team).
     val nowSec = LocalMinuteClockEpoch.current / 1000L
     val remindersByGame = remember(reminders) { reminders.asReversed().associateBy { it.gameId } }
-    val games = remember(team, nowSec / 60L) {
-        MyTeamsSchedulePolicy.collectTeamUpcomingGames(team, nowSec).distinctBy { it.gameId }
+    val games = remember(team, nowSec / 60L, replaysLocked) {
+        MyTeamsSchedulePolicy.collectTeamUpcomingGames(team, nowSec).distinctBy { it.gameId }.map { game ->
+            if (replaysLocked && game.isCompleted) {
+                game.copy(matchedReplay = null, catchupChannelId = null, catchupProgram = null)
+            } else game
+        }
     }
     val closeFocus = remember { FocusRequester() }
     // UI-P0-13: AdaptiveDialogScaffold with initial TV focus on Close & heading semantics.
@@ -877,7 +881,8 @@ private fun TeamScheduleDialog(
                                 actionKind == PrimaryActionKind.WATCH_REPLAY && !replaysLocked -> {
                                     DialbirdActionPill(primaryActionDisplayLabel(actionKind), selected = true, accentTint = DialbirdGold) { onOpenReplay(g) }
                                 }
-                                actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() && !allOffline -> {
+                                actionKind != PrimaryActionKind.NONE && actionKind != PrimaryActionKind.WATCH_REPLAY &&
+                                    g.feeds.isNotEmpty() && !allOffline -> {
                                     DialbirdActionPill(
                                         label = primaryActionDisplayLabel(actionKind),
                                         selected = true,

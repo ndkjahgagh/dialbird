@@ -756,8 +756,24 @@ def verify_materials(
     return offer
 
 
+def verify_package_paths(inputs, outputs):
+    """Compare names and file identity, including junctions, short names and hard links."""
+    checked = list(inputs)
+    for output in outputs:
+        canonical = str(output.resolve()).casefold()
+        for path in checked:
+            if (canonical == str(path.resolve()).casefold()
+                    or (output.exists() and path.exists() and output.samefile(path))):
+                raise ValueError(f"Package output {output} aliases {path}. Use distinct paths.")
+        checked.append(output)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package-output", action="append", type=Path,
+                        help="Check a package destination for conflicts before staging")
+    parser.add_argument("--package-input", action="append", type=Path, default=[],
+                        help="Input file that package destinations must preserve")
     parser.add_argument("--verify-local", action="store_true", help="Run Windows LGPL inventory/notices/DLL preflight")
     parser.add_argument(
         "--verify-materials",
@@ -782,6 +798,13 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.package_output:
+        try:
+            verify_package_paths(args.package_input, args.package_output)
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.exit(1, f"Unsafe Windows packaging paths: {error}\n")
+        if not args.verify_local and args.verify_materials is None:
+            return 0
     if not args.verify_local and args.verify_materials is None:
         parser.error("Specify --verify-local and/or --verify-materials <zip>")
     if args.require_msix_offer and args.msix is None:

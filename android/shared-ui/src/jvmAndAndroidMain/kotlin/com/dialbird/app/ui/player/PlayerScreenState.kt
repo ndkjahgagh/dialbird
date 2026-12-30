@@ -133,6 +133,8 @@ internal class PlayerGestureHudState {
 internal class PlayerScreenUiState {
     var isTabletopMode by mutableStateOf(false)
     var showOsd by mutableStateOf(true)
+    var moreControlsExpanded by mutableStateOf(false)
+    var dimIdleOverlays by mutableStateOf(false)
     var osdOpenedByZap by mutableStateOf(false)
     var osdRevealedByPointer by mutableStateOf(false)
     var touchLocked by mutableStateOf(false)
@@ -163,6 +165,7 @@ internal class PlayerScreenUiState {
     }
 
     fun bumpOsdTimer() {
+        dimIdleOverlays = false
         osdKeepAlive.trySend(Unit)
     }
 }

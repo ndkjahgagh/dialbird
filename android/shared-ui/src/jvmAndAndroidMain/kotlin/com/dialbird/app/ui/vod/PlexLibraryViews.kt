@@ -583,7 +583,7 @@ internal fun PlexLibraryBody(
     val scope = rememberCoroutineScope()
     val profilePopup = remember(state.activeProfile.id, plex.serverMachineId, plex.isConfigured) { PlexProfilePopup() }
     var searchDraft by rememberSaveable(state.activeProfile.id, plex.activeHomeUserUuid, plex.searchQuery) { mutableStateOf(plex.searchQuery) }
-    var showLocalDownloads by rememberSaveable(state.activeProfile.id, plex.activeHomeUserUuid) { mutableStateOf(false) }
+    var showLocalDownloads by rememberSaveable(state.activeProfile.id, plex.activeHomeUserUuid, state.onDemandSearchRevision) { mutableStateOf(false) }
 
     LaunchedEffect(plex.isConfigured, plex.activeHomeUserUuid, plex.homeSessionLocked, plex.homeUsersHydrated) {
         if (plex.isConfigured && (!plex.homeUsersHydrated || plex.homeUsers.isEmpty())) {
@@ -600,6 +600,7 @@ internal fun PlexLibraryBody(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             PlexQuickSignInCard(
+                modifier = Modifier.widthIn(max = 600.dp),
                 plex = plex,
                 qrMatrixProvider = qrProvider,
                 onStartPinAuth = viewModel::startPlexPinAuth,

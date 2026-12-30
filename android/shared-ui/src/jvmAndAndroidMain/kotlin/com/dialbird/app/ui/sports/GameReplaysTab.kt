@@ -329,7 +329,8 @@ internal fun GameReplaysTab(
                         modifier = restoredSportsFocus(restoreReplay == "cu_${g.gameId}", viewModel),
                         onClick = {
                             replayTarget = "cu_${g.gameId}"
-                            viewModel.openGameReplayIfAvailable(g)
+                            // The provider copy has its own row. Keep the game context and catch-up checks.
+                            viewModel.openGameReplayIfAvailable(g.copy(matchedReplay = null))
                         },
                     ) {
                         Row(

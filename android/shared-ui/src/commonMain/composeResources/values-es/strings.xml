@@ -1328,7 +1328,6 @@
     <string name="recordings_auto_dvr_subtitle">Programa automáticamente los próximos partidos y programas que coincidan con tus equipos, palabras clave o canales.</string>
     <string name="recordings_auto_dvr_my_teams">Grabar mis equipos automáticamente</string>
     <string name="recordings_auto_dvr_add_rule">Agregar regla</string>
-    <string name="recordings_auto_dvr_empty">Aún no hay reglas de grabación automática. Agrega tus equipos favoritos o crea una regla personalizada.</string>
     <string name="recordings_auto_dvr_dialog_title">Agregar regla de grabación automática</string>
     <string name="recordings_auto_dvr_type_label">Tipo de regla</string>
     <string name="recordings_auto_dvr_type_team">Equipo</string>
@@ -2441,4 +2440,12 @@
     <string name="settings_network_diagnostics_title">Diagnóstico de red</string>
     <string name="settings_network_diagnostics_subtitle">Comprueba el proveedor, la configuración de DNS, la velocidad de conexión y la estabilidad de los canales.</string>
     <string name="settings_title_optimizer_reset_confirm">¿Quieres sustituir tu lista de palabras y etiquetas por la predeterminada? Se perderán tus cambios.</string>
+    <string name="plex_subtitles_use_saved">Usar selección guardada</string>
+    <string name="settings_vacuum_memory_caution">Queda poca memoria. Compactar la base de datos puede ralentizar la reproducción. ¿Continuar?</string>
+    <string name="player_skip_recap">Saltar resumen</string>
+    <string name="player_skip_preview">Saltar avance</string>
+    <string name="player_skip_commercial">Saltar anuncio</string>
+    <string name="player_skip_segment">Saltar segmento</string>
+    <string name="guide_filters_count">Filtros (%1$d)</string>
+    <string name="nav_recordings_compact">DVR</string>
 </resources>

@@ -65,6 +65,7 @@ import com.dialbird.app.ui.vod.plexPlaybackModeLabelRes
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_close
 import com.dialbird.shared.ui.generated.resources.common_minutes_short
+import com.dialbird.shared.ui.generated.resources.common_more
 import com.dialbird.shared.ui.generated.resources.common_options
 import com.dialbird.shared.ui.generated.resources.common_seconds_short
 import com.dialbird.shared.ui.generated.resources.jellyfin_quality_pill
@@ -269,6 +270,8 @@ internal fun PlayerBottomOsdBar(
     osdChaptersFocus: FocusRequester,
     onBumpOsdTimer: () -> Unit,
     onRememberFocusTarget: (FocusRequester) -> Unit,
+    moreControlsExpanded: Boolean,
+    onToggleMore: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onSeekRelative: (Long, String?) -> Unit,
     coalescedSeekTargetMs: Long? = null,
@@ -356,7 +359,7 @@ internal fun PlayerBottomOsdBar(
             onCoalescedSeekFlush = onCoalescedSeekFlush,
         )
 
-        // UI-P1-12: Consolidated primary Bottom OSD actions (transport cluster | tools cluster) + bidirectional scroll fades.
+        // Keep frequent transport actions together and reveal secondary controls on demand.
         val osdRowScroll = rememberScrollState()
         Box(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -382,46 +385,6 @@ internal fun PlayerBottomOsdBar(
                     },
                 )
 
-                if (sp.isLiveStream) {
-                    PlayerJumpToLivePill(
-                        progressState = progressState,
-                        onJumpToLive = onJumpToLive,
-                    )
-                }
-
-                PlayerStartOverPill(
-                    canStartOverFlag = sp.canStartOverCurrentProgram,
-                    isLiveStream = sp.isLiveStream,
-                    activeChannel = activeChannel,
-                    activeEpgProgs = activeEpgProgs,
-                    epgSummaryEpochSec = state.epgSummaryEpochSec,
-                    replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays,
-                    onStartOver = onStartOver,
-                )
-
-                if (activeChannel != null && activeChannel.hasCatchup && !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.player_go_back_to),
-                        accentTint = playerControlAccent,
-                        focusRequester = osdGoBackFocus,
-                    ) {
-                        onBumpOsdTimer()
-                        onRememberFocusTarget(osdGoBackFocus)
-                        onOpenGoBackTo()
-                    }
-                }
-
-                if (state.canReturnToMultiView) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.player_back_to_multiview),
-                        selected = true,
-                        accentTint = playerControlAccent,
-                    ) {
-                        onBumpOsdTimer()
-                        viewModel.returnToMultiView()
-                    }
-                }
-
                 if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -435,12 +398,12 @@ internal fun PlayerBottomOsdBar(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(26.dp)
-                        .background(PlayerDividerHairline),
-                )
+                if (sp.isLiveStream) {
+                    PlayerJumpToLivePill(
+                        progressState = progressState,
+                        onJumpToLive = onJumpToLive,
+                    )
+                }
 
                 if (sp.isLiveStream) {
                     DialbirdActionPill(
@@ -477,6 +440,120 @@ internal fun PlayerBottomOsdBar(
                             }
                         }
                     }
+                }
+
+                if (sp.hasNextEpisode) {
+                    DialbirdActionPill(
+                        label = stringResource(if (sp.upNextIsCatchup) Res.string.player_next_program else Res.string.vod_next_episode),
+                        selected = true,
+                        accentTint = PlayerLiveGreen,
+                    ) {
+                        onBumpOsdTimer()
+                        viewModel.playback.playNextEpisode()
+                    }
+                } else if (nextAdjacentEpisode != null) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.vod_next_episode),
+                        selected = true,
+                        accentTint = PlayerLiveGreen,
+                    ) {
+                        onBumpOsdTimer()
+                        viewModel.switchActiveSeriesEpisode(nextAdjacentEpisode)
+                    }
+                }
+
+                DialbirdActionPill(
+                    label = stringResource(Res.string.player_captions),
+                    focusRequester = osdCaptionsFocus,
+                ) {
+                    onBumpOsdTimer()
+                    onRememberFocusTarget(osdCaptionsFocus)
+                    onOpenCaptionsTracks()
+                }
+
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_more),
+                    selected = moreControlsExpanded,
+                    selectable = true,
+                    role = androidx.compose.ui.semantics.Role.Button,
+                ) {
+                    onBumpOsdTimer()
+                    onToggleMore()
+                }
+            }
+            Box(Modifier.matchParentSize()) {
+                if (osdRowScroll.canScrollBackward) {
+                    Box(
+                        Modifier.align(Alignment.CenterStart).width(28.dp).fillMaxHeight()
+                            .background(if (isRtl) PlayerOsdFadeRight else PlayerOsdFadeLeft),
+                    )
+                }
+                if (osdRowScroll.canScrollForward) {
+                    Box(
+                        Modifier.align(Alignment.CenterEnd).width(28.dp).fillMaxHeight()
+                            .background(if (isRtl) PlayerOsdFadeLeft else PlayerOsdFadeRight),
+                    )
+                }
+            }
+        }
+        if (moreControlsExpanded) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, if (useCapsule) Alignment.CenterHorizontally else Alignment.Start),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.player_audio),
+                    focusRequester = osdAudioFocus,
+                ) {
+                    onBumpOsdTimer()
+                    onRememberFocusTarget(osdAudioFocus)
+                    onOpenAudioTracks()
+                }
+
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_options),
+                    focusRequester = osdOptionsFocus,
+                ) {
+                    onBumpOsdTimer()
+                    onRememberFocusTarget(osdOptionsFocus)
+                    onOpenOptions()
+                }
+
+                PlayerStartOverPill(
+                    canStartOverFlag = sp.canStartOverCurrentProgram,
+                    isLiveStream = sp.isLiveStream,
+                    activeChannel = activeChannel,
+                    activeEpgProgs = activeEpgProgs,
+                    epgSummaryEpochSec = state.epgSummaryEpochSec,
+                    replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays,
+                    onStartOver = onStartOver,
+                )
+
+                if (activeChannel != null && activeChannel.hasCatchup && !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.player_go_back_to),
+                        accentTint = playerControlAccent,
+                        focusRequester = osdGoBackFocus,
+                    ) {
+                        onBumpOsdTimer()
+                        onRememberFocusTarget(osdGoBackFocus)
+                        onOpenGoBackTo()
+                    }
+                }
+
+                if (state.canReturnToMultiView) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.player_back_to_multiview),
+                        selected = true,
+                        accentTint = playerControlAccent,
+                    ) {
+                        onBumpOsdTimer()
+                        viewModel.returnToMultiView()
+                    }
+                }
+
+                if (sp.isLiveStream && sp.activeChannelId.isNotBlank()) {
                     DialbirdFavoritePill(
                         isFavorite = isFavorite,
                         onClick = {
@@ -513,26 +590,6 @@ internal fun PlayerBottomOsdBar(
                     ) {
                         onBumpOsdTimer()
                         viewModel.switchActiveSeriesEpisode(prevAdjacentEpisode)
-                    }
-                }
-
-                if (sp.hasNextEpisode) {
-                    DialbirdActionPill(
-                        label = stringResource(if (sp.upNextIsCatchup) Res.string.player_next_program else Res.string.vod_next_episode),
-                        selected = true,
-                        accentTint = PlayerLiveGreen,
-                    ) {
-                        onBumpOsdTimer()
-                        viewModel.playback.playNextEpisode()
-                    }
-                } else if (nextAdjacentEpisode != null) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.vod_next_episode),
-                        selected = true,
-                        accentTint = PlayerLiveGreen,
-                    ) {
-                        onBumpOsdTimer()
-                        viewModel.switchActiveSeriesEpisode(nextAdjacentEpisode)
                     }
                 }
 
@@ -608,33 +665,6 @@ internal fun PlayerBottomOsdBar(
                     }
                 }
 
-                DialbirdActionPill(
-                    label = stringResource(Res.string.player_audio),
-                    focusRequester = osdAudioFocus,
-                ) {
-                    onBumpOsdTimer()
-                    onRememberFocusTarget(osdAudioFocus)
-                    onOpenAudioTracks()
-                }
-
-                DialbirdActionPill(
-                    label = stringResource(Res.string.player_captions),
-                    focusRequester = osdCaptionsFocus,
-                ) {
-                    onBumpOsdTimer()
-                    onRememberFocusTarget(osdCaptionsFocus)
-                    onOpenCaptionsTracks()
-                }
-
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_options),
-                    focusRequester = osdOptionsFocus,
-                ) {
-                    onBumpOsdTimer()
-                    onRememberFocusTarget(osdOptionsFocus)
-                    onOpenOptions()
-                }
-
                 if (!state.isTvDevice) {
                     // UI-P1-13: Only expose Rotate when orientation changes are actually supported.
                     if (canForceOrientation) {
@@ -646,20 +676,6 @@ internal fun PlayerBottomOsdBar(
                     DialbirdActionPill(label = stringResource(Res.string.player_pip), accentTint = PlayerLiveGreen, selected = true) {
                         onEnterPip()
                     }
-                }
-            }
-            Box(Modifier.matchParentSize()) {
-                if (osdRowScroll.canScrollBackward) {
-                    Box(
-                        Modifier.align(Alignment.CenterStart).width(28.dp).fillMaxHeight()
-                            .background(if (isRtl) PlayerOsdFadeRight else PlayerOsdFadeLeft),
-                    )
-                }
-                if (osdRowScroll.canScrollForward) {
-                    Box(
-                        Modifier.align(Alignment.CenterEnd).width(28.dp).fillMaxHeight()
-                            .background(if (isRtl) PlayerOsdFadeLeft else PlayerOsdFadeRight),
-                    )
                 }
             }
         }

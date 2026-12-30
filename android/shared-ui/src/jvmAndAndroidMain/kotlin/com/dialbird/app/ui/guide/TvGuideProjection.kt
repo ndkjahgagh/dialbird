@@ -42,12 +42,18 @@ internal data class GuideChannelProjection(
     }
 }
 
+internal fun guideFavoriteOrder(order: List<String>, ids: Set<String>): List<String> =
+    if (order.isEmpty()) ids.toList() else buildSet {
+        order.filterTo(this) { it in ids }
+        addAll(ids)
+    }.toList()
+
 private data class GuideBaseProjectionKey(
     val allChannels: List<ChannelEntity>,
     val selectedBucket: String?,
     val unhealthyChannelIds: Set<String>,
     val showUnhealthyFeeds: Boolean,
-    val favoriteChannelIds: Set<String>,
+    val favoriteOrderIds: List<String>,
     val showFavoritesOnly: Boolean,
 )
 
@@ -300,7 +306,7 @@ internal fun rememberGuideChannelProjection(
     selectedBucket: String?,
     unhealthyChannelIds: Set<String>,
     showUnhealthyFeeds: Boolean,
-    favoriteChannelIds: Set<String>,
+    favoriteOrderIds: List<String>,
     showFavoritesOnly: Boolean,
     showReplaysOnly: Boolean,
     nowSecState: State<Long>,
@@ -320,7 +326,7 @@ internal fun rememberGuideChannelProjection(
         selectedBucket,
         unhealthyChannelIds,
         showUnhealthyFeeds,
-        favoriteChannelIds,
+        favoriteOrderIds,
         showFavoritesOnly,
     ) {
         GuideBaseProjectionKey(
@@ -328,7 +334,7 @@ internal fun rememberGuideChannelProjection(
             selectedBucket = selectedBucket,
             unhealthyChannelIds = unhealthyChannelIds,
             showUnhealthyFeeds = showUnhealthyFeeds,
-            favoriteChannelIds = favoriteChannelIds,
+            favoriteOrderIds = favoriteOrderIds,
             showFavoritesOnly = showFavoritesOnly,
         )
     }
@@ -338,7 +344,7 @@ internal fun rememberGuideChannelProjection(
             selectedBucket = baseProjectionKey.selectedBucket,
             unhealthyChannelIds = baseProjectionKey.unhealthyChannelIds,
             showUnhealthyFeeds = baseProjectionKey.showUnhealthyFeeds,
-            favoriteChannelIds = baseProjectionKey.favoriteChannelIds,
+            favoriteChannelIds = baseProjectionKey.favoriteOrderIds.toSet(),
             showFavoritesOnly = baseProjectionKey.showFavoritesOnly,
             showReplaysOnly = showReplaysOnly,
             positions = viewModel.visiblePositions(baseProjectionKey.allChannels),
@@ -369,7 +375,7 @@ internal fun rememberGuideChannelProjection(
                 selectedBucket = baseProjectionKey.selectedBucket,
                 unhealthyChannelIds = baseProjectionKey.unhealthyChannelIds,
                 showUnhealthyFeeds = baseProjectionKey.showUnhealthyFeeds,
-                favoriteChannelIds = baseProjectionKey.favoriteChannelIds,
+                favoriteChannelIds = baseProjectionKey.favoriteOrderIds.toSet(),
                 showFavoritesOnly = baseProjectionKey.showFavoritesOnly,
                 positions = viewModel.visiblePositions(baseProjectionKey.allChannels),
             )

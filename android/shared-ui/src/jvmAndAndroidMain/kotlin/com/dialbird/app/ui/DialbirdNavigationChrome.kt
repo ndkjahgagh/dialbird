@@ -362,20 +362,30 @@ internal fun PhoneBottomNavBar(
             }
             .padding(horizontal = 6.dp, vertical = 5.dp),
     ) {
-        val widths = rememberPhoneTabWidths(labels, constraints.maxWidth)
+        val compact = maxWidth < 360.dp * LocalDensity.current.fontScale
+        val visibleLabels = labels.mapIndexed { index, label ->
+            if (!compact) label else when (layout.bottomTabs.getOrNull(index)) {
+                NavSection.RECORDINGS -> stringResource(Res.string.nav_recordings_compact)
+                NavSection.SPORTS -> stringResource(Res.string.nav_sports)
+                else -> label
+            }
+        }
+        val widths = rememberPhoneTabWidths(visibleLabels, constraints.maxWidth)
         Row(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(phoneTabGap),
             verticalAlignment = Alignment.Top,
         ) {
-            labels.forEachIndexed { index, label ->
+            visibleLabels.forEachIndexed { index, label ->
                 val section = layout.bottomTabs.getOrNull(index)
                 NavigationItem(
                     section = section,
                     label = label,
                     selected = if (section == null) activeSection in layout.moreSections else activeSection == section,
                     stacked = true,
-                    modifier = Modifier.weight(widths[index].toFloat()),
+                    modifier = Modifier.weight(widths[index].toFloat()).semantics {
+                        if (label != labels[index]) contentDescription = labels[index]
+                    },
                     onClick = { if (section == null) onOpenMore() else onSelectSection(section) },
                 )
             }

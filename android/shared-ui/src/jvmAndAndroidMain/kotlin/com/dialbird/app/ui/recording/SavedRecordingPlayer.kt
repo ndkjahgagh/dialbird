@@ -370,6 +370,15 @@ internal fun SavedPlayer(
                 }
 
                 fun skipActiveAdBreak(ad: AdBreakMarker): Boolean {
+                    // A pause or scrub can move outside the prompt before the next marker tick.
+                    val snap = player.state.value
+                    multipartTimeline.syncFromPartDurations(snap.partDurationsMs)
+                    val position = multipartTimeline.cumulativePositionMsOrNull(snap.currentPartIndex, snap.currentPositionMs)
+                    val markers = CommercialSkipMarkers.resolveForTimeline(adMarkers, multipartTimeline.partStartsMs().dropLast(1))
+                    if (position == null || CommercialSkipMarkers.findActiveBreak(markers, position) != ad) {
+                        activeAdBreak = null
+                        return false
+                    }
                     if (!seekToCumulativeMs(ad.endMs)) return false
                     if (ad.startMs !in skippedBreakStarts) skippedBreakStarts.add(ad.startMs)
                     activeAdBreak = null

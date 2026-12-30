@@ -229,6 +229,9 @@ internal class EpgGuideCoordinator(
                 ?: state.buckets.firstOrNull { it.isNotBlank() }
                 ?: state.visibleChannels.firstOrNull()?.bucket?.takeIf { it.isNotBlank() }
             val safeChPrefs = store.parentalSession.sanitizeChannelPrefsForParental(state.channelPrefs, effParent)
+            // Capture before suspending for guide IDs. A sync can commit during
+            // this read and must still invalidate the initial (possibly empty) map.
+            var revision = SyncRepository.epgRevision.value
             var resolvedEffectiveIds = ensureEffectiveGuideIds(state, safeChPrefs, enabledSources)
             fun buildEpgChannels(effIds: Map<String, String>): List<ChannelEntity> =
                 state.visibleChannels.filterTo(ArrayList(state.visibleChannels.size)) { ch ->
@@ -249,7 +252,6 @@ internal class EpgGuideCoordinator(
                     }
                 }
             var epgChannels = buildEpgChannels(resolvedEffectiveIds)
-            var revision = SyncRepository.epgRevision.value
             var epgChannelIdSet = epgChannels.mapTo(HashSet(epgChannels.size)) { it.channelId }
             val sourcesSig = enabledSources.fold(1) { acc, s ->
                 31 * acc + (s.id.hashCode() * 31 + s.epgOffsetMinutes) * 31 + s.priority

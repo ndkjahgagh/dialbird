@@ -40,6 +40,7 @@ internal object DesktopSensitiveClipboard {
     private interface User32Clipboard : StdCallLibrary {
         fun OpenClipboard(hWndNewOwner: Pointer?): Boolean
         fun EmptyClipboard(): Boolean
+        fun GetClipboardData(uFormat: Int): Pointer?
         fun SetClipboardData(uFormat: Int, hMem: Pointer?): Pointer?
         fun CloseClipboard(): Boolean
         fun RegisterClipboardFormatW(lpszFormat: WString): Int
@@ -54,6 +55,7 @@ internal object DesktopSensitiveClipboard {
 
     private interface Kernel32Clipboard : StdCallLibrary {
         fun GlobalAlloc(uFlags: Int, dwBytes: com.sun.jna.platform.win32.BaseTSD.SIZE_T): Pointer?
+        fun GlobalSize(hMem: Pointer?): com.sun.jna.platform.win32.BaseTSD.SIZE_T
         fun GlobalLock(hMem: Pointer?): Pointer?
         fun GlobalUnlock(hMem: Pointer?): Boolean
         fun GlobalFree(hMem: Pointer?): Pointer?
@@ -88,7 +90,7 @@ internal object DesktopSensitiveClipboard {
 
         override fun clearIfUnchanged(expectedSequence: Long, expectedText: String) {
             if (Platform.isWindows()) {
-                clearWin32IfUnchanged(expectedSequence.toInt())
+                clearWin32IfUnchanged(expectedSequence.toInt(), expectedText)
             } else {
                 clearAwtIfUnchanged(expectedText)
             }
@@ -227,20 +229,29 @@ internal object DesktopSensitiveClipboard {
             setClipboardBytes(user32, kernel32, excludeMonitorFmt, dwordBytes(1))
             setClipboardBytes(user32, kernel32, historyFmt, dwordBytes(0))
             setClipboardBytes(user32, kernel32, cloudFmt, dwordBytes(0))
+            // Capture ownership while other applications are excluded.
+            return user32.GetClipboardSequenceNumber().toLong()
         } finally {
             runCatching { user32.CloseClipboard() }
         }
-        return user32.GetClipboardSequenceNumber().toLong()
     }
 
-    private fun clearWin32IfUnchanged(expectedSeq: Int) {
+    private fun clearWin32IfUnchanged(expectedSeq: Int, expectedText: String) {
         val user32 = User32Clipboard.INSTANCE
         if (user32.GetClipboardSequenceNumber() != expectedSeq) return
         if (!openClipboardWithRetry(user32)) return
         try {
-            if (user32.GetClipboardSequenceNumber() == expectedSeq) {
-                user32.EmptyClipboard()
+            val kernel = Kernel32Clipboard.INSTANCE
+            val data = user32.GetClipboardData(CF_UNICODETEXT) ?: return
+            val expected = (expectedText + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+            if (kernel.GlobalSize(data).toLong() < expected.size) return
+            val locked = kernel.GlobalLock(data) ?: return
+            val matches = try {
+                locked.getByteArray(0, expected.size).contentEquals(expected)
+            } finally {
+                kernel.GlobalUnlock(data)
             }
+            if (matches && user32.GetClipboardSequenceNumber() == expectedSeq) user32.EmptyClipboard()
         } finally {
             runCatching { user32.CloseClipboard() }
         }

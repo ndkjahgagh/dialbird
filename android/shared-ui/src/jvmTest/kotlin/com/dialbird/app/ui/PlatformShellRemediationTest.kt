@@ -40,8 +40,11 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.i18n.labelRes
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.onboarding.SelectableChoiceTile
+import com.dialbird.app.ui.player.PlayerEngineOptions
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -79,6 +82,24 @@ class PlatformShellRemediationTest {
 
     @After
     fun tearDownKeys() = resetJvmKeyRepeatState()
+
+    @Test
+    fun desktopShowsOnlyActiveEngineAndAndroidSwitchesEngines() = runComposeUiTest {
+        var sdkInt by mutableIntStateOf(PlatformSystemInfo.sdkInt)
+        val selections = mutableListOf<PlaybackEnginePreference>()
+        val labels = runBlocking { PlaybackEnginePreference.entries.associateWith { getString(it.labelRes()) } }
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                PlayerEngineOptions("libmpv", PlaybackEnginePreference.AUTO, true, sdkInt) { selections += it }
+            }
+        }
+        onNodeWithText("libmpv", substring = true).assertIsDisplayed()
+        for (label in labels.values) onNodeWithText(label).assertDoesNotExist()
+        assertTrue(selections.isEmpty())
+        runOnIdle { sdkInt = 35 }
+        for (label in labels.values) onNodeWithText(label).performClick()
+        runOnIdle { assertEquals(PlaybackEnginePreference.entries, selections) }
+    }
 
     @Test
     fun ignoreCacheHeadersStrategyRejectsNon2xxOnReadAndWrite() = runBlocking {

@@ -211,7 +211,7 @@ internal fun StorageMaintenanceSection(
     if (confirmingCompact && allowed) {
         DialbirdConfirmDialog(
             title = stringResource(Res.string.settings_vacuum_action),
-            body = stringResource(Res.string.settings_vacuum_memory),
+            body = stringResource(Res.string.settings_vacuum_memory_caution),
             confirmLabel = stringResource(Res.string.settings_vacuum_action),
             destructive = false,
             onConfirm = {

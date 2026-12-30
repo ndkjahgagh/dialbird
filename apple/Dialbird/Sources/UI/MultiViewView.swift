@@ -45,7 +45,7 @@ struct MultiViewView: View {
         }
         .sheet(isPresented: Binding(
             get: { swapTileIndex != nil },
-            set: { if !$0 { swapTileIndex = nil } }
+            set: { if !$0 { cancelTilePicker() } }
         )) {
             swapTileSheet(st)
         }
@@ -597,6 +597,11 @@ struct MultiViewView: View {
         displayedPickerKey = key
     }
 
+    private func cancelTilePicker() {
+        if let index = swapTileIndex { model.store.cancelTilePick(slotIndex: index) }
+        swapTileIndex = nil
+    }
+
     @ViewBuilder
     private func swapTileSheet(_ st: MainUiState) -> some View {
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
@@ -633,9 +638,10 @@ struct MultiViewView: View {
                         List(filteredMatches, id: \.gameId) { game in
                             Button {
                                     guard let tileIdx = swapTileIndex,
-                                          let current = model.store.liveMatchOptionsForTilePicker().first(where: { $0.gameId == game.gameId }),
-                                          model.store.assignLiveMatchToTile(slotIndex: tileIdx, game: current, feedIndex: 0) else { return }
-                                    swapTileIndex = nil
+                                          let current = model.store.liveMatchOptionsForTilePicker().first(where: { $0.gameId == game.gameId }) else { return }
+                                    model.store.pickLiveMatchToTile(slotIndex: tileIdx, game: current, feedIndex: 0) {
+                                        if swapTileIndex == tileIdx { swapTileIndex = nil }
+                                    }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
@@ -662,9 +668,10 @@ struct MultiViewView: View {
                     List(filtered, id: \.channelId) { ch in
                         Button {
                             if let tileIdx = swapTileIndex {
-                                _ = model.store.assignChannelToTile(slotIndex: tileIdx, channel: ch)
+                                model.store.pickChannelToTile(slotIndex: tileIdx, channel: ch) {
+                                    if swapTileIndex == tileIdx { swapTileIndex = nil }
+                                }
                             }
-                            swapTileIndex = nil
                         } label: {
                             HStack(spacing: 10) {
                                 ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
@@ -680,7 +687,7 @@ struct MultiViewView: View {
             .navigationTitle(model.loc("multiview_replace_tile_title", Int64((swapTileIndex ?? 0) + 1)))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { swapTileIndex = nil }
+                    Button(model.loc("common_close")) { cancelTilePicker() }
                 }
             }
             .task(id: taskKey) {

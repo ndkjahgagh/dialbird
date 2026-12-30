@@ -32,7 +32,7 @@ class WindowsTaskScheduler(
     )
 
     private val scopeDigest: String
-        get() = schedulerRootDigest(paths)
+        get() = schedulerRootDigest(paths, legacy = true)
 
     override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
 
@@ -301,6 +301,15 @@ class WindowsTaskScheduler(
         }
         return ids
     }
+
+    override fun unavailableRegistrations(candidates: Set<String>): Set<String> =
+        candidates.filterTo(linkedSetOf()) { id ->
+            // The CSV status column is localized. Check both settings and trigger in the task definition.
+            val xml = runSchtasks("schtasks", "/Query", "/TN", recordingTaskName(id), "/XML")
+                .getOrNull()?.replace("\u0000", "").orEmpty()
+            !xml.contains("<Task") || !xml.contains("</Task>") ||
+                Regex("<Enabled>\\s*(?:false|0)\\s*</Enabled>", RegexOption.IGNORE_CASE).containsMatchIn(xml)
+        }
 
     internal fun buildTaskXml(
         triggerXml: String,

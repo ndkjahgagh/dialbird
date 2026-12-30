@@ -153,7 +153,7 @@ private fun <T> rememberGuideHits(
     var outcome by remember(query, resetScope) { mutableStateOf<GuideSearchOutcome<T>>(GuideSearchOutcome.Loading) }
     var lastRetrySeq by remember(query, resetScope) { mutableIntStateOf(retrySeq) }
     val currentSearch by rememberUpdatedState(search)
-    LaunchedEffect(query, scope, retrySeq) {
+    LaunchedEffect(query, scope, resetScope, retrySeq) {
         if (query.isBlank()) return@LaunchedEffect
         val isManualRetry = retrySeq != lastRetrySeq
         if (isManualRetry) {
@@ -257,7 +257,7 @@ internal fun GuideProgramSearchDialog(
         onSearchChannels(it).distinctBy { ch -> ch.channelId }
     }
     val channelHits = channelOutcome.itemsOrNull
-    val combinedSearchOutcome = rememberGuideHits(term, scope, resetScope = navigationScope, retrySeq = retrySeq) { q ->
+    val combinedSearchOutcome = rememberGuideHits(term, scope to catalog.epgRevision, resetScope = navigationScope, retrySeq = retrySeq) { q ->
         val preset = saved
         if (preset != null) {
             listOf(

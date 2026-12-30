@@ -170,6 +170,10 @@ internal fun TvGuideFilterBar(
     // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar + Desktop mouse-wheel scroll & edge fades.
     // LazyRow restores by key. A newly inserted health message would otherwise
     // sit just offscreen before Now when the previous catalog was healthy.
+    val foldFilters = shortWindow || compactGuide
+    val expanded = remember(foldFilters, state.activeProfile.id) { androidx.compose.runtime.mutableStateOf(false) }
+    val filterCount = listOf(showFavoritesOnly, showReplaysOnly, !showFavoritesOnly && state.selectedBucket != null,
+        offlineCount > 0 && state.showUnhealthyFeeds).count { it }
     val showHealthAction = shortWindow && state.guideHealth.shouldShowBanner
     val filterBarState = androidx.compose.runtime.key(shortWindow, showHealthAction && !state.isTvDevice) {
         rememberLazyListState()
@@ -226,13 +230,21 @@ internal fun TvGuideFilterBar(
                     )
                 }
             }
+            if (foldFilters) {
+                item(key = "act_filters", contentType = "action") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_filters_count, filterCount),
+                        selected = expanded.value,
+                        selectable = true,
+                        onClick = { expanded.value = !expanded.value },
+                    )
+                }
+                if (!expanded.value) return@LazyRow
+            }
             if (canChooseDensity) {
                 item(key = "act_guide_density", contentType = "action") {
                     DialbirdActionPill(
                         label = stringResource(if (compactGuide) Res.string.guide_show_preview else Res.string.guide_hide_preview),
-                        selected = !compactGuide,
-                        selectable = true,
-                        role = Role.Switch,
                         maxLines = 1,
                         onClick = onToggleCompactGuide,
                     )
@@ -331,7 +343,7 @@ internal fun TvGuideFilterBar(
             items(distinctBuckets, key = { "bkt_$it" }, contentType = { "filter" }) { bucket ->
                 DialbirdActionPill(
                     label = DialbirdStringMappers.localizedBucketLabel(bucket),
-                    selected = !showFavoritesOnly && !showReplaysOnly && state.selectedBucket == bucket,
+                    selected = !showFavoritesOnly && state.selectedBucket == bucket,
                     selectable = true,
                     maxLines = 1,
                     onClick = {
@@ -753,82 +765,95 @@ internal fun GuideHealthBanner(
         neverLabel
     }
 
-    Row(
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(GuideBarShape)
             .background(DialbirdCardSurface)
             .border(1.dp, borderColor, GuideBarShape)
             .padding(horizontal = 12.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(titleText, color = titleColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            if (bodyText.isNotEmpty()) {
-                Text(
-                    text = bodyText,
-                    color = if (health.hasPlaylistSyncError) DialbirdRose else DialbirdTextMuted,
-                    fontSize = 12.sp,
-                    maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (health.latestPlaylistSyncEpochSec > 0L || health.latestGuideSyncEpochSec > 0L) {
-                Text(
-                    text = stringResource(Res.string.guide_health_times, playlistTimeLabel, guideTimeLabel),
-                    color = DialbirdTextSubtle,
-                    style = TabularTextStyle,
-                    fontSize = 11.sp,
-                )
-            }
-        }
-        FlowRow(
-            modifier = Modifier
-                .focusGroup()
-                .onPreviewKeyEvent { ev ->
-                    if (!isTvDevice || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when {
-                        ev.isDpadUpKey() -> onNavigateUp()
-                        ev.isDpadDownKey() -> onNavigateDown()
-                        else -> false
-                    }
-                },
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.guide_health_settings_btn),
-                    accentTint = DialbirdGold,
-                    focusRequester = primaryActionFocusRequester,
-                    onClick = onOpenSettings,
-                )
-            } else if (health.status != GuideHealthStatus.IMPORTING_GUIDE) {
-                if (health.hasPlaylistSyncError) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.settings_user_sync_now_btn),
-                        selected = true,
-                        accentTint = DialbirdGold,
-                        enabled = !isSyncing,
-                        focusRequester = if (!isSyncing) primaryActionFocusRequester else null,
-                        onClick = onSyncAll,
-                    )
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_health_settings_btn),
-                        focusRequester = if (isSyncing) primaryActionFocusRequester else null,
-                        onClick = onOpenSettings,
-                    )
-                } else {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_health_retry_btn),
-                        selected = true,
-                        accentTint = DialbirdGold,
-                        enabled = !isSyncing,
-                        focusRequester = primaryActionFocusRequester,
-                        onClick = onRetryGuide,
+        val details: @Composable (Modifier) -> Unit = { layout ->
+            Column(modifier = layout, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(titleText, color = titleColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                if (bodyText.isNotEmpty()) {
+                    Text(
+                        text = bodyText,
+                        color = if (health.hasPlaylistSyncError) DialbirdRose else DialbirdTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (health.latestPlaylistSyncEpochSec > 0L || health.latestGuideSyncEpochSec > 0L) {
+                    Text(
+                        text = stringResource(Res.string.guide_health_times, playlistTimeLabel, guideTimeLabel),
+                        color = DialbirdTextSubtle,
+                        style = TabularTextStyle,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+        val actions: @Composable () -> Unit = {
+            FlowRow(
+                modifier = Modifier
+                    .focusGroup()
+                    .onPreviewKeyEvent { ev ->
+                        if (!isTvDevice || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            ev.isDpadUpKey() -> onNavigateUp()
+                            ev.isDpadDownKey() -> onNavigateDown()
+                            else -> false
+                        }
+                    },
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_health_settings_btn),
+                        accentTint = DialbirdGold,
+                        focusRequester = primaryActionFocusRequester,
+                        onClick = onOpenSettings,
+                    )
+                } else if (health.status != GuideHealthStatus.IMPORTING_GUIDE) {
+                    if (health.hasPlaylistSyncError) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.settings_user_sync_now_btn),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            enabled = !isSyncing,
+                            focusRequester = if (!isSyncing) primaryActionFocusRequester else null,
+                            onClick = onSyncAll,
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.guide_health_settings_btn),
+                            focusRequester = if (isSyncing) primaryActionFocusRequester else null,
+                            onClick = onOpenSettings,
+                        )
+                    } else {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.guide_health_retry_btn),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            enabled = !isSyncing,
+                            focusRequester = primaryActionFocusRequester,
+                            onClick = onRetryGuide,
+                        )
+                    }
+                }
+            }
+        }
+        if (maxWidth < 560.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                details(Modifier.fillMaxWidth())
+                actions()
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                details(Modifier.weight(1f))
+                actions()
             }
         }
     }

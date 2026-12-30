@@ -34,6 +34,8 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.ui.vod.canResumeDetail
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.i18n.ComposeTemplateFormatter
@@ -74,6 +76,22 @@ class Review391SharedUiRegressionsTest {
         override fun requestInputMode(inputMode: InputMode): Boolean = true
     }
 
+    @Test
+    fun largeTypeBoxScoresKeepIndividualPlayersFocusable() {
+        assertEquals(1, com.dialbird.app.ui.sports.boxScoreAthletesPerCard(true, 2f))
+        assertEquals(1, com.dialbird.app.ui.sports.boxScoreAthletesPerCard(false, 1.5f))
+        assertEquals(2, com.dialbird.app.ui.sports.boxScoreAthletesPerCard(true, 1f))
+    }
+
+    @Test
+    fun detailsOnlyOfferResumeForPositionsThePlayerWillRestore() {
+        assertEquals(false, canResumeDetail(4_999L, 100_000L, 80))
+        assertTrue(canResumeDetail(5_000L, 0L, 80))
+        assertTrue(canResumeDetail(79_999L, 100_000L, 80))
+        assertEquals(false, canResumeDetail(80_000L, 100_000L, 80))
+        assertEquals(false, canResumeDetail(85_000L, 100_000L, 80))
+    }
+
     @Before
     fun setUpGlobals() {
         resetJvmKeyRepeatState()
@@ -87,8 +105,8 @@ class Review391SharedUiRegressionsTest {
         StreamUrlResolver.resetConfiguredSecretsForTest()
     }
 
-    private fun newForm(presetType: SourceType) = SourceEditorFormState(
-        existing = null,
+    private fun newForm(presetType: SourceType, saved: PlaylistSourceEntity? = null) = SourceEditorFormState(
+        existing = saved,
         existingSecrets = SourceSecrets(),
         presetType = presetType,
         defaultName = "Regression Source",
@@ -158,6 +176,23 @@ class Review391SharedUiRegressionsTest {
         }
         assertEquals(SourceValidationOutcome.Proceed, explicitOutcome)
         assertEquals(2, explicitForm.maxConnections)
+
+        val one = newForm(SourceType.HDHOMERUN).apply {
+            maxConnections = 2
+            maxConnections = 1
+        }
+        val saved = newForm(
+            SourceType.HDHOMERUN,
+            PlaylistSourceEntity("hdhr", "HDHR", "HDHOMERUN", "STANDARD", maxConnections = 1),
+        )
+        for (form in listOf(one, saved)) {
+            form.hdhomerunHost = "192.168.1.54:5004"
+            form.applyDiscoveredTunerCount(4)
+            assertEquals(SourceValidationOutcome.Proceed, validateHdHomeRunSourceInputs(form) {
+                HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun FLEX 4K", tunerCount = 4)
+            })
+            assertEquals(1, form.maxConnections)
+        }
 
         // Dispatcharr emulation still flags the hint while adopting tunerCount when default.
         val dispatcharrForm = newForm(SourceType.HDHOMERUN).apply {

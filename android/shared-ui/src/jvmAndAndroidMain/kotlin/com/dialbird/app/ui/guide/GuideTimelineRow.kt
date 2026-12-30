@@ -753,8 +753,8 @@ internal fun TimelineChannelRowVirtualized(
                         }
                         val isGroup = cell.groupedPrograms.size > 1
                         val child = cell.program?.takeIf { isGroup }
-                        val rangeStart = child?.startEpochSec ?: cell.startSec
-                        val rangeEnd = child?.endEpochSec ?: cell.endSec
+                        val rangeStart = cell.program?.startEpochSec ?: cell.startSec
+                        val rangeEnd = cell.program?.endEpochSec ?: cell.endSec
                         val cellMidSec = (maxOf(cell.startSec, rangeStart) + minOf(cell.endSec, rangeEnd)) / 2L
                         val isContinuedFromEarlier = cell.program != null && cell.program.startEpochSec < windowStartSec
                         val inspectorFocus = if (cell.program != null) remember { FocusRequester() } else null
@@ -783,7 +783,7 @@ internal fun TimelineChannelRowVirtualized(
                                 val fraction = ((cell.startSec - windowStartSec) / spanSec).coerceIn(0.0, 1.0)
                                 Modifier.visibleTimelineLabel(pan, gridWidth, fraction)
                             } else Modifier,
-                            wrapTitle = wrapProgramTitles,
+                            wrapTitle = wrapProgramTitles && gridWidth.value * (cell.endSec - cell.startSec) / spanSec >= 126 * fontScale,
                             showTimeLeft = designedGrid && !compactGuide && rowHeight >= 52.dp,
                             inspectorFocus = inspectorFocus,
                             title = if (isContinuedFromEarlier) {

@@ -254,11 +254,11 @@ fun WatchNowHomeScreen(
     val hasAvailableLive = availablePreview12.isNotEmpty()
     // AND-PERF-3: Resolve up to 12 favorites in O(|favorites|) via visiblePositions preserving favoriteChannelIds order.
     val (favorites, eligibleFavoriteCount) = remember(
-        showIptv, state.visibleChannels, visiblePositions, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy,
+        showIptv, state.visibleChannels, visiblePositions, state.favoriteOrderIds, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy,
     ) {
         var count = 0
         val preview = buildList(12) {
-            if (showIptv) for (id in state.favoriteChannelIds) {
+            if (showIptv) for (id in com.dialbird.app.ui.guide.guideFavoriteOrder(state.favoriteOrderIds, state.favoriteChannelIds)) {
                 if (hideUnhealthy && id in state.unhealthyChannelIds) continue
                 val idx = visiblePositions[id] ?: continue
                 val ch = state.visibleChannels.getOrNull(idx) ?: continue

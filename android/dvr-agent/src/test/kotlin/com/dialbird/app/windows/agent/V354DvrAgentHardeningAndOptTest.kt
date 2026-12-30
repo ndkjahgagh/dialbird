@@ -405,7 +405,7 @@ class V354DvrAgentHardeningAndOptTest {
         val tempDir = Files.createTempDirectory("dialbird-dvr10-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-            val scope = schedulerRootDigest(paths)
+            val scope = schedulerRootDigest(paths, legacy = true)
             val capturedCmds = ArrayList<List<String>>()
             val scheduler = WindowsTaskScheduler(
                 paths = paths,

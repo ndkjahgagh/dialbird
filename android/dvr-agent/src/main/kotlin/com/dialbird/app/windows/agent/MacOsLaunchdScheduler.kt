@@ -207,6 +207,25 @@ $argsXml
         return installAndLoadPlist(taskName, plistXml)
     }
 
+    private fun ownsLegacyPlist(file: File): Boolean {
+        val args = file.readLines().map { it.trim() }
+        val index = args.indexOf("<string>--data-dir</string>")
+        val root = xmlEscape(paths.rootDir.absolutePath)
+        return index >= 0 && args.getOrNull(index + 1) == "<string>$root</string>"
+    }
+
+    override fun retireLegacyRegistrations(keep: Set<String>) {
+        val prefix = "$LABEL_PREFIX." + schedulerRootDigest(paths, legacy = true) + "."
+        launchAgentsDir.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.extension == "plist" }.forEach {
+            val name = it.nameWithoutExtension
+            val id = name.removePrefix(prefix)
+            if (id != "recovery" && id !in keep && WindowsTaskScheduler.isValidRecordingId(id) &&
+                ownsLegacyPlist(it) && !WindowsRecordingStorage.isRecordingLockHeld(paths, id) &&
+                xpcServiceNameProvider()?.trim() != name
+            ) deleteTask(name)
+        }
+    }
+
     override fun registerLogonRecoveryTask(): Result<String> {
         val resolved = resolveAgentCommand()
         val args = buildList {
@@ -216,7 +235,13 @@ $argsXml
         }
         val recoveryLabel = logonRecoveryTaskName()
         val plistXml = buildLogonRecoveryPlist(args, label = recoveryLabel)
-        return installAndLoadPlist(recoveryLabel, plistXml)
+        return installAndLoadPlist(recoveryLabel, plistXml).onSuccess {
+            runCatching {
+                val old = "$LABEL_PREFIX." + schedulerRootDigest(paths, legacy = true) + ".recovery"
+                val file = plistFile(old)
+                if (file.isFile && ownsLegacyPlist(file) && xpcServiceNameProvider()?.trim() != old) deleteTask(old)
+            }
+        }
     }
 
     private fun installAndLoadPlist(label: String, plistXml: String): Result<String> = runCatching {

@@ -237,6 +237,7 @@ internal fun BackupRestoreDialog(
         maxWidth = 620.dp,
         dismissEnabled = !busy,
         initialFocusRequester = firstFocus,
+        scrollForm = true,
         footer = {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -389,7 +390,7 @@ internal fun BackupRestoreDialog(
         },
     ) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val isWarningConfirm = confirmSaveWithCreds || confirmCopyWithCreds || confirmShareWithCreds

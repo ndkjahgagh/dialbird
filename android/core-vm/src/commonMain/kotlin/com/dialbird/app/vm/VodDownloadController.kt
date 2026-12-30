@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.recording.ProviderQuota
@@ -73,6 +74,39 @@ class VodTransferRegistry(val scope: CoroutineScope) {
     internal val catchupAccountSemaphores = LinkedHashMap<String, Semaphore>()
 
     @Volatile var timeoutHandler: (() -> Unit)? = null
+    @Volatile internal var checkpointDatabase: DialbirdDatabase? = null
+
+    /** The process service can time out between activity owners. Keep only the Room
+     * database here, never a callback to a cleared screen or its controller. */
+    fun handleServiceTimeout() {
+        timeoutHandler?.let { it(); return }
+        val running = activeJobs.snapshot()
+        running.values.forEach { it.cancel() }
+        activeSmartEvalTokens.snapshot().values.forEach { it.cancel() }
+        smartSyncJob?.cancel()
+        val db = checkpointDatabase ?: return
+        if (running.isEmpty()) return
+        scope.launch(vmIoDispatcher) {
+            running.values.forEach { it.join() }
+            // Engines checkpoint in their cancellation handlers. A job cancelled
+            // before reaching the engine can still have a queued/downloading row.
+            runSuspendCatching {
+                db.runInWriteTransaction {
+                    val dao = db.vodDownloadDao()
+                    for (row in dao.getAll()) {
+                        if (row.status != VodDownloadEntity.STATUS_QUEUED &&
+                            row.status != VodDownloadEntity.STATUS_DOWNLOADING) continue
+                        val key = if (row.itemKind.startsWith("iptv_")) {
+                            VodDownloadManager.iptvIdentityKey(row.profileId, row.sourceId, row.itemKind, row.itemId)
+                        } else row.downloadId
+                        if (key in running && activeJobs[key] == null) {
+                            dao.upsert(row.copy(status = VodDownloadEntity.STATUS_PAUSED))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 internal fun requiresWifiOnResume(row: VodDownloadEntity, rules: List<PlexDownloadRuleEntity>): Boolean {
@@ -1716,6 +1750,7 @@ class VodDownloadController(
             null
         }
         if (count > 0) {
+            transfers.checkpointDatabase = db
             if (!cleared) transfers.timeoutHandler = serviceTimeoutHandler
         } else if (transfers.timeoutHandler === serviceTimeoutHandler) {
             transfers.timeoutHandler = null

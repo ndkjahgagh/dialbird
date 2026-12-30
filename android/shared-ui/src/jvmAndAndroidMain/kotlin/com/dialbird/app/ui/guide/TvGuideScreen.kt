@@ -91,13 +91,10 @@ fun TvGuideScreen(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Budget inside the app's rails, system insets and bottom navigation.
         val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 2.5f)
-        // TV already puts day navigation in the filter row. Preserve its focusable
-        // health actions and auto-preview at 960 × 540 dp, including the host chrome.
-        // TV preview video and its gutters don't scale with text. Budget the filter,
-        // action and time rows separately, leaving room for one complete channel.
+        // Preserve a full grid on short windows. The viewer can opt back into preview.
         val requiredHeight = if (state.isTvDevice) 212.dp + 82.dp * fontScale else 240.dp + 200.dp * fontScale
         val shortWindow = maxHeight < requiredHeight
-        GuideContent(state, viewModel, activeTimeZone, isPhoneCompact, shortWindow)
+        GuideContent(state, viewModel, activeTimeZone, isPhoneCompact, shortWindow, state.isTvDevice && maxHeight < 490.dp * fontScale)
     }
 }
 
@@ -108,10 +105,11 @@ private fun GuideContent(
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
     shortWindow: Boolean,
+    preferCompact: Boolean,
 ) {
     val haptic = LocalHapticFeedback.current
     val canChooseDensity = state.tvGuideGridMode && !isPhoneCompact && !shortWindow
-    var compactSelected by rememberSaveable(state.activeProfile.id) { mutableStateOf(false) }
+    var compactSelected by rememberSaveable(state.activeProfile.id, preferCompact) { mutableStateOf(preferCompact) }
     val compactGuide = shortWindow || (canChooseDensity && compactSelected)
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
     val previewSurfaceMode = if (state.tvGuideGridMode) {
@@ -190,7 +188,9 @@ private fun GuideContent(
         selectedBucket = state.selectedBucket,
         unhealthyChannelIds = state.unhealthyChannelIds,
         showUnhealthyFeeds = state.showUnhealthyFeeds,
-        favoriteChannelIds = state.favoriteChannelIds,
+        favoriteOrderIds = remember(state.favoriteOrderIds, state.favoriteChannelIds) {
+            guideFavoriteOrder(state.favoriteOrderIds, state.favoriteChannelIds)
+        },
         showFavoritesOnly = showFavoritesOnly,
         showReplaysOnly = showReplaysOnly,
         nowSecState = nowSecState,

@@ -177,6 +177,25 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         let slot = engine.acquireSlot(slotId: 0)
         XCTAssertTrue(slot.ownsCapacityLease())
         XCTAssertGreaterThanOrEqual(engine.recommendedMaxMultiViewSlots(), 2)
+        container.store.setSavedRecordingOpen(open: true)
+        XCTAssertFalse(container.displayPlaybackActive)
+        let config = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
+            recordingId: "fixture", startPositionMs: nil,
+            engineConfig: container.store.currentEngineConfig(channelId: nil),
+            aspectMode: container.uiState.value.singlePlayer.aspectMode
+        )
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: "https://example.invalid/movie.ts")
+        engine.updateSlotPlaybackStatus(slotId: 0, status: .ready, isPlaying: true, isBuffering: false, isConnecting: false)
+        XCTAssertTrue(container.displayPlaybackActive)
+        engine.updateSlotPlayWhenReady(slotId: 0, playWhenReady: false, isPlaying: false)
+        XCTAssertFalse(container.displayPlaybackActive)
+        engine.updateSlotPlayWhenReady(slotId: 0, playWhenReady: true, isPlaying: true)
+        XCTAssertTrue(container.displayPlaybackActive)
+        engine.updateSlotPlaybackStatus(slotId: 0, status: .ended, isPlaying: false, isBuffering: false, isConnecting: false)
+        XCTAssertFalse(container.displayPlaybackActive)
+        engine.updateSlotPlaybackStatus(slotId: 0, status: .error, isPlaying: false, isBuffering: false, isConnecting: false)
+        XCTAssertFalse(container.displayPlaybackActive)
+        container.store.setSavedRecordingOpen(open: false)
         engine.releaseSlot(slotId: 0)
         // A second request must join the original shutdown, even during profile bootstrap.
         container.dispose()

@@ -78,6 +78,11 @@ object DesktopRecordingRecovery {
         return lock.use {
             val current = dao.find(rec.id) ?: return@use Outcome.UNCHANGED
             if (current.status != Recording.ACTIVE) return@use Outcome.UNCHANGED
+            // M42: Repair open EVENT HLS playlists left behind by a crash/kill before resuming into session-N
+            // or finalizing, so playback starts from segment 0 and reaches ENDLIST cleanly.
+            for (dir in WindowsRecordingStorage.candidateRecordingDirs(current, paths, prefs)) {
+                runCatching { finalizeOpenHlsPlaylistsInDir(dir) }
+            }
             if (current.detailCode == RecordingDetailCodes.STOPPED_BY_USER) {
                 val hasMedia = checkRecoverableMedia(current, paths, prefs, smbConfigProvider) != MediaCheck.ABSENT
                 dao.transitionWithCode(
@@ -86,14 +91,9 @@ object DesktopRecordingRecovery {
                 )
                 return@use Outcome.FINALIZED
             }
-            // M42: Repair open EVENT HLS playlists left behind by a crash/kill before resuming into session-N
-            // or finalizing, so playback starts from segment 0 and reaches ENDLIST cleanly.
-            for (dir in WindowsRecordingStorage.candidateRecordingDirs(rec, paths, prefs)) {
-                runCatching { finalizeOpenHlsPlaylistsInDir(dir) }
-            }
-            if (rec.endMs > nowMs + RESUME_MIN_REMAINING_MS) {
+            if (current.endMs > nowMs + RESUME_MIN_REMAINING_MS) {
                 val resumed = dao.transitionWithCode(
-                    id = rec.id,
+                    id = current.id,
                     expected = Recording.ACTIVE,
                     next = Recording.SCHEDULED,
                     detail = "",
@@ -101,7 +101,7 @@ object DesktopRecordingRecovery {
                 )
                 if (resumed == 1) Outcome.RESUME else Outcome.UNCHANGED
             } else {
-                if (finalizeInterrupted(rec, Recording.ACTIVE, dao, paths, prefs, smbConfigProvider) == 1) {
+                if (finalizeInterrupted(current, Recording.ACTIVE, dao, paths, prefs, smbConfigProvider) == 1) {
                     Outcome.FINALIZED
                 } else {
                     Outcome.UNCHANGED

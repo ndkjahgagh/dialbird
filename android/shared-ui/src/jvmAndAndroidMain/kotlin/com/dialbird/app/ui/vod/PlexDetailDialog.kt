@@ -179,7 +179,7 @@ internal fun PlexDetailDialog(
     }
     // Intentional (R-3): automaticSubtitles starts false with selectedSubId = null so saved subtitle preferences
     // stay preserved on default Play; explicitly clicking "Auto" sets automaticSubtitles = true to reset them.
-    var automaticSubtitles by remember(playableTarget?.ratingKey, streams) { mutableStateOf(false) }
+    var automaticSubtitles by remember(playableTarget?.ratingKey, targetPartId, plex.sessionRevision) { mutableStateOf(false) }
     var selectedSubId by remember(playableTarget?.ratingKey, targetPartId, plex.sessionRevision) {
         mutableStateOf<Long?>(null)
     }
@@ -585,9 +585,16 @@ internal fun PlexDetailDialog(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             DialbirdActionPill(
+                                label = stringResource(Res.string.plex_subtitles_use_saved),
+                                selectable = true,
+                                selected = selectedSubId == null && !automaticSubtitles,
+                                accentTint = DialbirdGold,
+                                onClick = { selectedSubId = null; automaticSubtitles = false },
+                            )
+                            DialbirdActionPill(
                                 label = stringResource(Res.string.common_auto),
                                 selectable = true,
-                                selected = selectedSubId == null,
+                                selected = selectedSubId == null && automaticSubtitles,
                                 accentTint = DialbirdGold,
                                 onClick = { selectedSubId = null; automaticSubtitles = true },
                             )

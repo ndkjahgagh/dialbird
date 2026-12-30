@@ -671,6 +671,14 @@ internal fun Modifier.playerGestureSurface(
             )
         }
     }
+    .pointerInput(uiState) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Press) uiState.bumpOsdTimer()
+            }
+        }
+    }
     .pointerInput(state.isTvDevice, state.isInPictureInPictureMode, isCasting, hasModalOpen, uiState.touchLocked) {
         if (state.isTvDevice || PlatformSystemInfo.sdkInt != 0 || state.isInPictureInPictureMode || isCasting || hasModalOpen || uiState.touchLocked) {
             return@pointerInput

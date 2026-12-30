@@ -497,7 +497,7 @@ internal fun SourceEditorHdHomeRunSection(
                     form.hdhrScan.cancel()
                     // Guard auto-name with existing == null so editing a source never clobbers its custom name.
                     if (existing == null && !form.nameEditedByUser) form.name = tuner.friendlyName
-                    form.maxConnections = tuner.tunerCount.coerceIn(1, 5)
+                    form.applyDiscoveredTunerCount(tuner.tunerCount)
                     form.hdhrLooksLikeDispatcharr = tuner.looksLikeDispatcharr
                     form.hdhrSaveProbeDone = false
                     form.validationError = null
@@ -612,10 +612,7 @@ internal suspend fun validateHdHomeRunSourceInputs(
             return SourceValidationOutcome.Abort
         }
         if (info != null) {
-            // Adopt discovered tuner count on manual HDHR probe when the user left the default 1 stream (LA-03).
-            if (form.maxConnections == 1 && info.tunerCount > 1) {
-                form.maxConnections = info.tunerCount.coerceIn(1, 5)
-            }
+            form.applyDiscoveredTunerCount(info.tunerCount)
             if (DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
                 form.hdhrLooksLikeDispatcharr = true
                 return SourceValidationOutcome.Error(Res.string.source_hdhr_dispatcharr_hint)

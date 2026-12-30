@@ -138,8 +138,9 @@ fun PlayerScreen(
         val activeChannel = remember(state.allEnabledChannels, sp.activeChannelId) {
             sp.activeChannelId?.let { viewModel.lookupEnabledChannelById(it) }
         }
-        val playbackSessionKey = remember(sp.activeChannelId, sp.activeEpisodeId, sp.title, sp.isLiveStream, sp.isOfflinePlayback) {
-            "${sp.activeChannelId}|${sp.activeEpisodeId}|${sp.title}|${sp.isLiveStream}|${sp.isOfflinePlayback}"
+        val airingStart = if (sp.isCatchupPlayback) sp.currentProgramStartSec else 0L
+        val playbackSessionKey = remember(sp.activeChannelId, sp.activeEpisodeId, sp.title, sp.isLiveStream, sp.isOfflinePlayback, airingStart) {
+            "${sp.activeChannelId}|${sp.activeEpisodeId}|${sp.title}|${sp.isLiveStream}|${sp.isOfflinePlayback}|$airingStart"
         }
         val sessionState = remember(playbackSessionKey) {
             PlayerSessionUiState(
@@ -494,20 +495,37 @@ fun PlayerScreen(
         LaunchedEffect(uiState.showOsd) {
             if (!uiState.showOsd) {
                 uiState.osdOpenedByZap = false
+                uiState.moreControlsExpanded = false
                 flags.lastOsdFocusTarget = null
             }
         }
 
         // UI-PB-P1-7 + UI-09: Never auto-hide the OSD while paused or while Cast remote controls are active.
         val osdTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(5_500)
-        LaunchedEffect(uiState.showOsd, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, uiState.isTabletopMode, sp.isPaused, isCasting, osdTimeoutMs) {
-            if (!isCasting && uiState.showOsd && !hasModalOpen && !sessionState.showEdgeSubtitleSyncBar && !uiState.isTabletopMode && !sp.isPaused) {
+        val dimTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(20_000)
+        val hasStaticOverlay = (sp.isPaused && uiState.showOsd) || state.showCornerClock ||
+            state.showStatsForNerds || diagnosticsState.isRadioStation
+        LaunchedEffect(uiState.showOsd, hasModalOpen, sessionState.showEdgeSubtitleSyncBar, uiState.isTabletopMode,
+            sp.isPaused, isCasting, osdTimeoutMs, dimTimeoutMs, hasStaticOverlay, playbackSessionKey) {
+            uiState.dimIdleOverlays = false
+            if (isCasting || hasModalOpen || sessionState.showEdgeSubtitleSyncBar || uiState.isTabletopMode) return@LaunchedEffect
+            if (uiState.showOsd && !sp.isPaused) {
                 while (uiState.osdKeepAlive.tryReceive().isSuccess) { }
                 while (true) {
                     val signal = awaitKeepAliveOrDelay(osdTimeoutMs, uiState.osdKeepAlive)
                     if (signal == null) {
                         uiState.showOsd = false
                         break
+                    }
+                }
+            } else if (hasStaticOverlay) {
+                // Paused controls remain operable. Brighten on the first input, then
+                // dim the static chrome again after the accessibility-adjusted delay.
+                while (true) {
+                    if (awaitKeepAliveOrDelay(dimTimeoutMs, uiState.osdKeepAlive) == null) {
+                        uiState.dimIdleOverlays = true
+                        uiState.osdKeepAlive.receive()
+                        uiState.dimIdleOverlays = false
                     }
                 }
             }
@@ -739,6 +757,7 @@ fun PlayerScreen(
                         subtitle = sp.subtitle,
                         isTvDevice = state.isTvDevice,
                         compact = state.isInPictureInPictureMode,
+                        idle = uiState.dimIdleOverlays && !state.isInPictureInPictureMode,
                     )
                 }
             },

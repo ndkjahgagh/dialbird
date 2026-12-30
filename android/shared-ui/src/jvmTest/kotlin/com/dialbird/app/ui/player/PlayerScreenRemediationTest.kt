@@ -119,6 +119,7 @@ import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_cancel
 import com.dialbird.shared.ui.generated.resources.common_close
 import com.dialbird.shared.ui.generated.resources.common_options
+import com.dialbird.shared.ui.generated.resources.common_more
 import com.dialbird.shared.ui.generated.resources.common_global
 import com.dialbird.shared.ui.generated.resources.common_ms_plus_short
 import com.dialbird.shared.ui.generated.resources.common_pause
@@ -1494,6 +1495,13 @@ class PlayerScreenRemediationTest {
         onNode(hasText(label) and isFocusable() and !hasAnyAncestor(isDialog()))
 
     private fun ComposeUiTest.openFromOsdPill(label: String) {
+        if (onAllNodes(hasText(label) and isFocusable()).fetchSemanticsNodes().isEmpty()) {
+            val more = runBlocking { getString(Res.string.common_more) }
+            osdPill(more).requestFocus()
+            waitForIdle()
+            osdPill(more).performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+        }
         osdPill(label).requestFocus()
         waitForIdle()
         osdPill(label).performKeyInput { pressKey(Key.Enter) }

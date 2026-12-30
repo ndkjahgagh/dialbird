@@ -119,10 +119,36 @@ fun stripLinuxLibrary(library: File, symbolsDir: File) {
     require(library.isFile && library.length() > 0L) { "strip removed ${library.absolutePath}" }
 }
 
-fun isSqliteWithoutIntelMacLibrary(module: String): Boolean =
-    module == "sqlite-bundled-jvm" &&
-        OperatingSystem.current().isMacOsX &&
-        normalizeNativeArchFn(System.getProperty("os.arch")) == "x86_64"
+fun requireMacSqliteNative(jar: File, arch: String) {
+    val library = when (arch) {
+        "aarch64" -> "natives/osx_arm64/libsqliteJni.dylib"
+        "x86_64" -> "natives/osx_x64/libsqliteJni.dylib"
+        else -> throw GradleException("Unsupported macOS architecture: $arch")
+    }
+    if (ZipFile(jar).use { (it.getEntry(library)?.size ?: 0L) <= 0L }) {
+        throw GradleException(
+            "REFUSING TO PACKAGE: ${jar.name} lacks $library for $arch. " +
+                "Use an Apple Silicon Mac with an ARM64 JDK for the current SQLite dependency.",
+        )
+    }
+}
+
+val checkMacSqliteNative = tasks.register("checkMacSqliteNative") {
+    group = "verification"
+    description = "Checks that a macOS SQLite JAR with only ARM64 code fails Intel packaging."
+    doLast {
+        val jar = File(temporaryDir, "sqlite-bundled-jvm-1.jar")
+        ZipOutputStream(jar.outputStream()).use { out ->
+            out.putNextEntry(ZipEntry("natives/osx_arm64/libsqliteJni.dylib"))
+            out.write(1)
+            out.closeEntry()
+        }
+        requireMacSqliteNative(jar, "aarch64")
+        val failure = runCatching { requireMacSqliteNative(jar, "x86_64") }.exceptionOrNull()
+        check(failure is GradleException && "osx_x64" in failure.message.orEmpty())
+    }
+}
+tasks.named("check") { dependsOn(checkMacSqliteNative) }
 
 fun trimDesktopRuntimeJar(source: File, target: File, workDir: File, symbolsDir: File) {
     val module = requireNotNull(trimmedDesktopJarModule(source.name)) { "No trimming rule for ${source.name}" }
@@ -135,11 +161,6 @@ fun trimDesktopRuntimeJar(source: File, target: File, workDir: File, symbolsDir:
         manifest.entries.clear()
         val manifestBytes = ByteArrayOutputStream().also { manifest.write(it) }.toByteArray()
         repackDesktopJar(source, target, { isUnusedBouncyCastleEntry(it) }, mapOf(JarFile.MANIFEST_NAME to manifestBytes))
-        return
-    }
-    if (isSqliteWithoutIntelMacLibrary(module)) {
-        logger.warn("${source.name} has no Intel macOS library; packaging it unchanged")
-        source.copyTo(target, overwrite = true)
         return
     }
     val rewritten = HashMap<String, ByteArray>()
@@ -159,7 +180,6 @@ fun trimDesktopRuntimeJar(source: File, target: File, workDir: File, symbolsDir:
 
 fun verifyTrimmedDesktopJar(jar: File) {
     val module = requireNotNull(trimmedDesktopJarModule(jar.name)) { "No trimming rule for ${jar.name}" }
-    if (isSqliteWithoutIntelMacLibrary(module)) return
     val sizes = ZipFile(jar).use { zip ->
         zip.entries().asSequence().filterNot { it.isDirectory }.associate { it.name to it.size }
     }
@@ -428,6 +448,9 @@ val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
         val sources = trimmedDesktopJarModules.associateWith { module ->
             resolved.singleOrNull { trimmedDesktopJarModule(it.name) == module }
                 ?: throw GradleException("Expected exactly one $module jar on the desktop runtime classpath")
+        }
+        if (OperatingSystem.current().isMacOsX) {
+            requireMacSqliteNative(sources.getValue("sqlite-bundled-jvm"), normalizeNativeArchFn(System.getProperty("os.arch")))
         }
         for (source in sources.values) {
             val target = File(outputDir, source.name)

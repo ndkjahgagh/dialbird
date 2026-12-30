@@ -101,6 +101,7 @@ class DvrMissedRecordingRegressionTest {
                     tasks.remove(arg("/TN"))
                     Result.success("SUCCESS")
                 }
+                "/XML" in cmd -> Result.success(tasks.getValue(arg("/TN")))
                 "CSV" in cmd -> Result.success(tasks.keys.joinToString("\n") { "\"$it\",\"N/A\",\"Ready\"" })
                 else -> Result.success("SUCCESS")
             }

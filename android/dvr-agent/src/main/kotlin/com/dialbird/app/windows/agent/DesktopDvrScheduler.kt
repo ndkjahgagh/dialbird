@@ -21,10 +21,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun logonAgentModeArgument(paths: WindowsPlatformPaths): String =
     if (paths.isPackaged) "--recover" else "--daemon"
 
-/** M40: Canonical lowercase rootDir digest (8 hex chars) isolating per-install OS tasks/units/labels. */
-internal fun schedulerRootDigest(paths: WindowsPlatformPaths): String {
-    val canonical = runCatching { paths.rootDir.canonicalPath }.getOrDefault(paths.rootDir.absolutePath)
-        .lowercase(java.util.Locale.ROOT)
+/** Use a separate namespace even for all-lowercase roots, which may have shared an old job. */
+internal fun schedulerRootDigest(paths: WindowsPlatformPaths, legacy: Boolean = false): String {
+    val root = runCatching { paths.rootDir.canonicalPath }.getOrDefault(paths.rootDir.absolutePath)
+    val canonical = if (legacy) root.lowercase(java.util.Locale.ROOT) else "unix-v2:$root"
     val digest = java.security.MessageDigest.getInstance("SHA-256")
         .digest(canonical.toByteArray(Charsets.UTF_8))
     return digest.take(4).joinToString("") { "%02x".format(it) }
@@ -129,6 +129,12 @@ interface DesktopDvrScheduler {
     /** Changes when an unchanged schedule needs a different agent command line. */
     fun scheduleCommandVersion(): String = ""
 
+    /** Never overwrite tasks explicitly disabled outside the app. */
+    fun unavailableRegistrations(candidates: Set<String>): Set<String> = emptySet()
+
+    /** Remove only registrations whose embedded data directory belongs to this installation. */
+    fun retireLegacyRegistrations(keep: Set<String>) = Unit
+
     /** An orphan inventory may include partial registrations that need repair before reuse. */
     fun reusableRecordingIds(candidates: Set<String>): Set<String> = candidates
 
@@ -213,9 +219,10 @@ interface DesktopDvrScheduler {
 
         val toCreate = ArrayList<ScheduledTaskRequest>()
         val commandVersion by lazy { scheduleCommandVersion() }
+        val unavailable = unavailableRegistrations(existingIds.intersect(desiredSchedules.keys))
         val reusableIds by lazy { reusableRecordingIds(existingIds.intersect(desiredSchedules.keys)) }
         for ((recId, startMs) in desiredSchedules) {
-            if (!WindowsTaskScheduler.isValidRecordingId(recId)) {
+            if (recId in unavailable || !WindowsTaskScheduler.isValidRecordingId(recId)) {
                 failed.add(recId)
                 continue
             }
@@ -272,6 +279,7 @@ interface DesktopDvrScheduler {
         if (hashesDirty || prevHashes.keys != nextHashes.keys) {
             saveScheduleHashes(hashFile, nextHashes)
         }
+        runCatching { retireLegacyRegistrations(activeRecordingIds + failed) }
         return SchedulerReconcileResult(
             removedTaskIds = removed,
             updatedTaskIds = updated,

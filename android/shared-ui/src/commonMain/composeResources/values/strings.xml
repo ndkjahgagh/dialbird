@@ -1319,7 +1319,6 @@
     <string name="recordings_auto_dvr_subtitle">Automatically schedule upcoming games and shows matching your teams, keywords, or channels.</string>
     <string name="recordings_auto_dvr_my_teams">Auto-Record My Teams</string>
     <string name="recordings_auto_dvr_add_rule">Add Rule</string>
-    <string name="recordings_auto_dvr_empty">No auto-record rules yet. Add your favorite teams or create a custom rule.</string>
     <string name="recordings_auto_dvr_dialog_title">Add Auto-Record Rule</string>
     <string name="recordings_auto_dvr_type_label">Rule Type</string>
     <string name="recordings_auto_dvr_type_team">Team</string>
@@ -2419,4 +2418,12 @@
     <string name="settings_network_diagnostics_title">Network diagnostics</string>
     <string name="settings_network_diagnostics_subtitle">Check your provider, DNS settings, connection speed and channel stability.</string>
     <string name="settings_title_optimizer_reset_confirm">Replace your custom list of words and tags with the defaults? Your changes will be lost.</string>
+    <string name="plex_subtitles_use_saved">Use saved choice</string>
+    <string name="settings_vacuum_memory_caution">Memory is low. Compacting the database may slow playback. Continue?</string>
+    <string name="player_skip_recap">Skip recap</string>
+    <string name="player_skip_preview">Skip preview</string>
+    <string name="player_skip_commercial">Skip ad</string>
+    <string name="player_skip_segment">Skip segment</string>
+    <string name="guide_filters_count">Filters (%1$d)</string>
+    <string name="nav_recordings_compact">DVR</string>
 </resources>

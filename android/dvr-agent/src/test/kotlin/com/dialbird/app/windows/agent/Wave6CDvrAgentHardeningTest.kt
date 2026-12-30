@@ -181,7 +181,7 @@ class Wave6CDvrAgentHardeningTest {
             )
 
             // --- 2. WindowsTaskScheduler parity: idempotent delete, padding update, reconcile, CSV parsing ---
-            val winScope = schedulerRootDigest(paths)
+            val winScope = schedulerRootDigest(paths, legacy = true)
             val winCommands = ArrayList<List<String>>()
             val winTasks = linkedSetOf(
                 "\\Dialbird\\$winScope\\DVR_rec_w1",
@@ -201,7 +201,7 @@ class Wave6CDvrAgentHardeningTest {
                         }
                         "/Query" in cmd && "/TN" in cmd -> {
                             val tn = cmd[cmd.indexOf("/TN") + 1]
-                            if (tn in winTasks) Result.success("SUCCESS")
+                            if (tn in winTasks) Result.success(if ("/XML" in cmd) "<Task><Enabled>true</Enabled></Task>" else "SUCCESS")
                             else Result.failure(IllegalStateException("ERROR: The system cannot find the file specified."))
                         }
                         "/Create" in cmd && "/TN" in cmd -> {

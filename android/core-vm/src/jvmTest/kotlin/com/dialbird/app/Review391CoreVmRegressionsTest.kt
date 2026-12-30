@@ -1310,6 +1310,15 @@ class Review391CoreVmRegressionsTest {
             withContext(mainDisp) { c1.onCleared() }
             assertNull(registry.timeoutHandler, "VodDownloadController.onCleared() must detach its timeoutHandler from VodTransferRegistry")
 
+            registry.handleServiceTimeout()
+            assertTrue(awaitCondition { registry.activeJobs.size == 0 })
+            withTimeout(5_000L) {
+                while (db.vodDownloadDao().getAll().singleOrNull()?.status != "PAUSED") kotlinx.coroutines.delay(20L)
+            }
+            // Model another transfer starting as the replacement owner attaches.
+            val next = Job()
+            registry.activeJobs.replace("next", next)
+
             // A replacement controller attaching to the same registry with active jobs installs its own timeoutHandler.
             val c2 = VodDownloadController(
                 parent = scope2,
@@ -1335,6 +1344,8 @@ class Review391CoreVmRegressionsTest {
                 "Cleared old controller must not overwrite or detach a newer controller's timeoutHandler",
             )
 
+            next.cancel()
+            registry.activeJobs.remove("next", next)
             // Finishing the transfer and clearing ctrl2 leaves timeoutHandler cleanly detached.
             releaseStream.complete(Unit)
             assertTrue(awaitCondition { registry.activeJobs.size == 0 })

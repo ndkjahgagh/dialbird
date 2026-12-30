@@ -202,7 +202,7 @@ internal fun VirtualizedTimelineEpgView(
         val maxChannelWidth = 160.dp + 48.dp * (labelScale - 1f)
         (maxWidth * 0.4f).coerceIn(144.dp, maxChannelWidth)
     } else {
-        (maxWidth * 0.26f).coerceIn(148.dp, 208.dp)
+        (maxWidth * 0.26f).coerceIn(148.dp, if (maxWidth >= 1100.dp) 264.dp else 208.dp)
     }
     val slotCount = if (isPhoneCompact) 6 else guideVisibleSlots(maxWidth - channelColWidth, LocalDensity.current.fontScale)
     val gridWidth = guideTimelineWidth(maxWidth, channelColWidth, slotCount, labelScale)
@@ -373,6 +373,7 @@ internal fun VirtualizedTimelineEpgView(
         tightTvGrid -> 120.dp
         else -> 158.dp
     } * compactFontScale
+    val wideWindow = maxWidth >= 1180.dp
     val gridReserve = if (tightTvGrid) 84.dp + 58.dp * compactFontScale else 216.dp * compactFontScale
     val spotlightLimit = (maxHeight - gridReserve).coerceIn(0.dp, maxHeight * 0.46f)
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid || shortWindow) 3.dp else 8.dp)) {
@@ -382,35 +383,75 @@ internal fun VirtualizedTimelineEpgView(
         val navigateFromSpotlightDown: () -> Boolean = {
             focusAdjacentGuideBand(gridFocusBands, GuideFocusBand.SPOTLIGHT, +1, focusGridBand)
         }
-        if (!shortWindow && (showPinnedSpotlight || (compactGuide && !isPhoneCompact))) {
-            // Keep the header and a channel row available even with long descriptions or large fonts.
-            Box(Modifier.height(preferredSpotlight.coerceAtMost(spotlightLimit)).verticalScroll(rememberScrollState())) {
-                GuideTimelineSpotlightSection(
-                    state = state,
-                    viewModel = viewModel,
-                    channels = channels,
-                    rowIndexById = rowIndexById,
-                    spotlightState = spotlightState,
-                    lazySliceSlot = lazySliceSlot,
-                    nowSecState = nowSecState,
-                    activeTimeZone = activeTimeZone,
-                    activeLocale = activeLocale,
-                    isRtl = isRtl,
-                    isPhoneCompact = isPhoneCompact,
-                    compactGuide = compactGuide,
-                    previewEnabled = previewEnabled,
-                    showPinnedSpotlight = showPinnedSpotlight,
-                    allowCatchup = allowCatchup,
-                    canMutate = canMutate,
-                    spotlightActionFocusRequester = spotlightActionFocusRequester,
-                    onNavigateUp = navigateFromSpotlightUp,
-                    onNavigateDown = navigateFromSpotlightDown,
-                    onRecordProgram = onRecordProgram,
-                    onToggleReminder = onToggleReminder,
-                    onToggleFavorite = onToggleFavorite,
-                    onOpenProgramDetail = { ch, prog -> onOpenProgramDetail(ch, prog, null) },
-                )
+        val activeDayDateLabel = remember(windowStepOffset, windowStartSec, guideZoneId, activeLocale) {
+            if (windowStepOffset == 0) {
+                ""
+            } else {
+                LocaleFormatters.formatDayDate(windowStartSec * 1000L, guideZoneId, activeLocale)
             }
+        }
+        val dates: @Composable () -> Unit = {
+            GuideDateJumpControls(
+                state = state,
+                windowStepOffset = windowStepOffset,
+                slotFloorSec = slotFloorSec,
+                windowStartSec = windowStartSec,
+                guideZoneId = guideZoneId,
+                activeLocale = activeLocale,
+                activeDayDateLabel = activeDayDateLabel,
+                showDateJump = showDateJump,
+                useDialog = state.isTvDevice || shortWindow,
+                atTimelineStart = atTimelineStart,
+                onSetWindowStepOffset = onTimeJump,
+                onCloseDateJump = onCloseDateJump,
+            )
+        }
+        val spotlight: @Composable () -> Unit = {
+            if (!shortWindow && (showPinnedSpotlight || (compactGuide && !isPhoneCompact))) {
+                // Keep the header and a channel row available even with long descriptions or large fonts.
+                Box(Modifier.height(preferredSpotlight.coerceAtMost(spotlightLimit)).verticalScroll(rememberScrollState())) {
+                    GuideTimelineSpotlightSection(
+                        state = state,
+                        viewModel = viewModel,
+                        channels = channels,
+                        rowIndexById = rowIndexById,
+                        spotlightState = spotlightState,
+                        lazySliceSlot = lazySliceSlot,
+                        nowSecState = nowSecState,
+                        activeTimeZone = activeTimeZone,
+                        activeLocale = activeLocale,
+                        isRtl = isRtl,
+                        isPhoneCompact = isPhoneCompact,
+                        compactGuide = compactGuide,
+                        previewEnabled = previewEnabled,
+                        showPinnedSpotlight = showPinnedSpotlight,
+                        allowCatchup = allowCatchup,
+                        canMutate = canMutate,
+                        spotlightActionFocusRequester = spotlightActionFocusRequester,
+                        onNavigateUp = navigateFromSpotlightUp,
+                        onNavigateDown = navigateFromSpotlightDown,
+                        onRecordProgram = onRecordProgram,
+                        onToggleReminder = onToggleReminder,
+                        onToggleFavorite = onToggleFavorite,
+                        onOpenProgramDetail = { ch, prog -> onOpenProgramDetail(ch, prog, null) },
+                    )
+                }
+            }
+
+        }
+        if (wideWindow && !state.isTvDevice && !shortWindow && showPinnedSpotlight &&
+            !previewEnabled && LocalDensity.current.fontScale <= 1.2f
+        ) {
+            androidx.compose.foundation.layout.Row(
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1.3f)) { spotlight() }
+                Box(Modifier.weight(1f)) { dates() }
+            }
+        } else {
+            spotlight()
+            dates()
         }
 
         val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
@@ -425,27 +466,6 @@ internal fun VirtualizedTimelineEpgView(
         val nowPlayingBadgeLabel = stringResource(Res.string.guide_now_playing_badge)
         val guideCatchupBadgeLabel = stringResource(Res.string.guide_catchup_badge)
         val gridLongPressScope = rememberCoroutineScope()
-        val activeDayDateLabel = remember(windowStepOffset, windowStartSec, guideZoneId, activeLocale) {
-            if (windowStepOffset == 0) {
-                ""
-            } else {
-                LocaleFormatters.formatDayDate(windowStartSec * 1000L, guideZoneId, activeLocale)
-            }
-        }
-        GuideDateJumpControls(
-            state = state,
-            windowStepOffset = windowStepOffset,
-            slotFloorSec = slotFloorSec,
-            windowStartSec = windowStartSec,
-            guideZoneId = guideZoneId,
-            activeLocale = activeLocale,
-            activeDayDateLabel = activeDayDateLabel,
-            showDateJump = showDateJump,
-            useDialog = state.isTvDevice || shortWindow,
-            atTimelineStart = atTimelineStart,
-            onSetWindowStepOffset = onTimeJump,
-            onCloseDateJump = onCloseDateJump,
-        )
         GuideTimeHeaderRow(
             channelColWidth = channelColWidth,
             slotCount = slotCount,

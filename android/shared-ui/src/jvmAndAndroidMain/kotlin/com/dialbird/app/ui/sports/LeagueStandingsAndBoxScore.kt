@@ -79,7 +79,11 @@ import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
-private const val BOX_SCORE_ATHLETE_CHUNK_SIZE = 8
+internal fun boxScoreAthletesPerCard(isTv: Boolean, fontScale: Float): Int = when {
+    fontScale >= 1.5f -> 1
+    isTv -> 2
+    else -> 4
+}
 
 /**
  * UI-PB-P1-11: TV D-pad focusable container card so read-only standings divisions and box-score
@@ -427,6 +431,7 @@ internal fun BoxScoreDialog(
                 )
             }
             else -> {
+                val athletesPerCard = boxScoreAthletesPerCard(isTv, LocalDensity.current.fontScale)
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -513,7 +518,7 @@ internal fun BoxScoreDialog(
                         team.playerCategories.forEachIndexed { catIdx, cat ->
                             if (cat.athletes.isNotEmpty()) {
                                 // UI-PB-P2-6: Show ALL athletes (no silent 12-item truncation); chunk into focusable cards for smooth TV scroll.
-                                val athleteChunks = cat.athletes.chunked(BOX_SCORE_ATHLETE_CHUNK_SIZE)
+                                val athleteChunks = cat.athletes.chunked(athletesPerCard)
                                 athleteChunks.forEachIndexed { chunkIdx, chunk ->
                                     item(key = "players_${teamKey}_${teamIdx}_${cat.name}_${catIdx}_$chunkIdx", contentType = "box_players") {
                                         FocusableSportsInfoCard(
@@ -521,14 +526,12 @@ internal fun BoxScoreDialog(
                                             padding = 10.dp,
                                             verticalSpacing = 4.dp,
                                         ) {
-                                            if (chunkIdx == 0) {
-                                                Text(
-                                                    text = "${team.abbreviation.ifBlank { team.teamName }} · ${cat.name}",
-                                                    color = DialbirdAccentText,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                )
-                                            }
+                                            Text(
+                                                text = "${team.abbreviation.ifBlank { team.teamName }} · ${cat.name}",
+                                                color = DialbirdAccentText,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
                                             chunk.forEach { player ->
                                                 val jerseyPrefix = player.jersey.takeIf { it.isNotBlank() }?.let { "#$it " }.orEmpty()
                                                 val posSuffix = player.position.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()

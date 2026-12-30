@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import com.dialbird.app.ui.theme.dialbirdSliderColors
 import androidx.compose.runtime.Composable
+import com.dialbird.app.ui.PlatformSystemInfo
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -161,6 +162,46 @@ internal fun SleepTimerDialog(
                         selectable = true,
                         accentTint = DialbirdGold,
                     ) { onSelectMinutes(m) }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlayerEngineOptions(
+    activeEngineBackend: String,
+    enginePreference: PlaybackEnginePreference,
+    canEdit: Boolean,
+    sdkInt: Int = PlatformSystemInfo.sdkInt,
+    onSelectEnginePreference: (PlaybackEnginePreference) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = if (activeEngineBackend.isNotBlank()) {
+                "${stringResource(Res.string.player_engine_title)} · ${stringResource(Res.string.player_engine_active_badge, activeEngineBackend)}"
+            } else {
+                stringResource(Res.string.player_engine_title)
+            },
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (sdkInt > 0) FlowRow(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            PlaybackEnginePreference.entries.forEach { pref ->
+                DialbirdActionPill(
+                    label = stringResource(pref.labelRes()),
+                    enabled = canEdit,
+                    selected = enginePreference == pref,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                ) {
+                    onSelectEnginePreference(pref)
                 }
             }
         }
@@ -479,35 +520,12 @@ internal fun PlayerQuickOptionsDialog(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = if (activeEngineBackend.isNotBlank()) {
-                        "${stringResource(Res.string.player_engine_title)} · ${stringResource(Res.string.player_engine_active_badge, activeEngineBackend)}"
-                    } else {
-                        stringResource(Res.string.player_engine_title)
-                    },
-                    color = DialbirdTextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    PlaybackEnginePreference.entries.forEach { pref ->
-                        DialbirdActionPill(
-                            label = stringResource(pref.labelRes()),
-                            enabled = audioSyncState.canEdit,
-                            selected = enginePreference == pref,
-                            accentTint = DialbirdGold,
-                            selectable = true,
-                        ) {
-                            onSelectEnginePreference(pref)
-                        }
-                    }
-                }
-            }
+            PlayerEngineOptions(
+                activeEngineBackend = activeEngineBackend,
+                enginePreference = enginePreference,
+                canEdit = audioSyncState.canEdit,
+                onSelectEnginePreference = onSelectEnginePreference,
+            )
 
             if (isPlexPlayback) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

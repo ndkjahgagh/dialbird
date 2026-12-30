@@ -219,17 +219,22 @@ fun AllChannelsScreen(
     val density = LocalDensity.current
     var availableHeight by remember(density) { mutableStateOf(0.dp) }
     var toolbarHeight by remember(density) { mutableStateOf(0.dp) }
-    val liveResults = remember(state.liveNowSearchResults) {
+    fun eligibleShelfChannel(id: String): Boolean =
+        (!filterKey.favoritesOnly || id in filterKey.favoriteIds) &&
+            (filterKey.showUnhealthyFeeds || id !in filterKey.unhealthyChannelIds)
+    val liveResults = remember(state.liveNowSearchResults, filterKey) {
         // Plain channel-name hits are already present in the grid.
         state.liveNowSearchResults.filterNot { it.matchKind == com.dialbird.app.LiveSearchMatchKind.CHANNEL_NAME }
+            .filter { eligibleShelfChannel(it.channel.channelId) }
             .distinctBy { it.channel.channelId }
     }
-    val showResults = remember(state.epgSearchResults) {
-        state.epgSearchResults.distinctBy { it.channel.channelId to it.program.startEpochSec }
+    val showResults = remember(state.epgSearchResults, filterKey) {
+        state.epgSearchResults.filter { eligibleShelfChannel(it.channel.channelId) }
+            .distinctBy { it.channel.channelId to it.program.startEpochSec }
     }
     val searching = state.directorySearchQuery.isNotBlank()
     val hasLive = searching && liveResults.isNotEmpty()
-    val hasShows = searching && state.epgSearchResults.isNotEmpty()
+    val hasShows = searching && showResults.isNotEmpty()
     val shelfCount = (if (hasLive) 1 else 0) + (if (hasShows) 1 else 0)
     // Reserve a preview and one usable channel row after the actual wrapping toolbar.
     val afterTools = availableHeight - toolbarHeight

@@ -337,6 +337,12 @@ class DesktopOsBridgesHardeningTest {
         assertFalse(DesktopTrayManager.copySensitiveTextToClipboard("secret-key", isHeadless = { true }))
         assertFalse(DesktopTrayManager.copyTextToClipboard("secret-key", sensitive = true, isHeadless = { true }))
 
+        val tunes = mutableListOf<String>()
+        tray.setPendingNotificationActionForTest({ tunes += "A" }, timestampMs = 1_000L)
+        tray.setPendingNotificationActionForTest({ tunes += "B" }, timestampMs = 1_010L)
+        tray.takePendingNotificationAction(nowMs = 1_020L)?.invoke()
+        assertTrue("An ambiguous click must never tune the latest channel", tunes.isEmpty())
+
         // VP2-DSK-09: Notification click window is shortened to 15s and clears on clearPendingNotificationAction()
         assertEquals(15_000L, DesktopTrayManager.NOTIFICATION_CLICK_WINDOW_MS)
         val ran = AtomicInteger(0)

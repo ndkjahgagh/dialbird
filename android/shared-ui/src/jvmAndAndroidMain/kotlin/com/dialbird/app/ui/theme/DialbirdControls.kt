@@ -203,6 +203,8 @@ fun DialbirdTopUtilityRow(
     }
     val sectionTitleRes = DialbirdNavPolicy.navLabelRes(effectiveSection, state.enabledModules)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val syncInMore = isPhoneCompact &&
+            maxWidth < 330.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale
         val actionWidth = maxWidth * if (isPhoneCompact) .52f else .60f
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 40.dp else 48.dp),
@@ -267,7 +269,7 @@ fun DialbirdTopUtilityRow(
                 horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (enabledSources > 0 && effectiveSection != NavSection.SETTINGS && effectiveSection != NavSection.SPORTS) {
+                if (!syncInMore && enabledSources > 0 && effectiveSection != NavSection.SETTINGS && effectiveSection != NavSection.SPORTS) {
                     DialbirdActionPill(
                         label = when {
                             state.isSyncing -> stringResource(Res.string.common_syncing)

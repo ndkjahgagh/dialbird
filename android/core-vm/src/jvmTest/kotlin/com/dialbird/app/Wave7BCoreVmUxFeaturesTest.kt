@@ -767,6 +767,12 @@ class Wave7BCoreVmUxFeaturesTest {
         assertEquals(1, matchOptions.size)
         assertTrue(store.assignLiveMatchToTile(1, matchOptions.first()))
         assertEquals("mv-3", store.uiState.value.multiView.tileChannels[1].channelId)
+        store.focusMultiViewTile(0)
+        var accepted = false
+        store.pickLiveMatchToTile(0, matchOptions.first(), 0) { accepted = true }
+        assertFalse(accepted)
+        assertFalse(store.assignLiveMatchToTile(0, matchOptions.first()))
+        assertEquals(0, store.uiState.value.multiView.focusedTileIndex)
         store.mutableUiState.update { it.copy(unhealthyChannelIds = setOf(ch3.channelId)) }
         assertFalse(store.assignLiveMatchToTile(0, matchOptions.first()))
         store.mutableUiState.update {

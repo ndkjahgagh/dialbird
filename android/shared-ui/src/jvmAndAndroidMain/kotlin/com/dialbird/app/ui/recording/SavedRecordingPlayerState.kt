@@ -482,7 +482,7 @@ internal fun SavedPlayerProgressTracker(
         var resolvedMarkers = CommercialSkipMarkers.resolveForTimeline(adMarkers, offsets.dropLast(1))
         while (true) {
             val snap = player.state.value
-            if (snap.isPlaying) {
+            if (snap.isPlaying || commercialSkipMode == CommercialSkipMode.PROMPT) {
                 multipartTimeline.syncFromPartDurations(snap.partDurationsMs)
                 val partCount = trackedPartCountState.value.coerceAtLeast(1)
                 val partIdx = snap.currentPartIndex.coerceIn(0, (partCount - 1).coerceAtLeast(0))

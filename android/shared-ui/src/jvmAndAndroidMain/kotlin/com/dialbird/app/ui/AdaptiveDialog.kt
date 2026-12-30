@@ -190,6 +190,7 @@ fun AdaptiveDialogScaffold(
     secure: Boolean = false,
     headerAction: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
+    scrollForm: Boolean = false,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     val isTv = LocalIsTvDevice.current
@@ -211,7 +212,10 @@ fun AdaptiveDialogScaffold(
         val compactHeight = maxHeight < 340.dp
         // Landscape IMEs can leave only 120 dp. Reserve the row and its touch target
         // before allocating ornamental padding around the dialog body.
-        val shortHeader = maxHeight < 160.dp && footer == null
+        // A short form and its actions share one scroll range so wrapping actions
+        // cannot consume the field viewport. Lazy lists retain their own scrolling.
+        val inlineFooter = scrollForm && compactHeight
+        val shortHeader = maxHeight < 160.dp && (footer == null || inlineFooter)
         val verticalPadding = when {
             shortHeader -> 2.dp
             compactHeight -> 8.dp
@@ -303,12 +307,15 @@ fun AdaptiveDialogScaffold(
                     }
                     Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 }
+                val formScroll = if (scrollForm) Modifier.verticalScroll(rememberScrollState()) else Modifier
                 Column(
-                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
+                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth().then(formScroll),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    content = body,
-                )
-                if (footer != null) {
+                ) {
+                    body()
+                    if (inlineFooter) footer?.invoke()
+                }
+                if (footer != null && !inlineFooter) {
                     Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                     footer()
                 }
@@ -561,6 +568,10 @@ fun DialbirdDatePickerDialog(
         val maxDay = java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth()
         LocalDate.of(stepYear, stepMonth, stepDay.coerceIn(1, maxDay))
     }
+    fun changeYear(delta: Int) {
+        stepYear = (stepYear + delta).coerceIn(2000, 2100)
+        stepDay = stepDay.coerceAtMost(java.time.YearMonth.of(stepYear, stepMonth).lengthOfMonth())
+    }
     val initialUtcMs = remember(initialDate) {
         initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
     }
@@ -644,7 +655,7 @@ fun DialbirdDatePickerDialog(
                             contentDescription = stringResource(Res.string.settings_picker_increase_a11y, yearLabel),
                             focusRequester = initialFocus,
                         ) {
-                            stepYear = (stepYear + 1).coerceAtMost(2100)
+                            changeYear(1)
                         }
                         Text(
                             text = stepYear.toString(),
@@ -657,7 +668,7 @@ fun DialbirdDatePickerDialog(
                             label = "−",
                             contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, yearLabel),
                         ) {
-                            stepYear = (stepYear - 1).coerceAtLeast(2000)
+                            changeYear(-1)
                         }
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {

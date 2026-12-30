@@ -706,13 +706,16 @@ class DesktopTrayManager(
     @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
-    private data class PendingNotification(
+    private class PendingNotification(
+        val label: String,
         val action: () -> Unit,
         val postedAtMs: Long,
-    )
+    ) {
+        override fun toString(): String = "• $label"
+    }
 
     @Volatile private var quitItemRef: MenuItem? = null
-    private val pendingNotification = AtomicReference<PendingNotification?>(null)
+    private val pendingNotifications = AtomicReference(emptyList<PendingNotification>())
 
     @Volatile private var currentLanguageTag: String = Locale.getDefault().toLanguageTag()
     @Volatile private var lastPlayerOpen: Boolean = false
@@ -868,10 +871,17 @@ class DesktopTrayManager(
 
             val icon = TrayIcon(img, strings.trayDefaultTooltip, popup).apply {
                 isImageAutoSize = true
-                // Clicking a just-shown notification (or the icon right after it) runs its action, e.g. watch a reminder.
+                // AWT cannot distinguish an icon activation from a specific notification.
                 addActionListener {
-                    val action = takePendingNotificationAction()
-                    if (action != null) action() else onOpen()
+                    val notices = takeNotices(monotonicNowMs())
+                    onOpen()
+                    if (notices.isNotEmpty()) {
+                        val selected = javax.swing.JOptionPane.showInputDialog(
+                            windowRef, strings.trayDefaultTooltip, "Dialbird", javax.swing.JOptionPane.PLAIN_MESSAGE,
+                            null, notices.toTypedArray(), null,
+                        ) as? PendingNotification
+                        selected?.action?.invoke()
+                    }
                 }
             }
             SystemTray.getSystemTray().add(icon)
@@ -894,15 +904,11 @@ class DesktopTrayManager(
         }
     }
 
-    /**
-     * Shows a native tray notification (Windows toast / balloon, macOS/Linux notification). A click on it, or on the
-     * tray icon within [NOTIFICATION_CLICK_WINDOW_MS], runs [onClick] instead of only opening the window.
-     * Returns false when the tray is not installed, so the caller knows nothing was shown.
-     */
+    /** Activation always opens the window. Tuning requires a separate, explicit selection. */
     fun showNotification(caption: String, text: String, onClick: (() -> Unit)? = null): Boolean {
         val icon = trayIcon ?: return false
         if (!isInstalled) return false
-        pendingNotification.set(onClick?.let { PendingNotification(it, monotonicNowMs()) })
+        if (onClick != null) enqueueNotice("$caption · $text", onClick, monotonicNowMs())
         SwingUtilities.invokeLater {
             runCatching { icon.displayMessage(caption, text, TrayIcon.MessageType.INFO) }
         }
@@ -910,17 +916,26 @@ class DesktopTrayManager(
     }
 
     fun clearPendingNotificationAction() {
-        pendingNotification.set(null)
+        pendingNotifications.set(emptyList())
+    }
+
+    private fun enqueueNotice(label: String, action: () -> Unit, nowMs: Long) {
+        pendingNotifications.updateAndGet { current ->
+            current.filter { nowMs - it.postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS } +
+                PendingNotification(label, action, nowMs)
+        }
+    }
+
+    private fun takeNotices(nowMs: Long) = pendingNotifications.getAndSet(emptyList()).filter {
+        nowMs - it.postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS
     }
 
     internal fun setPendingNotificationActionForTest(action: (() -> Unit)?, timestampMs: Long = monotonicNowMs()) {
-        pendingNotification.set(action?.let { PendingNotification(it, timestampMs) })
+        if (action == null) clearPendingNotificationAction() else enqueueNotice("Reminder", action, timestampMs)
     }
 
-    internal fun takePendingNotificationAction(nowMs: Long = monotonicNowMs()): (() -> Unit)? {
-        val pending = pendingNotification.getAndSet(null) ?: return null
-        return pending.action.takeIf { nowMs - pending.postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
-    }
+    internal fun takePendingNotificationAction(nowMs: Long = monotonicNowMs()): (() -> Unit)? =
+        takeNotices(nowMs).singleOrNull()?.action
 
     fun updateLocale(languageTag: String) {
         currentLanguageTag = languageTag
@@ -1053,7 +1068,7 @@ class DesktopTrayManager(
             runCatching { SystemTray.getSystemTray().remove(icon) }
         }
         trayIcon = null
-        pendingNotification.set(null)
+        clearPendingNotificationAction()
         copyPairingSecretActionRef = null
         resetPairingActionRef = null
         openItemRef = null

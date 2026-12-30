@@ -173,6 +173,18 @@ class GuideRemediationPolicyTest {
                 ch.copy(streamRef = "https://example.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
             ),
         )
+        val padded = serverRec.copy(startEpochSec = future.startEpochSec - 300)
+        val prior = program("News", future.startEpochSec - 240, future.startEpochSec)
+        assertNull(findGuideRecording(ch, prior, emptyList(), listOf(padded)))
+        assertNull(findGuideRecording(ch, prior.copy(title = future.title), emptyList(), listOf(padded)))
+        assertEquals(padded, findGuideRecording(ch, future, emptyList(), listOf(padded))?.server)
+        assertNull(findGuideRecording(ch, future, emptyList(), listOf(padded, serverRec)))
+        for (minute in listOf(29L, 40L)) {
+            val late = scheduledRec.copy(status = Recording.ACTIVE, startMs = scheduledRec.startMs + minute * 60_000L)
+            assertEquals(late, findGuideRecording(ch, future, listOf(late), emptyList())?.local)
+            assertNull(findGuideRecording(ch, prior.copy(title = future.title), listOf(late), emptyList()))
+        }
+        assertEquals(listOf("B", "A"), guideFavoriteOrder(listOf("B", "hidden", "A"), setOf("A", "B")))
         val duplicateName = serverRec.copy(id = 43L, channelId = 8)
         assertEquals(
             GuideProgramRecordingStatus.NONE,

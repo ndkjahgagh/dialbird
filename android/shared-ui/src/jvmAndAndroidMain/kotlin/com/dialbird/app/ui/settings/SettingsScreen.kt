@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
+import com.dialbird.app.ui.guide.guideRowOverflow
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -501,9 +502,21 @@ fun SettingsScreen(
                 }
             }
 
+            val tabs = androidx.compose.foundation.lazy.rememberLazyListState()
+            LaunchedEffect(activeAnchorTarget, categoryAnchors, returnToFamily, familyLabel) {
+                val index = categoryAnchors.indexOfFirst { it.second == activeAnchorTarget }
+                if (index < 0) return@LaunchedEffect
+                val offset = if (returnToFamily != null && familyLabel != null) 2 else 1
+                val item = tabs.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index + offset }
+                if (item == null || item.offset < 0 || item.offset + item.size > tabs.layoutInfo.viewportEndOffset) {
+                    tabs.animateScrollToItem(if (index == 0) 0 else index + offset)
+                }
+            }
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LazyRow(
-                    modifier = Modifier.fillMaxWidth().focusGroup(),
+                    state = tabs,
+                    modifier = Modifier.fillMaxWidth().focusGroup()
+                        .guideRowOverflow(tabs, com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     item(key = "settings_search") {

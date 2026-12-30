@@ -650,13 +650,7 @@ internal fun JellyfinItem.artworkTarget(wide: Boolean, hideSpoilers: Boolean): J
     if (wide && backdropImageTag.isNotBlank() && (!hidden || backdropImageItemId.isParent())) {
         return JellyfinArtworkTarget(backdropImageItemId.ifBlank { id }, "Backdrop", backdropImageTag)
     }
-    if (hidden && !primaryImageItemId.isParent()) {
-        return seriesId.takeIf { it.isParent() }?.let { JellyfinArtworkTarget(it, "Primary", "") }
-    }
-    val owner = primaryImageItemId.ifBlank {
-        if (episode && primaryImageTag.isBlank() && seriesId.isNotBlank()) seriesId else id
-    }
-    return JellyfinArtworkTarget(owner, primaryImageType.ifBlank { "Primary" }, primaryImageTag)
+    return posterImage(hideSpoilers)?.let { JellyfinArtworkTarget(it.itemId, it.imageType, it.tag) }
 }
 
 // Persist series art for watchlist rows even when spoilers are currently enabled.

@@ -98,6 +98,10 @@ import com.dialbird.shared.ui.generated.resources.jellyfin_badge_hls
 import com.dialbird.shared.ui.generated.resources.player_jump_to_live
 import com.dialbird.shared.ui.generated.resources.player_skip_credits
 import com.dialbird.shared.ui.generated.resources.player_skip_intro
+import com.dialbird.shared.ui.generated.resources.player_skip_recap
+import com.dialbird.shared.ui.generated.resources.player_skip_preview
+import com.dialbird.shared.ui.generated.resources.player_skip_commercial
+import com.dialbird.shared.ui.generated.resources.player_skip_segment
 import com.dialbird.shared.ui.generated.resources.plex_label
 import com.dialbird.shared.ui.generated.resources.plex_route_offline
 import com.dialbird.shared.ui.generated.resources.vod_badge_short
@@ -838,7 +842,14 @@ internal fun PlayerSkipSegmentOverlay(
     ) {
         val seg = segment ?: return@AnimatedVisibility
         val label = stringResource(
-            if (seg.type == MediaSegmentType.OUTRO) Res.string.player_skip_credits else Res.string.player_skip_intro,
+            when (seg.type) {
+                MediaSegmentType.OUTRO -> Res.string.player_skip_credits
+                MediaSegmentType.RECAP -> Res.string.player_skip_recap
+                MediaSegmentType.PREVIEW -> Res.string.player_skip_preview
+                MediaSegmentType.COMMERCIAL -> Res.string.player_skip_commercial
+                MediaSegmentType.INTRO -> Res.string.player_skip_intro
+                MediaSegmentType.UNKNOWN -> Res.string.player_skip_segment
+            },
         )
         val confirmArmed = remember(seg.id) { BooleanArray(1) }
         DialbirdActionPill(

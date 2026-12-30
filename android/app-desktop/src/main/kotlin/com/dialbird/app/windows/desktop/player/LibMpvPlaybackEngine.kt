@@ -24,6 +24,7 @@ import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VideoFrameStallDetector
@@ -128,6 +129,9 @@ class LibMpvPlaybackEngine(
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
     private val slotPlayers = ConcurrentHashMap<Int, MpvSlotPlayer>()
+    // Publish/retire a slot's state and display request together. Native teardown
+    // must never hold this lock: a replacement can open while destroy is blocked.
+    private val slotOwnershipLock = Any()
     // A Compose host can attach before acquireSlot, or survive a slot replacement.
     // Serialize replay and callbacks so a late detach cannot erase a newer HWND.
     private data class SurfaceBinding(
@@ -345,15 +349,15 @@ class LibMpvPlaybackEngine(
     override fun acquireSlot(slotId: Int): PlayerSlotHandle {
         if (engineReleased.get()) return ReleasedSlotHandle(slotId)
         var created = false
-        val slot = slotPlayers.computeIfAbsent(slotId) { id ->
-            MpvSlotPlayer(id).also {
+        val slot = synchronized(slotOwnershipLock) {
+            if (engineReleased.get()) return ReleasedSlotHandle(slotId)
+            slotPlayers[slotId] ?: MpvSlotPlayer(slotId).also { player ->
                 created = true
-                _slots.update { cur ->
-                    if (id in cur) cur else cur + (id to PlayerSlotState(slotId = id, activeEngineBackend = BACKEND_NAME))
-                }
-                listeners.forEach { runCatching { it.onPoolChanged() } }
+                slotPlayers[slotId] = player
+                _slots.update { it + (slotId to PlayerSlotState(slotId = slotId, activeEngineBackend = BACKEND_NAME)) }
             }
         }
+        if (created) listeners.forEach { runCatching { it.onPoolChanged() } }
         if (created) synchronized(surfaceBindings) {
             surfaceBindings[slotId]?.let { binding ->
                 slot.updateViewportSize(binding.width, binding.height)
@@ -361,10 +365,7 @@ class LibMpvPlaybackEngine(
             }
         }
         if (engineReleased.get()) {
-            if (slotPlayers.remove(slotId, slot)) {
-                slot.releaseInternal()
-                _slots.update { it - slotId }
-            }
+            retireSlot(slotId, slot)?.releaseInternal()
             hotplugMonitor.updateActiveSlots(false)
             return ReleasedSlotHandle(slotId)
         }
@@ -372,11 +373,19 @@ class LibMpvPlaybackEngine(
         return slot
     }
 
+    private fun retireSlot(slotId: Int, expected: MpvSlotPlayer? = null): MpvSlotPlayer? =
+        synchronized(slotOwnershipLock) {
+            val player = slotPlayers[slotId] ?: return@synchronized null
+            if (expected != null && player !== expected) return@synchronized null
+            slotPlayers.remove(slotId)
+            displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
+            _slots.update { it - slotId }
+            player
+        }
+
     override fun releaseSlot(slotId: Int) {
-        slotPlayers.remove(slotId)?.releaseInternal()
+        retireSlot(slotId)?.releaseInternal()
         hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
-        displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
-        _slots.update { it - slotId }
         listeners.forEach {
             runCatching { it.onPoolChanged() }
             runCatching { it.onPlaybackActivityChanged() }
@@ -486,7 +495,7 @@ class LibMpvPlaybackEngine(
     private fun releaseAllSlotsAndTransientResources() {
         val removedPlayers = buildList {
             for (id in slotPlayers.keys) {
-                slotPlayers.remove(id)?.let { add(id to it) }
+                retireSlot(id)?.let { add(id to it) }
             }
         }
         // Tear down all active slots concurrently within a single bounded 5s global shutdown deadline.
@@ -501,7 +510,6 @@ class LibMpvPlaybackEngine(
             // A bounded shutdown may return while a native handle is still being released.
             player.clearPublishedFrames()
         }
-        _slots.value = emptyMap()
         runCatching { File(paths.cacheDir, cacheSubdirName).deleteRecursively() }
         synchronized(proxyLock) {
             // Only close the proxy we created; never close an externally injected shared proxy.
@@ -518,13 +526,6 @@ class LibMpvPlaybackEngine(
 
     override fun removeListener(listener: PlaybackEngineListener) {
         listeners.remove(listener)
-    }
-
-    private fun updateSlotState(slotId: Int, transform: (PlayerSlotState) -> PlayerSlotState) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: PlayerSlotState(slotId = slotId)
-            cur + (slotId to transform(prev))
-        }
     }
 
     private data class VideoDimensionsSnapshot(
@@ -548,6 +549,23 @@ class LibMpvPlaybackEngine(
     private inner class MpvSlotPlayer(
         private val slotId: Int,
     ) : PlayerSlotHandle {
+
+        private fun updateSlotState(slotId: Int, transform: (PlayerSlotState) -> PlayerSlotState) {
+            synchronized(slotOwnershipLock) {
+                if (slotPlayers[slotId] !== this) return
+                _slots.update { cur ->
+                    val prev = cur[slotId] ?: return@update cur
+                    cur + (slotId to transform(prev))
+                }
+            }
+        }
+
+        private fun retireHdrRequest() {
+            synchronized(videoFormatMemoLock) { lastHdrDispatchKey = null }
+            synchronized(slotOwnershipLock) {
+                if (slotPlayers[slotId] === this) displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
+            }
+        }
 
         private val released = AtomicBoolean(false)
         private val initLock = Any()
@@ -583,6 +601,7 @@ class LibMpvPlaybackEngine(
         @Volatile private var currentConfig: SlotPlaybackConfig = SlotPlaybackConfig()
         @Volatile private var latestAspectMode: VideoAspectMode = VideoAspectMode.FIT
         @Volatile private var selectedSubtitleCodec: String? = null
+        @Volatile private var sidecarToSelect: ExternalSubtitleConfig? = null
         private val compositeOffscreenCaptions: Boolean
             get() = selectedSubtitleCodec != null && !initializedInWidMode && !currentConfig.isMultiView
         @Volatile private var currentRequest: ResolvedPlaybackRequest? = null
@@ -753,10 +772,7 @@ class LibMpvPlaybackEngine(
                 mpvPtr != null && initializedInWidMode
             }
             if (expectedHwnd == 0L || attachedNativeWid == 0L) {
-                synchronized(videoFormatMemoLock) {
-                    lastHdrDispatchKey = null
-                }
-                displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
+                retireHdrRequest()
             }
             if (didDetach) {
                 reinitializeSurfaceModeAsync()
@@ -1138,15 +1154,30 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        private fun snapshotReopenState(mpv: Pointer): InternalReopenState = InternalReopenState(
+        private fun snapshotReopenState(mpv: Pointer): InternalReopenState {
+            val sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() }
+            val selected = _slots.value[slotId]?.subtitleTracks?.firstOrNull { it.trackId == sid && it.isExternal }
+            val sidecar = selected?.let { track ->
+                currentConfig.activeSubtitles.singleOrNull { sub ->
+                    when {
+                        track.externalStreamId != null -> sub.streamId == track.externalStreamId
+                        track.rawLabel.isNotBlank() -> sub.label == track.rawLabel
+                        else -> MpvTrackList.normalizeLanguageCode(sub.language) == MpvTrackList.normalizeLanguageCode(track.language)
+                    }
+                }
+            }
+            return InternalReopenState(
                 speed = currentSpeed,
                 aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
-                sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
+                // mpv assigns external track IDs again when the sidecars are added.
+                sid = if (sidecar != null) "no" else sid,
+                selectedSidecar = sidecar,
                 vid = withLiveMpvResult(mpv) {
                     // Background audio turns the live track off, so keep the one that must come back.
                     if (vidSuppressedForBgAudio) savedVidBeforeBgAudio ?: "auto" else LibMpvNative.getStringProp(it, "vid")
                 }?.takeIf { it.isNotBlank() },
             )
+        }
 
         private fun startEventLoop(mpv: Pointer, stopFlag: AtomicBoolean) {
             val thread = Thread {
@@ -1332,6 +1363,7 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != gen || currentRequest !== savedReq) {
                         false
                     } else {
+                        retireHdrRequest()
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ERROR,
@@ -1372,6 +1404,7 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != eventGen || currentRequest !== savedReq) {
                         false
                     } else {
+                        retireHdrRequest()
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ENDED,
@@ -1539,6 +1572,7 @@ class LibMpvPlaybackEngine(
         }
 
         private fun syncVideoDimensions(mpv: Pointer) {
+            val generation = openGeneration.get()
             val snap = withLiveMpvResult(mpv) { liveMpv ->
                 val w = LibMpvNative.getIntProp(liveMpv, "width")?.toInt() ?: 0
                 val h = LibMpvNative.getIntProp(liveMpv, "height")?.toInt() ?: 0
@@ -1653,7 +1687,11 @@ class LibMpvPlaybackEngine(
             }
 
             // Offload DisplayConfigSetDeviceInfo to the coalesced HDR worker so mpv event/render threads never stall.
-            if (hdrDispatchChanged) {
+            if (hdrDispatchChanged) synchronized(slotOwnershipLock) {
+                val status = _slots.value[slotId]?.status
+                if (!ownsOutput(generation) || audioOnlyGen == generation ||
+                    status == SlotPlaybackStatus.ENDED || status == SlotPlaybackStatus.ERROR
+                ) return@synchronized
                 if (hdrKey.active) {
                     displayHdrController.onSlotFormatChangedAsync(
                         slotId = slotId,
@@ -1701,7 +1739,11 @@ class LibMpvPlaybackEngine(
                     renderPipeline.triggerPausedFrameDrain()
                 }
             }
-            audioOnlyGen = if (parsed.audioOnly) openGeneration.get() else -1L
+            synchronized(slotOwnershipLock) {
+                if (!ownsOutput(generation)) return
+                audioOnlyGen = if (parsed.audioOnly) generation else -1L
+                if (parsed.audioOnly && positionGen == generation) retireHdrRequest()
+            }
             updateSlotState(slotId) { st ->
                 st.copy(
                     audioTracks = parsed.audioTracks,
@@ -1755,11 +1797,11 @@ class LibMpvPlaybackEngine(
                             false
                         } else {
                             for (entry in resolvedSubs) {
-                                val flag = if (entry.config.isDefault) "select" else "auto"
                                 val cleanLabel = LibMpvNative.stripCrlfAndControl(entry.config.label)
                                 val cleanLang = LibMpvNative.stripCrlfAndControl(entry.config.language)
                                 synchronized(handleLifecycleLock) {
                                     if (!released.get() && openGeneration.get() == expectedGen && mpvPtr === mpv) {
+                                        val flag = if (entry.config == sidecarToSelect) "select" else "auto"
                                         LibMpvNative.commandAsync(mpv, 0L, "sub-add", entry.mpvTargetUrl, flag, cleanLabel, cleanLang)
                                     }
                                 }
@@ -1814,6 +1856,7 @@ class LibMpvPlaybackEngine(
                 currentRequest = null
                 pendingSmbFallbackUrl = null
                 firstFrameSeenForGen = -1L
+                retireHdrRequest()
                 cachedPositionMs = 0L
                 cachedDurationMs = 0L
                 unregisterAllProxySessions()
@@ -2387,6 +2430,10 @@ class LibMpvPlaybackEngine(
                         // (or vid=no when hidden to tray for background audio-only) so prior selections never bleed across zaps.
                         val targetAid = internalReopenState?.aid ?: "auto"
                         val targetSid = subtitleSelectionForOpen(config, internalReopenState?.sid)
+                        sidecarToSelect = when (internalReopenState?.sid) {
+                            null, "auto" -> config.activeSubtitles.firstOrNull { it.isDefault }
+                            else -> internalReopenState.selectedSidecar
+                        }
                         val isBgAudioHide = renderPaused && backgroundAudioOnly && slots.value[slotId]?.isRadio != true
                         val targetVid = when {
                             isBgAudioHide -> {
@@ -2809,9 +2856,9 @@ class LibMpvPlaybackEngine(
             clearPublishedFrames()
             renderPipeline.scheduleIdleBufferReclaim()
             withLiveMpv(expectedGen = stopGen) { mpv -> LibMpvNative.command(mpv, "stop") }
-            displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
             synchronized(openGenerationLock) {
                 if (openGeneration.get() == stopGen) {
+                    retireHdrRequest()
                     updateSlotState(slotId) { st ->
                         st.copy(
                             status = SlotPlaybackStatus.IDLE,
@@ -2871,6 +2918,7 @@ class LibMpvPlaybackEngine(
             val prop = MpvTrackController.mpvTrackPropertyName(type)
             val value = trackId?.takeIf { it.isNotBlank() } ?: "no"
             withLiveMpv(expectedGen = gen) { mpv ->
+                if (type == TrackType.TEXT) sidecarToSelect = null
                 LibMpvNative.api.mpv_set_property_string(mpv, prop, value)
                 refreshTracksFromMpv(mpv)
             }
@@ -3274,6 +3322,7 @@ class LibMpvPlaybackEngine(
             val speed: Float,
             val aid: String?,
             val sid: String?,
+            val selectedSidecar: ExternalSubtitleConfig?,
             val vid: String?,
         )
 
