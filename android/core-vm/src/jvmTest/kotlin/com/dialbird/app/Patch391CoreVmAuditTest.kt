@@ -83,6 +83,17 @@ class Patch391CoreVmAuditTest {
     }
 
     @Test
+    fun deletedProfileLosesOnlyItsOwnFollowAlerts() {
+        val prefs = InMemoryPreferencesStore()
+        val first = FollowedProgrammeRule(id = "one", profileId = "a", titleQuery = "News", notifyEnabled = true)
+        val second = first.copy(id = "two", profileId = "b")
+        UxPreferencesStore.replaceFollowedProgrammesAll(prefs, listOf(first, second))
+        assertEquals(mapOf("one" to "a", "two" to "b"), UxPreferencesStore.activeFollowAlertOwnersOrNull(prefs))
+        UxPreferencesStore.removeProfilePersonalization(prefs, "a")
+        assertEquals(mapOf("two" to "b"), UxPreferencesStore.activeFollowAlertOwnersOrNull(prefs))
+    }
+
+    @Test
     fun remindersRecheckShiftedProgrammeRatingAndVisibilityAtDelivery() =
         runIsolatedStoreTest { _, db, _, _, _, _ ->
             val start = 1_800_000_000L

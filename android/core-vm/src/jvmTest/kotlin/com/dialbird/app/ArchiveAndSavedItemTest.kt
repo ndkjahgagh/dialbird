@@ -26,6 +26,23 @@ class ArchiveAndSavedItemTest {
         }
     }
 
+    @Test fun replayCacheExpiresAtTheProviderDeadline() {
+        val end = 200_000L
+        val show = EpgProgramEntity(
+            sourceId = "s", tvgIdLower = "tv", title = "Match", startEpochSec = end - 3600L, endEpochSec = end,
+        ).withDisplayOffset(60)
+        fun candidate(id: String, days: Int) = com.dialbird.app.sports.SportsChannelMatcher.MatchedFeedAttachment(
+            emptyList(), id, id, show, null, com.dialbird.app.data.db.ChannelEntity(
+                channelId = id, title = "TV", sourceId = "s", streamRef = "test", hasCatchup = true, catchupDays = days,
+            ),
+        )
+        val options = listOf(candidate("day", 1), candidate("week", 7))
+        fun select(now: Long) = options.firstOrNull { it.replayStillAvailable(now) }?.catchupChannelId
+        assertEquals("day", select(end + 86_400L))
+        assertEquals("week", select(end + 86_401L))
+        assertNull(select(end + 7 * 86_400L + 1))
+    }
+
     @Test fun savedStalkerSearchFollowsPagesAndStopsOnRepeats() = runBlocking {
         fun movie(id: String) = VodCatalogItem(id, "portal", VodKind.MOVIE, "Same title", "*", "")
         val result = findSavedVodItem("portal", "2", VodKind.MOVIE) { page ->

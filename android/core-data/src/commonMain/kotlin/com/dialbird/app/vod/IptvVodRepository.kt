@@ -9,7 +9,6 @@ import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
@@ -129,7 +128,7 @@ class IptvVodRepository(
                 for ((k, detail) in detailCache.entriesSnapshot()) {
                     if (!k.startsWith(prefix)) continue
                     if (!seriesId.isNullOrBlank() && seriesId != detail.item.id && seriesId != detail.item.providerItemId) continue
-                    val ep = detail.seasons.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
+                    val ep = detail.seasons.values.asSequence().flatten().firstOrNull { it.id == itemId || it.savedItemId == itemId } ?: continue
                     val parentItem = findItemLocked(prefix, detail.item.id) ?: detail.item
                     return parentItem to ep
                 }
@@ -138,7 +137,7 @@ class IptvVodRepository(
                     for ((sId, seasonsMap) in m3u.seriesEpisodesById) {
                         if (!seriesId.isNullOrBlank() && sId != seriesId) continue
                         val ep = seasonsMap.values.asSequence().flatten().firstOrNull {
-                            it.id == itemId || PlaybackProgressEntity.legacyM3uId(it.id) == itemId
+                            it.id == itemId || it.savedItemId == itemId
                         } ?: continue
                         val parentItem = m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == sId }
                             ?: continue
@@ -154,11 +153,11 @@ class IptvVodRepository(
 
     private fun findItemLocked(prefix: String, itemId: String): VodCatalogItem? {
         for ((k, detail) in detailCache.entriesSnapshot()) {
-            if (k.startsWith(prefix) && detail.item.id == itemId) return detail.item
+            if (k.startsWith(prefix) && (detail.item.id == itemId || detail.item.savedItemId == itemId)) return detail.item
         }
         for ((k, page) in itemsCache.entriesSnapshot()) {
             if (!k.startsWith(prefix)) continue
-            page.items.firstOrNull { it.id == itemId }?.let { return it }
+            page.items.firstOrNull { it.id == itemId || it.savedItemId == itemId }?.let { return it }
         }
         for ((k, m3u) in m3uCatalogCache.entriesSnapshot()) {
             if ("${k.sourceId}|" != prefix) continue

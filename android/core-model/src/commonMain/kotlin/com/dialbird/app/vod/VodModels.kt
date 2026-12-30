@@ -1,5 +1,12 @@
 package com.dialbird.app.vod
 
+// Watchlist, downloads and resume keys predate the playlist ownership tag.
+// Only remove the tag from the exact M3U format, never from a provider ID.
+private val taggedM3uId = Regex("""m3u_(?:vod|ep)_[0-9a-fA-F]{16}:[0-9a-fA-F]{16}""")
+
+fun savedVodItemId(id: String): String =
+    if (id.startsWith("m3u_") && taggedM3uId.matches(id)) id.substringBefore(':') else id
+
 enum class VodKind {
     MOVIE,
     SERIES,
@@ -34,6 +41,8 @@ data class VodCatalogItem(
     /** Provider-declared adult flag (e.g. Xtream `is_adult=1`), enforced by Parental Controls independently of category/title keywords. */
     val isAdult: Boolean = false,
 ) {
+    val savedItemId: String get() = savedVodItemId(id)
+
     override fun toString(): String =
         "VodCatalogItem(id=$id, sourceId=$sourceId, kind=$kind, title=$title, categoryId=$categoryId, " +
             "categoryName=$categoryName, posterUrl=$posterUrl, rating=$rating, year=$year, " +
@@ -63,6 +72,8 @@ data class VodEpisodeItem(
     /** M3U per-entry request headers (`Cookie`, `Origin`) in `StoredStreamHeaders` form (in-memory only, like `streamReferer`). */
     val streamHeadersRef: String = "",
 ) {
+    val savedItemId: String get() = savedVodItemId(id)
+
     override fun toString(): String =
         "VodEpisodeItem(id=$id, seasonNumber=$seasonNumber, episodeNumber=$episodeNumber, title=$title, " +
             "overview=$overview, durationSec=$durationSec, posterUrl=$posterUrl, " +

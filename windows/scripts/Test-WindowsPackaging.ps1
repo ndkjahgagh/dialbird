@@ -69,3 +69,7 @@ try {
     }
     [IO.Directory]::Delete($testRoot)
 }
+
+# Expected, caught builder rejections set LASTEXITCODE in the calling shell.
+# Report success only after every assertion and the fixture cleanup have completed.
+exit 0

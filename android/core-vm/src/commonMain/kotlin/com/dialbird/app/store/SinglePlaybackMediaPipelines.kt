@@ -179,13 +179,13 @@ internal class SinglePlaybackMediaPipelines(
     fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? {
         val detail = st.iptvVod.selectedDetail
         if (detail != null) {
-            if (detail.item.id == itemId) return detail.item to null
+            if (detail.item.id == itemId || detail.item.savedItemId == itemId) return detail.item to null
             for (eps in detail.seasons.values) {
-                val ep = eps.firstOrNull { it.id == itemId }
+                val ep = eps.firstOrNull { it.id == itemId || it.savedItemId == itemId }
                 if (ep != null) return detail.item to ep
             }
         }
-        val listItem = st.iptvVod.items.firstOrNull { it.id == itemId }
+        val listItem = st.iptvVod.items.firstOrNull { it.id == itemId || it.savedItemId == itemId }
         if (listItem != null) return listItem to null
         return null
     }

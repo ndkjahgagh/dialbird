@@ -589,7 +589,7 @@ class VodDownloadController(
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }
-        val itemId = episode?.id ?: item.id
+        val itemId = episode?.savedItemId ?: item.savedItemId
         val itemKind = if (episode != null) "iptv_episode" else "iptv_movie"
         val streamRef = episode?.streamRef ?: item.streamRef
         val ext = episode?.containerExt ?: item.containerExt

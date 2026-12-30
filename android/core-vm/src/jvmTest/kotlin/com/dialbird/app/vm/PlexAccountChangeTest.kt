@@ -217,6 +217,7 @@ class PlexAccountChangeTest {
         timelines: CopyOnWriteArrayList<Timeline>,
         accountUser: String = "u-next",
         timelineCode: Int = 200,
+        delayTimeline: Boolean = false,
         reply: (Request) -> String = { plexReply(it, accountUser) },
     ): OkHttpClient {
         val dns = object : Dns {
@@ -230,6 +231,11 @@ class PlexAccountChangeTest {
                 val req = chain.request()
                 if ("/:/timeline" in req.url.toString()) {
                     timelines += Timeline(req.url.queryParameter("state"), req.header("X-Plex-Token"))
+                    if (delayTimeline) {
+                        // Wait for the real shutdown deadline to cancel the HTTP request.
+                        val latest = System.nanoTime() + 5_000_000_000L
+                        while (!chain.call().isCanceled() && System.nanoTime() < latest) Thread.sleep(10L)
+                    }
                     response(req, "{}", timelineCode)
                 } else {
                     response(req, reply(req))
@@ -252,6 +258,7 @@ class PlexAccountChangeTest {
         parent: ParentRules = ParentRules(),
         accountUser: String = "u-next",
         timelineCode: Int = 200,
+        delayTimeline: Boolean = false,
         block: suspend Fixture.() -> Unit,
     ) = runBlocking {
         val (executor, main) = newDaemonSingleThreadDispatcher("plex-account-main")
@@ -263,7 +270,7 @@ class PlexAccountChangeTest {
         var controller: PlexController? = null
         try {
             val timelines = CopyOnWriteArrayList<Timeline>()
-            val client = httpClient(timelines, accountUser, timelineCode).also { okClient = it }
+            val client = httpClient(timelines, accountUser, timelineCode, delayTimeline).also { okClient = it }
             val secrets = InMemorySecretStore().apply { setPlexConfig(config) }
             val ui = FakeUi(
                 MainUiState(
@@ -316,6 +323,15 @@ class PlexAccountChangeTest {
                 executor.shutdownNow()
             }
         }
+    }
+
+    @Test fun slowShutdownPreservesFinalPositionInOutbox() = withPlex(tracked, delayTimeline = true) {
+        controller.getOrCreateClient()
+        controller.flushActiveSessionStops(false, target("u-first"), 414_000L)
+        assertEquals(listOf("stopped"), timelines.map { it.state })
+        val final = db.plexOfflineProgressOutboxDao().getByKey(UserProfileEntity.DEFAULT_ID, "u-first", "srv-1", "m1")
+        assertEquals(414_000L, final?.positionMs)
+        assertEquals(600_000L, final?.durationMs)
     }
 
     /** What the store does when playback closes, and what a late callback can still do afterwards. */

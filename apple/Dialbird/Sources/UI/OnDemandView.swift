@@ -852,14 +852,14 @@ struct OnDemandView: View {
                     }
 
                     let inWatchlist = model.store.isInVodWatchlist(
-                        itemId: detail.item.id,
+                        itemId: detail.item.savedItemId,
                         kind: detail.item.kind.name,
                         sourceId: detail.item.sourceId
                     )
                     HStack(spacing: 10) {
                         Button {
                             _ = model.store.toggleVodWatchlist(
-                                itemId: detail.item.id,
+                                itemId: detail.item.savedItemId,
                                 itemKind: detail.item.kind.name,
                                 sourceId: detail.item.sourceId,
                                 title: detail.item.title,
@@ -902,7 +902,7 @@ struct OnDemandView: View {
                                     )
                                 }
                                 .buttonStyle(.bordered)
-                                downloadButton(sourceId: detail.item.sourceId, itemId: detail.item.id) {
+                                downloadButton(sourceId: detail.item.sourceId, itemId: detail.item.savedItemId) {
                                     _ = model.enqueueIptvVodDownload(item: detail.item, episode: nil)
                                 }
                                 .buttonStyle(.bordered)
@@ -967,7 +967,7 @@ struct OnDemandView: View {
                                         }
                                         .padding(.vertical, 6)
                                     }
-                                    downloadButton(sourceId: detail.item.sourceId, itemId: ep.id) {
+                                    downloadButton(sourceId: detail.item.sourceId, itemId: ep.savedItemId) {
                                         _ = model.enqueueIptvVodDownload(item: detail.item, episode: ep)
                                     }
                                     .buttonStyle(.bordered)
