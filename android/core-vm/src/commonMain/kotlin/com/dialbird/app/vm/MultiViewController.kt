@@ -848,7 +848,7 @@ class MultiViewController(
                 cur.copy(
                     multiViewBudget = budget,
                     activeSection = if (cur.activeSection == NavSection.MULTI_VIEW) NavSection.TV_GUIDE else cur.activeSection,
-                    multiView = MultiViewUiState(),
+                    multiView = normalizeMultiViewState(MultiViewUiState(), emptyList()),
                 )
             }
             return
@@ -859,7 +859,11 @@ class MultiViewController(
             ui.update { cur ->
                 cur.copy(
                     multiViewBudget = budget,
-                    multiView = cur.multiView.copy(layout = nextLayout),
+                    multiView = normalizeMultiViewState(
+                        prev = cur.multiView,
+                        nextTiles = emptyList(),
+                        nextLayout = nextLayout,
+                    ),
                 )
             }
             return
@@ -889,13 +893,10 @@ class MultiViewController(
             ui.update { cur ->
                 cur.copy(
                     multiViewBudget = budget,
-                    multiView = cur.multiView.copy(
-                        layout = nextLayout,
-                        tileChannels = emptyList(),
-                        focusedTileIndex = 0,
-                        audioPlayingTileIndex = 0,
-                        tileErrors = emptyMap(),
-                        tileErrorCodes = emptyMap(),
+                    multiView = normalizeMultiViewState(
+                        prev = cur.multiView,
+                        nextTiles = emptyList(),
+                        nextLayout = nextLayout,
                     ),
                 )
             }
@@ -905,26 +906,25 @@ class MultiViewController(
                 ui.update { cur ->
                     cur.copy(
                         multiViewBudget = budget,
-                        multiView = cur.multiView.copy(layout = nextLayout),
+                        multiView = normalizeMultiViewState(
+                            prev = cur.multiView,
+                            nextTiles = cur.multiView.tileChannels,
+                            nextLayout = nextLayout,
+                            nextTileErrors = cur.multiView.tileErrors,
+                            nextTileErrorCodes = cur.multiView.tileErrorCodes,
+                            nextStatusNotice = cur.multiView.statusNotice,
+                        ),
                     )
                 }
                 assignMultiViewChannels(validAssigned)
             } else {
-                val retainedIndex = validAssigned.indexOfFirst { it.channelId == audibleId }
-                val nextFocus = if (retainedIndex >= 0) retainedIndex else curMv.focusedTileIndex.coerceIn(0, validAssigned.lastIndex)
-                val (nextPrimary, nextZoomed) = remapTileIndices(curMv, validAssigned, nextLayout, nextFocus)
                 ui.update { cur ->
                     cur.copy(
                         multiViewBudget = budget,
-                        multiView = cur.multiView.copy(
-                            layout = nextLayout,
-                            tileChannels = validAssigned,
-                            focusedTileIndex = nextFocus,
-                            audioPlayingTileIndex = nextFocus,
-                            primaryTileIndex = nextPrimary,
-                            zoomedTileIndex = nextZoomed,
-                            tileErrors = emptyMap(),
-                            tileErrorCodes = emptyMap(),
+                        multiView = normalizeMultiViewState(
+                            prev = cur.multiView,
+                            nextTiles = validAssigned,
+                            nextLayout = nextLayout,
                         ),
                     )
                 }
@@ -933,41 +933,17 @@ class MultiViewController(
             ui.update { cur ->
                 cur.copy(
                     multiViewBudget = budget,
-                    multiView = cur.multiView.copy(
-                        layout = nextLayout,
-                        tileChannels = validAssigned,
+                    multiView = normalizeMultiViewState(
+                        prev = cur.multiView,
+                        nextTiles = validAssigned,
+                        nextLayout = nextLayout,
+                        nextTileErrors = cur.multiView.tileErrors,
+                        nextTileErrorCodes = cur.multiView.tileErrorCodes,
+                        nextStatusNotice = cur.multiView.statusNotice,
                     ),
                 )
             }
         }
-    }
-
-    // M98: Remap primaryTileIndex and zoomedTileIndex by channel ID rather than stale numeric index,
-    // and keep PiP primary picture synchronized with the audible/focused tile.
-    private fun remapTileIndices(
-        previous: MultiViewUiState,
-        assigned: List<ChannelEntity>,
-        nextLayout: String,
-        focusedIdx: Int,
-    ): Pair<Int, Int?> {
-        if (assigned.isEmpty()) return 0 to null
-        val maxIdx = assigned.lastIndex
-        val safeFocus = focusedIdx.coerceIn(0, maxIdx)
-        val prevPrimaryId = previous.tileChannels.getOrNull(previous.primaryTileIndex)?.channelId
-        val prevZoomedId = previous.zoomedTileIndex?.let { previous.tileChannels.getOrNull(it)?.channelId }
-        val isEnteringPip = nextLayout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true) &&
-            !previous.layout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true)
-        val remappedPrimary = when {
-            isEnteringPip -> safeFocus
-            previous.tileChannels.isEmpty() -> previous.primaryTileIndex.coerceIn(0, maxIdx)
-            else -> prevPrimaryId?.let { id -> assigned.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } } ?: safeFocus
-        }
-        val remappedZoomed = when {
-            !nextLayout.equals(previous.layout, ignoreCase = true) -> null
-            previous.tileChannels.isEmpty() -> previous.zoomedTileIndex?.coerceIn(0, maxIdx)
-            else -> prevZoomedId?.let { id -> assigned.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } }
-        }
-        return remappedPrimary.coerceIn(0, maxIdx) to remappedZoomed
     }
 
     private fun normalizeRequestedLayout(rawLayout: String, budget: MultiViewBudget): String {
@@ -1017,36 +993,30 @@ class MultiViewController(
         val canAssignNow = host.isHostForeground() && !state.singlePlayer.isSinglePlayerOpen &&
             !state.cast.isConnectingOrConnected && state.activeSection == NavSection.MULTI_VIEW
         ui.update { cur ->
-            val mv = if (cur.multiView.layout == effective) cur.multiView else cur.multiView.copy(zoomedTileIndex = null)
-            if (canAssignNow || fitted.isEmpty()) {
-                // The foreground assignment sees the new layout. Apply the PiP
-                // transition now, while both old layout and audible ID are available.
-                val primary = remapTileIndices(mv, mv.tileChannels, effective, mv.audioPlayingTileIndex).first
-                cur.copy(multiView = mv.copy(layout = effective, primaryTileIndex = primary))
-            } else {
-                val maxIdx = fitted.lastIndex.coerceAtLeast(0)
-                val audibleId = current.tileChannels.getOrNull(current.audioPlayingTileIndex)?.channelId
-                val nextAudio = audibleId?.let { id -> fitted.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } }
-                    ?: mv.audioPlayingTileIndex.coerceIn(0, maxIdx)
-                val nextFocus = if (mv.focusedTileIndex == mv.audioPlayingTileIndex) {
-                    nextAudio
-                } else {
-                    mv.focusedTileIndex.coerceIn(0, maxIdx)
-                }
-                val (nextPrimary, nextZoomed) = remapTileIndices(current, fitted, effective, nextAudio)
-                cur.copy(
-                    multiView = mv.copy(
-                        layout = effective,
-                        tileChannels = fitted,
-                        focusedTileIndex = nextFocus,
-                        audioPlayingTileIndex = nextAudio,
-                        primaryTileIndex = nextPrimary,
-                        zoomedTileIndex = nextZoomed,
-                        tileErrors = mv.tileErrors.filterKeys { it in fitted.indices },
-                        tileErrorCodes = mv.tileErrorCodes.filterKeys { it in fitted.indices },
-                    )
+            val normalized = when {
+                fitted.isEmpty() -> normalizeMultiViewState(
+                    prev = cur.multiView,
+                    nextTiles = emptyList(),
+                    nextLayout = effective,
+                )
+                canAssignNow -> normalizeMultiViewState(
+                    prev = cur.multiView,
+                    nextTiles = cur.multiView.tileChannels,
+                    nextLayout = effective,
+                    nextTileErrors = cur.multiView.tileErrors,
+                    nextTileErrorCodes = cur.multiView.tileErrorCodes,
+                    nextStatusNotice = cur.multiView.statusNotice,
+                )
+                else -> normalizeMultiViewState(
+                    prev = cur.multiView,
+                    nextTiles = fitted,
+                    nextLayout = effective,
+                    nextTileErrors = cur.multiView.tileErrors,
+                    nextTileErrorCodes = cur.multiView.tileErrorCodes,
+                    nextStatusNotice = cur.multiView.statusNotice,
                 )
             }
+            cur.copy(multiView = normalized)
         }
         if (fitted.isNotEmpty() && canAssignNow) {
             assignMultiViewChannels(fitted)
@@ -1114,6 +1084,10 @@ class MultiViewController(
         onHydratedSuccess: (() -> Unit)? = null,
         precomputedSportsIds: Set<String>? = null,
         presetLayout: String? = null,
+        restoredFocusedTileIndex: Int? = null,
+        restoredAudioTileIndex: Int? = null,
+        restoredPrimaryTileIndex: Int? = null,
+        restoredZoomedTileIndex: Int? = null,
     ): Boolean {
         val state = ui.value
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
@@ -1164,7 +1138,18 @@ class MultiViewController(
                 val curAllows = host.compileChannelPredicate(cur.effectiveParentRules, cur.channelPrefs)
                 val allowedHydrated = hydratedList.filter(curAllows)
                 if (allowedHydrated.isNotEmpty() && allowedHydrated.none { it.streamRef.isEmpty() }) {
-                    if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly, precomputedSportsIds = sportsIds, presetLayout = presetLayout)) {
+                    if (
+                        assignMultiViewChannelsInternal(
+                            requested = allowedHydrated,
+                            sportsOnly = sportsOnly,
+                            precomputedSportsIds = sportsIds,
+                            presetLayout = presetLayout,
+                            restoredFocusedTileIndex = restoredFocusedTileIndex,
+                            restoredAudioTileIndex = restoredAudioTileIndex,
+                            restoredPrimaryTileIndex = restoredPrimaryTileIndex,
+                            restoredZoomedTileIndex = restoredZoomedTileIndex,
+                        )
+                    ) {
                         onHydratedSuccess?.invoke()
                     }
                 }
@@ -1184,13 +1169,11 @@ class MultiViewController(
             }
             ui.update {
                 it.copy(
-                    multiView = it.multiView.copy(
-                        tileChannels = emptyList(),
-                        focusedTileIndex = 0,
-                        audioPlayingTileIndex = 0,
-                        tileErrors = emptyMap(),
-                        tileErrorCodes = emptyMap(),
-                    )
+                    multiView = normalizeMultiViewState(
+                        prev = it.multiView,
+                        nextTiles = emptyList(),
+                        nextLayout = it.multiView.layout,
+                    ),
                 )
             }
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC))
@@ -1264,33 +1247,41 @@ class MultiViewController(
                 }
             }
         }
-        val audibleId = previous.tileChannels.getOrNull(previous.audioPlayingTileIndex)?.channelId
-        val retainedIndex = assigned.indexOfFirst { it.channelId == audibleId }
-        val focusedIdx = if (retainedIndex >= 0) retainedIndex else previous.focusedTileIndex.coerceIn(0, assigned.lastIndex)
-        val (nextPrimaryIdx, nextZoomedIdx) = remapTileIndices(previous, assigned, layout, focusedIdx)
-        val updatedMulti = previous.copy(
-            layout = layout,
-            tileChannels = assigned,
-            focusedTileIndex = focusedIdx,
-            audioPlayingTileIndex = focusedIdx,
-            primaryTileIndex = nextPrimaryIdx,
-            zoomedTileIndex = nextZoomedIdx,
-            tileErrors = preservedErrors,
-            tileErrorCodes = preservedCodes,
-            statusNotice = when {
-                assigned.size < minOf(requested.size, maxTiles) -> strings.quantity(VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE, assigned.size)
-                requested.size > maxTiles -> strings.quantity(VmPluralKey.MULTIVIEW_LAYOUT_SUPPORTS_TILES, maxTiles)
-                else -> ""
-            },
+        fun remapRestored(index: Int?, clampFallback: Boolean): Int? {
+            if (index == null) return null
+            val target = requested.getOrNull(index)
+            if (target != null) {
+                val matched = assigned.indexOfFirst { it.sourceId == target.sourceId && it.channelId == target.channelId }
+                if (matched >= 0) return matched
+            }
+            return if (clampFallback) index.coerceIn(0, assigned.lastIndex) else null
+        }
+        val statusNotice = when {
+            assigned.size < minOf(requested.size, maxTiles) -> strings.quantity(VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE, assigned.size)
+            requested.size > maxTiles -> strings.quantity(VmPluralKey.MULTIVIEW_LAYOUT_SUPPORTS_TILES, maxTiles)
+            else -> ""
+        }
+        val updatedMulti = normalizeMultiViewState(
+            prev = previous,
+            nextTiles = assigned,
+            explicitFocusedIndex = remapRestored(restoredFocusedTileIndex, clampFallback = true),
+            explicitAudioIndex = remapRestored(restoredAudioTileIndex, clampFallback = true),
+            explicitPrimaryIndex = remapRestored(restoredPrimaryTileIndex, clampFallback = true),
+            explicitZoomedIndex = remapRestored(restoredZoomedTileIndex, clampFallback = false),
+            preservePreviousIndicesWhenPrevEmpty = false,
+            nextLayout = layout,
+            nextTileErrors = preservedErrors,
+            nextTileErrorCodes = preservedCodes,
+            nextStatusNotice = statusNotice,
         )
-        val effectiveAudioIdx = updatedMulti.availableAudioTile(focusedIdx)
+        val effectiveAudioIdx = updatedMulti.audioPlayingTileIndex
         playerPool.setFocusedAudioSlot(effectiveAudioIdx)
         assigned.getOrNull(effectiveAudioIdx)?.let { audCh ->
             playerPool.updateAudioSyncOffsetMs(host.currentEngineConfig(audCh.channelId).audioSyncOffsetMs)
         }
 
         ui.update {
-            it.copy(multiView = updatedMulti.copy(audioPlayingTileIndex = effectiveAudioIdx))
+            it.copy(multiView = updatedMulti)
         }
         saveSelectedTileIds(assigned)
         cancelPendingStarts()
@@ -2114,7 +2105,15 @@ class MultiViewController(
         releaseMultiViewSlotsOnly()
         originalIdByStandby.clear()
         retriedChannels.clear()
-        ui.update { it.copy(multiView = MultiViewUiState(layout = it.multiView.layout)) }
+        ui.update {
+            it.copy(
+                multiView = normalizeMultiViewState(
+                    prev = it.multiView,
+                    nextTiles = emptyList(),
+                    nextLayout = it.multiView.layout,
+                ),
+            )
+        }
     }
 
     fun promoteMultiViewTileToFullscreen(tileIndex: Int) {
@@ -2167,23 +2166,32 @@ class MultiViewController(
         }
         fun remap(index: Int): Int? = restored.indexOfFirst { it.channelId == snap.tiles.getOrNull(index)?.id }
             .takeIf { it >= 0 }
+        val restoredFocused = remap(snap.focusedTileIndex) ?: 0
+        val restoredAudio = remap(snap.audioPlayingTileIndex) ?: restoredFocused
+        val restoredPrimary = remap(snap.primaryTileIndex) ?: 0
+        val restoredZoomed = snap.zoomedTileIndex?.let(::remap)
         ui.update { cur ->
             cur.copy(
                 activeSection = NavSection.MULTI_VIEW,
                 canReturnToMultiView = false,
-                multiView = cur.multiView.copy(
-                    layout = targetLayout,
-                    focusedTileIndex = remap(snap.focusedTileIndex) ?: 0,
-                    audioPlayingTileIndex = remap(snap.audioPlayingTileIndex) ?: 0,
-                    primaryTileIndex = remap(snap.primaryTileIndex) ?: 0,
-                    zoomedTileIndex = snap.zoomedTileIndex?.let(::remap),
+                multiView = normalizeMultiViewState(
+                    prev = cur.multiView,
+                    nextTiles = emptyList(),
+                    nextLayout = targetLayout,
                 ),
             )
         }
         originalIdByStandby.clear()
         retriedChannels.clear()
         originalIdByStandby.putAll(snap.originalIdByStandby)
-        assignMultiViewChannels(restored)
+        assignMultiViewChannelsInternal(
+            requested = restored,
+            sportsOnly = false,
+            restoredFocusedTileIndex = restoredFocused,
+            restoredAudioTileIndex = restoredAudio,
+            restoredPrimaryTileIndex = restoredPrimary,
+            restoredZoomedTileIndex = restoredZoomed,
+        )
         if (restored.isNotEmpty() && restored.size < snap.tiles.size) {
             toasts.showToast(strings.quantity(VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE, restored.size))
         }
@@ -2311,5 +2319,141 @@ class MultiViewController(
         } else {
             refreshProfileBudget()
         }
+    }
+}
+
+/**
+ * Single canonical Multi-View state normalizer (U01).
+ *
+ * Guarantees:
+ * - An empty grid (`nextTiles.isEmpty()`) NEVER retains stale zoom, primary, focus, audio, or tile errors.
+ * - A non-empty grid remaps surviving channels by stable `(sourceId, channelId)` identity, clearing
+ *   zoom when the zoomed channel is removed or the layout changes.
+ * - A brand-new grid after an empty grid (without explicit restored indices) starts cleanly at
+ *   `focus = 0`, `audio = 0`, `primary = 0`, `zoomedTileIndex = null`.
+ * - Explicit restored indices (from `returnToMultiView()`) clamp cleanly into `nextTiles.indices`.
+ * - Active zoom keeps focus and audio aligned to the zoomed tile unless the user explicitly pinned
+ *   a different surviving audio tile on the same non-empty grid.
+ */
+internal fun normalizeMultiViewState(
+    prev: MultiViewUiState,
+    nextTiles: List<ChannelEntity>,
+    explicitFocusedIndex: Int? = null,
+    explicitAudioIndex: Int? = null,
+    explicitPrimaryIndex: Int? = null,
+    explicitZoomedIndex: Int? = null,
+    preservePreviousIndicesWhenPrevEmpty: Boolean = false,
+    nextLayout: String = prev.layout,
+    nextTileErrors: Map<Int, String> = emptyMap(),
+    nextTileErrorCodes: Map<Int, PlaybackErrorCode> = emptyMap(),
+    nextStatusNotice: String = "",
+): MultiViewUiState {
+    if (nextTiles.isEmpty()) {
+        return prev.copy(
+            layout = nextLayout,
+            tileChannels = emptyList(),
+            focusedTileIndex = 0,
+            audioPlayingTileIndex = 0,
+            primaryTileIndex = 0,
+            zoomedTileIndex = null,
+            tileErrors = emptyMap(),
+            tileErrorCodes = emptyMap(),
+            statusNotice = nextStatusNotice,
+        )
+    }
+
+    val maxIdx = nextTiles.lastIndex
+    val prevHadTiles = prev.tileChannels.isNotEmpty()
+    val layoutChanged = !nextLayout.equals(prev.layout, ignoreCase = true)
+    val isEnteringPip = nextLayout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true) &&
+        !prev.layout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true)
+
+    fun indexOfPrevSlot(prevIndex: Int): Int? {
+        val ch = prev.tileChannels.getOrNull(prevIndex) ?: return null
+        return nextTiles.indexOfFirst { it.sourceId == ch.sourceId && it.channelId == ch.channelId }
+            .takeIf { it >= 0 }
+    }
+
+    val anyChannelSurvived = prevHadTiles && prev.tileChannels.any { old ->
+        nextTiles.any { it.sourceId == old.sourceId && it.channelId == old.channelId }
+    }
+
+    val nextZoomed: Int? = when {
+        explicitZoomedIndex != null -> explicitZoomedIndex.takeIf { it in nextTiles.indices }
+        !prevHadTiles -> if (preservePreviousIndicesWhenPrevEmpty && !layoutChanged) {
+            prev.zoomedTileIndex?.coerceIn(0, maxIdx)
+        } else {
+            null
+        }
+        layoutChanged -> null
+        else -> prev.zoomedTileIndex?.let(::indexOfPrevSlot)
+    }
+
+    val survivingAudio = if (prevHadTiles) indexOfPrevSlot(prev.audioPlayingTileIndex) else null
+    val survivingFocus = if (prevHadTiles) indexOfPrevSlot(prev.focusedTileIndex) else null
+    val userPinnedDifferentAudio = prevHadTiles &&
+        anyChannelSurvived &&
+        prev.audioPlayingTileIndex != prev.focusedTileIndex &&
+        survivingAudio != null
+
+    val baseFocused: Int = when {
+        explicitFocusedIndex != null -> explicitFocusedIndex.coerceIn(0, maxIdx)
+        !prevHadTiles -> if (preservePreviousIndicesWhenPrevEmpty) prev.focusedTileIndex.coerceIn(0, maxIdx) else 0
+        !anyChannelSurvived -> 0
+        survivingFocus != null -> survivingFocus
+        survivingAudio != null && prev.focusedTileIndex == prev.audioPlayingTileIndex -> survivingAudio
+        else -> prev.focusedTileIndex.coerceIn(0, maxIdx)
+    }
+
+    val baseAudio: Int = when {
+        explicitAudioIndex != null -> explicitAudioIndex.coerceIn(0, maxIdx)
+        !prevHadTiles -> if (preservePreviousIndicesWhenPrevEmpty) prev.audioPlayingTileIndex.coerceIn(0, maxIdx) else baseFocused
+        !anyChannelSurvived -> baseFocused
+        survivingAudio != null -> survivingAudio
+        else -> baseFocused
+    }
+
+    val nextFocused: Int = when {
+        explicitFocusedIndex != null -> baseFocused
+        nextZoomed != null -> nextZoomed
+        else -> baseFocused
+    }
+
+    val nextAudioRaw: Int = when {
+        explicitAudioIndex != null -> baseAudio
+        nextZoomed != null && !userPinnedDifferentAudio -> nextZoomed
+        else -> baseAudio
+    }
+
+    val nextPrimary: Int = when {
+        explicitPrimaryIndex != null -> explicitPrimaryIndex.coerceIn(0, maxIdx)
+        isEnteringPip -> nextAudioRaw.coerceIn(0, maxIdx)
+        !prevHadTiles -> if (preservePreviousIndicesWhenPrevEmpty) prev.primaryTileIndex.coerceIn(0, maxIdx) else 0
+        !anyChannelSurvived -> 0
+        else -> indexOfPrevSlot(prev.primaryTileIndex) ?: nextFocused
+    }
+
+    val filteredErrors = nextTileErrors.filterKeys { it in nextTiles.indices }
+    val filteredCodes = nextTileErrorCodes.filterKeys { it in nextTiles.indices }
+    val candidate = prev.copy(
+        layout = nextLayout,
+        tileChannels = nextTiles,
+        focusedTileIndex = nextFocused.coerceIn(0, maxIdx),
+        audioPlayingTileIndex = nextAudioRaw.coerceIn(0, maxIdx),
+        primaryTileIndex = nextPrimary.coerceIn(0, maxIdx),
+        zoomedTileIndex = nextZoomed,
+        tileErrors = filteredErrors,
+        tileErrorCodes = filteredCodes,
+        statusNotice = nextStatusNotice,
+    )
+    val effectiveAudio = if (filteredErrors.isEmpty()) {
+        candidate.audioPlayingTileIndex
+    } else {
+        candidate.availableAudioTile(candidate.audioPlayingTileIndex)
+    }
+    return if (effectiveAudio == candidate.audioPlayingTileIndex) {
+        candidate
+    } else {
+        candidate.copy(audioPlayingTileIndex = effectiveAudio)
     }
 }

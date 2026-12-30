@@ -606,8 +606,12 @@ class MainViewModel(
 
     // ==================== STORE DELEGATES (MainActivity & androidTest) ====================
 
-    fun handleReminderDeepLink(reminderId: String, channelId: String, gameId: String = "") =
-        store.handleReminderDeepLink(reminderId, channelId, gameId)
+    fun handleReminderDeepLink(
+        reminderId: String,
+        channelId: String,
+        gameId: String = "",
+        expectedTriggerEpochSec: Long? = null,
+    ) = store.handleReminderDeepLink(reminderId, channelId, gameId, expectedTriggerEpochSec)
     fun handleDeepLinkChannel(channelId: String) = store.handleDeepLinkChannel(channelId)
     fun handleDeepLinkReplay(replayId: String) = store.handleDeepLinkReplay(replayId)
     fun handleDeepLinkRecording(recordingId: String) = store.handleDeepLinkRecording(recordingId)

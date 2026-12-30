@@ -12,6 +12,23 @@ data class SavedTrackDescriptor(
     val isHearingImpaired: Boolean? = null,
 )
 
+/**
+ * Provider-independent track selection descriptor used across player handoffs (e.g. AVPlayer <-> VLCKit,
+ * Media3 <-> libmpv, decoder fallback) so language, role, forced/SDH, title, and channel-count intent
+ * survive backend switches without relying on backend-specific opaque track IDs (U04).
+ */
+@Serializable
+data class TrackHandoffDescriptor(
+    val languageTag: String = "",
+    val role: String = "",
+    val title: String = "",
+    val channelCount: Int = 0,
+    val isForced: Boolean = false,
+    val isSdh: Boolean = false,
+    val isExplicitOff: Boolean = false,
+    val isAutomatic: Boolean = false,
+)
+
 @Serializable
 enum class SavedSubtitleMode {
     UNSET,
@@ -254,4 +271,143 @@ object VodTrackMatcher {
         }
         return if (bestScore > 0) best else null
     }
+
+    /**
+     * Matches a provider-independent [TrackHandoffDescriptor] against backend-specific [candidates] (U04).
+     *
+     * - Returns `null` when [TrackHandoffDescriptor.isExplicitOff] is true (caller should apply `"no"` / off).
+     * - Distinguishes descriptive audio, commentary, forced captions, and SDH captions within the same language
+     *   so handoff never silently collapses specialized tracks onto standard tracks or wrong languages.
+     * - Returns the best matching candidate's `id`, or `null` if no candidate satisfies the requested language/role.
+     */
+    fun matchHandoffTrack(
+        descriptor: TrackHandoffDescriptor,
+        candidates: List<MediaTrackOption>,
+    ): String? {
+        if (descriptor.isExplicitOff || candidates.isEmpty()) return null
+
+        val targetLang = normalizeLanguageCode(descriptor.languageTag)
+        val targetRole = descriptor.role.trim().lowercase()
+        val targetTitle = descriptor.title.trim().lowercase()
+        val reqDescriptive = isDescriptiveRole(targetRole, targetTitle)
+        val reqCommentary = isCommentaryRole(targetRole, targetTitle)
+        val reqForced = descriptor.isForced || isForcedRole(targetRole, targetTitle)
+        val reqSdh = descriptor.isSdh || isSdhRole(targetRole, targetTitle)
+
+        var bestId: String? = null
+        var bestScore = 0
+        for (opt in candidates) {
+            val optLang = normalizeLanguageCode(opt.language)
+            val optRawLabel = opt.rawLabel.trim().lowercase()
+            val optFullLabel = opt.label.trim().lowercase()
+            val combinedLabel = "$optRawLabel $optFullLabel"
+
+            val candDescriptive = isDescriptiveRole("", combinedLabel)
+            val candCommentary = isCommentaryRole("", combinedLabel)
+            val candForced = opt.isForced || isForcedRole("", combinedLabel)
+            val candSdh = opt.isHearingImpaired || isSdhRole("", combinedLabel)
+
+            var score = 0
+            if (targetLang.isNotEmpty()) {
+                when {
+                    optLang == targetLang -> score += 100
+                    optLang.isNotEmpty() -> continue
+                    else -> {
+                        // Candidate has no language tag; only match if title matches strongly.
+                        if (targetTitle.isEmpty() || !labelsMatch(targetTitle, optRawLabel, optFullLabel)) {
+                            continue
+                        }
+                        score += 20
+                    }
+                }
+            }
+
+            // Role / accessibility distinction: never cross descriptive/commentary/forced/requested-SDH boundaries.
+            if (reqDescriptive != candDescriptive) continue
+            if (reqCommentary != candCommentary) continue
+            if (reqForced != candForced) continue
+            if (reqSdh && !candSdh) continue
+
+            if (reqDescriptive) score += 70
+            if (reqCommentary) score += 70
+            if (reqForced) score += 70
+            if (reqSdh) {
+                score += 70
+            } else if (candSdh) {
+                score -= 60
+            }
+
+            if (targetRole.isNotEmpty() &&
+                !reqDescriptive && !reqCommentary && !reqForced && !reqSdh &&
+                combinedLabel.contains(targetRole)
+            ) {
+                score += 30
+            }
+
+            if (targetTitle.isNotEmpty()) {
+                val candPrimary = optRawLabel.ifEmpty { optFullLabel }
+                when {
+                    optRawLabel == targetTitle || optFullLabel == targetTitle -> score += 60
+                    optFullLabel.contains(targetTitle) ||
+                        (candPrimary.isNotEmpty() && targetTitle.contains(candPrimary)) -> score += 30
+                }
+            }
+
+            if (descriptor.channelCount > 0 && opt.channelCount > 0) {
+                if (opt.channelCount == descriptor.channelCount) {
+                    score += 25
+                } else {
+                    score -= 5
+                }
+            }
+
+            if (score > 0 && opt.isDefault) {
+                score += 2
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestId = opt.trackId
+            }
+        }
+        return if (bestScore > 0) bestId else null
+    }
+
+    private fun labelsMatch(targetTitle: String, optRawLabel: String, optFullLabel: String): Boolean {
+        val candPrimary = optRawLabel.ifEmpty { optFullLabel }
+        return optRawLabel == targetTitle ||
+            optFullLabel == targetTitle ||
+            optFullLabel.contains(targetTitle) ||
+            (candPrimary.isNotEmpty() && targetTitle.contains(candPrimary))
+    }
+
+    private fun isDescriptiveRole(role: String, label: String): Boolean {
+        val text = "$role $label"
+        return text.contains("descrip") ||
+            text.contains("audiodesc") ||
+            text.contains("visual") ||
+            text.contains("narration") ||
+            DESCRIPTIVE_AD_RE.containsMatchIn(text)
+    }
+
+    private fun isCommentaryRole(role: String, label: String): Boolean {
+        val text = "$role $label"
+        return text.contains("commentary") || text.contains("director")
+    }
+
+    private fun isForcedRole(role: String, label: String): Boolean {
+        val text = "$role $label"
+        return text.contains("forced")
+    }
+
+    private fun isSdhRole(role: String, label: String): Boolean {
+        val text = "$role $label"
+        return text.contains("sdh") ||
+            text.contains("hearing") ||
+            text.contains("closed caption") ||
+            SDH_CC_HOH_RE.containsMatchIn(text)
+    }
+
+    private val DESCRIPTIVE_AD_RE = Regex("""\bad\b""")
+    private val SDH_CC_HOH_RE = Regex("""\b(cc|hoh)\b""")
 }

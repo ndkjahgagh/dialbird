@@ -570,7 +570,13 @@ internal class StoreBootstrapCoordinator(
             }
 
             val shouldHydrateJellyfin = effectiveModules.jellyfin
+            // S02: Recover any interrupted two-phase sync apply checkpoint BEFORE initializing or running sync.
+            runSuspendCatching { userSync.recoverPendingApplyCheckpointIfNeeded() }
             userSync.initialize()
+            // S01: Surface any corrupt personalization store health on startup before sync/edits.
+            refreshPersonalizationHealth()
+            // S03/S04/P03: Surface pending/conflict/blocked offline outbox entries on startup.
+            runSuspendCatching { refreshOutboxSyncStatus() }
             if (shouldHydrateJellyfin && jellyfin.jellyfinCredentialGen.get() == startupCredGen) {
                 if (recoveredKeystore && !jfCfg.isConfigured) {
                     storePlatform.shutdownJellyfinImageLoader()
@@ -623,6 +629,14 @@ internal class StoreBootstrapCoordinator(
             }
             if (effectiveModules.effectiveDvr && smbCfg.isConfigured && uiStateHolder.value.smbDvr.enabled) {
                 dvr.syncSharedNasDvrLibrary(silent = true)
+            }
+            // D01: Reconcile any unresolved Dispatcharr booking intents left across timeouts or restarts.
+            if (effectiveModules.effectiveDvr) {
+                runSuspendCatching { dvr.reconcilePendingDispatcharrBookings() }
+            }
+            // G01: Hydrate local library roots & profile-scoped editions when Local Media is enabled.
+            if (effectiveModules.localMedia) {
+                runSuspendCatching { localMediaController.refresh(uiStateHolder.value.activeProfile.id) }
             }
             // M154: Reconcile any offline downloads left DOWNLOADING/QUEUED by prior process death.
             runSuspendCatching { vodDownloadController.reconcileInterruptedDownloadsOnce() }

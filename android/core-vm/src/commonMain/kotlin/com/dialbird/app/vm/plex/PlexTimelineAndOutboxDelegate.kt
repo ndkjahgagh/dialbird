@@ -40,6 +40,52 @@ internal class PlexTimelineAndOutboxDelegate(
     private val scrobbledSessions = LinkedHashSet<Pair<String, String>>()
     private var lastOutboxWallClockMs: Long = Long.MIN_VALUE
     private var lastOutboxRevisionMs: Long = Long.MIN_VALUE
+    private val lastConfirmedTimelineBySession = LinkedHashMap<String, Pair<Long, Long>>()
+
+    private data class RemoteBaselineSnapshot(
+        val watched: Boolean,
+        val positionMs: Long,
+        val lastPlayedMs: Long,
+    )
+
+    private fun recordConfirmedTimeline(sessionIdentifier: String, positionMs: Long, epochMs: Long) {
+        val cleanSession = sessionIdentifier.trim()
+        if (cleanSession.isEmpty()) return
+        if (cleanSession !in lastConfirmedTimelineBySession && lastConfirmedTimelineBySession.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
+            lastConfirmedTimelineBySession.entries.iterator().let { if (it.hasNext()) { it.next(); it.remove() } }
+        }
+        lastConfirmedTimelineBySession[cleanSession] = positionMs.coerceAtLeast(0L) to epochMs.coerceAtLeast(0L)
+    }
+
+    private fun lookupLoadedItemSnapshot(ratingKey: String): PlexMediaItem? {
+        val cleanKey = ratingKey.trim()
+        if (cleanKey.isEmpty()) return null
+        val p = ctx.ui.value.plex
+        return (sequenceOf(p.detailItem).filterNotNull() +
+            p.detailChildren.asSequence() +
+            p.hubs.asSequence().flatMap { it.items.asSequence() } +
+            p.sectionItems.asSequence() +
+            p.searchResults.asSequence())
+            .firstOrNull { it.ratingKey == cleanKey }
+    }
+
+    private fun resolveRemoteBaseline(
+        ratingKey: String,
+        itemSnapshot: PlexMediaItem? = null,
+    ): RemoteBaselineSnapshot? {
+        val loaded = lookupLoadedItemSnapshot(ratingKey)
+        val candidate = when {
+            itemSnapshot != null && (itemSnapshot.viewCount > 0 || itemSnapshot.viewOffsetMs > 0L || itemSnapshot.lastViewedAt > 0L) ->
+                itemSnapshot
+            loaded != null -> loaded
+            else -> null
+        } ?: return null
+        return RemoteBaselineSnapshot(
+            watched = candidate.isWatched,
+            positionMs = candidate.viewOffsetMs.coerceAtLeast(0L),
+            lastPlayedMs = candidate.lastViewedAt.coerceAtLeast(0L) * 1_000L,
+        )
+    }
 
     internal data class PendingShutdownStopSnapshot(
         val client: PlexClient,
@@ -57,10 +103,16 @@ internal class PlexTimelineAndOutboxDelegate(
         pausedProvider: () -> Boolean,
         sessionIdentifier: String = PlatformCrypto.generateUuid(),
         owner: PlexSessionOwner?,
+        explicitRestart: Boolean = false,
     ) {
         heartbeatJob?.cancel()
         val sessionGen = ctx.plexSessionGen.get()
         val durationFallback = part?.durationMs?.takeIf { it > 0L } ?: item.durationMs
+        val actionType = if (explicitRestart) {
+            PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART
+        } else {
+            PlexOfflineProgressOutboxEntity.ACTION_PROGRESS
+        }
         heartbeatJob = ctx.scope.launch {
             while (isActive &&
                 ctx.isPlexModuleEnabled() &&
@@ -87,6 +139,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         durationMs = durMs,
                         forceOffline = false,
                         owner = owner,
+                        actionType = actionType,
                     )
                 }
             }
@@ -106,9 +159,15 @@ internal class PlexTimelineAndOutboxDelegate(
         durationMs: Long,
         forceOffline: Boolean = false,
         owner: PlexSessionOwner?,
+        explicitRestart: Boolean = false,
     ) {
         if (!ctx.isPlexModuleEnabled() || ctx.closingRetiredPlayback) return
         val sessionGen = ctx.plexSessionGen.get()
+        val actionType = if (explicitRestart) {
+            PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART
+        } else {
+            PlexOfflineProgressOutboxEntity.ACTION_PROGRESS
+        }
         ctx.scope.launch(ctx.ioDispatcher) {
             if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled()) return@launch
             reportTimelineOrQueueInternal(
@@ -119,6 +178,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 durationMs = durationMs,
                 forceOffline = forceOffline,
                 owner = owner,
+                actionType = actionType,
             )
         }
     }
@@ -148,6 +208,7 @@ internal class PlexTimelineAndOutboxDelegate(
         durationMs: Long,
         forceOffline: Boolean,
         owner: PlexSessionOwner?,
+        actionType: String = PlexOfflineProgressOutboxEntity.ACTION_PROGRESS,
     ) {
         val safeDur = durationMs.coerceAtLeast(0L)
         val safePos = if (safeDur > 0L) positionMs.coerceIn(0L, safeDur) else positionMs.coerceAtLeast(0L)
@@ -184,7 +245,17 @@ internal class PlexTimelineAndOutboxDelegate(
                     if (transcodeToStopOnStopped != null) ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
                 }
                 suspend fun queue(markedWatched: Boolean = reachedThreshold) =
-                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, safeDur, markedWatched, owner, sessionIdentifier)
+                    queueOfflineProgressLocked(
+                        cfg = cfg,
+                        ratingKey = item.ratingKey,
+                        positionMs = safePos,
+                        durationMs = safeDur,
+                        markedWatched = markedWatched,
+                        owner = owner,
+                        sessionIdentifier = sessionIdentifier,
+                        actionType = actionType,
+                        itemSnapshot = item,
+                    )
                 val token = if (forceOffline || ep == null) "" else reportToken(cfg, owner)
                 if (ep == null || token.isBlank()) {
                     stopTranscode()
@@ -218,6 +289,7 @@ internal class PlexTimelineAndOutboxDelegate(
                     return@withLock
                 }
                 val timelineResp = timelineResult.getOrThrow()
+                recordConfirmedTimeline(sessionIdentifier, safePos, ctx.clock())
                 if (timelineResp.isTerminated) {
                     if (sessionIdentifier.isNotBlank()) {
                         stoppedSessions.addBounded(sessionIdentifier, PlexControllerContext.MAX_STOPPED_SESSIONS)
@@ -293,6 +365,13 @@ internal class PlexTimelineAndOutboxDelegate(
         expectedProfileId: String? = null,
         serverMachineIdOverride: String? = null,
         userUuidOverride: String? = null,
+        actionType: String? = null,
+        baselineKnown: Boolean? = null,
+        baselineWatched: Boolean = false,
+        baselinePositionMs: Long = 0L,
+        baselineLastPlayedMs: Long = 0L,
+        lastConfirmedPositionMs: Long? = null,
+        lastConfirmedEpochMs: Long? = null,
     ) {
         withContext(ctx.ioDispatcher) {
             val cfg = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
@@ -306,6 +385,13 @@ internal class PlexTimelineAndOutboxDelegate(
                     expectedProfileId = expectedProfileId,
                     serverMachineIdOverride = serverMachineIdOverride,
                     userUuidOverride = userUuidOverride,
+                    actionType = actionType,
+                    baselineKnown = baselineKnown,
+                    baselineWatched = baselineWatched,
+                    baselinePositionMs = baselinePositionMs,
+                    baselineLastPlayedMs = baselineLastPlayedMs,
+                    lastConfirmedPositionMs = lastConfirmedPositionMs,
+                    lastConfirmedEpochMs = lastConfirmedEpochMs,
                 )
             }
         }
@@ -320,6 +406,8 @@ internal class PlexTimelineAndOutboxDelegate(
         owner: PlexSessionOwner?,
         sessionIdentifier: String? = null,
         shutdown: Boolean = false,
+        actionType: String? = null,
+        itemSnapshot: PlexMediaItem? = null,
     ) = queueOfflineProgressLocked(
         cfg = cfg,
         ratingKey = ratingKey,
@@ -331,6 +419,8 @@ internal class PlexTimelineAndOutboxDelegate(
         userUuidOverride = owner?.homeUserUuid,
         sessionIdentifier = sessionIdentifier,
         shutdown = shutdown,
+        actionType = actionType,
+        itemSnapshot = itemSnapshot,
     )
 
     private suspend fun queueOfflineProgressLocked(
@@ -344,6 +434,14 @@ internal class PlexTimelineAndOutboxDelegate(
         userUuidOverride: String?,
         sessionIdentifier: String? = null,
         shutdown: Boolean = false,
+        actionType: String? = null,
+        baselineKnown: Boolean? = null,
+        baselineWatched: Boolean = false,
+        baselinePositionMs: Long = 0L,
+        baselineLastPlayedMs: Long = 0L,
+        lastConfirmedPositionMs: Long? = null,
+        lastConfirmedEpochMs: Long? = null,
+        itemSnapshot: PlexMediaItem? = null,
     ) = outboxWriteMutex.withLock {
         if (!sessionIdentifier.isNullOrBlank() && sessionIdentifier == checkpointedSession) return@withLock
         val cleanKey = ratingKey.trim()
@@ -376,23 +474,106 @@ internal class PlexTimelineAndOutboxDelegate(
             }
         }
         val dao = ctx.db.plexOfflineProgressOutboxDao()
+        val existingPending = runSuspendCatching {
+            dao.getByKey(profileId, userUuid, machineId, cleanKey)
+        }.getOrNull()?.takeIf { it.syncedAtEpochMs == null }
+        val resolvedBaseline = when {
+            baselineKnown == true -> RemoteBaselineSnapshot(
+                watched = baselineWatched,
+                positionMs = baselinePositionMs.coerceAtLeast(0L),
+                lastPlayedMs = baselineLastPlayedMs.coerceAtLeast(0L),
+            )
+            baselineKnown == false -> null
+            existingPending?.baselineKnown == true -> RemoteBaselineSnapshot(
+                watched = existingPending.baselineWatched,
+                positionMs = existingPending.baselinePositionMs,
+                lastPlayedMs = existingPending.baselineLastPlayedMs,
+            )
+            else -> resolveRemoteBaseline(cleanKey, itemSnapshot)
+        }
+        val resolvedActionType = when {
+            !actionType.isNullOrBlank() -> actionType.trim()
+            existingPending?.actionType == PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART && !markedWatched ->
+                PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART
+            else -> PlexOfflineProgressOutboxEntity.ACTION_PROGRESS
+        }
+        val confirmedFromSession = sessionIdentifier?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { lastConfirmedTimelineBySession[it] }
+        val safePosMs = positionMs.coerceAtLeast(0L)
+        val effConfirmedPosMs = (lastConfirmedPositionMs
+            ?: confirmedFromSession?.first
+            ?: existingPending?.lastConfirmedPositionMs?.takeIf { it > 0L }
+            ?: safePosMs).coerceAtLeast(0L)
+        val effConfirmedEpochMs = (lastConfirmedEpochMs
+            ?: confirmedFromSession?.second
+            ?: existingPending?.lastConfirmedEpochMs?.takeIf { it > 0L }
+            ?: wallNowMs).coerceAtLeast(0L)
         dao.queueNewProgress(
             PlexOfflineProgressOutboxEntity(
                 profileId = profileId,
                 plexUserUuid = userUuid,
                 serverMachineId = machineId,
                 ratingKey = cleanKey,
-                positionMs = positionMs.coerceAtLeast(0L),
+                positionMs = safePosMs,
                 durationMs = durationMs.coerceAtLeast(0L),
                 markedWatched = markedWatched,
                 updatedAtEpochMs = revisionMs,
                 syncedAtEpochMs = null,
                 retryCount = 0,
                 lastError = "",
+                actionType = resolvedActionType,
+                baselineKnown = resolvedBaseline != null,
+                baselineWatched = resolvedBaseline?.watched ?: false,
+                baselinePositionMs = resolvedBaseline?.positionMs ?: 0L,
+                baselineLastPlayedMs = resolvedBaseline?.lastPlayedMs ?: 0L,
+                lastConfirmedPositionMs = effConfirmedPosMs,
+                lastConfirmedEpochMs = effConfirmedEpochMs,
             ),
         )
         if (shutdown) checkpointedSession = sessionIdentifier else scheduleDebouncedOutboxFlush()
     }
+
+    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.getConflicts(ctx.db, serverMachineId)
+        }
+
+    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        withContext(ctx.ioDispatcher) {
+            val targetServer = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching { ctx.secretStore.getPlexConfig() }.getOrNull()?.let { ctx.serverMachineId(it) }
+                    ?.takeIf { it.isNotEmpty() }
+            if (targetServer != null) {
+                PlexOfflineOutboxSyncer.getBlocked(ctx.db, targetServer)
+            } else {
+                PlexOfflineOutboxSyncer.getActionable(ctx.db, null)
+                    .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
+            }
+        }
+
+    suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.getActionable(ctx.db, serverMachineId)
+        }
+
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        withContext(ctx.ioDispatcher) {
+            val resolved = PlexOfflineOutboxSyncer.resolveConflictUseLocal(ctx.db, entry, ctx.clock())
+            if (resolved) scheduleDebouncedOutboxFlush()
+            resolved
+        }
+
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.resolveConflictUseServer(ctx.db, entry, ctx.clock())
+        }
+
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        withContext(ctx.ioDispatcher) {
+            val retried = PlexOfflineOutboxSyncer.retryBlocked(ctx.db, entry, ctx.clock())
+            if (retried) scheduleDebouncedOutboxFlush()
+            retried
+        }
 
     private fun scheduleDebouncedOutboxFlush() {
         val st = ctx.ui.value
@@ -491,7 +672,16 @@ internal class PlexTimelineAndOutboxDelegate(
             val stillCurrent = stored != null && isSamePlexIdentity(stored, cfg)
             suspend fun queue(markedWatched: Boolean = reachedThreshold) {
                 if (canQueueStop(cfg, plan)) {
-                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner, plan.sessionIdentifier)
+                    queueOfflineProgressLocked(
+                        cfg = cfg,
+                        ratingKey = item.ratingKey,
+                        positionMs = safePos,
+                        durationMs = dur,
+                        markedWatched = markedWatched,
+                        owner = plan.owner,
+                        sessionIdentifier = plan.sessionIdentifier,
+                        itemSnapshot = item,
+                    )
                 }
             }
             val baseUrl = resolvedBaseUrl
@@ -626,8 +816,15 @@ internal class PlexTimelineAndOutboxDelegate(
                 val threshold = ctx.ui.value.watchedThresholdPercent.coerceIn(75, 98)
                 runSuspendCatching {
                     queueOfflineProgressLocked(
-                        cfg, target.item.ratingKey, pos, dur, dur > 0L && pos * 100.0 >= dur * threshold.toDouble(),
-                        target.plan.owner, target.plan.sessionIdentifier, shutdown = true,
+                        cfg = cfg,
+                        ratingKey = target.item.ratingKey,
+                        positionMs = pos,
+                        durationMs = dur,
+                        markedWatched = dur > 0L && pos * 100.0 >= dur * threshold.toDouble(),
+                        owner = target.plan.owner,
+                        sessionIdentifier = target.plan.sessionIdentifier,
+                        shutdown = true,
+                        itemSnapshot = target.item,
                     )
                 }
             }

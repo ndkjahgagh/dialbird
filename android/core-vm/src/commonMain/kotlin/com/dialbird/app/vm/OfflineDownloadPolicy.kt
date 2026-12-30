@@ -17,6 +17,7 @@ object OfflineDownloadPolicy {
         entry: VodDownloadEntity,
         state: MainUiState,
         channelById: Map<String, ChannelEntity>? = null,
+        activeJellyfinServerId: String = state.jellyfin.serverId,
     ): Boolean {
         if (state.isProfileSelectionRequired) return false
         if (entry.profileId != state.activeProfile.id) return false
@@ -83,9 +84,18 @@ object OfflineDownloadPolicy {
             }
             "jellyfin" -> {
                 if (!state.jellyfin.isConfigured) return false
-                val activeServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(state.jellyfin.serverUrl)
-                val entryServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(env.serverIdentity)
-                if (activeServer.isEmpty() || entryServer != activeServer) return false
+                val cleanActiveServerId = activeJellyfinServerId.trim()
+                val cleanEntryServerId = env.jellyfinServerId.trim()
+                val serverMatches = when {
+                    cleanActiveServerId.isNotEmpty() && cleanEntryServerId.isNotEmpty() ->
+                        cleanActiveServerId.equals(cleanEntryServerId, ignoreCase = true)
+                    else -> {
+                        val activeServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(state.jellyfin.serverUrl)
+                        val entryServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(env.serverIdentity)
+                        activeServer.isNotEmpty() && entryServer == activeServer
+                    }
+                }
+                if (!serverMatches) return false
 
                 val activeUser = state.jellyfin.userId.trim()
                 val entryUser = env.userIdentity.trim()
@@ -103,7 +113,8 @@ object OfflineDownloadPolicy {
         entry: VodDownloadEntity,
         state: MainUiState,
         channelById: Map<String, ChannelEntity>? = null,
-    ): Boolean = canAccess(entry, state, channelById)
+        activeJellyfinServerId: String = state.jellyfin.serverId,
+    ): Boolean = canAccess(entry, state, channelById, activeJellyfinServerId)
 
     fun canDeleteOrPause(entry: VodDownloadEntity, state: MainUiState): Boolean =
         entry.profileId == state.activeProfile.id && !ControllerAccessPolicy.isMutationBlocked(state)

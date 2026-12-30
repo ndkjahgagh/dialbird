@@ -25,6 +25,7 @@ import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.PlaybackRecoveryAction
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -57,6 +58,7 @@ import com.dialbird.app.vm.UserSyncController
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.UxPersonalizationHost
 import com.dialbird.app.vm.VodDownloadController
+import com.dialbird.app.vm.localmedia.LocalMediaController
 import com.dialbird.app.vm.core.CastStoreOps
 import com.dialbird.app.vm.core.LanHost
 import com.dialbird.app.vm.core.PlaybackHost
@@ -138,6 +140,8 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
             this@createUxPersonalization.openJellyfinPlayback(item, startOver = startOver)
         override fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean) =
             this@createUxPersonalization.openContinueWatchingItem(item, startOver = startOver)
+        override fun openLocalMediaEdition(editionId: String, startOver: Boolean) =
+            this@createUxPersonalization.playLocalMediaEdition(editionId, startOver = startOver)
         override fun captureCurrentDiagnostics(slotIndex: Int): StreamDiagnosticsSnapshot? =
             this@createUxPersonalization.captureCurrentDiagnostics(slotIndex)
         override fun openChannelForDiagnostics(channel: ChannelEntity) {
@@ -217,6 +221,8 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
         applyStep { bootstrap.reloadUxAndProfilePrefs(uiState.value.activeProfile.id) }
         applyStep { bootstrap.applyUserSyncModuleInference() }
         applyStep { bootstrap.applySyncedModules() }
+        applyStep { refreshPersonalizationHealth() }
+        applyStep { refreshOutboxSyncStatus() }
         if (failed) {
             storePlatform.recordSyncFeedbackEvent(false)
             error("Synced state could not be fully applied")
@@ -496,6 +502,8 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                 plexController.onAppProfileSwitched(next)
                 vodDownloadController.refreshPlexSmartRules(next.id)
             }
+            localMediaController.onProfileChanged(next.id)
+            refreshPersonalizationHealth()
             if (curSt.enabledModules.iptvLive) {
                 val rawAll = catalogProjection.catalogIndex.channels
                 if (rawAll.isNotEmpty()) {
@@ -706,6 +714,15 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
 )
 
 
+internal fun DialbirdStore.createLocalMediaController(): LocalMediaController = LocalMediaController(
+    parent = parentScope,
+    dbProvider = dbProvider,
+    platform = resolvedLocalMediaPlatform,
+    ioDispatcher = ioDispatcher,
+    nowMs = storePlatform::currentTimeMs,
+    initialProfileId = uiStateHolder.value.activeProfile.id,
+)
+
 internal fun DialbirdStore.createJellyfinLiveTuner(): JellyfinLiveTuner {
     val client = JellyfinClient(httpClient = httpClient)
     return JellyfinLiveTuner(
@@ -737,6 +754,19 @@ internal fun DialbirdStore.createJellyfinLiveTuner(): JellyfinLiveTuner {
         requestFor = { plan -> singlePlayback.mediaPipelines.buildJellyfinPlaybackRequest(plan, usingTranscode = false) },
         nowMs = storePlatform::currentTimeMs,
         serial = runCatching { ioDispatcher.limitedParallelism(1) }.getOrDefault(ioDispatcher),
+        onWaitingForPreviousTuner = { waiting ->
+            uiStateHolder.update { cur ->
+                if (cur.waitingForPreviousTuner == waiting) cur else cur.copy(waitingForPreviousTuner = waiting)
+            }
+        },
+        onRecoveryAction = { action: PlaybackRecoveryAction, detailCode: String ->
+            uxPersonalization.recordRecoveryEvent(
+                sessionId = uiStateHolder.value.singlePlayer.activeChannelId.ifBlank { "jellyfin_live_tuner" },
+                selectionRevision = singlePlayback.currentSelectionRevision(),
+                action = action,
+                detailCode = detailCode,
+            )
+        },
     )
 }
 
@@ -828,6 +858,7 @@ internal fun DialbirdStore.createPlexController(): PlexController = PlexControll
     clock = storePlatform::currentTimeMs,
     onOutboxFlushed = {
         jobs.launchTracked(parentScope) {
+            refreshOutboxSyncStatus()
             if (!uiStateHolder.value.enabledModules.plex) return@launchTracked
             vodDownloadController.pruneWatchedPlexDownloadsIfSynced(
                 profileId = uiStateHolder.value.activeProfile.id,
@@ -876,6 +907,11 @@ internal fun DialbirdStore.createSports(): SportsController = SportsController(
             epgGuide.queryChannelPrograms(channels, windowStartSec, windowEndSec, sportsMatchSlim = true)
         override fun scheduleTvHomeChannelSync() = catalogProjection.scheduleTvHomeChannelSync()
         override fun reclassifyLocalChannelsAsync() = catalogProjection.reclassifyLocalChannelsAsync()
+        override fun onSportsMatchesUpdated() {
+            if (uiStateHolder.value.enabledModules.effectiveDvr) {
+                dvr.evaluateAutoDvrRules()
+            }
+        }
     },
     sportsConfigLoader = sportsConfigLoader,
     feedHealthStore = feedHealthStore,

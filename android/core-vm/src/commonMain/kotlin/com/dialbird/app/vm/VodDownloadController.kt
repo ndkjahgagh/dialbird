@@ -18,6 +18,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.StreamConsumerKind
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.VodDownloadEntity
@@ -37,6 +38,7 @@ import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.OfflineSidecarCodec
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodEpisodeItem
@@ -398,7 +400,12 @@ class VodDownloadController(
             validateBeforeAcquire(state)
             val quota = ProviderQuota.forSource(row.sourceId, state.sources, state.multiViewBudget.accountBySource)
             val capacity = StreamCapacity.device
-            if (!capacity.watch(owner, quota, { false }) {
+            if (!capacity.watch(
+                    owner = owner,
+                    quota = quota,
+                    consumerKind = StreamConsumerKind.BACKGROUND_DOWNLOAD,
+                    isAudible = { false },
+                ) {
                     val close = manager.detachPreemptedTransfer(row.downloadId)
                     job.cancel()
                     if (close != null) transfers.scope.launch(ioDispatcher) { close() }
@@ -668,6 +675,10 @@ class VodDownloadController(
         allowPrivateLan: Boolean = false,
         posterUrl: String = "",
         containerExt: String = "mp4",
+        subtitleSidecarsJson: String = "",
+        markersJson: String = "",
+        posterHeaders: Map<String, String> = emptyMap(),
+        jellyfinServerId: String = "",
     ): String {
         val st = ui.value
         if (!st.enabledModules.jellyfin) {
@@ -679,46 +690,87 @@ class VodDownloadController(
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
             return ""
         }
+        val manager = getOrCreateManager() ?: run {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+            return ""
+        }
+        val profileId = st.activeProfile.id
         val isEpisode = item.type.equals("Episode", ignoreCase = true) || item.seriesId.isNotBlank()
         val itemKind = if (isEpisode) "jellyfin_episode" else "jellyfin_movie"
-        val title = if (item.seriesName.isNotBlank() && item.seasonNumber != null && item.episodeNumber != null) {
-            "${item.seriesName} · S${item.seasonNumber}E${item.episodeNumber} · ${item.name}"
-        } else {
-            item.name
-        }
         val scopedId = VodDownloadManager.buildScopedJellyfinDownloadId(
-            profileId = st.activeProfile.id,
+            profileId = profileId,
             serverUrl = st.jellyfin.serverUrl,
             userId = st.jellyfin.userId,
             itemKind = itemKind,
             itemId = item.id,
         )
-        val serverIdentity = OfflineDownloadMetadataCodec.canonicalizeServerUrl(st.jellyfin.serverUrl)
-        val userIdentity = st.jellyfin.userId.trim()
-        return enqueueVodDownload(
-            sourceId = "jellyfin",
-            itemKind = itemKind,
-            itemId = item.id,
-            title = title,
-            streamRef = streamUrl,
-            subtitle = item.libraryViewName,
-            posterUrl = posterUrl,
-            seriesId = item.seriesId.takeIf { it.isNotBlank() },
-            seasonNumber = item.seasonNumber ?: 0,
-            episodeNumber = item.episodeNumber ?: 0,
-            containerExt = containerExt,
-            resolvedRequest = ResolvedPlaybackRequest(
-                url = streamUrl,
-                userAgent = com.dialbird.app.data.config.StreamUrlResolver.DEFAULT_USER_AGENT,
-                headers = authHeaders,
-                allowPrivateLan = allowPrivateLan,
-            ),
-            downloadIdOverride = scopedId,
-            contentRating = effectiveRating,
-            ratingKnown = true,
-            serverIdentity = serverIdentity,
-            userIdentity = userIdentity,
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(scopedId) }.getOrDefault(scopedId)
+        if (activeJobs[cleanId]?.isActive == true) return scopedId
+        val resolvedExt = containerExt.trim().ifBlank { "mp4" }
+        val resolvedPosterHeaders = if (posterHeaders.isNotEmpty()) posterHeaders else authHeaders
+        val resolvedSidecarsJson = subtitleSidecarsJson.ifBlank { "[]" }
+        val resolvedMarkersJson = markersJson.ifBlank { "[]" }
+        val itemWithRating = if (item.officialRating == effectiveRating) {
+            item
+        } else {
+            item.copy(officialRating = effectiveRating)
+        }
+        val resolvedRequest = ResolvedPlaybackRequest(
+            url = streamUrl,
+            userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+            headers = authHeaders,
+            allowPrivateLan = allowPrivateLan,
         )
+        startDownloadJob(scopedId) {
+            val enqueued = withContext(ioDispatcher) {
+                manager.enqueueJellyfinDownload(
+                    downloadId = scopedId,
+                    profileId = profileId,
+                    item = itemWithRating,
+                    serverUrl = st.jellyfin.serverUrl,
+                    userId = st.jellyfin.userId.trim(),
+                    streamRefOverride = streamUrl,
+                    containerExt = resolvedExt,
+                    posterUrl = posterUrl,
+                    subtitleSidecarsJson = resolvedSidecarsJson,
+                    markersJson = resolvedMarkersJson,
+                    jellyfinServerId = jellyfinServerId.trim(),
+                    posterHeaders = resolvedPosterHeaders,
+                )
+            }
+            refreshDownloadsSnapshotForProfile(profileId)
+            notifyActiveDownloads(enqueued.title)
+            val done = manager.download(
+                downloadId = enqueued.downloadId,
+                request = resolvedRequest,
+                maxStorageBytes = platform.maxOfflineStorageBytes(),
+                posterDownloadUrl = posterUrl.takeIf { it.isNotBlank() },
+                posterHeaders = resolvedPosterHeaders,
+                posterAllowPrivateLan = allowPrivateLan,
+            )
+            refreshDownloadsSnapshotForProfile(profileId)
+            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+                toasts.showToast(scrubErrorDetail(done.errorDetail))
+            }
+        }
+        return scopedId
+    }
+
+    /** True when one or more mandatory offline subtitle sidecars failed to download for [entry] (P04). */
+    fun hasFailedMandatorySidecars(entry: VodDownloadEntity): Boolean =
+        Companion.hasFailedMandatorySidecars(entry)
+
+    /** Count of subtitle sidecars whose acquisition failed or went missing for [entry] (P04). */
+    fun failedSidecarCount(entry: VodDownloadEntity): Int =
+        Companion.failedSidecarCount(entry)
+
+    /** Completed downloads that have failed mandatory offline subtitles requiring warning before disconnect (P04). */
+    fun downloadsWithFailedMandatorySidecars(
+        downloads: List<VodDownloadEntity> = ui.value.vodDownloads,
+    ): List<VodDownloadEntity> = downloads.filter {
+        it.status == VodDownloadEntity.STATUS_COMPLETED && hasFailedMandatorySidecars(it)
     }
 
     private fun refusedRouteMessage(tier: PlexRouteTier): VmStringKey =
@@ -1781,7 +1833,24 @@ class VodDownloadController(
     }
 
     companion object {
-        fun canAccessOfflineDownload(entry: VodDownloadEntity, state: MainUiState): Boolean =
-            OfflineDownloadPolicy.canAccess(entry, state)
+        fun canAccessOfflineDownload(
+            entry: VodDownloadEntity,
+            state: MainUiState,
+            activeJellyfinServerId: String = "",
+        ): Boolean = OfflineDownloadPolicy.canAccess(
+            entry = entry,
+            state = state,
+            activeJellyfinServerId = activeJellyfinServerId,
+        )
+
+        fun hasFailedMandatorySidecars(entry: VodDownloadEntity): Boolean {
+            val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)
+            return env.hasFailedMandatorySidecars || OfflineSidecarCodec.hasFailedMandatorySidecars(entry.subtitleSidecarsJson)
+        }
+
+        fun failedSidecarCount(entry: VodDownloadEntity): Int {
+            val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)
+            return maxOf(env.failedSidecarCount, OfflineSidecarCodec.failedSidecars(entry.subtitleSidecarsJson).size)
+        }
     }
 }

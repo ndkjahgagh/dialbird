@@ -301,6 +301,12 @@ class SettingsCoordinator internal constructor(
                 store.closeSinglePlayer()
             }
         }
+        if (!normalized.localMedia && prev.localMedia) {
+            store.localMediaController.cancelActiveScan()
+            if (curActiveTarget is ActivePlaybackTarget.LocalMediaItem) {
+                store.closeSinglePlayer()
+            }
+        }
 
         if (normalized.iptvLive && !prev.iptvLive) {
             if (store.hostLifecycle.isHostForeground && !store.uiStateHolder.value.isInPictureInPictureMode) {
@@ -356,6 +362,11 @@ class SettingsCoordinator internal constructor(
                 if (store.hostLifecycle.isHostForeground && store.uiStateHolder.value.enabledModules.plex) {
                     store.plexController.onForeground()
                 }
+            }
+        }
+        if (normalized.localMedia && !prev.localMedia) {
+            store.jobs.launchTracked(store.parentScope) {
+                store.localMediaController.refresh(store.uiStateHolder.value.activeProfile.id)
             }
         }
         store.sync.reschedulePeriodicSyncAsync(forceUpdate = true)

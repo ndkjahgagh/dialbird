@@ -215,6 +215,8 @@ class LazyRoomReminderStore(
     override suspend fun getById(reminderId: String): ReminderEntity? = dbProvider().reminderDao().getById(reminderId)
     override suspend fun upsert(reminder: ReminderEntity) = dbProvider().reminderDao().upsert(reminder)
     override suspend fun markFired(reminderId: String) = dbProvider().reminderDao().markFired(reminderId)
+    override suspend fun markFiredIfTriggerMatches(reminderId: String, expectedTriggerEpochSec: Long): Int =
+        dbProvider().reminderDao().markFiredIfTriggerMatches(reminderId, expectedTriggerEpochSec)
     override suspend fun deleteById(reminderId: String) = dbProvider().reminderDao().deleteById(reminderId)
     override suspend fun channelById(channelId: String): ChannelEntity? = dbProvider().channelDao().getById(channelId)
     override suspend fun customGroupFor(channelId: String): String? =

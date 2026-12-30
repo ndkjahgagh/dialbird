@@ -7,6 +7,8 @@ import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.MainUiState
 import com.dialbird.app.MultiViewLayoutPreset
+import com.dialbird.app.OutboxSyncStatus
+import com.dialbird.app.PersonalizationHealthState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
 import com.dialbird.app.UserSyncStatus
@@ -39,6 +41,9 @@ import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.LocalMediaAssetEntity
+import com.dialbird.app.data.db.LocalMediaRootEntity
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
@@ -51,6 +56,10 @@ import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.localmedia.LocalMediaFsEntry
+import com.dialbird.app.localmedia.LocalMediaPlatformFs
+import com.dialbird.app.localmedia.LocalRootProbeResult
+import com.dialbird.app.localmedia.LocalRootScope
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -77,6 +86,7 @@ import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.ToastState
 import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.app.vm.ProviderHealth
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.dvrScheduleFailureForCode
@@ -86,9 +96,14 @@ import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.LanPlatform
+import com.dialbird.app.vm.core.LocalMediaPlatform
 import com.dialbird.app.vm.core.LocaleHost
+import com.dialbird.app.vm.core.NoOpLocalMediaPlatform
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
+import com.dialbird.app.vm.core.PickedLocalMediaRef
 import com.dialbird.app.vm.core.PlexPlatform
+import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
+import com.dialbird.app.vm.ux.WorkCopyOption
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.SourceSyncPlatform
@@ -1686,6 +1701,51 @@ class AppleVodDownloadPlatformHost(
     }
 }
 
+private class DelegatingLocalMediaPlatform(
+    initial: LocalMediaPlatform = NoOpLocalMediaPlatform,
+) : LocalMediaPlatform {
+    private val delegateRef = VmAtomicReference(initial)
+
+    fun setDelegate(platform: LocalMediaPlatform) {
+        delegateRef.set(platform)
+    }
+
+    override val platformFs: LocalMediaPlatformFs = object : LocalMediaPlatformFs {
+        override val deviceId: String get() = delegateRef.get().platformFs.deviceId
+
+        override suspend fun probeRoot(
+            platformAccessRef: String,
+            scope: LocalRootScope,
+        ): LocalRootProbeResult = delegateRef.get().platformFs.probeRoot(platformAccessRef, scope)
+
+        override suspend fun enumerateDirectoryBatches(
+            platformAccessRef: String,
+            batchSize: Int,
+            onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
+        ) = delegateRef.get().platformFs.enumerateDirectoryBatches(platformAccessRef, batchSize, onBatch)
+
+        override suspend fun inspectSingleFile(platformAccessRef: String): LocalMediaFsEntry? =
+            delegateRef.get().platformFs.inspectSingleFile(platformAccessRef)
+
+        override suspend fun computeLightweightFingerprint(
+            platformAccessRef: String,
+            relativePath: String,
+            providerFileId: String,
+            sizeBytes: Long,
+        ): String = delegateRef.get().platformFs.computeLightweightFingerprint(
+            platformAccessRef, relativePath, providerFileId, sizeBytes,
+        )
+
+        override fun resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity): String? =
+            delegateRef.get().platformFs.resolvePlayableUri(rootAccessRef, asset)
+    }
+
+    override val supportsFolderPicker: Boolean get() = delegateRef.get().supportsFolderPicker
+    override val supportsSingleFilePicker: Boolean get() = delegateRef.get().supportsSingleFilePicker
+    override suspend fun pickFolder(): PickedLocalMediaRef? = delegateRef.get().pickFolder()
+    override suspend fun pickSingleFile(): PickedLocalMediaRef? = delegateRef.get().pickSingleFile()
+}
+
 /**
  * Single SKIE-friendly composition root for the unified Apple Multiplatform SwiftUI app (iOS, iPadOS, tvOS).
  */
@@ -1779,6 +1839,7 @@ class DialbirdAppleContainer(
         dbProvider = { db },
         smbSecretStore = smbSecretStore,
     )
+    private val localMediaPlatformHolder = DelegatingLocalMediaPlatform()
     val store: DialbirdStore = DialbirdStore(
         parentScope = scope,
         prefs = prefs,
@@ -1827,6 +1888,7 @@ class DialbirdAppleContainer(
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
         mainImmediate = Dispatchers.Main.immediate,
+        localMediaPlatform = localMediaPlatformHolder,
     ).also { storeRef.set(it) }
 
     val uiState: StateFlow<MainUiState> get() = store.uiState
@@ -2107,6 +2169,146 @@ class DialbirdAppleContainer(
             keepPictureInPicture = keepPictureInPicture,
         )
     fun onPictureInPictureStoppedWhileBackgrounded() = store.onPictureInPictureStoppedWhileBackgrounded()
+
+    fun onPictureInPictureStoppedWhileBackgrounded(generation: Long?) =
+        store.onPictureInPictureStoppedWhileBackgrounded(generation)
+
+    // ==================== WAVE 2B APPLE BRIDGE WRAPPERS (D06, T01, T05, P01, P05, S01-S04, G01-G03) ====================
+
+    fun handleReminderDeepLink(
+        reminderId: String,
+        channelId: String = "",
+        gameId: String = "",
+        expectedTriggerEpochSec: Long? = null,
+    ) = store.handleReminderDeepLink(reminderId, channelId, gameId, expectedTriggerEpochSec)
+
+    @Throws(Exception::class)
+    suspend fun acceptHeldGuideFeed(sourceId: String, feedKey: String = "*") =
+        store.acceptHeldGuideFeed(sourceId, feedKey)
+
+    fun confirmPlayPlexOfflineAlternate() = store.confirmPlayPlexOfflineAlternate()
+
+    fun dismissPlexOfflineAlternatePrompt() = store.dismissPlexOfflineAlternatePrompt()
+
+    fun downloadActiveIptvVodItem(): Boolean = store.downloadActiveIptvVodItem()
+
+    @Throws(Exception::class)
+    suspend fun persistSelectedPartStreams(
+        partId: Long,
+        audioStreamId: Long? = null,
+        subtitleStreamId: Long? = null,
+        allParts: Boolean = false,
+    ): Boolean = store.plexController.persistSelectedPartStreams(
+        partId = partId,
+        audioStreamId = audioStreamId,
+        subtitleStreamId = subtitleStreamId,
+        allParts = allParts,
+    )
+
+    // Local Media (G01)
+    fun setLocalMediaPlatform(platform: LocalMediaPlatform) {
+        localMediaPlatformHolder.setDelegate(platform)
+    }
+
+    @Throws(Exception::class)
+    suspend fun openLocalMediaSingleFile(
+        platformAccessRef: String,
+        displayName: String? = null,
+    ): Boolean = store.openLocalMediaSingleFile(platformAccessRef, displayName)
+
+    @Throws(Exception::class)
+    suspend fun addLocalMediaRoot(
+        platformAccessRef: String,
+        displayName: String,
+    ): LocalMediaRootEntity = store.addLocalMediaRoot(platformAccessRef, displayName)
+
+    fun scanLocalMediaRoot(rootId: String) {
+        store.scanLocalMediaRoot(rootId)
+    }
+
+    fun cancelLocalMediaScan() = store.cancelLocalMediaScan()
+
+    @Throws(Exception::class)
+    suspend fun reconnectLocalMediaRoot(
+        rootId: String,
+        newPlatformAccessRef: String,
+        newDisplayName: String? = null,
+    ): Boolean = store.reconnectLocalMediaRoot(rootId, newPlatformAccessRef, newDisplayName)
+
+    @Throws(Exception::class)
+    suspend fun forgetLocalMediaRoot(
+        rootId: String,
+        clearProgress: Boolean = false,
+    ) = store.forgetLocalMediaRoot(rootId, clearProgress)
+
+    fun playLocalMediaEdition(editionId: String, startOver: Boolean = false) =
+        store.playLocalMediaEdition(editionId, startOver)
+
+    // Cross-Provider Work Copy Chooser (G02)
+    fun openUnifiedContinueWatchingCopy(copy: WorkCopyOption, startOver: Boolean = false): Boolean =
+        store.openUnifiedContinueWatchingCopy(copy, startOver)
+
+    @Throws(Exception::class)
+    suspend fun groupWorkCopies(copyKeys: List<String>, targetGroupId: String) =
+        store.groupWorkCopies(copyKeys, targetGroupId)
+
+    @Throws(Exception::class)
+    suspend fun ungroupWorkCopy(copyKey: String) =
+        store.ungroupWorkCopy(copyKey)
+
+    @Throws(Exception::class)
+    suspend fun resetWorkCopyGroupingOverride(copyKey: String) =
+        store.resetWorkCopyGroupingOverride(copyKey)
+
+    @Throws(Exception::class)
+    suspend fun refreshUnifiedWorkCopyGroups(): List<UnifiedWorkCopyGroup> =
+        store.refreshUnifiedWorkCopyGroups()
+
+    // Playback Route & Recovery Diagnostics (G03)
+    val playbackDiagnosticsState: StateFlow<PlaybackDiagnosticsUiState>
+        get() = store.playbackDiagnosticsFlow
+
+    fun buildRedactedPlaybackDetailsText(): String =
+        store.buildRedactedPlaybackDetailsText()
+
+    // Personalization Health & Offline Outbox Resolution (S01 / S03 / S04 / P03)
+    fun repairPersonalizationStore(
+        watchlist: Boolean,
+        followed: Boolean,
+        keepRecoverableBase: Boolean,
+    ): PersonalizationHealthState = store.repairPersonalizationStore(
+        watchlist = watchlist,
+        followed = followed,
+        keepRecoverableBase = keepRecoverableBase,
+    )
+
+    @Throws(Exception::class)
+    suspend fun refreshOutboxSyncStatus(): OutboxSyncStatus = store.refreshOutboxSyncStatus()
+
+    @Throws(Exception::class)
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        store.resolveOutboxConflictUseLocal(entry)
+
+    @Throws(Exception::class)
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        store.resolveOutboxConflictUseServer(entry)
+
+    @Throws(Exception::class)
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        store.retryBlockedOutboxEntry(entry)
+
+    // Dispatcharr Pending Bookings (D01)
+    @Throws(Exception::class)
+    suspend fun dismissPendingDispatcharrBooking(requestId: String) =
+        store.dismissPendingDispatcharrBooking(requestId)
+
+    @Throws(Exception::class)
+    suspend fun retryPendingDispatcharrBooking(requestId: String): String? =
+        store.retryPendingDispatcharrBooking(requestId)
+
+    @Throws(Exception::class)
+    suspend fun reconcilePendingDispatcharrBookings(sourceId: String? = null) =
+        store.reconcilePendingDispatcharrBookings(sourceId)
 
     fun dispose() {
         if (!disposing.compareAndSet(false, true)) return

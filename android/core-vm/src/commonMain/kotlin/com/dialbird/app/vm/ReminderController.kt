@@ -337,8 +337,18 @@ class ReminderController(
                 reminders = if (acknowledge) state.reminders.filterNot { it.reminderId == id } else state.reminders)
         }
         if (acknowledge) scope.launch(ioDispatcher) {
-            store.markFired(id)
-            alarms.cancel(id)
+            val current = store.getById(id)
+            if (current != null && current.triggerEpochSec != banner.reminder.triggerEpochSec) {
+                return@launch
+            }
+            if (current != null) {
+                if (store.markFiredIfTriggerMatches(id, banner.reminder.triggerEpochSec) > 0) {
+                    alarms.cancel(id)
+                }
+            } else {
+                store.markFired(id)
+                alarms.cancel(id)
+            }
         }
     }
 
@@ -516,15 +526,57 @@ class ReminderController(
         showToast(str(VmStringKey.ERR_REMINDER_REMOVED))
     }
 
-    /** The reminder half of MainViewModel.handleReminderDeepLink (a notification tap). */
-    fun acknowledgeFromDeepLink(reminderId: String) {
-        if (reminderId.isNotBlank()) {
-            if (ui.value.activeReminderBanner?.reminder?.reminderId == reminderId) {
-                dismissReminderBanner(acknowledge = false)
-            }
-            scope.launch(ioDispatcher) {
-                store.markFired(reminderId)
-                alarms.cancel(reminderId)
+    /**
+     * The reminder half of MainViewModel.handleReminderDeepLink (a notification tap).
+     * When [expectedTriggerEpochSec] is provided, acknowledges ONLY if the stored reminder matches
+     * that exact trigger time (D06). For legacy 1-arg calls (`expectedTriggerEpochSec == null`),
+     * refuses to acknowledge or cancel an unfired reminder scheduled more than 15 s in the future
+     * so tapping a stale notification never cancels a postponed game reminder.
+     */
+    fun acknowledgeFromDeepLink(
+        reminderId: String,
+        expectedTriggerEpochSec: Long? = null,
+    ) {
+        if (reminderId.isBlank()) return
+        scope.launch(ioDispatcher) {
+            val current = store.getById(reminderId)
+            if (expectedTriggerEpochSec != null) {
+                if (current == null || current.triggerEpochSec != expectedTriggerEpochSec) {
+                    return@launch
+                }
+                val updated = store.markFiredIfTriggerMatches(reminderId, expectedTriggerEpochSec)
+                if (updated > 0) {
+                    alarms.cancel(reminderId)
+                    withContext(mainImmediate) {
+                        val active = ui.value.activeReminderBanner?.reminder
+                        if (active != null &&
+                            active.reminderId == reminderId &&
+                            active.triggerEpochSec == expectedTriggerEpochSec
+                        ) {
+                            dismissReminderBanner(acknowledge = false)
+                        }
+                    }
+                }
+            } else {
+                val nowSec = nowMs() / 1000L
+                if (current != null && !current.fired && current.triggerEpochSec > nowSec + 15L) {
+                    return@launch
+                }
+                if (current != null && !current.fired) {
+                    val updated = store.markFiredIfTriggerMatches(reminderId, current.triggerEpochSec)
+                    if (updated > 0) {
+                        alarms.cancel(reminderId)
+                    }
+                }
+                withContext(mainImmediate) {
+                    val active = ui.value.activeReminderBanner?.reminder
+                    if (active != null &&
+                        active.reminderId == reminderId &&
+                        active.triggerEpochSec <= nowSec + 15L
+                    ) {
+                        dismissReminderBanner(acknowledge = false)
+                    }
+                }
             }
         }
     }

@@ -11,6 +11,7 @@ import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CancellationException
@@ -199,6 +200,7 @@ internal class JellyfinAuthDelegate(
                                 deviceId = existingDeviceId,
                                 expectedCredGen = expectedCredGen,
                                 expectedAuthGen = attemptGen,
+                                fallbackServerId = serverInfo.id,
                             )
                             if (ctx.jellyfinAuthAttemptGen.get() == attemptGen) {
                                 quickConnectSecret = ""
@@ -328,6 +330,7 @@ internal class JellyfinAuthDelegate(
             deviceId = existingDeviceId,
             expectedCredGen = expectedCredGen,
             expectedAuthGen = expectedAuthGen,
+            fallbackServerId = serverInfo.id,
         )
         return ctx.str(VmStringKey.JELLYFIN_CONNECTED_TOAST, serverInfo.serverName.ifBlank { cleanUser })
     }
@@ -384,6 +387,7 @@ internal class JellyfinAuthDelegate(
         deviceId: String,
         expectedCredGen: Long,
         expectedAuthGen: Long,
+        fallbackServerId: String = "",
     ) {
         fun isAttemptCurrent(): Boolean {
             check(!ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
@@ -396,18 +400,20 @@ internal class JellyfinAuthDelegate(
             val saved = ctx.configMutex.withLock {
                 if (!isAttemptCurrent()) return@withLock null
                 val prev = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                val resolvedServerId = auth.serverId.trim().ifBlank { fallbackServerId.trim() }
                 val updated = JellyfinConfig(
                     enabled = true,
                     serverUrl = serverUrl,
                     serverName = serverName.ifBlank { serverUrl },
-                    serverId = auth.serverId,
+                    serverId = resolvedServerId,
                     userId = auth.user.id,
                     username = auth.user.name,
                     accessToken = auth.accessToken,
                     deviceId = deviceId,
                     maxStreamingBitrateBps = prev.maxStreamingBitrateBps,
                 )
-                if (!isSameUser(prev, updated)) {
+                val sameUserSession = isSameUser(prev, updated)
+                if (!sameUserSession) {
                     retired = withContext(ctx.mainImmediate) { retireActivePlayback(prev) }
                 }
                 var stored = false
@@ -417,6 +423,23 @@ internal class JellyfinAuthDelegate(
                     stored = true
                 } finally {
                     if (!stored) retired?.sessionIds?.forEach { ctx.setSessionRetired(it, false) }
+                }
+                ctx.updateActiveServerId(updated.serverId)
+                // P03: Migrate legacy URL-keyed outbox rows ONLY after verifying both serverId and userId match.
+                val db = ctx.dbProvider?.invoke()
+                if (db != null &&
+                    sameUserSession &&
+                    updated.serverId.isNotBlank() &&
+                    (prev.serverId.isBlank() || prev.serverId.trim().equals(updated.serverId.trim(), ignoreCase = true))
+                ) {
+                    runSuspendCatching {
+                        PlexOfflineOutboxSyncer.migrateJellyfinOutboxScope(
+                            db = db,
+                            previousServerUrl = prev.serverUrl,
+                            serverId = updated.serverId,
+                            userId = updated.userId,
+                        )
+                    }
                 }
                 ctx.host.refreshActiveConfiguredSecrets()
                 val committedCredGen = ctx.jellyfinCredentialGen.incrementAndGet()
@@ -533,6 +556,7 @@ internal class JellyfinAuthDelegate(
                         .map { cur }
                         .also { res ->
                             if (res.isSuccess) {
+                                ctx.updateActiveServerId("")
                                 ctx.jellyfinCredentialGen.incrementAndGet()
                                 ctx.jellyfinSessionGen.incrementAndGet()
                                 ctx.jellyfinAuthAttemptGen.incrementAndGet()

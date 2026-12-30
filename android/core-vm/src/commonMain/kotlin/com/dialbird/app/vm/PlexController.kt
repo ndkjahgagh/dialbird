@@ -11,6 +11,7 @@ import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -446,7 +447,7 @@ class PlexController(
         partId: Long,
         audioStreamId: Long? = null,
         subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
+        allParts: Boolean = false,
     ): Boolean = playbackDelegate.persistSelectedPartStreams(partId, audioStreamId, subtitleStreamId, allParts)
 
     fun cancelPendingPlaybackPlan() = playbackDelegate.cancelPendingPlaybackPlan()
@@ -471,6 +472,7 @@ class PlexController(
         automaticSubtitles: Boolean = false,
         previousPart: PlexMediaPart? = null,
         ignoreOffline: Boolean = false,
+        allowAlternateOfflineDownloadId: String? = null,
     ): Pair<PlexMediaItem, PlexPlaybackPlan> = playbackDelegate.planPlayback(
         item = item,
         part = part,
@@ -486,6 +488,7 @@ class PlexController(
         automaticSubtitles = automaticSubtitles,
         previousPart = previousPart,
         ignoreOffline = ignoreOffline,
+        allowAlternateOfflineDownloadId = allowAlternateOfflineDownloadId,
     )
 
     /** Only the store may adopt a prepared session, after its profile and handoff checks. */
@@ -502,6 +505,7 @@ class PlexController(
         pausedProvider: () -> Boolean,
         sessionIdentifier: String = PlatformCrypto.generateUuid(),
         owner: PlexSessionOwner? = null,
+        explicitRestart: Boolean = false,
     ) = timelineDelegate.startTimelineHeartbeat(
         item = item,
         part = part,
@@ -510,6 +514,7 @@ class PlexController(
         pausedProvider = pausedProvider,
         sessionIdentifier = sessionIdentifier,
         owner = owner,
+        explicitRestart = explicitRestart,
     )
 
     fun stopTimelineHeartbeat() = timelineDelegate.stopTimelineHeartbeat()
@@ -522,6 +527,7 @@ class PlexController(
         durationMs: Long,
         forceOffline: Boolean = false,
         owner: PlexSessionOwner? = null,
+        explicitRestart: Boolean = false,
     ) = timelineDelegate.reportTimelineTransition(
         item = item,
         sessionIdentifier = sessionIdentifier,
@@ -530,6 +536,7 @@ class PlexController(
         durationMs = durationMs,
         forceOffline = forceOffline,
         owner = owner,
+        explicitRestart = explicitRestart,
     )
 
     @Throws(Exception::class)
@@ -541,6 +548,13 @@ class PlexController(
         expectedProfileId: String? = null,
         serverMachineIdOverride: String? = null,
         userUuidOverride: String? = null,
+        actionType: String? = null,
+        baselineKnown: Boolean? = null,
+        baselineWatched: Boolean = false,
+        baselinePositionMs: Long = 0L,
+        baselineLastPlayedMs: Long = 0L,
+        lastConfirmedPositionMs: Long? = null,
+        lastConfirmedEpochMs: Long? = null,
     ) = timelineDelegate.queueOfflineProgress(
         ratingKey = ratingKey,
         positionMs = positionMs,
@@ -549,6 +563,13 @@ class PlexController(
         expectedProfileId = expectedProfileId,
         serverMachineIdOverride = serverMachineIdOverride,
         userUuidOverride = userUuidOverride,
+        actionType = actionType,
+        baselineKnown = baselineKnown,
+        baselineWatched = baselineWatched,
+        baselinePositionMs = baselinePositionMs,
+        baselineLastPlayedMs = baselineLastPlayedMs,
+        lastConfirmedPositionMs = lastConfirmedPositionMs,
+        lastConfirmedEpochMs = lastConfirmedEpochMs,
     )
 
     /**
@@ -558,6 +579,24 @@ class PlexController(
      */
     @Throws(Exception::class)
     suspend fun flushOfflineProgressOutbox(): Int = timelineDelegate.flushOfflineProgressOutbox()
+
+    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxConflicts(serverMachineId)
+
+    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxBlocked(serverMachineId)
+
+    suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxActionable(serverMachineId)
+
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        timelineDelegate.resolveOutboxConflictUseLocal(entry)
+
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        timelineDelegate.resolveOutboxConflictUseServer(entry)
+
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        timelineDelegate.retryBlockedOutboxEntry(entry)
 
     fun bumpHomeRevision() {
         ctx.homeRevision.incrementAndGet()

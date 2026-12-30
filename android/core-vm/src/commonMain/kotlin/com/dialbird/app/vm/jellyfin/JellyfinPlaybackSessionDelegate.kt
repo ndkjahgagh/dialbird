@@ -66,6 +66,57 @@ internal class JellyfinPlaybackSessionDelegate(
     private var activeSessionReachedStart: Boolean = true
     private val savedStopSessions = LinkedHashSet<String>()
 
+    private data class SavedStopRecord(
+        val revision: Long,
+        val scopeKey: String,
+    )
+
+    private data class RemoteBaselineSnapshot(
+        val watched: Boolean,
+        val positionMs: Long,
+        val lastPlayedMs: Long,
+    )
+
+    private fun lookupLoadedItemSnapshot(itemId: String): JellyfinItem? {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return null
+        val jf = ctx.ui.value.jellyfin
+        return (sequenceOf(jf.selectedDetailItem).filterNotNull() +
+            jf.detailEpisodes.asSequence() +
+            jf.resumeItems.asSequence() +
+            jf.nextUpItems.asSequence() +
+            jf.latestItems.asSequence() +
+            jf.browseItems.asSequence())
+            .firstOrNull { it.id == cleanId }
+    }
+
+    private fun resolveEffectiveServerId(
+        serverUrl: String,
+        userId: String,
+        explicitServerId: String = "",
+        cfg: JellyfinConfig? = null,
+    ): String {
+        val cleanExplicit = explicitServerId.trim()
+        if (cleanExplicit.isNotEmpty()) return cleanExplicit
+        val cleanUser = userId.trim()
+        val canonicalUrl = OfflineDownloadMetadataCodec.canonicalizeServerUrl(serverUrl)
+        if (cfg != null && cfg.isConfigured && cfg.serverId.isNotBlank()) {
+            val cfgUserMatches = cleanUser.isEmpty() || cfg.userId.trim().equals(cleanUser, ignoreCase = true)
+            val cfgUrlMatches = canonicalUrl.isEmpty() ||
+                OfflineDownloadMetadataCodec.canonicalizeServerUrl(cfg.serverUrl) == canonicalUrl
+            if (cfgUserMatches && cfgUrlMatches) return cfg.serverId.trim()
+        }
+        val activeId = ctx.activeServerId.trim()
+        if (activeId.isNotEmpty()) {
+            val jf = ctx.ui.value.jellyfin
+            val uiUserMatches = cleanUser.isEmpty() || jf.userId.trim().equals(cleanUser, ignoreCase = true)
+            val uiUrlMatches = canonicalUrl.isEmpty() ||
+                OfflineDownloadMetadataCodec.canonicalizeServerUrl(jf.serverUrl) == canonicalUrl
+            if (jf.isConfigured && uiUserMatches && uiUrlMatches) return activeId
+        }
+        return ""
+    }
+
     fun recordSessionStartPosition(playSessionId: String, requestedStartPosMs: Long) {
         val safeStart = requestedStartPosMs.takeIf { it != PlaybackConstants.TIME_UNSET && it > 0L } ?: 0L
         synchronized(sessionStartLock) {
@@ -522,25 +573,24 @@ internal class JellyfinPlaybackSessionDelegate(
         // For local stops (non-handoff), pre-save outside ctx.scope so app shutdown while waiting on
         // jellyfinReportMutex does not lose the position; retire that exact revision if guards abort.
         // For external handoffs, wait until profile/user/server identity and sessionGen guards pass.
-        val savedRevision = if (stopped && handoffStartPositionMs == null) {
+        val savedRecord = if (stopped && handoffStartPositionMs == null) {
             saveStopAsync(profileId, owner, plan, positionMs)
         } else {
             null
         }
         suspend fun retireAbortedSave() {
-            val rev = savedRevision?.await() ?: return
+            val saved = savedRecord?.await() ?: return
             val db = ctx.dbProvider ?: return
-            val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(owner.serverUrl)
             val user = owner.userId.trim()
             val itemId = plan.itemId.trim()
-            if (serverId.isEmpty() || user.isEmpty() || itemId.isEmpty()) return
+            if (saved.scopeKey.isEmpty() || user.isEmpty() || itemId.isEmpty()) return
             runSuspendCatching {
                 db().plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches(
                     profileId = profileId,
                     plexUserUuid = user,
-                    serverMachineId = serverId,
+                    serverMachineId = saved.scopeKey,
                     ratingKey = itemId,
-                    expectedUpdatedAtEpochMs = rev,
+                    expectedUpdatedAtEpochMs = saved.revision,
                     syncedAtEpochMs = vmCurrentTimeMs(),
                 )
             }
@@ -567,7 +617,7 @@ internal class JellyfinPlaybackSessionDelegate(
                 )
                 return@launchOrdered
             }
-            val effectiveSavedRevision = if (handoffStartPositionMs != null) {
+            val effectiveSavedRecord = if (handoffStartPositionMs != null) {
                 val current = ctx.ui.value
                 if (profileId != current.activeProfile.id || current.isProfileSelectionRequired ||
                     current.jellyfin.userId != cfg.userId || current.jellyfin.serverUrl != cfg.serverUrl
@@ -583,11 +633,11 @@ internal class JellyfinPlaybackSessionDelegate(
                     playMethod = effectiveMethod,
                 )
                 if (ctx.jellyfinSessionGen.get() != sessionGen) return@launchOrdered
-                saveStopAsync(profileId, owner, plan, positionMs)
+                saveStopAsync(profileId, owner, plan, positionMs, providerServerId = cfg.serverId)
             } else {
-                savedRevision
+                savedRecord
             }
-            val revision = effectiveSavedRevision?.await() ?: stoppedAtMs
+            val revision = effectiveSavedRecord?.await()?.revision ?: stoppedAtMs
             ctx.markSessionStopped(plan.playSessionId)
             val sent = client.reportPlaybackStoppedAsync(
                 config = cfg,
@@ -600,7 +650,11 @@ internal class JellyfinPlaybackSessionDelegate(
                 subtitleStreamIndex = subtitleStreamIndex,
             )
             if (sent.isSuccess) {
-                retireQueuedProgress(owner.serverUrl, owner.userId, plan.itemId, revision)
+                val effectiveServerId = cfg.serverId.trim()
+                retireQueuedProgress(cfg.serverUrl, cfg.userId, plan.itemId, revision, serverId = effectiveServerId)
+                if (!owner.serverUrl.equals(cfg.serverUrl, ignoreCase = true) && owner.serverUrl.isNotBlank()) {
+                    retireQueuedProgress(owner.serverUrl, owner.userId, plan.itemId, revision, serverId = effectiveServerId)
+                }
             } else {
                 scheduleOutboxFlush()
             }
@@ -660,30 +714,74 @@ internal class JellyfinPlaybackSessionDelegate(
         owner: JellyfinUiState,
         plan: JellyfinPlaybackPlan,
         positionMs: Long,
-    ): Deferred<Long?>? {
+        providerServerId: String = "",
+    ): Deferred<SavedStopRecord?>? {
         if (ctx.isSessionRetired(plan.playSessionId)) return null
         synchronized(sessionStartLock) {
             if (!savedStopSessions.add(plan.playSessionId)) return null
             if (savedStopSessions.size > 32) savedStopSessions.remove(savedStopSessions.first())
         }
-        return CoroutineScope(ctx.ioDispatcher).async { saveStop(profileId, owner.serverUrl, owner.userId, plan.itemId, positionMs) }
+        return CoroutineScope(ctx.ioDispatcher).async {
+            saveStop(
+                profileId = profileId,
+                serverUrl = owner.serverUrl,
+                userId = owner.userId,
+                itemId = plan.itemId,
+                positionMs = positionMs,
+                serverId = providerServerId,
+                mediaSourceId = plan.mediaSourceId,
+            )
+        }
     }
 
     /** The server applies its own watched rule to a stop report, so only the position is kept. */
-    private suspend fun saveStop(profileId: String, serverUrl: String, userId: String, itemId: String, positionMs: Long): Long? =
+    private suspend fun saveStop(
+        profileId: String,
+        serverUrl: String,
+        userId: String,
+        itemId: String,
+        positionMs: Long,
+        serverId: String = "",
+        mediaSourceId: String = "",
+    ): SavedStopRecord? =
         if (positionMs < MIN_QUEUED_POSITION_MS) null
-        else saveProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs = 0L, markedWatched = false)
+        else saveProgress(
+            profileId = profileId,
+            serverUrl = serverUrl,
+            userId = userId,
+            itemId = itemId,
+            positionMs = positionMs,
+            durationMs = 0L,
+            markedWatched = false,
+            serverId = serverId,
+            mediaSourceId = mediaSourceId,
+        )
 
-    private suspend fun retireQueuedProgress(serverUrl: String, userId: String, itemId: String, upToEpochMs: Long) {
+    private suspend fun retireQueuedProgress(
+        serverUrl: String,
+        userId: String,
+        itemId: String,
+        upToEpochMs: Long,
+        serverId: String = "",
+    ) {
         val db = ctx.dbProvider ?: return
-        runSuspendCatching {
-            db().plexOfflineProgressOutboxDao().retireProgress(
-                plexUserUuid = userId.trim(),
-                serverMachineId = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl),
-                ratingKey = itemId.trim(),
-                upToEpochMs = upToEpochMs,
-                syncedAtEpochMs = vmCurrentTimeMs(),
-            )
+        val cleanUser = userId.trim()
+        val cleanItem = itemId.trim()
+        if (cleanUser.isEmpty() || cleanItem.isEmpty()) return
+        val canonicalScope = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl, serverId)
+        val legacyScope = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl)
+        val scopes = listOf(canonicalScope, legacyScope).filter { it.isNotEmpty() }.distinct()
+        val syncedAt = vmCurrentTimeMs()
+        for (scope in scopes) {
+            runSuspendCatching {
+                db().plexOfflineProgressOutboxDao().retireProgress(
+                    plexUserUuid = cleanUser,
+                    serverMachineId = scope,
+                    ratingKey = cleanItem,
+                    upToEpochMs = upToEpochMs,
+                    syncedAtEpochMs = syncedAt,
+                )
+            }
         }
     }
 
@@ -695,11 +793,40 @@ internal class JellyfinPlaybackSessionDelegate(
         positionMs: Long,
         durationMs: Long,
         markedWatched: Boolean,
+        serverId: String = "",
+        mediaSourceId: String = "",
+        actionType: String? = null,
+        baselineKnown: Boolean? = null,
+        baselineWatched: Boolean = false,
+        baselinePositionMs: Long = 0L,
+        baselineLastPlayedMs: Long = 0L,
+        lastConfirmedPositionMs: Long? = null,
+        lastConfirmedEpochMs: Long? = null,
     ) {
-        if (saveProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs, markedWatched) != null) scheduleOutboxFlush()
+        if (saveProgress(
+                profileId = profileId,
+                serverUrl = serverUrl,
+                userId = userId,
+                itemId = itemId,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                markedWatched = markedWatched,
+                serverId = serverId,
+                mediaSourceId = mediaSourceId,
+                actionType = actionType,
+                baselineKnown = baselineKnown,
+                baselineWatched = baselineWatched,
+                baselinePositionMs = baselinePositionMs,
+                baselineLastPlayedMs = baselineLastPlayedMs,
+                lastConfirmedPositionMs = lastConfirmedPositionMs,
+                lastConfirmedEpochMs = lastConfirmedEpochMs,
+            ) != null
+        ) {
+            scheduleOutboxFlush()
+        }
     }
 
-    /** Returns the stored revision, or null when nothing was stored. */
+    /** Returns the stored revision and canonical scope key, or null when nothing was stored. */
     private suspend fun saveProgress(
         profileId: String,
         serverUrl: String,
@@ -708,25 +835,150 @@ internal class JellyfinPlaybackSessionDelegate(
         positionMs: Long,
         durationMs: Long,
         markedWatched: Boolean,
-    ): Long? {
+        serverId: String = "",
+        mediaSourceId: String = "",
+        actionType: String? = null,
+        baselineKnown: Boolean? = null,
+        baselineWatched: Boolean = false,
+        baselinePositionMs: Long = 0L,
+        baselineLastPlayedMs: Long = 0L,
+        lastConfirmedPositionMs: Long? = null,
+        lastConfirmedEpochMs: Long? = null,
+    ): SavedStopRecord? {
         val db = ctx.dbProvider ?: return null
-        val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl)
-        if (serverId.isEmpty() || userId.isBlank() || itemId.isBlank()) return null
+        val cleanUser = userId.trim()
+        val cleanItem = itemId.trim()
+        if (cleanUser.isEmpty() || cleanItem.isEmpty()) return null
         return withContext(ctx.ioDispatcher) {
-            runSuspendCatching {
-                db().plexOfflineProgressOutboxDao().queueNewProgress(
+            val storedCfg = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrNull()
+            val resolvedServerId = resolveEffectiveServerId(
+                serverUrl = serverUrl,
+                userId = cleanUser,
+                explicitServerId = serverId,
+                cfg = storedCfg,
+            )
+            val scopeKey = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl, resolvedServerId)
+            if (scopeKey.isEmpty()) return@withContext null
+            val dao = db().plexOfflineProgressOutboxDao()
+            val existingPending = runSuspendCatching {
+                dao.getByKey(profileId, cleanUser, scopeKey, cleanItem)
+            }.getOrNull()?.takeIf { it.syncedAtEpochMs == null }
+            val loadedItem = lookupLoadedItemSnapshot(cleanItem)
+            val resolvedBaseline = when {
+                baselineKnown == true -> RemoteBaselineSnapshot(
+                    watched = baselineWatched,
+                    positionMs = baselinePositionMs.coerceAtLeast(0L),
+                    lastPlayedMs = baselineLastPlayedMs.coerceAtLeast(0L),
+                )
+                baselineKnown == false -> null
+                existingPending?.baselineKnown == true -> RemoteBaselineSnapshot(
+                    watched = existingPending.baselineWatched,
+                    positionMs = existingPending.baselinePositionMs,
+                    lastPlayedMs = existingPending.baselineLastPlayedMs,
+                )
+                loadedItem != null -> RemoteBaselineSnapshot(
+                    watched = loadedItem.played,
+                    positionMs = loadedItem.resumePositionMs.coerceAtLeast(0L),
+                    lastPlayedMs = loadedItem.lastPlayedEpochMs.coerceAtLeast(0L),
+                )
+                else -> null
+            }
+            val resolvedActionType = when {
+                !actionType.isNullOrBlank() -> actionType.trim()
+                existingPending?.actionType == PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART && !markedWatched ->
+                    PlexOfflineProgressOutboxEntity.ACTION_EXPLICIT_RESTART
+                else -> PlexOfflineProgressOutboxEntity.ACTION_PROGRESS
+            }
+            val resolvedMediaSourceId = mediaSourceId.trim()
+                .ifBlank { existingPending?.mediaSourceId?.trim().orEmpty() }
+                .ifBlank { loadedItem?.primaryMediaSourceId?.trim().orEmpty() }
+            val nowMs = vmCurrentTimeMs()
+            val safePosMs = positionMs.coerceAtLeast(0L)
+            val effConfirmedPosMs = (lastConfirmedPositionMs
+                ?: existingPending?.lastConfirmedPositionMs?.takeIf { it > 0L }
+                ?: safePosMs).coerceAtLeast(0L)
+            val effConfirmedEpochMs = (lastConfirmedEpochMs
+                ?: existingPending?.lastConfirmedEpochMs?.takeIf { it > 0L }
+                ?: nowMs).coerceAtLeast(0L)
+            val revision = runSuspendCatching {
+                dao.queueNewProgress(
                     PlexOfflineProgressOutboxEntity(
                         profileId = profileId,
-                        plexUserUuid = userId.trim(),
-                        serverMachineId = serverId,
-                        ratingKey = itemId.trim(),
-                        positionMs = positionMs,
-                        durationMs = durationMs,
+                        plexUserUuid = cleanUser,
+                        serverMachineId = scopeKey,
+                        ratingKey = cleanItem,
+                        positionMs = safePosMs,
+                        durationMs = durationMs.coerceAtLeast(0L),
                         markedWatched = markedWatched,
-                        updatedAtEpochMs = vmCurrentTimeMs(),
+                        updatedAtEpochMs = nowMs,
+                        actionType = resolvedActionType,
+                        baselineKnown = resolvedBaseline != null,
+                        baselineWatched = resolvedBaseline?.watched ?: false,
+                        baselinePositionMs = resolvedBaseline?.positionMs ?: 0L,
+                        baselineLastPlayedMs = resolvedBaseline?.lastPlayedMs ?: 0L,
+                        lastConfirmedPositionMs = effConfirmedPosMs,
+                        lastConfirmedEpochMs = effConfirmedEpochMs,
+                        mediaSourceId = resolvedMediaSourceId,
+                        providerServerId = resolvedServerId,
                     ),
                 )
-            }.getOrNull()
+            }.getOrNull() ?: return@withContext null
+            SavedStopRecord(revision = revision, scopeKey = scopeKey)
+        }
+    }
+
+    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> {
+        val db = ctx.dbProvider ?: return emptyList()
+        return withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.getConflicts(db(), serverMachineId)
+        }
+    }
+
+    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> {
+        val db = ctx.dbProvider ?: return emptyList()
+        return withContext(ctx.ioDispatcher) {
+            val targetScope = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching { ctx.secretStore.getJellyfinConfig() }.getOrNull()?.let { cfg ->
+                    PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId).takeIf { it.isNotEmpty() }
+                }
+            if (targetScope != null) {
+                PlexOfflineOutboxSyncer.getBlocked(db(), targetScope)
+            } else {
+                PlexOfflineOutboxSyncer.getActionable(db(), null)
+                    .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
+            }
+        }
+    }
+
+    suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> {
+        val db = ctx.dbProvider ?: return emptyList()
+        return withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.getActionable(db(), serverMachineId)
+        }
+    }
+
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val db = ctx.dbProvider ?: return false
+        return withContext(ctx.ioDispatcher) {
+            val resolved = PlexOfflineOutboxSyncer.resolveConflictUseLocal(db(), entry, vmCurrentTimeMs())
+            if (resolved) scheduleOutboxFlush()
+            resolved
+        }
+    }
+
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val db = ctx.dbProvider ?: return false
+        return withContext(ctx.ioDispatcher) {
+            PlexOfflineOutboxSyncer.resolveConflictUseServer(db(), entry, vmCurrentTimeMs())
+        }
+    }
+
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val db = ctx.dbProvider ?: return false
+        return withContext(ctx.ioDispatcher) {
+            val retried = PlexOfflineOutboxSyncer.retryBlocked(db(), entry, vmCurrentTimeMs())
+            if (retried) scheduleOutboxFlush()
+            retried
         }
     }
 
@@ -749,15 +1001,22 @@ internal class JellyfinPlaybackSessionDelegate(
     ): Boolean = outboxMutex.withLock {
         val db = ctx.dbProvider?.invoke()
         if (db == null) return@withLock send()
-        val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl)
+        val canonicalScope = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId)
+        val legacyScope = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl)
+        val scopesToCheck = listOf(canonicalScope, legacyScope).filter { it.isNotEmpty() }.distinct()
+        val cleanCfgServerId = cfg.serverId.trim()
         val user = cfg.userId.trim()
         val id = item.id.trim()
         val matches = db.vodDownloadDao().getForProfile(profileId).filter { dl ->
             if (dl.sourceId != "jellyfin") return@filter false
             val owner = OfflineDownloadMetadataCodec.decode(dl.markersJson)
-            if (owner.userIdentity != user || PlexOfflineOutboxSyncer.jellyfinServerId(owner.serverIdentity) != serverId) {
-                return@filter false
+            if (!owner.userIdentity.trim().equals(user, ignoreCase = true)) return@filter false
+            val ownerServerMatches = if (cleanCfgServerId.isNotEmpty() && owner.jellyfinServerId.isNotBlank()) {
+                owner.jellyfinServerId.trim().equals(cleanCfgServerId, ignoreCase = true)
+            } else {
+                PlexOfflineOutboxSyncer.jellyfinServerId(owner.serverIdentity) == legacyScope
             }
+            if (!ownerServerMatches) return@filter false
             dl.itemId == id || dl.itemId in loadedChildIds ||
                 (item.type.equals("Series", true) && dl.seriesId == id) ||
                 (item.type.equals("Season", true) && item.seriesId.isNotBlank() && dl.seriesId == item.seriesId &&
@@ -765,14 +1024,16 @@ internal class JellyfinPlaybackSessionDelegate(
         }
         val keys = loadedChildIds + id + matches.map { it.itemId }
         val outbox = db.plexOfflineProgressOutboxDao()
-        val pending = keys.mapNotNull { outbox.getByKey(profileId, user, serverId, it) }
-            .filter { it.syncedAtEpochMs == null }
+        val pending = scopesToCheck.flatMap { scope ->
+            keys.mapNotNull { outbox.getByKey(profileId, user, scope, it) }
+        }.filter { it.syncedAtEpochMs == null }
         if (!send()) return@withLock false
+        val retiredAtMs = vmCurrentTimeMs()
         db.runInWriteTransaction {
             val progress = db.playbackProgressDao()
             for (row in pending) {
                 outbox.markSyncedIfRevisionMatches(
-                    profileId, user, serverId, row.ratingKey, row.updatedAtEpochMs, vmCurrentTimeMs(),
+                    profileId, user, row.serverMachineId, row.ratingKey, row.updatedAtEpochMs, retiredAtMs,
                 )
             }
             for (key in keys) progress.deleteByKey("jellyfin:$key", profileId)
@@ -872,8 +1133,26 @@ internal class JellyfinPlaybackSessionDelegate(
                     }
                 }
             }
-            unsent?.let { saveStop(snapshot.profileId, it.serverUrl, it.userId, plan.itemId, snapshot.positionMs) }
-            delivered?.let { retireQueuedProgress(it.serverUrl, it.userId, plan.itemId, vmCurrentTimeMs()) }
+            unsent?.let {
+                saveStop(
+                    profileId = snapshot.profileId,
+                    serverUrl = it.serverUrl,
+                    userId = it.userId,
+                    itemId = plan.itemId,
+                    positionMs = snapshot.positionMs,
+                    serverId = it.serverId,
+                    mediaSourceId = plan.mediaSourceId,
+                )
+            }
+            delivered?.let {
+                retireQueuedProgress(
+                    serverUrl = it.serverUrl,
+                    userId = it.userId,
+                    itemId = plan.itemId,
+                    upToEpochMs = vmCurrentTimeMs(),
+                    serverId = it.serverId,
+                )
+            }
             runCatching { snapshot.client.clearCache() }
         }
     }

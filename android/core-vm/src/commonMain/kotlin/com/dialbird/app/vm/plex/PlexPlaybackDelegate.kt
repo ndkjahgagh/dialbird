@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
@@ -19,6 +20,7 @@ import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMarker
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
+import com.dialbird.app.plex.PlexMediaVersion
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.plex.PlexPlaybackPlanner
@@ -36,6 +38,38 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import okio.IOException
+
+/**
+ * Structured confirmation payload surfaced when the viewer's chosen Plex edition/version is
+ * offline and only a different (or legacy ambiguous) offline download exists locally (P01).
+ */
+data class PlexOfflineAlternatePrompt(
+    val ratingKey: String,
+    val title: String,
+    val requestedPartId: Long?,
+    val requestedVersionLabel: String,
+    val downloadedDownloadId: String,
+    val downloadedPartId: Long?,
+    val downloadedVersionLabel: String,
+    val downloadedDurationMs: Long,
+    val downloadedLanguages: List<String>,
+    val downloadedResumePositionMs: Long,
+    val isLegacyAmbiguousCopy: Boolean,
+    val localPath: String,
+)
+
+/**
+ * Thrown by [PlexPlaybackDelegate.planPlayback] when the explicitly chosen Plex version is
+ * offline and only a different or legacy ambiguous offline copy exists locally (P01).
+ * Callers must prompt the viewer and re-invoke `planPlayback` with
+ * `allowAlternateOfflineDownloadId = prompt.downloadedDownloadId` only after confirmation,
+ * without overwriting the viewer's edition pin.
+ */
+class PlexOfflineAlternateAvailableException(
+    val prompt: PlexOfflineAlternatePrompt,
+    message: String,
+) : IOException(message)
 
 /**
  * Handles Plex playback planning, SMB direct-path resolution, multi-version part & stream selection,
@@ -203,9 +237,16 @@ internal class PlexPlaybackDelegate(
         partId: Long,
         audioStreamId: Long? = null,
         subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
+        allParts: Boolean = false,
     ): Boolean {
-        if (!ctx.isPlexModuleEnabled() || partId <= 0L) return false
+        val state = ctx.ui.value
+        if (!ctx.isPlexModuleEnabled(state) ||
+            state.plex.homeSessionLocked ||
+            ControllerAccessPolicy.isMutationBlocked(state) ||
+            partId <= 0L
+        ) {
+            return false
+        }
         val validAudio = audioStreamId?.takeIf { it > 0L }
         val validSub = subtitleStreamId?.takeIf { it >= 0L }
         if (validAudio == null && validSub == null) {
@@ -215,6 +256,14 @@ internal class PlexPlaybackDelegate(
         ctx.applySelectionToDetailItem(ratingKey = null, partId = partId, audioStreamId = validAudio, subtitleStreamId = validSub)
         val pair = router.requireReachableEndpoint() ?: return false
         val (cfg, ep) = pair
+        val currentState = ctx.ui.value
+        if (!ctx.isPlexModuleEnabled(currentState) ||
+            currentState.plex.homeSessionLocked ||
+            ControllerAccessPolicy.isMutationBlocked(currentState) ||
+            ctx.isPlexSessionLocked(cfg, currentState)
+        ) {
+            return false
+        }
         val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
         if (token.isBlank()) return false
         val plexClient = ctx.getOrCreateClient()
@@ -238,23 +287,258 @@ internal class PlexPlaybackDelegate(
         }
     }
 
+    private enum class OfflineVersionMatch {
+        EXACT_MATCH,
+        DIFFERENT_VERSION,
+        LEGACY_AMBIGUOUS,
+    }
+
+    private fun isSameMediaVersion(
+        a: PlexMediaVersion,
+        b: PlexMediaVersion,
+        chosenPartId: Long?,
+    ): Boolean {
+        if (a.id > 0L && b.id > 0L) return a.id == b.id
+        if (chosenPartId != null && chosenPartId > 0L && a.parts.any { it.id == chosenPartId }) return true
+        val aKey = VodDownloadManager.plexVersionKey(a)
+        val bKey = VodDownloadManager.plexVersionKey(b)
+        if (aKey.isNotEmpty() && bKey.isNotEmpty()) return aKey == bKey
+        return a == b
+    }
+
     /**
-     * Prefer a recorded Plex part identity, then legacy version IDs or original URLs.
+     * Resolves the specific [PlexMediaVersion] that [row] was downloaded from, distinguishing a
+     * media version from constituent parts of a multi-file version. Returns null if the row is a
+     * legacy ambiguous copy whose version cannot be identified unambiguously.
      */
-    private fun isCopyOfAnotherVersion(row: VodDownloadEntity, item: PlexMediaItem, chosenPartId: Long): Boolean {
-        val chosen = item.media.firstOrNull { version -> version.parts.any { it.id == chosenPartId } } ?: return false
-        val recorded = OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey
-        if (recorded.isNotEmpty()) return recorded != VodDownloadManager.plexVersionKey(chosen)
-        if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
-            if (item.media.size < 2 && !VodDownloadManager.isOtherPlexTranscodeVersion(row)) return false
-            return VodDownloadManager.plexTranscodeVersion(row, item.media)?.parts?.any { it.id == chosenPartId } != true
+    private fun resolveDownloadedVersion(
+        row: VodDownloadEntity,
+        item: PlexMediaItem,
+    ): PlexMediaVersion? {
+        if (item.media.isEmpty()) return null
+        val recorded = OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey.trim()
+        if (recorded.isNotEmpty()) {
+            return item.media.firstOrNull { VodDownloadManager.plexVersionKey(it) == recorded }
         }
-        val source = row.streamRef.substringBefore('?')
-        val copied = item.media.firstOrNull { version ->
-            version.parts.any { it.key.isNotBlank() && source.endsWith(it.key.substringBefore('?')) }
-        } ?: return false
-        return copied.parts.none { it.id == chosenPartId } &&
-            item.media.any { version -> version.parts.any { it.id == chosenPartId } }
+        if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
+            VodDownloadManager.plexTranscodeVersion(row, item.media)?.let { return it }
+            return if (item.media.size < 2 && !VodDownloadManager.isOtherPlexTranscodeVersion(row)) {
+                item.media.singleOrNull()
+            } else {
+                null
+            }
+        }
+        val source = row.streamRef.substringBefore('?').trim()
+        if (source.isNotEmpty()) {
+            val matchedByPartKey = item.media.firstOrNull { version ->
+                version.parts.any { it.key.isNotBlank() && source.endsWith(it.key.substringBefore('?')) }
+            }
+            if (matchedByPartKey != null) return matchedByPartKey
+            val partIdFromPath = PLEX_PART_PATH_REGEX.find(source)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (partIdFromPath != null && partIdFromPath > 0L) {
+                item.media.firstOrNull { version -> version.parts.any { it.id == partIdFromPath } }
+                    ?.let { return it }
+            }
+        }
+        return if (item.media.size < 2) item.media.singleOrNull() else null
+    }
+
+    /**
+     * Classifies whether completed download [row] unambiguously matches the viewer's chosen
+     * version/part, belongs to a different edition, or is a legacy ambiguous copy requiring
+     * explicit confirmation before offline playback (P01).
+     */
+    private fun classifyOfflineDownloadMatch(
+        row: VodDownloadEntity,
+        item: PlexMediaItem,
+        chosenPartId: Long?,
+        explicitSelection: Boolean,
+    ): OfflineVersionMatch {
+        val chosenVersion = if (chosenPartId != null && chosenPartId > 0L) {
+            item.media.firstOrNull { version -> version.parts.any { it.id == chosenPartId } }
+        } else {
+            item.primaryMedia
+        }
+        val recorded = OfflineDownloadMetadataCodec.decode(row.markersJson).plexVersionKey.trim()
+
+        if (chosenVersion != null) {
+            val chosenKey = VodDownloadManager.plexVersionKey(chosenVersion)
+            if (recorded.isNotEmpty()) {
+                return if (chosenKey.isNotEmpty() && recorded == chosenKey) {
+                    OfflineVersionMatch.EXACT_MATCH
+                } else {
+                    OfflineVersionMatch.DIFFERENT_VERSION
+                }
+            }
+            if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
+                val matched = VodDownloadManager.plexTranscodeVersion(row, item.media)
+                if (matched != null) {
+                    return if (isSameMediaVersion(matched, chosenVersion, chosenPartId)) {
+                        OfflineVersionMatch.EXACT_MATCH
+                    } else {
+                        OfflineVersionMatch.DIFFERENT_VERSION
+                    }
+                }
+                return if (item.media.size < 2 && !VodDownloadManager.isOtherPlexTranscodeVersion(row)) {
+                    OfflineVersionMatch.EXACT_MATCH
+                } else {
+                    OfflineVersionMatch.LEGACY_AMBIGUOUS
+                }
+            }
+            val source = row.streamRef.substringBefore('?').trim()
+            val copied = if (source.isNotEmpty()) {
+                item.media.firstOrNull { version ->
+                    version.parts.any { it.key.isNotBlank() && source.endsWith(it.key.substringBefore('?')) }
+                } ?: PLEX_PART_PATH_REGEX.find(source)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { pid ->
+                    item.media.firstOrNull { version -> version.parts.any { it.id == pid } }
+                }
+            } else {
+                null
+            }
+            if (copied != null) {
+                return if (isSameMediaVersion(copied, chosenVersion, chosenPartId)) {
+                    OfflineVersionMatch.EXACT_MATCH
+                } else {
+                    OfflineVersionMatch.DIFFERENT_VERSION
+                }
+            }
+            return if (item.media.size < 2 && !explicitSelection) {
+                OfflineVersionMatch.EXACT_MATCH
+            } else {
+                OfflineVersionMatch.LEGACY_AMBIGUOUS
+            }
+        }
+
+        // Stale or incomplete metadata where item.media does not list the chosen part.
+        if (chosenPartId == null || chosenPartId <= 0L) {
+            return if (item.media.size <= 1) OfflineVersionMatch.EXACT_MATCH else OfflineVersionMatch.LEGACY_AMBIGUOUS
+        }
+        if (recorded.isNotEmpty()) {
+            return if (recorded == chosenPartId.toString()) {
+                OfflineVersionMatch.EXACT_MATCH
+            } else {
+                OfflineVersionMatch.DIFFERENT_VERSION
+            }
+        }
+        if (row.downloadMode == PlexDownloadMode.ORIGINAL.name) {
+            val source = row.streamRef.substringBefore('?')
+            val pathPartId = PLEX_PART_PATH_REGEX.find(source)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (pathPartId != null && pathPartId > 0L) {
+                return if (pathPartId == chosenPartId) {
+                    OfflineVersionMatch.EXACT_MATCH
+                } else {
+                    OfflineVersionMatch.DIFFERENT_VERSION
+                }
+            }
+        }
+        return OfflineVersionMatch.LEGACY_AMBIGUOUS
+    }
+
+    private fun resolveChosenPartSelection(
+        item: PlexMediaItem,
+        explicitPartParam: PlexMediaPart?,
+    ): Pair<Long?, Boolean> {
+        val (explicitSelectedId, rememberedId) = synchronized(ctx.transcodeSessionLock) {
+            ctx.explicitSelectedPartIds[item.ratingKey] to ctx.selectedPartIdsByRatingKey[item.ratingKey]
+        }
+        val paramIsDifferentFromDefaultPrimary = explicitPartParam != null &&
+            explicitPartParam.id > 0L &&
+            explicitPartParam.id != item.primaryPart?.id
+
+        return when {
+            paramIsDifferentFromDefaultPrimary -> explicitPartParam!!.id to true
+            explicitSelectedId != null && explicitSelectedId > 0L -> explicitSelectedId to true
+            explicitPartParam != null && explicitPartParam.id > 0L -> explicitPartParam.id to false
+            rememberedId != null && rememberedId > 0L -> rememberedId to false
+            else -> item.primaryPart?.id?.takeIf { it > 0L } to false
+        }
+    }
+
+    private fun formatVersionLabel(
+        version: PlexMediaVersion?,
+        partId: Long?,
+        downloadMode: String? = null,
+    ): String {
+        val tokens = buildList {
+            if (version != null) {
+                if (version.height >= 2160) add("4K")
+                else if (version.height > 0) add("${version.height}p")
+                if (version.videoCodec.isNotBlank()) add(version.videoCodec.uppercase())
+                if (version.container.isNotBlank()) add(version.container.uppercase())
+            }
+            if (!downloadMode.isNullOrBlank() && downloadMode != PlexDownloadMode.ORIGINAL.name) {
+                add(downloadMode.replace('_', ' '))
+            }
+        }
+        if (tokens.isNotEmpty()) return tokens.joinToString(" ")
+        return if (partId != null && partId > 0L) "Version #$partId" else "Downloaded copy"
+    }
+
+    private suspend fun buildOfflineAlternatePrompt(
+        item: PlexMediaItem,
+        profileId: String,
+        chosenPartId: Long?,
+        altDl: VodDownloadEntity,
+        altMatch: OfflineVersionMatch,
+    ): PlexOfflineAlternatePrompt {
+        val requestedVersion = chosenPartId?.takeIf { it > 0L }?.let { pid ->
+            item.media.firstOrNull { v -> v.parts.any { it.id == pid } }
+        } ?: item.primaryMedia
+        val downloadedVersion = resolveDownloadedVersion(altDl, item)
+        val downloadedPartId = downloadedVersion?.startPart?.id
+        val isLegacy = altMatch == OfflineVersionMatch.LEGACY_AMBIGUOUS
+        val downloadedDurationMs = downloadedVersion?.parts?.sumOf { it.durationMs }?.takeIf { it > 0L }
+            ?: item.durationMs.coerceAtLeast(0L)
+        val streamLanguages = downloadedVersion?.parts
+            ?.flatMap { it.streams }
+            ?.filter { it.isAudio || it.isSubtitle }
+            ?.mapNotNull { st ->
+                st.language.trim().ifBlank { st.languageCode.trim().ifBlank { st.displayTitle.trim() } }
+                    .takeIf { it.isNotEmpty() }
+            }
+            .orEmpty()
+        val sidecarLanguages = decodeOfflineSidecars(altDl.subtitleSidecarsJson)
+            .mapNotNull { sub ->
+                sub.language.trim().ifBlank { sub.languageCode.trim().ifBlank { sub.displayTitle.trim() } }
+                    .takeIf { it.isNotEmpty() }
+            }
+        val languages = (streamLanguages + sidecarLanguages).distinct()
+        val resumeMs = withContext(ctx.ioDispatcher) {
+            runSuspendCatching {
+                ctx.db.playbackProgressDao()
+                    .getByKey(PlaybackProgressEntity.buildKey("offline_vod", altDl.downloadId), profileId)
+                    ?.positionMs
+                    ?.coerceAtLeast(0L)
+                    ?: 0L
+            }.getOrDefault(0L)
+        }
+        return PlexOfflineAlternatePrompt(
+            ratingKey = item.ratingKey,
+            title = item.title,
+            requestedPartId = chosenPartId,
+            requestedVersionLabel = formatVersionLabel(requestedVersion, chosenPartId),
+            downloadedDownloadId = altDl.downloadId,
+            downloadedPartId = downloadedPartId,
+            downloadedVersionLabel = if (isLegacy) {
+                "Legacy downloaded copy"
+            } else {
+                formatVersionLabel(downloadedVersion, downloadedPartId, altDl.downloadMode)
+            },
+            downloadedDurationMs = downloadedDurationMs,
+            downloadedLanguages = languages,
+            downloadedResumePositionMs = resumeMs,
+            isLegacyAmbiguousCopy = isLegacy,
+            localPath = altDl.localPath,
+        )
+    }
+
+    private fun alternateExceptionFor(prompt: PlexOfflineAlternatePrompt): PlexOfflineAlternateAvailableException {
+        val message = if (prompt.isLegacyAmbiguousCopy) {
+            "${prompt.requestedVersionLabel} is offline. Confirm playing downloaded copy for ${prompt.title}."
+        } else {
+            "${prompt.requestedVersionLabel} is offline. Play downloaded ${prompt.downloadedVersionLabel}?"
+        }
+        return PlexOfflineAlternateAvailableException(prompt = prompt, message = message)
     }
 
     private fun resolveTargetPart(
@@ -309,6 +593,7 @@ internal class PlexPlaybackDelegate(
         automaticSubtitles: Boolean = false,
         previousPart: PlexMediaPart? = null,
         ignoreOffline: Boolean = false,
+        allowAlternateOfflineDownloadId: String? = null,
     ): Pair<PlexMediaItem, PlexPlaybackPlan> {
         val cfg = withContext(ctx.ioDispatcher) { ctx.secretStore.getPlexConfig() }
         val profileId = ctx.ui.value.activeProfile.id
@@ -317,30 +602,44 @@ internal class PlexPlaybackDelegate(
             homeUserUuid = cfg.activeHomeUserUuid.trim(),
             serverMachineId = ctx.serverMachineId(cfg),
         )
-        // A chosen version streams while the server is reachable, even when another version is downloaded.
-        val chosenPartId = if (ctx.activeEndpoint == null) null else synchronized(ctx.transcodeSessionLock) {
-            ctx.explicitSelectedPartIds[item.ratingKey] ?: part?.id ?: item.primaryPart?.id
-        }
-        val offlineDl = if (ignoreOffline) null else withContext(ctx.ioDispatcher) {
-            val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
-                listOf("plex_episode", "plex_movie")
-            } else {
-                listOf("plex_movie", "plex_episode")
-            }
-            kinds.firstNotNullOfOrNull { k ->
-                VodDownloadManager.findScopedPlexDownload(
-                    candidates = ctx.db.vodDownloadDao().findAllByItem(k, item.ratingKey, profileId)
+        // P01: Resolve explicit edition/part selection BEFORE checking endpoint reachability so
+        // disconnecting never silently substitutes a downloaded copy of another edition.
+        val (chosenPartId, hasExplicitSelection) = resolveChosenPartSelection(item, part)
+        val cleanAlternateId = allowAlternateOfflineDownloadId?.trim()?.takeIf { it.isNotEmpty() }
+
+        val scopedOfflineDownloads: List<VodDownloadEntity> = if (ignoreOffline && cleanAlternateId == null) {
+            emptyList()
+        } else {
+            withContext(ctx.ioDispatcher) {
+                val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
+                    listOf("plex_episode", "plex_movie")
+                } else {
+                    listOf("plex_movie", "plex_episode")
+                }
+                kinds.flatMap { k ->
+                    ctx.db.vodDownloadDao().findAllByItem(k, item.ratingKey, profileId)
+                        .asSequence()
                         .filter { it.status == VodDownloadEntity.STATUS_COMPLETED && it.localPath.isNotBlank() }
-                        .filterNot { chosenPartId != null && isCopyOfAnotherVersion(it, item, chosenPartId) }
-                        .mapNotNull(ctx.resolveOfflineDownload),
-                    serverMachineId = cfg.serverMachineId,
-                    plexUserUuid = cfg.activeHomeUserUuid,
-                )
+                        .mapNotNull(ctx.resolveOfflineDownload)
+                        .filter { candidate ->
+                            VodDownloadManager.findScopedPlexDownload(
+                                candidates = listOf(candidate),
+                                serverMachineId = cfg.serverMachineId,
+                                plexUserUuid = cfg.activeHomeUserUuid,
+                            ) != null
+                        }
+                        .toList()
+                }
             }
         }
+
         val plexClient = ctx.getOrCreateClient()
         val planner = PlexPlaybackPlanner(plexClient)
-        if (offlineDl != null) {
+
+        suspend fun buildOfflinePlanResult(
+            offlineDl: VodDownloadEntity,
+            isConfirmedAlternate: Boolean,
+        ): Pair<PlexMediaItem, PlexPlaybackPlan> {
             val sidecars = decodeOfflineSidecars(offlineDl.subtitleSidecarsJson)
             val offlineMarkers = decodeOfflineMarkers(offlineDl.markersJson)
             val mergedItem = if (item.markers.isEmpty() && offlineMarkers.isNotEmpty()) {
@@ -348,9 +647,17 @@ internal class PlexPlaybackDelegate(
             } else {
                 item
             }
-            val offlinePart = resolveTargetPart(item, mergedItem, part)
+            val offlinePart = if (isConfirmedAlternate) {
+                // Bind the confirmed alternate copy to its own version/part rather than the pinned edition.
+                resolveDownloadedVersion(offlineDl, mergedItem)?.startPart ?: mergedItem.primaryPart
+            } else {
+                resolveTargetPart(item, mergedItem, part)
+            }
             if (registerActiveSession && offlinePart != null && offlinePart.id > 0L) {
-                ctx.recordSelectedPart(mergedItem.ratingKey, offlinePart.id, explicit = false)
+                // P01: Never overwrite explicitSelectedPartIds (or tracked part) when confirming an alternate copy.
+                if (!isConfirmedAlternate) {
+                    ctx.recordSelectedPart(mergedItem.ratingKey, offlinePart.id, explicit = false)
+                }
                 ctx.recordSelectedStreams(offlinePart.id, selectedAudioStreamId, selectedSubtitleStreamId)
             }
             val (rememberedAudio, rememberedSub) = synchronized(ctx.transcodeSessionLock) {
@@ -397,12 +704,56 @@ internal class PlexPlaybackDelegate(
             )
         }
 
+        if (cleanAlternateId != null) {
+            val confirmedDl = scopedOfflineDownloads.firstOrNull { it.downloadId == cleanAlternateId }
+                ?: throw IOException("Requested offline download is no longer available")
+            return buildOfflinePlanResult(confirmedDl, isConfirmedAlternate = true)
+        }
+
+        var alternateCandidate: Pair<VodDownloadEntity, OfflineVersionMatch>? = null
+        if (!ignoreOffline && scopedOfflineDownloads.isNotEmpty()) {
+            val classified = scopedOfflineDownloads.map { dl ->
+                dl to classifyOfflineDownloadMatch(dl, item, chosenPartId, hasExplicitSelection)
+            }
+            val exactMatch = classified.firstOrNull { it.second == OfflineVersionMatch.EXACT_MATCH }?.first
+            if (exactMatch != null) {
+                return buildOfflinePlanResult(exactMatch, isConfirmedAlternate = false)
+            }
+            alternateCandidate = classified.firstOrNull { it.second == OfflineVersionMatch.DIFFERENT_VERSION }
+                ?: classified.firstOrNull { it.second == OfflineVersionMatch.LEGACY_AMBIGUOUS }
+            if (alternateCandidate != null) {
+                val activeReachableEndpoint = ctx.activeEndpoint?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }
+                if (activeReachableEndpoint == null) {
+                    val prompt = buildOfflineAlternatePrompt(
+                        item = item,
+                        profileId = profileId,
+                        chosenPartId = chosenPartId,
+                        altDl = alternateCandidate.first,
+                        altMatch = alternateCandidate.second,
+                    )
+                    throw alternateExceptionFor(prompt)
+                }
+            }
+        }
+
         if (!cfg.isConfigured) {
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_NOT_CONNECTED))
         }
         val initialRoute = router.currentRoute()
             ?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }
-            ?: throw IllegalStateException(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+            ?: run {
+                if (alternateCandidate != null) {
+                    val prompt = buildOfflineAlternatePrompt(
+                        item = item,
+                        profileId = profileId,
+                        chosenPartId = chosenPartId,
+                        altDl = alternateCandidate.first,
+                        altMatch = alternateCandidate.second,
+                    )
+                    throw alternateExceptionFor(prompt)
+                }
+                throw IllegalStateException(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+            }
         val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
         if (token.isBlank()) {
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED))
@@ -597,7 +948,12 @@ internal class PlexPlaybackDelegate(
             if (plan.isOffline) return
             val generation = ctx.plexSessionGen.get()
             ctx.scope.launch(ctx.ioDispatcher) {
-                if (generation != ctx.plexSessionGen.get() || ctx.ui.value.plex.homeSessionLocked || !ctx.isPlexModuleEnabled()) return@launch
+                val curState = ctx.ui.value
+                if (generation != ctx.plexSessionGen.get() ||
+                    curState.plex.homeSessionLocked ||
+                    ControllerAccessPolicy.isMutationBlocked(curState) ||
+                    !ctx.isPlexModuleEnabled(curState)
+                ) return@launch
                 runSuspendCatching {
                     ctx.getOrCreateClient().selectPartStreams(
                         baseUrl = plan.apiBaseUrl,
@@ -619,6 +975,7 @@ internal class PlexPlaybackDelegate(
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+        private val PLEX_PART_PATH_REGEX = Regex("/library/parts/(\\d+)/")
 
         internal fun decodeOfflineSidecars(rawJson: String): List<PlexExternalSubtitle> {
             val clean = rawJson.trim()

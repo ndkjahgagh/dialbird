@@ -5,13 +5,18 @@ import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DispatcharrPendingBookingDao
+import com.dialbird.app.data.db.DispatcharrPendingBookingEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrBookingAmbiguousException
 import com.dialbird.app.data.ingest.DispatcharrChannelMatcher
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrDvrReconciler
 import com.dialbird.app.data.ingest.DispatcharrHttpException
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -24,10 +29,15 @@ import com.dialbird.app.vm.DispatcharrRefreshGate
 import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -44,10 +54,35 @@ internal class DispatcharrDvrDelegate(
     private val bookmarkLock = Mutex()
     private val scheduleLock = Mutex()
     private data class Booking(val account: String, val channelId: Int, val from: Long, val to: Long)
+    private val pendingWindowsLock = SynchronizedObject()
     private val pendingWindows = LinkedHashMap<Booking, Pair<Long, Long>>()
+    private val _pendingBookings = MutableStateFlow<List<DispatcharrPendingBookingEntity>>(emptyList())
+    /** D01: Unresolved / checking / ambiguous Dispatcharr recording intents surviving timeouts and restarts. */
+    val pendingBookings: StateFlow<List<DispatcharrPendingBookingEntity>> = _pendingBookings.asStateFlow()
     private val openPlaybackGen = VmAtomicLong(0L)
     @Volatile private var currentPlayback: Pair<String, Any>? = null
     @Volatile private var dispatcharrRefreshJob: Job? = null
+
+    private fun pendingBookingDaoOrNull(): DispatcharrPendingBookingDao? = try {
+        ctx.db.dispatcharrPendingBookingDao()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        null
+    }
+
+    private suspend fun refreshPendingBookingsFlow() {
+        val dao = pendingBookingDaoOrNull() ?: return
+        _pendingBookings.value = runSuspendCatching { dao.getAllPending() }.getOrDefault(emptyList())
+    }
+
+    private fun generateClientRequestId(
+        sourceId: String,
+        channelId: Int,
+        paddedStartSec: Long,
+        paddedEndSec: Long,
+        nowMs: Long,
+    ): String = "db_${sourceId}_${channelId}_${paddedStartSec}_${paddedEndSec}_${nowMs}".take(128)
 
     fun visibleDispatcharrRecordings(state: MainUiState): List<DispatcharrServerRecording> =
         rawDispatcharrRecordings.filter { canAccessDispatcharrRecording(it, state) }
@@ -57,6 +92,8 @@ internal class DispatcharrDvrDelegate(
         dispatcharrRefreshJob?.cancel()
         dispatcharrRefreshJob = null
         rawDispatcharrRecordings = emptyList()
+        synchronized(pendingWindowsLock) { pendingWindows.clear() }
+        _pendingBookings.value = emptyList()
         dispatcharrConfiguredCache.clear()
         ctx.dispatcharrDvrClient.clearCachedLogins()
         currentPlayback = null
@@ -181,6 +218,9 @@ internal class DispatcharrDvrDelegate(
 
     private fun dropDispatcharrSources(sourceIds: Set<String>) {
         rawDispatcharrRecordings = rawDispatcharrRecordings.filterNot { it.sourceId in sourceIds }
+        if (_pendingBookings.value.any { it.sourceId in sourceIds }) {
+            _pendingBookings.value = _pendingBookings.value.filterNot { it.sourceId in sourceIds }
+        }
         ctx.ui.update { cur ->
             val nextRecs = cur.dispatcharrRecordings.filterNot { it.sourceId in sourceIds }
             val nextPrivs = cur.dispatcharrDvrPrivilegesBySource.filterKeys { it !in sourceIds }
@@ -329,6 +369,7 @@ internal class DispatcharrDvrDelegate(
                             ) {
                                 val account = DispatcharrProgress.scope(src.id, latest)
                                 rows.mapTo(recs) { it.copy(accountScope = account) }
+                                reconcilePendingForSourceRows(src.id, rows)
                             } else {
                                 privMap.remove(src.id)
                             }
@@ -501,26 +542,185 @@ internal class DispatcharrDvrDelegate(
                         endMs + postPaddingMin.coerceAtLeast(0) * 60_000L,
                     )
                     val now = ctx.nowMs()
-                    pendingWindows.keys.removeAll { it.to < now }
-                    if (pendingWindows.size >= 128 && key !in pendingWindows) pendingWindows.remove(pendingWindows.keys.first())
-                    val window = pendingWindows.getOrPut(key) {
-                        val paddedStartMs = key.from.coerceAtLeast(now - 10_000L)
-                        val paddedEndMs = key.to.coerceAtLeast(paddedStartMs + 60_000L)
-                        paddedStartMs / 1000L to paddedEndMs / 1000L
+                    val cleanTitle = title.ifBlank { channel.title }
+                    val rawStartSec = startMs / 1000L
+                    val rawEndSec = maxOf(endMs / 1000L, rawStartSec + 60L)
+                    synchronized(pendingWindowsLock) {
+                        pendingWindows.keys.removeAll { it.to < now }
+                        if (pendingWindows.size >= 128 && key !in pendingWindows) pendingWindows.remove(pendingWindows.keys.first())
                     }
-                    ctx.dispatcharrDvrClient.scheduleRecording(
-                        cfg = cfg,
-                        secrets = tokenTracker.requestSecrets,
-                        channelId = serverChannelId,
-                        title = title.ifBlank { channel.title },
-                        startEpochSec = window.first,
-                        endEpochSec = window.second,
+                    val dao = pendingBookingDaoOrNull()
+                    val existingPending = dao?.let { d ->
+                        runSuspendCatching { d.getForSource(rawChannel.sourceId) }
+                            .getOrDefault(emptyList())
+                            .firstOrNull { row ->
+                                row.channelId == serverChannelId &&
+                                    row.status in ACTIVE_PENDING_STATUSES &&
+                                    ((row.rawStartEpochSec == rawStartSec && row.rawEndEpochSec == rawEndSec) ||
+                                        (row.paddedStartEpochSec == key.from / 1000L && row.paddedEndEpochSec == key.to / 1000L))
+                            }
+                    }
+                    if (existingPending != null && existingPending.status == DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS) {
+                        // Never blindly resubmit an ambiguous booking; reconcile against server listing first.
+                        val reconciled = runSuspendCatching {
+                            val currentRows = ctx.dispatcharrDvrClient.listRecordings(
+                                cfg = cfg,
+                                secrets = tokenTracker.requestSecrets,
+                                sourceId = rawChannel.sourceId,
+                                sourceName = srcName,
+                                userAgent = state.defaultUserAgent,
+                                onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                            )
+                            DispatcharrDvrReconciler.reconcileActiveRecording(
+                                recordings = currentRows,
+                                channelId = serverChannelId,
+                                startEpochSec = existingPending.paddedStartEpochSec,
+                                endEpochSec = existingPending.paddedEndEpochSec,
+                                title = existingPending.programTitle.ifBlank { cleanTitle },
+                                clientRequestId = existingPending.requestId,
+                            )
+                        }.getOrNull()
+                        if (reconciled is DispatcharrDvrReconciler.ReconcileResult.Matched) {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = existingPending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                                    matchedRecordingId = reconciled.recording.id.toInt(),
+                                    lastError = "",
+                                )
+                                dao.deleteByRequestId(existingPending.requestId)
+                            }
+                            synchronized(pendingWindowsLock) { pendingWindows.remove(key) }
+                            refreshPendingBookingsFlow()
+                            refreshDispatcharrDvr(silent = true)
+                            ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST))
+                            return@withContext null
+                        }
+                        refreshPendingBookingsFlow()
+                        return@withContext STATUS_MSG_AMBIGUOUS
+                    }
+                    val window = if (existingPending != null) {
+                        val existingWindow = existingPending.paddedStartEpochSec to existingPending.paddedEndEpochSec
+                        synchronized(pendingWindowsLock) { pendingWindows[key] = existingWindow }
+                        existingWindow
+                    } else {
+                        synchronized(pendingWindowsLock) {
+                            pendingWindows.getOrPut(key) {
+                                val paddedStartMs = key.from.coerceAtLeast(now - 10_000L)
+                                val paddedEndMs = key.to.coerceAtLeast(paddedStartMs + 60_000L)
+                                paddedStartMs / 1000L to paddedEndMs / 1000L
+                            }
+                        }
+                    }
+                    val requestId = existingPending?.requestId ?: generateClientRequestId(
                         sourceId = rawChannel.sourceId,
-                        sourceName = srcName,
-                        userAgent = state.defaultUserAgent,
-                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                        channelId = serverChannelId,
+                        paddedStartSec = window.first,
+                        paddedEndSec = window.second,
+                        nowMs = now,
                     )
-                    pendingWindows.remove(key)
+                    // D01: Persist durable pending booking intent BEFORE POSTing to Dispatcharr.
+                    if (dao != null) {
+                        dao.upsert(
+                            DispatcharrPendingBookingEntity(
+                                requestId = requestId,
+                                sourceId = rawChannel.sourceId,
+                                channelId = serverChannelId,
+                                programTitle = cleanTitle,
+                                rawStartEpochSec = rawStartSec,
+                                rawEndEpochSec = rawEndSec,
+                                paddedStartEpochSec = window.first,
+                                paddedEndEpochSec = window.second,
+                                submittedAtEpochMs = existingPending?.submittedAtEpochMs ?: now,
+                                status = DispatcharrPendingBookingEntity.STATUS_SUBMITTING,
+                                matchedRecordingId = null,
+                                lastError = "",
+                            ),
+                        )
+                        refreshPendingBookingsFlow()
+                    }
+                    val created = try {
+                        ctx.dispatcharrDvrClient.scheduleRecording(
+                            cfg = cfg,
+                            secrets = tokenTracker.requestSecrets,
+                            channelId = serverChannelId,
+                            title = cleanTitle,
+                            startEpochSec = window.first,
+                            endEpochSec = window.second,
+                            sourceId = rawChannel.sourceId,
+                            sourceName = srcName,
+                            userAgent = state.defaultUserAgent,
+                            onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                            clientRequestId = requestId,
+                        )
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: DispatcharrBookingAmbiguousException) {
+                        if (dao != null) {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS,
+                                    matchedRecordingId = null,
+                                    lastError = STATUS_MSG_AMBIGUOUS,
+                                )
+                            }
+                            refreshPendingBookingsFlow()
+                        }
+                        return@withContext STATUS_MSG_AMBIGUOUS
+                    } catch (e: DispatcharrHttpException) {
+                        if (e.code in DEFINITIVE_REFUSAL_HTTP_CODES) {
+                            if (dao != null) {
+                                runSuspendCatching {
+                                    dao.updateStatus(
+                                        requestId = requestId,
+                                        status = DispatcharrPendingBookingEntity.STATUS_REFUSED,
+                                        matchedRecordingId = null,
+                                        lastError = "HTTP ${e.code}",
+                                    )
+                                }
+                                refreshPendingBookingsFlow()
+                            }
+                            synchronized(pendingWindowsLock) { pendingWindows.remove(key) }
+                        } else if (dao != null) {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                                    matchedRecordingId = null,
+                                    lastError = "$STATUS_MSG_CHECKING (HTTP ${e.code})",
+                                )
+                            }
+                            refreshPendingBookingsFlow()
+                        }
+                        throw e
+                    } catch (e: Exception) {
+                        if (dao != null) {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                                    matchedRecordingId = null,
+                                    lastError = STATUS_MSG_CHECKING,
+                                )
+                            }
+                            refreshPendingBookingsFlow()
+                        }
+                        throw e
+                    }
+                    if (dao != null) {
+                        runSuspendCatching {
+                            dao.updateStatus(
+                                requestId = requestId,
+                                status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                                matchedRecordingId = created.id.toInt(),
+                                lastError = "",
+                            )
+                            dao.deleteByRequestId(requestId)
+                        }
+                        refreshPendingBookingsFlow()
+                    }
+                    synchronized(pendingWindowsLock) { pendingWindows.remove(key) }
                 }
                 refreshDispatcharrDvr(silent = true)
                 ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST))
@@ -537,6 +737,433 @@ internal class DispatcharrDvrDelegate(
                 ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
             }
         }
+    }
+
+    /**
+     * D01: Reconciles persisted pending Dispatcharr bookings (e.g. after timeout or process restart)
+     * against live server recordings using 3-tier matching. Never silently resubmits unconfirmed intents.
+     */
+    suspend fun reconcilePendingBookings(sourceId: String? = null) {
+        val dao = pendingBookingDaoOrNull() ?: return
+        val provider = ctx.sourceSecretProvider ?: run {
+            withContext(ctx.ioDispatcher) { refreshPendingBookingsFlow() }
+            return
+        }
+        val adoptedAny = withContext(ctx.ioDispatcher) {
+            val nowMs = ctx.nowMs()
+            runSuspendCatching { dao.deleteOlderThan(nowMs - PENDING_RETENTION_MS) }
+            val allPending = runSuspendCatching { dao.getAllPending() }.getOrDefault(emptyList())
+            val cleanFilter = sourceId?.trim()?.takeIf { it.isNotEmpty() }
+            val targets = if (cleanFilter == null) allPending else allPending.filter { it.sourceId == cleanFilter }
+            if (targets.isEmpty()) {
+                _pendingBookings.value = allPending
+                return@withContext false
+            }
+            var adopted = false
+            val nowSec = nowMs / 1000L
+            for ((srcId, pendingForSource) in targets.groupBy { it.sourceId }) {
+                val srcEntity = ctx.ui.value.sources.firstOrNull { it.id == srcId }
+                    ?: runSuspendCatching { ctx.db.playlistSourceDao().getById(srcId) }.getOrNull()
+                if (srcEntity == null) {
+                    for (stale in pendingForSource) {
+                        runSuspendCatching { dao.deleteByRequestId(stale.requestId) }
+                    }
+                    continue
+                }
+                if (!srcEntity.enabled || SourceType.fromString(srcEntity.sourceType) != SourceType.DISPATCHARR) {
+                    continue
+                }
+                val secrets = runCatching { provider.getSecrets(srcId) }.getOrNull() ?: continue
+                val cfg = DispatcharrConfig.fromSecrets(secrets) ?: continue
+                if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) continue
+                val tokenTracker = tokenRefreshCallback(srcId, secrets)
+                val serverRows = try {
+                    ctx.dispatcharrDvrClient.listRecordings(
+                        cfg = cfg,
+                        secrets = tokenTracker.requestSecrets,
+                        sourceId = srcId,
+                        sourceName = srcEntity.name,
+                        userAgent = ctx.ui.value.defaultUserAgent,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                    )
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    for (row in pendingForSource) {
+                        if (row.status == DispatcharrPendingBookingEntity.STATUS_SUBMITTING) {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = row.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                                    matchedRecordingId = null,
+                                    lastError = STATUS_MSG_CHECKING,
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
+                if (reconcilePendingListLocked(dao, pendingForSource, serverRows, nowSec)) {
+                    adopted = true
+                }
+            }
+            refreshPendingBookingsFlow()
+            adopted
+        }
+        if (adoptedAny) {
+            refreshDispatcharrDvr(silent = true)
+        }
+    }
+
+    private suspend fun reconcilePendingForSourceRows(
+        sourceId: String,
+        serverRows: List<DispatcharrServerRecording>,
+    ) {
+        val dao = pendingBookingDaoOrNull() ?: return
+        val nowMs = ctx.nowMs()
+        val pendingForSource = runSuspendCatching { dao.getForSource(sourceId) }
+            .getOrDefault(emptyList())
+            .filter { row ->
+                row.status in ACTIVE_PENDING_STATUSES &&
+                    !(row.status == DispatcharrPendingBookingEntity.STATUS_SUBMITTING &&
+                        (nowMs - row.submittedAtEpochMs) in 0L until IN_FLIGHT_SUBMIT_GRACE_MS)
+            }
+        if (pendingForSource.isEmpty()) return
+        reconcilePendingListLocked(dao, pendingForSource, serverRows, nowMs / 1000L)
+        refreshPendingBookingsFlow()
+    }
+
+    private suspend fun reconcilePendingListLocked(
+        dao: DispatcharrPendingBookingDao,
+        pendingList: List<DispatcharrPendingBookingEntity>,
+        serverRows: List<DispatcharrServerRecording>,
+        nowSec: Long,
+    ): Boolean {
+        var adopted = false
+        for (pending in pendingList) {
+            when (
+                val res = DispatcharrDvrReconciler.reconcileActiveRecording(
+                    recordings = serverRows,
+                    channelId = pending.channelId,
+                    startEpochSec = pending.paddedStartEpochSec,
+                    endEpochSec = pending.paddedEndEpochSec,
+                    title = pending.programTitle,
+                    clientRequestId = pending.requestId,
+                )
+            ) {
+                is DispatcharrDvrReconciler.ReconcileResult.Matched -> {
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                            matchedRecordingId = res.recording.id.toInt(),
+                            lastError = "",
+                        )
+                        dao.deleteByRequestId(pending.requestId)
+                    }
+                    removePendingWindowFor(pending)
+                    adopted = true
+                }
+                is DispatcharrDvrReconciler.ReconcileResult.Ambiguous -> {
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS,
+                            matchedRecordingId = null,
+                            lastError = STATUS_MSG_AMBIGUOUS,
+                        )
+                    }
+                }
+                DispatcharrDvrReconciler.ReconcileResult.NotFound -> {
+                    val terminalMatch = serverRows.filter { rec ->
+                        rec.channelId == pending.channelId &&
+                            rec.status != DispatcharrRecordingStatus.SCHEDULED &&
+                            rec.status != DispatcharrRecordingStatus.RECORDING &&
+                            ((pending.requestId.isNotBlank() && rec.clientRequestId.trim() == pending.requestId) ||
+                                (rec.startEpochSec == pending.paddedStartEpochSec && rec.endEpochSec == pending.paddedEndEpochSec))
+                    }
+                    when {
+                        terminalMatch.size == 1 -> {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = pending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                                    matchedRecordingId = terminalMatch.single().id.toInt(),
+                                    lastError = "",
+                                )
+                                dao.deleteByRequestId(pending.requestId)
+                            }
+                            removePendingWindowFor(pending)
+                            adopted = true
+                        }
+                        pending.paddedEndEpochSec + EXPIRED_GRACE_SEC < nowSec -> {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = pending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_REFUSED,
+                                    matchedRecordingId = null,
+                                    lastError = "Expired before confirmation",
+                                )
+                            }
+                            removePendingWindowFor(pending)
+                        }
+                        pending.status != DispatcharrPendingBookingEntity.STATUS_CHECKING ||
+                            pending.lastError.isBlank() -> {
+                            // Never silently resubmit; keep visible as CHECKING for explicit retry or dismiss.
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = pending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                                    matchedRecordingId = null,
+                                    lastError = STATUS_MSG_CHECKING,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return adopted
+    }
+
+    private fun removePendingWindowFor(pending: DispatcharrPendingBookingEntity) {
+        synchronized(pendingWindowsLock) {
+            pendingWindows.entries.removeAll { (booking, window) ->
+                booking.channelId == pending.channelId &&
+                    window.first == pending.paddedStartEpochSec &&
+                    window.second == pending.paddedEndEpochSec
+            }
+        }
+    }
+
+    /** D01: Explicitly dismisses a pending/checking/ambiguous Dispatcharr booking from manual review. */
+    suspend fun dismissPendingBooking(requestId: String) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        val cleanId = requestId.trim()
+        if (cleanId.isEmpty()) return
+        val dao = pendingBookingDaoOrNull() ?: return
+        withContext(ctx.ioDispatcher) {
+            scheduleLock.withLock {
+                val existing = runSuspendCatching { dao.getByRequestId(cleanId) }.getOrNull()
+                runSuspendCatching { dao.deleteByRequestId(cleanId) }
+                if (existing != null) removePendingWindowFor(existing)
+                refreshPendingBookingsFlow()
+            }
+        }
+    }
+
+    /**
+     * D01: Explicitly retries a pending Dispatcharr booking after user review. Reconciles against the
+     * server first and only resubmits with the same [DispatcharrPendingBookingEntity.requestId] if the
+     * server confirms the booking does not already exist.
+     */
+    suspend fun retryPendingBooking(requestId: String): String? {
+        val state = ctx.ui.value
+        if (!state.enabledModules.effectiveDvr) {
+            return ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+        }
+        if (ControllerAccessPolicy.isMutationBlocked(state)) {
+            return ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+        }
+        val cleanId = requestId.trim()
+        if (cleanId.isEmpty()) return ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+        val dao = pendingBookingDaoOrNull() ?: return ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+        val provider = ctx.sourceSecretProvider ?: return ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+        return withContext(ctx.ioDispatcher) {
+            scheduleLock.withLock {
+                val pending = runSuspendCatching { dao.getByRequestId(cleanId) }.getOrNull() ?: return@withLock null
+                val latestState = ctx.ui.value
+                val latestEff = latestState.effectiveParentRules
+                if (!ControllerAccessPolicy.allowsDvrMutation(latestState) ||
+                    (latestEff.restricted && !ParentalGate.allowsVodCategory(pending.programTitle, latestEff))
+                ) {
+                    return@withLock ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                }
+                val src = latestState.sources.firstOrNull {
+                    it.id == pending.sourceId && it.enabled && SourceType.fromString(it.sourceType) == SourceType.DISPATCHARR
+                } ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+                val secrets = runCatching { provider.getSecrets(pending.sourceId) }.getOrNull()
+                    ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+                val cfg = DispatcharrConfig.fromSecrets(secrets)
+                    ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+                if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) {
+                    return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+                }
+                val tokenTracker = tokenRefreshCallback(pending.sourceId, secrets)
+                try {
+                    val cap = ctx.dispatcharrDvrClient.authenticateAndCheckCapability(
+                        cfg = cfg,
+                        secrets = tokenTracker.requestSecrets,
+                        userAgent = latestState.defaultUserAgent,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                    )
+                    if (cap.privilege != DispatcharrDvrPrivilege.MANAGE) {
+                        return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_PERMISSION)
+                    }
+                    val serverRows = ctx.dispatcharrDvrClient.listRecordings(
+                        cfg = cfg,
+                        secrets = tokenTracker.requestSecrets,
+                        sourceId = pending.sourceId,
+                        sourceName = src.name,
+                        userAgent = latestState.defaultUserAgent,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                    )
+                    when (
+                        val pre = DispatcharrDvrReconciler.reconcileActiveRecording(
+                            recordings = serverRows,
+                            channelId = pending.channelId,
+                            startEpochSec = pending.paddedStartEpochSec,
+                            endEpochSec = pending.paddedEndEpochSec,
+                            title = pending.programTitle,
+                            clientRequestId = pending.requestId,
+                        )
+                    ) {
+                        is DispatcharrDvrReconciler.ReconcileResult.Matched -> {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = pending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                                    matchedRecordingId = pre.recording.id.toInt(),
+                                    lastError = "",
+                                )
+                                dao.deleteByRequestId(pending.requestId)
+                            }
+                            removePendingWindowFor(pending)
+                            refreshPendingBookingsFlow()
+                            refreshDispatcharrDvr(silent = true)
+                            ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST))
+                            return@withLock null
+                        }
+                        is DispatcharrDvrReconciler.ReconcileResult.Ambiguous -> {
+                            runSuspendCatching {
+                                dao.updateStatus(
+                                    requestId = pending.requestId,
+                                    status = DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS,
+                                    matchedRecordingId = null,
+                                    lastError = STATUS_MSG_AMBIGUOUS,
+                                )
+                            }
+                            refreshPendingBookingsFlow()
+                            return@withLock STATUS_MSG_AMBIGUOUS
+                        }
+                        DispatcharrDvrReconciler.ReconcileResult.NotFound -> Unit
+                    }
+                    val nowMs = ctx.nowMs()
+                    if (pending.paddedEndEpochSec <= nowMs / 1000L) {
+                        runSuspendCatching {
+                            dao.updateStatus(
+                                requestId = pending.requestId,
+                                status = DispatcharrPendingBookingEntity.STATUS_REFUSED,
+                                matchedRecordingId = null,
+                                lastError = "Expired before confirmation",
+                            )
+                        }
+                        removePendingWindowFor(pending)
+                        refreshPendingBookingsFlow()
+                        return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                    }
+                    dao.upsert(
+                        pending.copy(
+                            status = DispatcharrPendingBookingEntity.STATUS_SUBMITTING,
+                            lastError = "",
+                        ),
+                    )
+                    refreshPendingBookingsFlow()
+                    val created = ctx.dispatcharrDvrClient.scheduleRecording(
+                        cfg = cfg,
+                        secrets = tokenTracker.requestSecrets,
+                        channelId = pending.channelId,
+                        title = pending.programTitle,
+                        startEpochSec = pending.paddedStartEpochSec,
+                        endEpochSec = pending.paddedEndEpochSec,
+                        sourceId = pending.sourceId,
+                        sourceName = src.name,
+                        userAgent = latestState.defaultUserAgent,
+                        onTokenRefreshed = tokenTracker.onTokenRefreshed,
+                        clientRequestId = pending.requestId,
+                    )
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_MATCHED,
+                            matchedRecordingId = created.id.toInt(),
+                            lastError = "",
+                        )
+                        dao.deleteByRequestId(pending.requestId)
+                    }
+                    removePendingWindowFor(pending)
+                    refreshPendingBookingsFlow()
+                    refreshDispatcharrDvr(silent = true)
+                    ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST))
+                    null
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: DispatcharrBookingAmbiguousException) {
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS,
+                            matchedRecordingId = null,
+                            lastError = STATUS_MSG_AMBIGUOUS,
+                        )
+                    }
+                    refreshPendingBookingsFlow()
+                    STATUS_MSG_AMBIGUOUS
+                } catch (e: DispatcharrHttpException) {
+                    if (e.code in DEFINITIVE_REFUSAL_HTTP_CODES) {
+                        runSuspendCatching {
+                            dao.updateStatus(
+                                requestId = pending.requestId,
+                                status = DispatcharrPendingBookingEntity.STATUS_REFUSED,
+                                matchedRecordingId = null,
+                                lastError = "HTTP ${e.code}",
+                            )
+                        }
+                        removePendingWindowFor(pending)
+                    } else {
+                        runSuspendCatching {
+                            dao.updateStatus(
+                                requestId = pending.requestId,
+                                status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                                matchedRecordingId = null,
+                                lastError = "$STATUS_MSG_CHECKING (HTTP ${e.code})",
+                            )
+                        }
+                    }
+                    refreshPendingBookingsFlow()
+                    when (e.code) {
+                        401 -> ctx.str(VmStringKey.SOURCE_DISPATCHARR_DVR_ERR_AUTH)
+                        403 -> ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_PERMISSION)
+                        else -> ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                    }
+                } catch (_: Exception) {
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                            matchedRecordingId = null,
+                            lastError = STATUS_MSG_CHECKING,
+                        )
+                    }
+                    refreshPendingBookingsFlow()
+                    ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                }
+            }
+        }
+    }
+
+    private companion object {
+        val ACTIVE_PENDING_STATUSES = setOf(
+            DispatcharrPendingBookingEntity.STATUS_SUBMITTING,
+            DispatcharrPendingBookingEntity.STATUS_CHECKING,
+            DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS,
+        )
+        val DEFINITIVE_REFUSAL_HTTP_CODES = setOf(400, 401, 403, 404, 409, 422)
+        const val PENDING_RETENTION_MS = 7L * 86_400_000L
+        const val EXPIRED_GRACE_SEC = 300L
+        const val IN_FLIGHT_SUBMIT_GRACE_MS = 60_000L
+        const val STATUS_MSG_CHECKING = "Checking recording"
+        const val STATUS_MSG_AMBIGUOUS = "Checking recording — multiple matches require review"
     }
 
     fun stopDispatcharrRecording(rec: DispatcharrServerRecording) {

@@ -19,6 +19,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.SyncParentalRelaxation
 import com.dialbird.app.data.config.SyncParentalRelaxationKind
+import com.dialbird.app.data.config.UserSyncTombstoneState
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -44,6 +45,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -101,6 +103,7 @@ class ProfileController(
     private val pinLockoutLock = SynchronizedObject()
     private val kidsLockGen = VmAtomicLong(0L)
     private var startupPickerEvaluated = false
+    private val syncTombstoneJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     val activeProfile: UserProfileEntity get() = ui.value.activeProfile
     val profiles: List<UserProfileEntity> get() = ui.value.profiles
@@ -806,9 +809,13 @@ class ProfileController(
                     db.vodDownloadDao().deleteForProfile(cleanId)
                     db.plexOfflineProgressOutboxDao().deleteForProfile(cleanId)
                     db.plexDownloadRuleDao().deleteForProfile(cleanId)
+                    db.localMediaDao().deleteProgressForProfile(cleanId)
                 }
                 // M01: record deletion tombstone before releasing mutex so concurrent sync exports never miss it.
                 host.onProfileMutated(cleanId, deleted = true)
+                // S06: clear lingering child tombstones for the deleted non-default profile so expired
+                // profile tombstones cannot leave orphaned child sync records.
+                clearDeletedProfileChildTombstones(cleanId)
                 ensureDefaultAndLoadProfiles()
             }
         } ?: return false
@@ -836,6 +843,46 @@ class ProfileController(
             }
         }
         return true
+    }
+
+    /**
+     * S06: Strips profile-scoped child tombstones (favorites, watchProgress, channelPrefs, groupPrefs,
+     * vodWatchlist, followedProgrammes) for a deleted non-default profile while preserving
+     * `profileTombstones` so the profile deletion itself continues propagating across devices.
+     */
+    private fun clearDeletedProfileChildTombstones(profileId: String) {
+        if (profileId.isBlank() || profileId == UserProfileEntity.DEFAULT_ID) return
+        runCatching {
+            val raw = prefs.getString(PREF_SYNC_TOMBSTONES, null) ?: return
+            if (raw.isBlank()) return
+            val state = syncTombstoneJson.decodeFromString<UserSyncTombstoneState>(raw)
+            val nullPrefix = "$profileId\u0000"
+            val pipePrefix = "$profileId|"
+            fun Map<String, Long>.stripProfileScoped(): Map<String, Long> =
+                if (keys.none { it.startsWith(nullPrefix) || it.startsWith(pipePrefix) }) this
+                else filterKeys { !it.startsWith(nullPrefix) && !it.startsWith(pipePrefix) }
+
+            val cleaned = state.copy(
+                favoriteTombstones = state.favoriteTombstones.stripProfileScoped(),
+                favoriteUpdatedAt = state.favoriteUpdatedAt.stripProfileScoped(),
+                favoriteDeletionPublishedAt = state.favoriteDeletionPublishedAt.stripProfileScoped(),
+                progressTombstones = state.progressTombstones.stripProfileScoped(),
+                progressDeletionPublishedAt = state.progressDeletionPublishedAt.stripProfileScoped(),
+                channelPrefTombstones = state.channelPrefTombstones.stripProfileScoped(),
+                channelPrefUpdatedAt = state.channelPrefUpdatedAt.stripProfileScoped(),
+                channelPrefDeletionPublishedAt = state.channelPrefDeletionPublishedAt.stripProfileScoped(),
+                groupPrefTombstones = state.groupPrefTombstones.stripProfileScoped(),
+                groupPrefUpdatedAt = state.groupPrefUpdatedAt.stripProfileScoped(),
+                groupPrefDeletionPublishedAt = state.groupPrefDeletionPublishedAt.stripProfileScoped(),
+                watchlistDeletionPublishedAt = state.watchlistDeletionPublishedAt.stripProfileScoped(),
+                followedDeletionPublishedAt = state.followedDeletionPublishedAt.stripProfileScoped(),
+            )
+            if (cleaned != state) {
+                prefs.edit(commit = true) {
+                    putString(PREF_SYNC_TOMBSTONES, syncTombstoneJson.encodeToString(cleaned))
+                }
+            }
+        }
     }
 
     fun openProfilePicker() {
@@ -1378,6 +1425,7 @@ class ProfileController(
 
         const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
         const val PREF_ACTIVE_PROFILE_REQUIRES_PIN = "startup_cache_profile_requires_pin"
+        private const val PREF_SYNC_TOMBSTONES = "user_sync_tombstones_v1"
 
         /** D-17: id of the synthetic placeholder active while a PIN-protected restored profile awaits its PIN. */
         internal const val UNAVAILABLE_PROFILE_ID = "__profiles_unavailable__"

@@ -52,6 +52,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceExpiryPolicy
+import com.dialbird.app.data.config.SyncHouseholdLimitExceededException
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
@@ -61,6 +62,7 @@ import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.UserSyncRepository
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.player.VodTrackMatcher
@@ -161,6 +163,91 @@ internal class BackupRestoreService(
         fun persist(): Boolean = delegate.edit(commit = true) {
             for (change in changes) change()
         }
+    }
+
+    private data class ValidatedRestorePersonalization(
+        val mergedWatchlist: List<VodWatchlistItem>?,
+        val mergedFollowed: List<FollowedProgrammeRule>?,
+    )
+
+    /**
+     * S01 & S02 preflight guard executed strictly BEFORE mutating secrets or committing Room rows:
+     * 1. Verifies both local personalization stores are healthy (failing closed with
+     *    `CorruptPersonalizationStoreException` so damaged stores are never overwritten).
+     * 2. Computes the effective merged watchlist and followed-programme lists and verifies
+     *    their active counts stay within household caps (`<= 5,000` watchlist, `<= 500` follows),
+     *    failing closed with [SyncHouseholdLimitExceededException] on overflow.
+     */
+    private fun preflightValidateRestorePersonalization(
+        payload: DialbirdBackupPayload,
+        restoreNowMs: Long,
+    ): ValidatedRestorePersonalization {
+        UserSyncRepository.validatePersonalizationStoreHealth(store.prefs)
+
+        val mergedWatchlist = if (payload.vodWatchlist.isNotEmpty()) {
+            val existingWatchlist = UxPreferencesStore.readVodWatchlist(store.prefs, profileId = null, includeDeleted = true)
+            val merged = LinkedHashMap<Pair<String, String>, VodWatchlistItem>()
+            for (item in existingWatchlist) {
+                merged[item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID } to item.itemKey] = item
+            }
+            for (item in payload.vodWatchlist) {
+                if (!item.deleted && item.itemKey.isNotBlank()) {
+                    val pid = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+                    merged[pid to item.itemKey] = item.copy(
+                        profileId = pid,
+                        updatedAtEpochMs = maxOf(item.updatedAtEpochMs, restoreNowMs),
+                    )
+                }
+            }
+            val list = merged.values.toList()
+            val activeCount = list.count { !it.deleted }
+            if (activeCount > UxPreferencesStore.MAX_VOD_WATCHLIST_ITEMS) {
+                throw SyncHouseholdLimitExceededException(
+                    collectionName = "vodWatchlist",
+                    activeCount = activeCount,
+                    maxAllowed = UxPreferencesStore.MAX_VOD_WATCHLIST_ITEMS,
+                    message = "Household VodWatchlist limit exceeded ($activeCount / ${UxPreferencesStore.MAX_VOD_WATCHLIST_ITEMS}). Remove at least ${activeCount - UxPreferencesStore.MAX_VOD_WATCHLIST_ITEMS} items before restoring.",
+                )
+            }
+            list
+        } else {
+            null
+        }
+
+        val mergedFollowed = if (payload.followedProgrammes.isNotEmpty()) {
+            val existingFollowed = UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = null, includeDeleted = true)
+            val merged = LinkedHashMap<Pair<String, String>, FollowedProgrammeRule>()
+            for (rule in existingFollowed) {
+                merged[rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID } to rule.id] = rule
+            }
+            for (rule in payload.followedProgrammes) {
+                if (!rule.deleted && rule.id.isNotBlank() && rule.titleQuery.isNotBlank()) {
+                    val pid = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+                    merged[pid to rule.id] = rule.copy(
+                        profileId = pid,
+                        updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, restoreNowMs),
+                    )
+                }
+            }
+            val list = merged.values.toList()
+            val activeCount = list.count { !it.deleted }
+            if (activeCount > UxPreferencesStore.MAX_FOLLOWED_PROGRAMMES) {
+                throw SyncHouseholdLimitExceededException(
+                    collectionName = "followedProgrammes",
+                    activeCount = activeCount,
+                    maxAllowed = UxPreferencesStore.MAX_FOLLOWED_PROGRAMMES,
+                    message = "Household FollowedProgrammes limit exceeded ($activeCount / ${UxPreferencesStore.MAX_FOLLOWED_PROGRAMMES}). Remove at least ${activeCount - UxPreferencesStore.MAX_FOLLOWED_PROGRAMMES} rules before restoring.",
+                )
+            }
+            list
+        } else {
+            null
+        }
+
+        return ValidatedRestorePersonalization(
+            mergedWatchlist = mergedWatchlist,
+            mergedFollowed = mergedFollowed,
+        )
     }
 
     suspend fun exportBackupJson(includeCredentials: Boolean, passphrase: String? = null): String =
@@ -714,6 +801,10 @@ internal class BackupRestoreService(
                     ) {
                         failBackupValidation(store.str(VmStringKey.ERR_BACKUP_ID_COLLISION))
                     }
+                    val restoreNowMs = store.storePlatform.currentTimeMs()
+                    // S01 & S02: Validate local personalization store health and merged household caps
+                    // strictly BEFORE preparing or mutating any secrets or Room rows.
+                    val initialPersonalization = preflightValidateRestorePersonalization(payload, restoreNowMs)
 
                     val savedSourceFilters = store.sync.readSourceFilters()
                     val preserveMetaAndValidatorsIds = HashSet<String>()
@@ -976,9 +1067,13 @@ internal class BackupRestoreService(
                         } else {
                             null
                         }
+                        var validatedPersonalization: ValidatedRestorePersonalization = initialPersonalization
                         try {
                             // Parental controls can lock during the main-thread hop above.
                             check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                            // Re-validate store health and merged household caps after the main-thread hop
+                            // and strictly BEFORE writing any secrets or Room rows (S01, S02).
+                            validatedPersonalization = preflightValidateRestorePersonalization(payload, restoreNowMs)
                             store.secretStore.setSecretsBatch(replacements)
                             if (extraEpgReplacements.isNotEmpty()) store.secretStore.setExtraEpgUrlsBatch(extraEpgReplacements)
                             if (nextSmb != null) store.smbSecretStore.setSmbDvrConfig(nextSmb)
@@ -1263,43 +1358,14 @@ internal class BackupRestoreService(
                                     dohProvider = st.dohProvider,
                                 ).normalized()
                             } else null
-                        val restoreNowMs = store.storePlatform.currentTimeMs()
                         uxToRestore?.let { ux ->
                             UxPreferencesStore.writeUxSettings(stagedPrefs, ux, restoreNowMs)
                         }
-                        if (payload.vodWatchlist.isNotEmpty()) {
-                            val existingWatchlist = UxPreferencesStore.readVodWatchlist(store.prefs, profileId = null, includeDeleted = true)
-                            val mergedWatchlist = LinkedHashMap<Pair<String, String>, VodWatchlistItem>()
-                            for (item in existingWatchlist) {
-                                mergedWatchlist[item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID } to item.itemKey] = item
-                            }
-                            for (item in payload.vodWatchlist) {
-                                if (!item.deleted && item.itemKey.isNotBlank()) {
-                                    val pid = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-                                    mergedWatchlist[pid to item.itemKey] = item.copy(
-                                        profileId = pid,
-                                        updatedAtEpochMs = maxOf(item.updatedAtEpochMs, restoreNowMs),
-                                    )
-                                }
-                            }
-                            UxPreferencesStore.replaceVodWatchlistAll(stagedPrefs, mergedWatchlist.values.toList())
+                        validatedPersonalization.mergedWatchlist?.let { mergedWatchlist ->
+                            UxPreferencesStore.replaceVodWatchlistAll(stagedPrefs, mergedWatchlist)
                         }
-                        if (payload.followedProgrammes.isNotEmpty()) {
-                            val existingFollowed = UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = null, includeDeleted = true)
-                            val mergedFollowed = LinkedHashMap<Pair<String, String>, FollowedProgrammeRule>()
-                            for (rule in existingFollowed) {
-                                mergedFollowed[rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID } to rule.id] = rule
-                            }
-                            for (rule in payload.followedProgrammes) {
-                                if (!rule.deleted && rule.id.isNotBlank() && rule.titleQuery.isNotBlank()) {
-                                    val pid = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-                                    mergedFollowed[pid to rule.id] = rule.copy(
-                                        profileId = pid,
-                                        updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, restoreNowMs),
-                                    )
-                                }
-                            }
-                            UxPreferencesStore.replaceFollowedProgrammesAll(stagedPrefs, mergedFollowed.values.toList())
+                        validatedPersonalization.mergedFollowed?.let { mergedFollowed ->
+                            UxPreferencesStore.replaceFollowedProgrammesAll(stagedPrefs, mergedFollowed)
                         }
                         // M28: Restore manual channel groupings, saved guide searches, and score-alert settings.
                         for ((rawPid, links) in payload.channelGroupings) {

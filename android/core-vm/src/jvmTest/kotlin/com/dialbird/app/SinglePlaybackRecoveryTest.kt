@@ -770,7 +770,7 @@ class SinglePlaybackRecoveryTest {
             val body = if (url.encodedPath.endsWith("/PlaybackInfo")) {
                 started.set(true)
                 answer.await(20, TimeUnit.SECONDS)
-                """{"PlaySessionId":"converted","MediaSources":[{"Id":"ms1","Container":"mkv","SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8?PlaySessionId=converted","MediaStreams":[]}]}"""
+                """{"PlaySessionId":"converted","MediaSources":[{"Id":"film","Container":"mkv","SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8?PlaySessionId=converted","MediaStreams":[]}]}"""
             } else "{}"
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body(body.toResponseBody("application/json".toMediaType())).build()

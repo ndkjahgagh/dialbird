@@ -35,19 +35,24 @@ import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
+import com.dialbird.app.player.TrackHandoffDescriptor
 import com.dialbird.app.player.VideoFrameStallDetector
+import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.recording.SmbTextReadResult
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.StreamConsumerKind
 import com.dialbird.app.vm.core.HostConnectivityGate
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmAtomicLong
@@ -99,6 +104,7 @@ object AppleStringsBridgeFactory {
         SyncStringKey.ERR_NO_LIVE_CHANNELS -> "err_sync_no_live_channels"
         SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> "err_sync_empty_xmltv_response"
         SyncStringKey.ERR_EMPTY_XMLTV_PRESERVED -> "err_sync_empty_xmltv_preserved"
+        SyncStringKey.ERR_GUIDE_SHRANK -> "err_guide_shrank"
         SyncStringKey.ERR_EPG_URL_SAFE -> "err_sync_epg_url_safe"
         SyncStringKey.ERR_DISPATCHARR_AUTH -> "err_sync_dispatcharr_auth"
         SyncStringKey.ERR_DISPATCHARR_PROFILE -> "err_sync_dispatcharr_profile"
@@ -136,23 +142,196 @@ object AppleStringsBridgeFactory {
 }
 
 /**
- * Base class for Swift [PlayerSlotHandle] implementations that resolves portal/dynamic URLs inside
- * Kotlin coroutines before invoking the plain synchronous [openResolvedStream] callback.
+ * T05: Apple viewer capacity lease tracker mirroring Desktop's `DesktopViewerCapacityLeases` using
+ * KMP-safe synchronization over [StreamCapacity.device] so Apple live/VOD/Multi-View slots enforce
+ * provider connection limits and preemption identically to Android & Desktop.
+ */
+class AppleViewerCapacityLeases(
+    private val capacity: StreamCapacity = StreamCapacity.device,
+) {
+    private class ViewerLease(val slotId: Int) {
+        override fun toString(): String = "AppleViewerLease(slot=$slotId)"
+    }
+
+    enum class AcquireResult {
+        ACQUIRED,
+        LIMIT_REACHED,
+        SUPERSEDED,
+    }
+
+    private val lock = SynchronizedObject()
+    private val tokens = HashMap<Int, ViewerLease>()
+    private val held = HashSet<Int>()
+    private val generationCounter = VmAtomicLong(0L)
+    private val slotGenerations = HashMap<Int, Long>()
+
+    fun capacityOwner(slotId: Int): Any = synchronized(lock) {
+        tokens.getOrPut(slotId) { ViewerLease(slotId) }
+    }
+
+    fun beginOpen(slotId: Int): Long = synchronized(lock) {
+        val next = generationCounter.incrementAndGet()
+        slotGenerations[slotId] = next
+        next
+    }
+
+    fun acquire(
+        slotId: Int,
+        generation: Long,
+        quota: ProviderQuota,
+        isAudible: () -> Boolean,
+        onPreempted: () -> Unit,
+    ): AcquireResult {
+        val token: ViewerLease = synchronized(lock) {
+            if (slotGenerations[slotId] != generation) return AcquireResult.SUPERSEDED
+            val leaseToken = tokens.getOrPut(slotId) { ViewerLease(slotId) }
+            held.add(slotId)
+            leaseToken
+        }
+        val acquired = capacity.watch(
+            owner = token,
+            quota = quota,
+            consumerKind = StreamConsumerKind.LIVE_VIEWER,
+            isAudible = isAudible,
+        ) {
+            val shouldNotify = synchronized(lock) { held.remove(slotId) }
+            if (shouldNotify) onPreempted()
+        }
+        if (!acquired) {
+            synchronized(lock) { held.remove(slotId) }
+            capacity.release(token)
+        }
+        val stillCurrent = synchronized(lock) { slotGenerations[slotId] == generation }
+        if (!stillCurrent) {
+            if (acquired) {
+                synchronized(lock) { held.remove(slotId) }
+                capacity.release(token)
+            }
+            return AcquireResult.SUPERSEDED
+        }
+        return if (acquired) AcquireResult.ACQUIRED else AcquireResult.LIMIT_REACHED
+    }
+
+    fun releaseIfCurrent(slotId: Int, generation: Long) {
+        val tokenToRelease: ViewerLease? = synchronized(lock) {
+            if (slotGenerations[slotId] != generation) return
+            slotGenerations[slotId] = generationCounter.incrementAndGet()
+            if (held.remove(slotId)) tokens[slotId] else null
+        }
+        if (tokenToRelease != null) capacity.release(tokenToRelease)
+    }
+
+    fun forget(slotId: Int) = release(slotId)
+
+    fun release(slotId: Int) {
+        val tokenToRelease: ViewerLease? = synchronized(lock) {
+            slotGenerations[slotId] = generationCounter.incrementAndGet()
+            held.remove(slotId)
+            tokens[slotId]
+        }
+        if (tokenToRelease != null) capacity.release(tokenToRelease)
+    }
+
+    fun ownsLease(slotId: Int): Boolean {
+        val token = synchronized(lock) {
+            if (slotId !in held) return false
+            tokens[slotId]
+        } ?: return false
+        return capacity.owns(token)
+    }
+
+    fun releaseAll() {
+        val allTokens = synchronized(lock) {
+            for (slotId in tokens.keys) {
+                slotGenerations[slotId] = generationCounter.incrementAndGet()
+            }
+            held.clear()
+            tokens.values.toList()
+        }
+        for (token in allTokens) {
+            capacity.release(token)
+        }
+    }
+}
+
+/**
+ * Base class for Swift [PlayerSlotHandle] implementations that acquires provider capacity leases (T05)
+ * and resolves portal/dynamic URLs inside Kotlin coroutines before invoking the plain synchronous
+ * [openResolvedStream] callback.
  */
 abstract class ApplePlayerSlotHandleBase(
     val slotId: Int,
+    private val capacityEngine: ApplePlaybackEngineBase? = null,
 ) : PlayerSlotHandle {
+    constructor(slotId: Int) : this(slotId, null)
+
+    protected open val ownerEngine: ApplePlaybackEngineBase?
+        get() = capacityEngine
+
+    override fun ownsCapacityLease(): Boolean =
+        ownerEngine?.ownsCapacityLease(slotId) ?: false
+
+    /** Releases any active network provider capacity lease held by this slot (T05). */
+    fun releaseCapacityLease() {
+        ownerEngine?.releaseCapacityLease(slotId)
+    }
+
+    /** Called when a higher-priority recording preempts this viewer slot's provider connection (T05). */
+    protected open fun onCapacityPreempted() {
+        stop()
+    }
+
     @Throws(Exception::class)
     final override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-        if (request.resolvePortalLink != null || request.resolvePortalLinkSuspend != null) {
-            beginResolving(request = request, config = config)
+        val engine = ownerEngine
+        val quota = request.quota
+        var openGen: Long? = null
+        if (engine != null) {
+            if (quota == null) {
+                // Local files and saved recordings consume ZERO provider network leases (T05).
+                engine.releaseCapacityLease(slotId)
+            } else {
+                val gen = engine.beginCapacityOpen(slotId)
+                openGen = gen
+                when (
+                    engine.acquireCapacityLeaseForOpen(
+                        slotId = slotId,
+                        generation = gen,
+                        quota = quota,
+                        onPreempted = {
+                            onCapacityPreempted()
+                            engine.stopForCapacityPreemption(slotId)
+                        },
+                    )
+                ) {
+                    AppleViewerCapacityLeases.AcquireResult.SUPERSEDED -> return
+                    AppleViewerCapacityLeases.AcquireResult.LIMIT_REACHED -> {
+                        engine.emitStreamUnavailable(
+                            slotId = slotId,
+                            errorCode = PlaybackErrorCode.UNAVAILABLE,
+                            message = "err_provider_conn_limit",
+                        )
+                        return
+                    }
+                    AppleViewerCapacityLeases.AcquireResult.ACQUIRED -> Unit
+                }
+            }
         }
-        val resolved = withContext(Dispatchers.IO) { runSuspendCatching { request.materializeAsync() } }.getOrElse {
-            currentCoroutineContext().ensureActive()
-            reportResolveFailure()
-            return
+        try {
+            if (request.resolvePortalLink != null || request.resolvePortalLinkSuspend != null) {
+                beginResolving(request = request, config = config)
+            }
+            val resolved = withContext(Dispatchers.IO) { runSuspendCatching { request.materializeAsync() } }.getOrElse {
+                if (engine != null && openGen != null) engine.releaseCapacityLeaseIfCurrent(slotId, openGen)
+                currentCoroutineContext().ensureActive()
+                reportResolveFailure()
+                return
+            }
+            openResolvedStream(resolved = resolved, config = config)
+        } catch (t: Throwable) {
+            if (engine != null && openGen != null) engine.releaseCapacityLeaseIfCurrent(slotId, openGen)
+            throw t
         }
-        openResolvedStream(resolved = resolved, config = config)
     }
 
     /**
@@ -198,6 +377,60 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     private val connectivityGate = VmAtomicReference<HostConnectivityGate?>(null)
     private val listenerLock = SynchronizedObject()
     private val listeners = LinkedHashSet<PlaybackEngineListener>()
+    private val capacityLeases = AppleViewerCapacityLeases()
+
+    override fun capacityLeaseOwner(slotId: Int): Any = capacityLeases.capacityOwner(slotId)
+
+    fun ownsCapacityLease(slotId: Int): Boolean = capacityLeases.ownsLease(slotId)
+
+    fun releaseCapacityLease(slotId: Int) = capacityLeases.forget(slotId)
+
+    internal fun beginCapacityOpen(slotId: Int): Long = capacityLeases.beginOpen(slotId)
+
+    internal fun acquireCapacityLeaseForOpen(
+        slotId: Int,
+        generation: Long,
+        quota: ProviderQuota,
+        onPreempted: () -> Unit,
+    ): AppleViewerCapacityLeases.AcquireResult = capacityLeases.acquire(
+        slotId = slotId,
+        generation = generation,
+        quota = quota,
+        isAudible = { isSlotAudibleForCapacity(slotId) },
+        onPreempted = onPreempted,
+    )
+
+    internal fun releaseCapacityLeaseIfCurrent(slotId: Int, generation: Long) =
+        capacityLeases.releaseIfCurrent(slotId, generation)
+
+    open fun isSlotAudibleForCapacity(slotId: Int): Boolean =
+        slotId == 0 || slotState(slotId)?.isMultiView != true
+
+    open fun stopForCapacityPreemption(slotId: Int) {
+        emitStreamUnavailable(
+            slotId = slotId,
+            errorCode = PlaybackErrorCode.RECORDING_HANDOFF,
+            message = "err_recording_handoff",
+        )
+    }
+
+    fun emitStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+        _slots.update { cur ->
+            val prev = cur[slotId] ?: return@update cur
+            cur + (
+                slotId to prev.copy(
+                    status = SlotPlaybackStatus.ERROR,
+                    isPlaying = false,
+                    isBuffering = false,
+                    isConnecting = false,
+                    errorCode = errorCode,
+                    errorMessage = message,
+                )
+            )
+        }
+        snapshotListeners().forEach { it.onStreamUnavailable(slotId, errorCode, message) }
+        notifyPlaybackActivityChanged()
+    }
 
     override fun addListener(listener: PlaybackEngineListener) {
         synchronized(listenerLock) {
@@ -212,6 +445,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     }
 
     open override fun releaseAll() {
+        capacityLeases.releaseAll()
         super.releaseAll()
     }
 
@@ -224,6 +458,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     fun slotState(slotId: Int): PlayerSlotState? = _slots.value[slotId]
 
     fun removeSlotState(slotId: Int) {
+        capacityLeases.forget(slotId)
         _slots.update { cur -> cur - slotId }
     }
 
@@ -308,9 +543,12 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     fun updateSlotPlayWhenReady(slotId: Int, playWhenReady: Boolean, isPlaying: Boolean) {
         _slots.update { cur ->
             val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(playWhenReady = playWhenReady, isPlaying = isPlaying))
+            // U06: Clamp isPlaying so ended/error/idle/buffering slots never report active playback.
+            val clampedPlaying = playWhenReady && isPlaying && prev.status == SlotPlaybackStatus.READY
+            cur + (slotId to prev.copy(playWhenReady = playWhenReady, isPlaying = clampedPlaying))
         }
         snapshotListeners().forEach { it.onPlayWhenReadyChanged(slotId, playWhenReady) }
+        notifyPlaybackActivityChanged()
     }
 
     fun updateSlotVideoFormat(
@@ -438,7 +676,13 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         snapshotListeners().forEach { it.onExternalPlaybackCommand(slotId, wantPlay) }
     }
 
+    fun notifySeekCompleted(slotId: Int, confirmedPositionMs: Long) {
+        snapshotListeners().forEach { it.onSeekCompleted(slotId, confirmedPositionMs) }
+    }
+
     fun notifyStreamEnded(slotId: Int) {
+        // U06: Keep playWhenReady untouched (preserving SinglePlaybackRecoveryDelegate.kt:838) while
+        // clearing isPlaying via ENDED status and notifying playback activity observers immediately.
         updateSlotPlaybackStatus(
             slotId = slotId,
             status = SlotPlaybackStatus.ENDED,
@@ -446,6 +690,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
             isBuffering = false,
             isConnecting = false,
         )
+        notifyPlaybackActivityChanged()
         snapshotListeners().forEach { it.onStreamEnded(slotId) }
     }
 
@@ -504,9 +749,11 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         isBehindLiveWindow, isUnrecognizedFormat, isAudioDecoderError, isDecoderFailure,
         isCodecResourceExhausted, retryAfterHeader, false)
 
-    fun emitUnsupportedDrm(slotId: Int, message: String) =
+    fun emitUnsupportedDrm(slotId: Int, message: String) {
+        releaseCapacityLease(slotId)
         publishSlotError(slotId, PlaybackErrorCode.UNAVAILABLE, message, null, null,
             false, false, false, false, false, null, true)
+    }
 
     private fun publishSlotError(
         slotId: Int,
@@ -1030,6 +1277,29 @@ object AppleModelBuilders {
         start = (end - cap).coerceAtLeast(0)
         return visible.subList(start, end)
     }
+
+    /** U04: Provider-independent track handoff matcher shared between AVPlayer, VLCKit, and libmpv. */
+    fun matchHandoffTrack(
+        languageTag: String,
+        role: String,
+        title: String,
+        channelCount: Int,
+        isForced: Boolean,
+        isSdh: Boolean,
+        isExplicitOff: Boolean,
+        candidates: List<MediaTrackOption>,
+    ): String? = VodTrackMatcher.matchHandoffTrack(
+        descriptor = TrackHandoffDescriptor(
+            languageTag = languageTag,
+            role = role,
+            title = title,
+            channelCount = channelCount,
+            isForced = isForced,
+            isSdh = isSdh,
+            isExplicitOff = isExplicitOff,
+        ),
+        candidates = candidates,
+    )
 
     /** Delegates Plex track->stream matching to shared KMP PlexTrackMatcher to avoid Swift duplication. */
     fun matchPlexStream(

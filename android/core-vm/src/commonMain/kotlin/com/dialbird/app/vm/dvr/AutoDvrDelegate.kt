@@ -2,25 +2,50 @@ package com.dialbird.app.vm.dvr
 
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.recording.AutoDvrReconcileDecision
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
+import com.dialbird.app.recording.AutoDvrSchedulePlan
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
 
+/**
+ * Immutable explanation entry surfaced for Auto-DVR rule preview/diagnostics (`D02` / `D07`) showing
+ * why candidates were skipped (`DISMISSED_BY_USER`, `CAPACITY_CONFLICT`, `PARENTAL_BLOCKED`,
+ * `T01_GUIDE_HELD`, etc.), retimed after a guide shift, or flagged as a conflict.
+ */
+data class AutoDvrRuleExplanation(
+    val ruleId: String,
+    val channelId: String,
+    val title: String,
+    val startMs: Long,
+    val endMs: Long,
+    val kind: String,
+    val reason: String,
+    val detail: String = "",
+)
+
 /** Auto-DVR rule management and EPG rule evaluation. */
 internal class AutoDvrDelegate(
     private val ctx: DvrSharedContext,
+    private val rescheduleRetimedRecording: (suspend (Recording) -> Unit)? = null,
 ) {
     private sealed interface SaveRecurringOutcome {
         data object Saved : SaveRecurringOutcome
@@ -31,6 +56,10 @@ internal class AutoDvrDelegate(
 
     @Volatile
     private var autoDvrEvalJob: Job? = null
+    private val evalMutex = Mutex()
+    private val _ruleExplanations = MutableStateFlow<List<AutoDvrRuleExplanation>>(emptyList())
+    /** D02 / D07: Latest structured Auto-DVR skip, retime, and conflict explanations. */
+    val ruleExplanations: StateFlow<List<AutoDvrRuleExplanation>> = _ruleExplanations.asStateFlow()
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     fun cancelEvaluation() {
@@ -271,21 +300,23 @@ internal class AutoDvrDelegate(
         if (AutoDvrRuleTypes.normalize(old.ruleType) != AutoDvrRuleTypes.RECURRING) return
         // An evaluation that already read the old rule would book it again.
         autoDvrEvalJob?.cancelAndJoin()
-        val keep = edited != null && !edited.enabled && edited.ruleType == old.ruleType &&
-            edited.channelId == old.channelId && edited.recurrenceRule == old.recurrenceRule &&
-            edited.recurrenceStartMinutes == old.recurrenceStartMinutes &&
-            edited.recurrenceDurationMinutes == old.recurrenceDurationMinutes
-        for (booking in ctx.db.recordingDao().getAll()) {
-            if (booking.status != Recording.SCHEDULED || booking.channelId != old.channelId) continue
-            if (old.id.isBlank() || booking.autoRuleId != old.id) continue
-            if (keep) {
-                val title = edited.label.ifBlank { edited.matchQuery }.ifBlank { booking.channelTitle }
-                if (title != booking.title) ctx.db.recordingDao().updateScheduledTitle(booking.id, title)
-                continue
-            }
-            val result = ctx.platform.removeRecording(booking, forceRemoveRowOnly = false)
-            if (result is com.dialbird.app.recording.RecordingRemoveResult.Removed) {
-                ctx.db.recordingDao().deleteRuleDismissal(booking.id, old.id)
+        evalMutex.withLock {
+            val keep = edited != null && !edited.enabled && edited.ruleType == old.ruleType &&
+                edited.channelId == old.channelId && edited.recurrenceRule == old.recurrenceRule &&
+                edited.recurrenceStartMinutes == old.recurrenceStartMinutes &&
+                edited.recurrenceDurationMinutes == old.recurrenceDurationMinutes
+            for (booking in ctx.db.recordingDao().getAll()) {
+                if (booking.status != Recording.SCHEDULED || booking.channelId != old.channelId) continue
+                if (old.id.isBlank() || booking.autoRuleId != old.id) continue
+                if (keep) {
+                    val title = edited.label.ifBlank { edited.matchQuery }.ifBlank { booking.channelTitle }
+                    if (title != booking.title) ctx.db.recordingDao().updateScheduledTitle(booking.id, title)
+                    continue
+                }
+                val result = ctx.platform.removeRecording(booking, forceRemoveRowOnly = false)
+                if (result is com.dialbird.app.recording.RecordingRemoveResult.Removed) {
+                    ctx.db.recordingDao().deleteRuleDismissal(booking.id, old.id)
+                }
             }
         }
     }
@@ -398,104 +429,273 @@ internal class AutoDvrDelegate(
 
     fun evaluateAutoDvrRules() {
         autoDvrEvalJob?.cancel()
-        if (!ControllerAccessPolicy.allowsDvrMutation(ctx.ui.value)) {
+        if (!ctx.ui.value.enabledModules.effectiveDvr) {
             autoDvrEvalJob = null
+            _ruleExplanations.value = emptyList()
             return
         }
         autoDvrEvalJob = ctx.launchDvr(ctx.ioDispatcher, silent = true) {
-            if (!ControllerAccessPolicy.allowsDvrMutation(ctx.ui.value)) return@launchDvr
-            val rules = ctx.db.autoDvrRuleDao().getEnabled()
-            if (rules.isEmpty()) return@launchDvr
-            val state = ctx.ui.value
-            if (!ControllerAccessPolicy.allowsDvrMutation(state)) return@launchDvr
-            val nowSec = ctx.nowMs() / 1000L
-            val channels = state.allEnabledChannels.ifEmpty { ctx.db.channelDao().getAllEnabledChannels() }
-            if (channels.isEmpty()) return@launchDvr
+            evalMutex.withLock {
+                if (!ctx.ui.value.enabledModules.effectiveDvr) {
+                    _ruleExplanations.value = emptyList()
+                    return@withLock
+                }
+                val state = ctx.ui.value
+                val nowSec = ctx.nowMs() / 1000L
+                val unratedScheduled = ctx.db.recordingDao().pending().filter {
+                    it.status == Recording.SCHEDULED && it.contentRating.isBlank() && it.endMs > nowSec * 1000L
+                }
+                val canMutate = ControllerAccessPolicy.allowsDvrMutation(ctx.ui.value)
+                val rules = if (canMutate) ctx.db.autoDvrRuleDao().getEnabled() else emptyList()
+                if (unratedScheduled.isEmpty() && rules.isEmpty()) {
+                    if (canMutate && rules.isEmpty()) _ruleExplanations.value = emptyList()
+                    return@withLock
+                }
+                val channels = state.allEnabledChannels.ifEmpty { ctx.db.channelDao().getAllEnabledChannels() }
+                if (channels.isEmpty()) return@withLock
 
-            val allSourcesById = state.sources.associateBy { it.id }
-            val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
-            val chPrefs = state.channelPrefs
-            val maxSrcOff = sourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
-            val maxChOff = (chPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0) +
-                (channels.maxOfOrNull { abs(it.tvgShiftMinutes) } ?: 0)
-            val padSec = ((maxSrcOff + maxChOff).coerceAtMost(24 * 60)) * 60L
-            val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
+                val allSourcesById = state.sources.associateBy { it.id }
+                val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
+                val chPrefs = state.channelPrefs
+                val effectiveGuideIds = ctx.host.ensureEffectiveGuideIds(
+                    if (state.allEnabledChannels.isEmpty()) state.copy(allEnabledChannels = channels) else state,
+                )
 
-            val teamAliases = HashMap<String, List<String>>()
-            for (team in ctx.db.myTeamDao().getAll()) {
-                val aliases = runCatching { prefJson.decodeFromString<List<String>>(team.aliasesJson) }
-                    .getOrDefault(emptyList())
-                val allNames = (listOf(team.displayName, team.shortName) + aliases)
-                    .map { it.trim() }
-                    .filter { it.length >= 2 }
-                    .distinct()
-                if (allNames.isNotEmpty()) {
-                    teamAliases[team.displayName.trim().lowercase()] = allNames
-                    if (team.shortName.isNotBlank()) {
-                        teamAliases[team.shortName.trim().lowercase()] = allNames
+                // D07: Backfill scheduled recording ratings UNCONDITIONALLY on EPG refresh
+                // (even when rules.isEmpty() or parental controls are locked).
+                if (unratedScheduled.isNotEmpty()) {
+                    AutoDvrRuleEvaluator.backfillScheduledRatingsInDb(
+                        db = ctx.db,
+                        channels = channels,
+                        nowSec = nowSec,
+                        channelPrefs = chPrefs,
+                        sourcesById = allSourcesById,
+                        effectiveGuideIds = effectiveGuideIds,
+                        existingRecordings = unratedScheduled,
+                    )
+                }
+
+                if (!ControllerAccessPolicy.allowsDvrMutation(ctx.ui.value) || rules.isEmpty()) {
+                    if (rules.isEmpty() && ControllerAccessPolicy.allowsDvrMutation(ctx.ui.value)) {
+                        _ruleExplanations.value = emptyList()
                     }
-                    teamAliases[team.teamKey.trim().lowercase()] = allNames
+                    return@withLock
                 }
-            }
-            val effectiveGuideIds = ctx.host.ensureEffectiveGuideIds(
-                if (state.allEnabledChannels.isEmpty()) state.copy(allEnabledChannels = channels) else state,
-            )
-            val (shiftedPrograms, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
-                db = ctx.db,
-                rules = rules,
-                channels = channels,
-                channelPrefs = chPrefs,
-                allSourcesById = allSourcesById,
-                enabledSourcesById = sourcesById,
-                teamAliasesByQuery = teamAliases,
-                windowStartSec = nowSec - padSec,
-                windowEndSec = windowEndSec + padSec,
-                effectiveGuideIds = effectiveGuideIds,
-            )
 
-            try {
-                ctx.db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L)
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-            }
-            val existingRecordings = ctx.db.recordingDao().getAllIncludingDismissed()
-            val matchedGames = buildList {
-                addAll(state.games)
-                addAll(state.providerEvents)
-                for (team in state.myTeams) {
-                    team.liveGame?.let(::add)
-                    team.nextGame?.let(::add)
-                    addAll(team.upcoming14d)
+                val maxSrcOff = sourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
+                val maxChOff = (chPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0) +
+                    (channels.maxOfOrNull { abs(it.tvgShiftMinutes) } ?: 0)
+                val padSec = ((maxSrcOff + maxChOff).coerceAtMost(24 * 60)) * 60L
+                val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
+
+                val teamAliases = HashMap<String, List<String>>()
+                for (team in ctx.db.myTeamDao().getAll()) {
+                    val aliases = runCatching { prefJson.decodeFromString<List<String>>(team.aliasesJson) }
+                        .getOrDefault(emptyList())
+                    val allNames = (listOf(team.displayName, team.shortName) + aliases)
+                        .map { it.trim() }
+                        .filter { it.length >= 2 }
+                        .distinct()
+                    if (allNames.isNotEmpty()) {
+                        teamAliases[team.displayName.trim().lowercase()] = allNames
+                        if (team.shortName.isNotBlank()) {
+                            teamAliases[team.shortName.trim().lowercase()] = allNames
+                        }
+                        teamAliases[team.teamKey.trim().lowercase()] = allNames
+                    }
                 }
-            }.distinctBy { it.gameId }
+                val (shiftedPrograms, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
+                    db = ctx.db,
+                    rules = rules,
+                    channels = channels,
+                    channelPrefs = chPrefs,
+                    allSourcesById = allSourcesById,
+                    enabledSourcesById = sourcesById,
+                    teamAliasesByQuery = teamAliases,
+                    windowStartSec = nowSec - padSec,
+                    windowEndSec = windowEndSec + padSec,
+                    effectiveGuideIds = effectiveGuideIds,
+                )
 
-            AutoDvrRuleEvaluator.evaluateAndSchedule(
-                guideDb = ctx.db,
-                rules = rules,
-                upcomingPrograms = shiftedPrograms,
-                channels = channels,
-                existingRecordings = existingRecordings,
-                nowSec = nowSec,
-                maxPerRule = 5,
-                matchedGames = matchedGames,
-                channelPrefs = chPrefs,
-                parentAllows = { ch ->
+                try {
+                    ctx.db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                }
+                val existingRecordings = ctx.db.recordingDao().getAllIncludingDismissed()
+                val matchedGames = buildList {
+                    addAll(state.games)
+                    addAll(state.providerEvents)
+                    for (team in state.myTeams) {
+                        team.liveGame?.let(::add)
+                        team.nextGame?.let(::add)
+                        addAll(team.upcoming14d)
+                    }
+                }.distinctBy { it.gameId }
+
+                val heldSourceIds = ctx.ui.value.guideHealthBySource.entries
+                    .filter { it.value.hasHeldGuideFeed }
+                    .mapTo(HashSet()) { it.key }
+                val parentAllowsFn: (com.dialbird.app.data.db.ChannelEntity) -> Boolean = { ch ->
                     val latest = ctx.ui.value
                     ControllerAccessPolicy.allowsDvrMutation(latest) && ctx.channelAllowedForState(ch, latest)
-                },
-                parentAllowsProgram = { _, prog ->
-                    com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(
+                }
+                val parentAllowsProgramFn: (com.dialbird.app.data.db.ChannelEntity, com.dialbird.app.data.db.EpgProgramEntity) -> Boolean = { _, prog ->
+                    ParentalGate.allowsEpgProgramRating(
                         prog.contentRating,
                         ctx.ui.value.effectiveParentRules,
                     )
-                },
-                teamAliasesByQuery = teamAliases,
-                winningSourceByChannelId = winningSourceByChannelId,
-                persistedRules = rules.toSet(),
-                scheduleWithTrimsFn = ctx.platform::scheduleAutoDvrRecording,
-                effectiveGuideIds = effectiveGuideIds,
+                }
+                val parentAllowsRatingFn: (String?) -> Boolean = { rating ->
+                    ParentalGate.allowsEpgProgramRating(rating, ctx.ui.value.effectiveParentRules)
+                }
+
+                // D02 / D07: Compute rule preview explanations (skipped, retimed, conflict) before execution.
+                val plan = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+                    rules = rules,
+                    upcomingPrograms = shiftedPrograms,
+                    channels = channels,
+                    existingRecordings = existingRecordings,
+                    nowSec = nowSec,
+                    maxPerRule = 5,
+                    matchedGames = matchedGames,
+                    channelPrefs = chPrefs,
+                    parentAllows = parentAllowsFn,
+                    teamAliasesByQuery = teamAliases,
+                    winningSourceByChannelId = winningSourceByChannelId,
+                    parentAllowsProgram = parentAllowsProgramFn,
+                    effectiveGuideIds = effectiveGuideIds,
+                    heldSourceIds = heldSourceIds,
+                    parentAllowsRating = parentAllowsRatingFn,
+                )
+                _ruleExplanations.value = buildRuleExplanations(plan, existingRecordings.associateBy { it.id })
+
+                AutoDvrRuleEvaluator.evaluateAndSchedule(
+                    guideDb = ctx.db,
+                    rules = rules,
+                    upcomingPrograms = shiftedPrograms,
+                    channels = channels,
+                    existingRecordings = existingRecordings,
+                    nowSec = nowSec,
+                    maxPerRule = 5,
+                    matchedGames = matchedGames,
+                    channelPrefs = chPrefs,
+                    parentAllows = parentAllowsFn,
+                    parentAllowsProgram = parentAllowsProgramFn,
+                    teamAliasesByQuery = teamAliases,
+                    winningSourceByChannelId = winningSourceByChannelId,
+                    persistedRules = rules.toSet(),
+                    scheduleWithTrimsFn = ctx.platform::scheduleAutoDvrRecording,
+                    effectiveGuideIds = effectiveGuideIds,
+                    heldSourceIds = heldSourceIds,
+                    parentAllowsRating = parentAllowsRatingFn,
+                    retimeFn = ::applyRetimeDecision,
+                )
+            }
+        }
+    }
+
+    /**
+     * D07: Applies a guide-shift retime decision to a rule-owned scheduled recording (guarded by
+     * `status='Scheduled' AND userOverridden=0`) and reschedules its platform alarm/task.
+     */
+    private suspend fun applyRetimeDecision(decision: AutoDvrReconcileDecision.Retime) {
+        val updatedRecording = ctx.db.runInWriteTransaction {
+            val existing = ctx.db.recordingDao().find(decision.recordingId) ?: return@runInWriteTransaction null
+            if (existing.status != Recording.SCHEDULED || existing.userOverridden) {
+                return@runInWriteTransaction null
+            }
+            if (decision.newStartMs != existing.startMs) {
+                ctx.db.recordingDao().deleteDismissedAtSlot(existing.channelId, decision.newStartMs)
+                val slotOccupant = ctx.db.recordingDao().findBySlot(existing.channelId, decision.newStartMs)
+                if (slotOccupant != null && slotOccupant.id != existing.id) {
+                    return@runInWriteTransaction null
+                }
+            }
+            val updatedRows = ctx.db.recordingDao().updateScheduledWindow(
+                id = decision.recordingId,
+                startTimeMs = decision.newStartMs,
+                endTimeMs = decision.newEndMs,
+                title = decision.newTitle,
+                programUid = decision.programUid,
+            )
+            if (updatedRows > 0) ctx.db.recordingDao().find(decision.recordingId) else null
+        } ?: return
+
+        val windowChanged = decision.newStartMs != decision.oldStartMs || decision.newEndMs != decision.oldEndMs
+        if (!windowChanged) return
+        val customRescheduler = rescheduleRetimedRecording
+        if (customRescheduler != null) {
+            customRescheduler(updatedRecording)
+        } else {
+            val rawStartMs = (updatedRecording.startMs + updatedRecording.prePaddingMinutes * 60_000L)
+                .coerceAtMost(updatedRecording.endMs)
+            val rawEndMs = (updatedRecording.endMs - updatedRecording.postPaddingMinutes * 60_000L)
+                .coerceAtLeast(rawStartMs)
+            runSuspendCatching {
+                ctx.platform.scheduleAutoDvrRecording(
+                    updatedRecording.copy(startMs = rawStartMs, endMs = rawEndMs),
+                    updatedRecording.prePaddingMinutes,
+                    updatedRecording.postPaddingMinutes,
+                    emptyList(),
+                )
+            }
+        }
+    }
+
+    private fun buildRuleExplanations(
+        plan: AutoDvrSchedulePlan,
+        existingById: Map<String, Recording>,
+    ): List<AutoDvrRuleExplanation> {
+        val out = ArrayList<AutoDvrRuleExplanation>(
+            plan.skippedCandidates.size + plan.retimeDecisions.size + plan.decisions.size,
+        )
+        for (skip in plan.skippedCandidates) {
+            out.add(
+                AutoDvrRuleExplanation(
+                    ruleId = skip.ruleId,
+                    channelId = skip.channelId,
+                    title = skip.title,
+                    startMs = skip.startMs,
+                    endMs = skip.endMs,
+                    kind = "SKIPPED",
+                    reason = skip.reason.name,
+                    detail = skip.detail,
+                ),
             )
         }
+        for (retime in plan.retimeDecisions) {
+            val channelId = existingById[retime.recordingId]?.channelId.orEmpty()
+            out.add(
+                AutoDvrRuleExplanation(
+                    ruleId = retime.ruleId,
+                    channelId = channelId,
+                    title = retime.newTitle,
+                    startMs = retime.newStartMs,
+                    endMs = retime.newEndMs,
+                    kind = "RETIMED",
+                    reason = "GUIDE_SHIFT_RETIMED",
+                    detail = "Retimed from ${retime.oldStartMs}..${retime.oldEndMs} to ${retime.newStartMs}..${retime.newEndMs}",
+                ),
+            )
+        }
+        for (decision in plan.decisions) {
+            if (decision is AutoDvrReconcileDecision.Conflict) {
+                out.add(
+                    AutoDvrRuleExplanation(
+                        ruleId = decision.ruleId,
+                        channelId = "",
+                        title = decision.title,
+                        startMs = 0L,
+                        endMs = 0L,
+                        kind = "CONFLICT",
+                        reason = "CONFLICT",
+                        detail = decision.reason,
+                    ),
+                )
+            }
+        }
+        return out
     }
 }

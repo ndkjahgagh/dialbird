@@ -83,8 +83,13 @@ internal class DeepLinkCoordinator(
     var deepLinkHeldByStartupHydration: Boolean = false
     private var awaitingCatalog: PendingDeepLink? = null
 
-    fun handleReminderDeepLink(reminderId: String, channelId: String, gameId: String = "") {
-        store.reminders.acknowledgeFromDeepLink(reminderId)
+    fun handleReminderDeepLink(
+        reminderId: String,
+        channelId: String,
+        gameId: String = "",
+        expectedTriggerEpochSec: Long? = null,
+    ) {
+        store.reminders.acknowledgeFromDeepLink(reminderId, expectedTriggerEpochSec)
         if (channelId.isNotBlank()) {
             pendingDeepLink = PendingDeepLink.Channel(
                 channelId = channelId,

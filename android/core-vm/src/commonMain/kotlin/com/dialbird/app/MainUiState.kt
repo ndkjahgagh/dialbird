@@ -26,14 +26,17 @@ import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.DispatcharrPendingBookingEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.GroupPrefEntity
+import com.dialbird.app.data.db.LocalMediaTrackEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
@@ -82,6 +85,10 @@ import com.dialbird.app.sports.LiveScoreAlert
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.vm.dvr.AutoDvrRuleExplanation
+import com.dialbird.app.vm.localmedia.LocalMediaUiState
+import com.dialbird.app.vm.plex.PlexOfflineAlternatePrompt
+import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
 import com.dialbird.app.vod.IntroDbSegment
 import kotlin.concurrent.Volatile
 import com.dialbird.app.vod.VodCatalogItem
@@ -109,6 +116,7 @@ enum class OnboardingStepKind {
 fun resolveOnboardingSteps(modules: EnabledAppModules): List<OnboardingStepKind> = buildList {
     add(OnboardingStepKind.WELCOME)
     add(OnboardingStepKind.MODULES)
+    if (modules.isLocalMediaOnly) return@buildList
     if (modules.effectiveSports) {
         add(OnboardingStepKind.MARKETS)
         add(OnboardingStepKind.LEAGUES)
@@ -210,6 +218,40 @@ sealed interface ActivePlaybackTarget {
         val nextEpisode: PlexMediaItem? = null,
         val episodeQueue: List<PlexMediaItem> = emptyList(),
     ) : ActivePlaybackTarget
+
+    data class LocalMediaItem(
+        val editionId: String,
+        val rootId: String,
+        val title: String,
+        val cutLabel: String = "",
+        val partAssetIds: List<String> = emptyList(),
+        val activePartIndex: Int = 0,
+        val partAccessRefs: List<String> = emptyList(),
+        val durationMs: Long = 0L,
+        val externalSubtitles: List<LocalMediaTrackEntity> = emptyList(),
+    ) : ActivePlaybackTarget
+}
+
+/** Personalization store health surfaced when watchlist or followed-programme JSON is corrupt (S01). */
+data class PersonalizationHealthState(
+    val watchlistDamaged: Boolean = false,
+    val watchlistRecoverableCount: Int = 0,
+    val followedDamaged: Boolean = false,
+    val followedRecoverableCount: Int = 0,
+    val message: String = "",
+) {
+    val hasDamage: Boolean get() = watchlistDamaged || followedDamaged
+}
+
+/** Actionable Plex offline outbox status surfaced for conflict / blocked resolution (S03/S04/P03). */
+data class OutboxSyncStatus(
+    val pendingCount: Int = 0,
+    val conflictCount: Int = 0,
+    val blockedCount: Int = 0,
+    val conflicts: List<PlexOfflineProgressOutboxEntity> = emptyList(),
+    val blocked: List<PlexOfflineProgressOutboxEntity> = emptyList(),
+) {
+    val hasUnresolved: Boolean get() = conflictCount > 0 || blockedCount > 0
 }
 
 data class EpgSearchResult(
@@ -572,6 +614,7 @@ data class JellyfinUiState(
     val enabled: Boolean = false,
     val isConfigured: Boolean = false,
     val sessionRevision: Int = 0,
+    val serverId: String = "",
     val serverUrl: String = "",
     val serverName: String = "",
     val username: String = "",
@@ -919,6 +962,15 @@ data class MainUiState(
     /** v3.6.0: Session-scoped live libmpv picture adjustments & compare-original toggle. */
     val pictureAdjustments: com.dialbird.app.player.PictureAdjustments = com.dialbird.app.player.PictureAdjustments.DEFAULT,
     val pictureCompareOriginal: Boolean = false,
+    val localMedia: LocalMediaUiState = LocalMediaUiState(),
+    val unifiedWorkCopyGroups: List<UnifiedWorkCopyGroup> = emptyList(),
+    val pendingPlexOfflineAlternatePrompt: PlexOfflineAlternatePrompt? = null,
+    val pendingDispatcharrBookings: List<DispatcharrPendingBookingEntity> = emptyList(),
+    val autoDvrRuleExplanations: List<AutoDvrRuleExplanation> = emptyList(),
+    val personalizationHealth: PersonalizationHealthState = PersonalizationHealthState(),
+    val outboxSyncStatus: OutboxSyncStatus = OutboxSyncStatus(),
+    val backgroundPipEndedRevision: Int = 0,
+    val waitingForPreviousTuner: Boolean = false,
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 

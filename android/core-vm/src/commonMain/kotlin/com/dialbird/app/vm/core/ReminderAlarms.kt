@@ -37,6 +37,13 @@ interface ReminderStore {
     suspend fun getById(reminderId: String): ReminderEntity?
     suspend fun upsert(reminder: ReminderEntity)
     suspend fun markFired(reminderId: String)
+    /** Guarded acknowledgement: marks fired only if the stored reminder is unfired and matches [expectedTriggerEpochSec] (D06). */
+    suspend fun markFiredIfTriggerMatches(reminderId: String, expectedTriggerEpochSec: Long): Int {
+        val current = getById(reminderId) ?: return 0
+        if (current.fired || current.triggerEpochSec != expectedTriggerEpochSec) return 0
+        markFired(reminderId)
+        return 1
+    }
     suspend fun deleteById(reminderId: String)
     suspend fun channelById(channelId: String): ChannelEntity?
     suspend fun customGroupFor(channelId: String): String?

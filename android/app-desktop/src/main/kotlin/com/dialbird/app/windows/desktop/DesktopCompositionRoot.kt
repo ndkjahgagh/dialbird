@@ -405,7 +405,12 @@ internal class DesktopAppServices(
             store: DialbirdStore?,
             reminder: ReminderEntity,
         ): Long {
-            store?.handleReminderDeepLink(reminder.reminderId, reminder.channelId, reminder.gameId)
+            store?.handleReminderDeepLink(
+                reminderId = reminder.reminderId,
+                channelId = reminder.channelId,
+                gameId = reminder.gameId,
+                expectedTriggerEpochSec = reminder.triggerEpochSec,
+            )
             return reminder.triggerEpochSec
         }
 

@@ -1394,12 +1394,41 @@ internal class CatalogProjectionCoordinator(
                 if (!verified) store.plexController.onParentAccessRevoked()
             }
         }
+        observed += store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+            store.localMediaController.state.collect { localState ->
+                store.uiStateHolder.update { cur ->
+                    if (cur.localMedia == localState) cur else cur.copy(localMedia = localState)
+                }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+            store.hostLifecycle.backgroundPipEndedRevision.collect { rev ->
+                store.uiStateHolder.update { cur ->
+                    if (cur.backgroundPipEndedRevision == rev) cur else cur.copy(backgroundPipEndedRevision = rev)
+                }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+            store.dvr.pendingDispatcharrBookings.collect { bookings ->
+                store.uiStateHolder.update { cur ->
+                    if (cur.pendingDispatcharrBookings == bookings) cur else cur.copy(pendingDispatcharrBookings = bookings)
+                }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+            store.dvr.autoDvrRuleExplanations.collect { explanations ->
+                store.uiStateHolder.update { cur ->
+                    if (cur.autoDvrRuleExplanations == explanations) cur else cur.copy(autoDvrRuleExplanations = explanations)
+                }
+            }
+        }
         observed += store.jobs.launchTracked(store.parentScope) {
             data class PlexSessionKey(
                 val locked: Boolean,
                 val homeUserUuid: String,
                 val serverMachineId: String,
                 val configured: Boolean,
+                val jellyfinServerId: String,
                 val jellyfinServer: String,
                 val jellyfinUser: String,
                 val jellyfinConfigured: Boolean,
@@ -1412,6 +1441,7 @@ internal class CatalogProjectionCoordinator(
                         it.plex.activeHomeUserUuid,
                         it.plex.serverMachineId,
                         it.plex.isConfigured,
+                        it.jellyfin.serverId,
                         it.jellyfin.serverUrl,
                         it.jellyfin.userId,
                         it.jellyfin.isConfigured,
@@ -1989,6 +2019,13 @@ internal class CatalogProjectionCoordinator(
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clean = customTvgId.trim()
         updateChannelPrefAsync(channelId) { it.copy(customEpgTvgId = clean) }
+        val editedSourceId = (rawEnabledChannelsById[channelId]
+            ?: enabledChannelsById[channelId]
+            ?: store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == channelId })
+            ?.sourceId
+        if (!editedSourceId.isNullOrBlank()) {
+            store.sync.resetGuideBaselinesForSource(editedSourceId)
+        }
         store.sports.invalidateMatchCache()
         store.uiStateHolder.update { it.copy(guideMappingRevision = it.guideMappingRevision + 1) }
         store.showToast(

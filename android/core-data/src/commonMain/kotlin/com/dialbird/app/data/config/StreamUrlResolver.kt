@@ -1370,7 +1370,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         catchupCorrectionMinutes: Int? = null,
         xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest? {
-        if (!channel.hasCatchup || nowEpochSec <= 60L) return null
+        if (!channel.hasCatchup || channel.catchupDisabled || nowEpochSec <= 60L) return null
         if (source?.sourceType == SourceType.STALKER.name && channel.catchupSource.isBlank()) return null
 
         val maxLookbackSec = if (channel.catchupDays > 0) {

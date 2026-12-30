@@ -175,6 +175,8 @@ internal class ParentalSessionCoordinator(
                     !(effRules.restricted && effRules.lockReplays) &&
                     ParentalGate.allowsVodCategory(target.item.librarySectionTitle, effRules, contentRating = store.singlePlayback.plexParentalRating(target.item, st)) &&
                     ProfileController.allowsVodCategory(target.item.librarySectionTitle, profile)
+            is ActivePlaybackTarget.LocalMediaItem ->
+                !(effRules.restricted && effRules.lockReplays)
         }
     }
 

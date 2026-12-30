@@ -47,10 +47,13 @@ internal suspend fun DialbirdDatabase.removeObsoleteRecordingProgress(item: Reco
         if (item.status == Recording.SCHEDULED && recordingDao().find(item.id)?.status == Recording.PARTIAL) {
             return@runInWriteTransaction null
         }
-        val key = PlaybackProgressEntity.buildKey("recording", item.id)
+        val rawKey = PlaybackProgressEntity.buildKey("recording", item.id)
+        val canonicalId = SmbSharedDvrIndex.canonicalId(item.id)
+        val canonicalKey = PlaybackProgressEntity.buildKey("recording", canonicalId)
+        val keys = if (canonicalKey == rawKey) listOf(rawKey) else listOf(rawKey, canonicalKey)
         val dao = playbackProgressDao()
-        val previous = dao.getAllAcrossProfiles().filter { it.itemKey == key }
-        dao.deleteByKeyAllProfiles(key)
+        val previous = dao.getByKeysAllProfiles(keys)
+        dao.deleteByKeysAllProfiles(keys)
         previous
     }
 
@@ -249,7 +252,7 @@ internal class LocalDvrDelegate(
                 if (targetId != null && pendingRemovals.isNotEmpty()) {
                     for (entry in pendingRemovals) {
                         if (entry.targetId != targetId) continue
-                        excludedRemovalIds.add(entry.recordingId)
+                        excludedRemovalIds.add(SmbSharedDvrIndex.canonicalId(entry.recordingId))
                         val removed = runCatching {
                             SmbSharedDvrIndex.removeRecording(smbCfg, entry.recordingId, subdirOverride = entry.subdir)
                         }.getOrDefault(false)
@@ -264,31 +267,36 @@ internal class LocalDvrDelegate(
                     return@launchDvr
                 }
                 val local = ctx.db.recordingDao().getAll()
-                val localById = local.associateBy { it.id }
-                val deletingLocalIds = local.filter { it.status == Recording.DELETING }.mapTo(HashSet()) { it.id }
+                val localByCanonicalId = local.associateBy { SmbSharedDvrIndex.canonicalId(it.id) }
+                val deletingLocalIds = local
+                    .filter { it.status == Recording.DELETING }
+                    .mapTo(HashSet()) { SmbSharedDvrIndex.canonicalId(it.id) }
+                fun isExcludedOrDeleting(rawId: String): Boolean {
+                    val cid = SmbSharedDvrIndex.canonicalId(rawId)
+                    return cid in excludedRemovalIds ||
+                        cid in deletingLocalIds ||
+                        ctx.platform.isRecordingDeleting(rawId) ||
+                        (cid != rawId && ctx.platform.isRecordingDeleting(cid))
+                }
                 val effectiveIndex = index.copy(
-                    entries = index.entries.filterNot {
-                        it.id in excludedRemovalIds ||
-                            it.id in deletingLocalIds ||
-                            ctx.platform.isRecordingDeleting(it.id)
-                    },
+                    entries = index.entries.filterNot { isExcludedOrDeleting(it.id) },
                 )
                 val upserts = SmbSharedDvrIndex.planRemoteUpserts(
                     localRecordings = local,
                     index = effectiveIndex,
                     subdir = smbCfg.subdir,
                     smbTargetId = targetId,
-                    isDeletingFn = { id ->
-                        id in excludedRemovalIds || id in deletingLocalIds || ctx.platform.isRecordingDeleting(id)
-                    },
+                    isDeletingFn = ::isExcludedOrDeleting,
                 )
-                val indexIds = effectiveIndex.entries.map { it.id }.toSet()
-                val indexById = effectiveIndex.entries.associateBy { it.id }
+                val remoteCanonicalIds = SmbSharedDvrIndex.canonicalEntryIds(effectiveIndex)
+                val indexByCanonicalId = effectiveIndex.entries.associateBy { SmbSharedDvrIndex.canonicalId(it.id) }
                 var mergedCount = 0
-                val staleDeletedProgress = ArrayList<PlaybackProgressEntity>()
+                // Phase 1 DB tx: apply remote upserts & corroborate smbTargetId ONLY.
+                // Never run SMB network probes inside a Room write transaction, and never delete
+                // unconfirmed omitted shared rows without explicit deletion or SMB NotFound proof (D03).
                 ctx.db.runInWriteTransaction {
                     for (rec in upserts) {
-                        if (ctx.platform.isRecordingDeleting(rec.id)) continue
+                        if (isExcludedOrDeleting(rec.id)) continue
                         if (ctx.db.recordingDao().find(rec.id)?.status == Recording.DELETING) continue
                         ctx.db.recordingDao().upsert(rec)
                         mergedCount++
@@ -297,7 +305,7 @@ internal class LocalDvrDelegate(
                         for (owned in local) {
                             val ownedRel = owned.smbRelativePath
                             if (owned.smbTargetId.isNullOrBlank() && !ownedRel.isNullOrBlank()) {
-                                val entry = indexById[owned.id] ?: continue
+                                val entry = indexByCanonicalId[SmbSharedDvrIndex.canonicalId(owned.id)] ?: continue
                                 val expectedRel = if (canonicalSubdir.isEmpty()) entry.fileName else "$canonicalSubdir\\${entry.fileName}"
                                 val ownedClean = SmbRecordingStorage.sanitizeRelativeFilePath(ownedRel)
                                 if (ownedClean != null && ownedClean.equals(expectedRel, ignoreCase = true)) {
@@ -305,80 +313,133 @@ internal class LocalDvrDelegate(
                                 }
                             }
                         }
-                        for (stale in local) {
-                            if (stale.sourceId != Recording.NAS_SHARED_SOURCE_ID) continue
-                            if (stale.smbTargetId != targetId) continue
-                            if (stale.status == Recording.DELETING || ctx.platform.isRecordingDeleting(stale.id)) continue
-                            val staleSubdir = stale.smbRelativePath
-                                ?.let(SmbRecordingStorage::sanitizeRelativeFilePath)
-                                ?.substringBeforeLast('\\', "")
-                                ?: continue
-                            if (!staleSubdir.equals(canonicalSubdir, ignoreCase = true)) continue
-                            if (stale.id !in indexIds) {
-                                if (ctx.db.recordingDao().deleteSharedIndexCacheRow(stale.id) > 0) {
-                                    val key = PlaybackProgressEntity.buildKey("recording", stale.id)
-                                    val progressDao = ctx.db.playbackProgressDao()
-                                    staleDeletedProgress.addAll(
-                                        progressDao.getAllAcrossProfiles().filter { it.itemKey == key },
-                                    )
-                                    progressDao.deleteByKeyAllProfiles(key)
-                                }
+                    }
+                }
+                if (targetId != null) {
+                    // Phase 2 (OUTSIDE any DB transaction): classify omitted shared rows and owned NAS rows.
+                    val confirmedDeletedSharedIds = ArrayList<String>()
+                    val omittedSharedToProbe = ArrayList<Pair<Recording, String>>()
+                    for (stale in local) {
+                        if (stale.sourceId != Recording.NAS_SHARED_SOURCE_ID) continue
+                        if (stale.smbTargetId != targetId) continue
+                        if (stale.status == Recording.DELETING || isExcludedOrDeleting(stale.id)) continue
+                        val staleRel = stale.smbRelativePath
+                            ?.let(SmbRecordingStorage::sanitizeRelativeFilePath)
+                            ?: continue
+                        val staleSubdir = staleRel.substringBeforeLast('\\', "")
+                        if (!staleSubdir.equals(canonicalSubdir, ignoreCase = true)) continue
+                        if (SmbSharedDvrIndex.canonicalId(stale.id) in remoteCanonicalIds) continue
+                        if (SmbSharedDvrIndex.isExplicitlyDeleted(effectiveIndex, stale.id)) {
+                            confirmedDeletedSharedIds.add(stale.id)
+                        } else {
+                            omittedSharedToProbe.add(stale to staleRel)
+                        }
+                    }
+                    var probesAttempted = 0
+                    var consecutiveUnreachable = 0
+                    for ((stale, staleRel) in omittedSharedToProbe) {
+                        if (probesAttempted >= MAX_OMITTED_SMB_PROBES ||
+                            consecutiveUnreachable >= MAX_CONSECUTIVE_UNREACHABLE_PROBES
+                        ) {
+                            break
+                        }
+                        probesAttempted++
+                        val probe = try {
+                            SmbRecordingStorage.recordingSizeResult(smbCfg, staleRel)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            SmbSizeResult.Unreachable
+                        }
+                        when (probe) {
+                            is SmbSizeResult.NotFound -> {
+                                consecutiveUnreachable = 0
+                                confirmedDeletedSharedIds.add(stale.id)
+                            }
+                            is SmbSizeResult.Found -> {
+                                // File still exists on NAS (e.g. capacity eviction at 500 with complete=false);
+                                // retain both the shared cache row and ALL profiles' playback progress!
+                                consecutiveUnreachable = 0
+                            }
+                            SmbSizeResult.Unreachable -> {
+                                consecutiveUnreachable++
                             }
                         }
                     }
-                }
-                for (row in staleDeletedProgress) {
-                    ctx.host.recordProgressDeleted(row.profileId, row.itemKey, row.updatedAtEpochMs)
-                }
-                if (targetId != null) {
-                    // M35: Reconcile owned NAS-only recordings that disappeared from the shared index
-                    // (e.g. deleted by a peer device). Probe SMB directly and delete ONLY on NotFound,
-                    // never on Unreachable or when local split parts exist.
+                    // M35 / D03: Reconcile owned NAS-only recordings omitted from the shared index.
+                    // Probe SMB outside any DB tx and delete ONLY on NotFound (never on Found or Unreachable).
                     val missingOwnedIds = ArrayList<String>()
+                    var ownedConsecutiveUnreachable = 0
                     for (owned in local) {
                         if (owned.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
                         if (owned.smbTargetId != targetId) continue
                         if (owned.status != Recording.COMPLETE && owned.status != Recording.PARTIAL) continue
-                        if (ctx.platform.isRecordingDeleting(owned.id)) continue
+                        if (isExcludedOrDeleting(owned.id)) continue
                         if (ctx.platform.isRecordingServiceRunning(owned.id)) continue
-                        if (owned.id in indexIds) continue
+                        if (SmbSharedDvrIndex.canonicalId(owned.id) in remoteCanonicalIds) continue
                         val ownedRel = owned.smbRelativePath
                             ?.let(SmbRecordingStorage::sanitizeRelativeFilePath)
                             ?: continue
                         val ownedSubdir = ownedRel.substringBeforeLast('\\', "")
                         if (!ownedSubdir.equals(canonicalSubdir, ignoreCase = true)) continue
                         if (ctx.platform.hasLocalMediaParts(owned)) continue
-                        val probe = runCatching { SmbRecordingStorage.recordingSizeResult(smbCfg, ownedRel) }.getOrNull()
-                        if (probe is SmbSizeResult.NotFound) {
-                            missingOwnedIds.add(owned.id)
+                        if (ownedConsecutiveUnreachable >= MAX_CONSECUTIVE_UNREACHABLE_PROBES) break
+                        val probe = try {
+                            SmbRecordingStorage.recordingSizeResult(smbCfg, ownedRel)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            SmbSizeResult.Unreachable
+                        }
+                        when (probe) {
+                            is SmbSizeResult.NotFound -> {
+                                ownedConsecutiveUnreachable = 0
+                                missingOwnedIds.add(owned.id)
+                            }
+                            is SmbSizeResult.Found -> ownedConsecutiveUnreachable = 0
+                            SmbSizeResult.Unreachable -> ownedConsecutiveUnreachable++
                         }
                     }
-                    if (missingOwnedIds.isNotEmpty()) {
-                        val missingDeletedProgress = ArrayList<PlaybackProgressEntity>()
+                    // Phase 3 DB tx: delete confirmed removed rows + single batched cross-profile progress cleanup.
+                    if (confirmedDeletedSharedIds.isNotEmpty() || missingOwnedIds.isNotEmpty()) {
+                        val actuallyDeletedKeys = ArrayList<String>(confirmedDeletedSharedIds.size + missingOwnedIds.size)
+                        val confirmedDeletedProgress = ArrayList<PlaybackProgressEntity>()
                         ctx.db.runInWriteTransaction {
-                            for (missingId in missingOwnedIds) {
-                                if (ctx.platform.isRecordingDeleting(missingId)) continue
-                                if (ctx.platform.isRecordingServiceRunning(missingId)) continue
-                                if (ctx.db.recordingDao().deleteIdle(missingId) > 0) {
-                                    val key = PlaybackProgressEntity.buildKey("recording", missingId)
-                                    val progressDao = ctx.db.playbackProgressDao()
-                                    missingDeletedProgress.addAll(
-                                        progressDao.getAllAcrossProfiles().filter { it.itemKey == key },
-                                    )
-                                    progressDao.deleteByKeyAllProfiles(key)
+                            for (staleId in confirmedDeletedSharedIds) {
+                                if (isExcludedOrDeleting(staleId)) continue
+                                if (ctx.db.recordingDao().deleteSharedIndexCacheRow(staleId) > 0) {
+                                    val rawKey = PlaybackProgressEntity.buildKey("recording", staleId)
+                                    val canonicalKey = PlaybackProgressEntity.buildKey("recording", SmbSharedDvrIndex.canonicalId(staleId))
+                                    actuallyDeletedKeys.add(rawKey)
+                                    if (canonicalKey != rawKey) actuallyDeletedKeys.add(canonicalKey)
                                 }
                             }
+                            for (missingId in missingOwnedIds) {
+                                if (isExcludedOrDeleting(missingId)) continue
+                                if (ctx.platform.isRecordingServiceRunning(missingId)) continue
+                                if (ctx.db.recordingDao().deleteIdle(missingId) > 0) {
+                                    val rawKey = PlaybackProgressEntity.buildKey("recording", missingId)
+                                    val canonicalKey = PlaybackProgressEntity.buildKey("recording", SmbSharedDvrIndex.canonicalId(missingId))
+                                    actuallyDeletedKeys.add(rawKey)
+                                    if (canonicalKey != rawKey) actuallyDeletedKeys.add(canonicalKey)
+                                }
+                            }
+                            if (actuallyDeletedKeys.isNotEmpty()) {
+                                val progressDao = ctx.db.playbackProgressDao()
+                                confirmedDeletedProgress.addAll(progressDao.getByKeysAllProfiles(actuallyDeletedKeys))
+                                progressDao.deleteByKeysAllProfiles(actuallyDeletedKeys)
+                            }
                         }
-                        for (row in missingDeletedProgress) {
+                        for (row in confirmedDeletedProgress) {
                             ctx.host.recordProgressDeleted(row.profileId, row.itemKey, row.updatedAtEpochMs)
                         }
                     }
                 }
                 for (entry in effectiveIndex.entries) {
                     if (entry.status != Recording.ACTIVE) continue
-                    val owned = localById[entry.id] ?: continue
+                    val owned = localByCanonicalId[SmbSharedDvrIndex.canonicalId(entry.id)] ?: continue
                     if (owned.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
-                    if (owned.status == Recording.DELETING || ctx.platform.isRecordingDeleting(owned.id)) continue
+                    if (owned.status == Recording.DELETING || isExcludedOrDeleting(owned.id)) continue
                     if (ctx.platform.isRecordingServiceRunning(owned.id)) continue
                     if (targetId != null && !owned.smbTargetId.isNullOrBlank() && owned.smbTargetId != targetId) continue
                     if (owned.status == Recording.COMPLETE || owned.status == Recording.PARTIAL) {
@@ -546,6 +607,45 @@ internal class LocalDvrDelegate(
         }
     }
 
+    /**
+     * D07: Marks a scheduled recording as user-overridden when manually edited (time/padding) so
+     * subsequent Auto-DVR guide-shift retiming will not overwrite the user's manual adjustment.
+     */
+    suspend fun updateScheduledRecordingWindow(
+        recordingId: String,
+        startMs: Long,
+        endMs: Long,
+        prePaddingMin: Int,
+        postPaddingMin: Int,
+    ): Boolean {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return false
+        val cleanId = recordingId.trim()
+        if (cleanId.isEmpty() || endMs <= startMs) return false
+        val pre = DvrPaddingPolicy.clampPre(prePaddingMin)
+        val post = DvrPaddingPolicy.clampPost(postPaddingMin)
+        return withContext(ctx.ioDispatcher) {
+            ctx.db.runInWriteTransaction {
+                val updated = ctx.db.recordingDao().updateScheduledWindow(cleanId, startMs, endMs, pre, post)
+                if (updated > 0) {
+                    ctx.db.recordingDao().markUserOverridden(cleanId, true)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /** D07: Marks an existing scheduled recording as manually overridden by the user. */
+    suspend fun markRecordingUserOverridden(recordingId: String, overridden: Boolean = true): Boolean {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return false
+        val cleanId = recordingId.trim()
+        if (cleanId.isEmpty()) return false
+        return withContext(ctx.ioDispatcher) {
+            ctx.db.recordingDao().markUserOverridden(cleanId, overridden) > 0
+        }
+    }
+
     fun removeRecording(item: Recording) {
         if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
             ctx.host.openSettings()
@@ -556,6 +656,16 @@ internal class LocalDvrDelegate(
             when (val res = ctx.platform.removeRecording(item, forceRemoveRowOnly = false)) {
                 is RecordingRemoveResult.Removed -> {
                     withContext(ctx.ioDispatcher) {
+                        if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID && item.isSmbStored) {
+                            val smbCfg = runCatching { ctx.secretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
+                            if (smbCfg.isConfigured && item.matchesSmbConfig(smbCfg)) {
+                                val subdir = item.smbRelativePath
+                                    ?.let(SmbRecordingStorage::sanitizeRelativeFilePath)
+                                    ?.substringBeforeLast('\\', "")
+                                // D03: record explicit peer deletion tombstone via SmbSharedDvrIndex.recordExplicitDeletion.
+                                runCatching { SmbSharedDvrIndex.removeRecording(smbCfg, item.id, subdirOverride = subdir) }
+                            }
+                        }
                         deleteRecordingProgressAllProfiles(item)
                     }
                 }
@@ -608,5 +718,10 @@ internal class LocalDvrDelegate(
         if (ctx.ui.value.pendingForceRemoveRecording != null) {
             ctx.ui.update { it.copy(pendingForceRemoveRecording = null) }
         }
+    }
+
+    private companion object {
+        const val MAX_OMITTED_SMB_PROBES = 512
+        const val MAX_CONSECUTIVE_UNREACHABLE_PROBES = 3
     }
 }

@@ -11,6 +11,7 @@ import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.DispatcharrPendingBookingEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
@@ -25,6 +26,7 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vm.dvr.AutoDvrDelegate
+import com.dialbird.app.vm.dvr.AutoDvrRuleExplanation
 import com.dialbird.app.vm.dvr.DispatcharrDvrDelegate
 import com.dialbird.app.vm.dvr.DvrSharedContext
 import com.dialbird.app.vm.dvr.LocalDvrDelegate
@@ -34,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 
 /** What the DVR domain needs from the rest of MainViewModel. Never called from construction. */
@@ -100,6 +103,14 @@ class DvrController(
     private val autoDvr = AutoDvrDelegate(shared)
     private val smb = SmbDvrDelegate(shared)
     private val dispatcharr = DispatcharrDvrDelegate(shared)
+
+    /** D01: Unresolved / checking / ambiguous Dispatcharr recording intents surviving timeouts and restarts. */
+    val pendingDispatcharrBookings: StateFlow<List<DispatcharrPendingBookingEntity>>
+        get() = dispatcharr.pendingBookings
+
+    /** D02 / D07: Latest structured Auto-DVR skip, retime, and conflict explanations. */
+    val autoDvrRuleExplanations: StateFlow<List<AutoDvrRuleExplanation>>
+        get() = autoDvr.ruleExplanations
 
     fun visibleDispatcharrRecordings(state: MainUiState): List<DispatcharrServerRecording> =
         dispatcharr.visibleDispatcharrRecordings(state)
@@ -372,6 +383,15 @@ class DvrController(
     suspend fun resolveDispatcharrRecordingPlayback(
         rec: DispatcharrServerRecording,
     ): Triple<String, Map<String, String>, String>? = dispatcharr.resolveDispatcharrRecordingPlayback(rec)
+
+    suspend fun reconcilePendingDispatcharrBookings(sourceId: String? = null) =
+        dispatcharr.reconcilePendingBookings(sourceId)
+
+    suspend fun dismissPendingDispatcharrBooking(requestId: String) =
+        dispatcharr.dismissPendingBooking(requestId)
+
+    suspend fun retryPendingDispatcharrBooking(requestId: String): String? =
+        dispatcharr.retryPendingBooking(requestId)
 
     companion object {
         /** Preference key holding locally trashed recording IDs for [profileId]. */

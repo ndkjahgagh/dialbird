@@ -774,9 +774,17 @@ class VodDownloadControllerRemediationTest {
             )
             withTimeout(5_000) { streamOpened.await() }
 
-            // While IPTV VOD download holds the 1-connection quota, another non-evicting viewer is rejected...
+            // T05: While an IPTV VOD BACKGROUND_DOWNLOAD holds the 1-connection quota, another
+            // BACKGROUND_DOWNLOAD is rejected (downloads never displace any active consumer)...
             val quota = ProviderQuota.forSource("src-iptv-h14", listOf(source), emptyMap())
-            assertFalse(StreamCapacity.device.watch(otherViewer, quota, { false }) {})
+            assertFalse(
+                StreamCapacity.device.watch(
+                    owner = otherViewer,
+                    quota = quota,
+                    consumerKind = com.dialbird.app.recording.StreamConsumerKind.BACKGROUND_DOWNLOAD,
+                    isAudible = { false },
+                ) {},
+            )
 
             // ...and a recorder preempts and cancels the suspended IPTV VOD download cleanly without manual unblocking.
             val downloadJob = ctrl.activeJobForTest(downloadId)

@@ -5,12 +5,14 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.supportsLiveChannelPreview
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.player.BackgroundAudioPolicy
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -58,7 +60,42 @@ internal class HostLifecycleCoordinator(
     var pausedByAfrResync: Boolean = false
     var backgroundGuidePreviewChannelId: String? = null
     var autoResumedOnce: Boolean = false
+    private val _pipPlaybackGeneration = VmAtomicLong(0L)
+    val pipPlaybackGeneration: Long get() = _pipPlaybackGeneration.get()
+
+    var savedRecordingPipActive: Boolean = false
+    var savedRecordingPipGeneration: Long = 0L
+    private var savedRecordingPausedByBackgroundStop: Boolean = false
+
+    private val _backgroundPipEndedRevision = MutableStateFlow(0)
+    val backgroundPipEndedRevision: StateFlow<Int> = _backgroundPipEndedRevision.asStateFlow()
+
+    var onSavedRecordingBackgroundPipEnded: (() -> Unit)? = null
+
+    fun advancePipPlaybackGeneration(): Long {
+        savedRecordingPipActive = false
+        savedRecordingPipGeneration = 0L
+        savedRecordingPausedByBackgroundStop = false
+        return _pipPlaybackGeneration.incrementAndGet()
+    }
+
     @Volatile var savedRecordingOpen: Boolean = false
+        set(value) {
+            val changed = field != value
+            field = value
+            if (value || changed) {
+                advancePipPlaybackGeneration()
+            }
+        }
+
+    fun canKeepSavedRecordingPictureInPicture(state: MainUiState = store.uiStateHolder.value): Boolean =
+        savedRecordingOpen &&
+            !state.singlePlayer.isSinglePlayerOpen &&
+            !state.isTvDevice &&
+            !state.cast.isConnectingOrConnected &&
+            state.enabledModules.effectiveDvr &&
+            ParentalGate.allowsExternalHandoff(state.effectiveParentRules)
+
     private val _savedRecordingPlaying = MutableStateFlow(false)
     val savedRecordingPlaying: StateFlow<Boolean> = _savedRecordingPlaying.asStateFlow()
 
@@ -156,6 +193,9 @@ internal class HostLifecycleCoordinator(
     fun onForegroundStart() {
         isHostForeground = true
         backgroundedSinceLaunch = false
+        savedRecordingPipActive = false
+        savedRecordingPipGeneration = 0L
+        savedRecordingPausedByBackgroundStop = false
         store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, false) }
         activeBgHandoffAttemptId = 0L
         val effectiveLang = store.localeHost.readEffectiveLanguageTag()
@@ -285,7 +325,7 @@ internal class HostLifecycleCoordinator(
         store.reminders.syncForegroundReminderHandler()
         store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = store.uiStateHolder.value.cast.isConnected)
         store.catalogProjection.flushDeferredTvHomeWatchNextSync()
-        val bgPosMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs()?.takeIf { it >= 0L } else null
+        val bgPosMs = store.singlePlayback.confirmedSlot0PositionMs()?.takeIf { it >= 0L }
         if (store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget && bgPosMs != null && bgPosMs > 0L) {
             store.jellyfin.jellyfinBackgroundResumePosMs = bgPosMs
         }
@@ -333,6 +373,9 @@ internal class HostLifecycleCoordinator(
         store.jobs.cancel(JOB_AFR_RESYNC)
         val state = store.uiStateHolder.value
         if (state.singlePlayer.isSinglePlayerOpen) {
+            savedRecordingPipActive = false
+            savedRecordingPipGeneration = 0L
+            savedRecordingPausedByBackgroundStop = false
             val canKeepBgAudio = keepLiveAudioAlive &&
                 !state.isTvDevice &&
                 state.bgAudioEnabled &&
@@ -360,12 +403,30 @@ internal class HostLifecycleCoordinator(
             backgroundGuidePreviewChannelId = state.guidePreviewChannelId
             store.stopGuidePreview()
             store.multiView.releaseMultiViewSlotsOnly()
-            // M173: Preserve Apple's Swift-owned saved-recording slot 0 paused across background transitions.
+            // M173 / U02: Preserve eligible saved-recording PiP across background entry;
+            // pause immediately for non-PiP backgrounding or disallowed handoff.
             if (savedRecordingOpen) {
-                if (store.playbackEngine.hasSlot(0)) {
-                    store.slot0HandleInternal().pause()
+                val canKeepSavedRecordingPip = keepPictureInPicture &&
+                    !state.isTvDevice &&
+                    !state.cast.isConnectingOrConnected &&
+                    state.enabledModules.effectiveDvr &&
+                    ParentalGate.allowsExternalHandoff(state.effectiveParentRules)
+                if (canKeepSavedRecordingPip) {
+                    savedRecordingPipActive = true
+                    savedRecordingPipGeneration = pipPlaybackGeneration
+                    savedRecordingPausedByBackgroundStop = false
+                } else {
+                    savedRecordingPipActive = false
+                    savedRecordingPipGeneration = 0L
+                    savedRecordingPausedByBackgroundStop = true
+                    if (store.playbackEngine.hasSlot(0)) {
+                        store.slot0HandleInternal().pause()
+                    }
                 }
             } else {
+                savedRecordingPipActive = false
+                savedRecordingPipGeneration = 0L
+                savedRecordingPausedByBackgroundStop = false
                 store.playbackEngine.releaseAll()
             }
         }
@@ -481,13 +542,33 @@ internal class HostLifecycleCoordinator(
     }
 
     /**
-     * H40: Suspends slot 0 when iOS/iPadOS Picture-in-Picture closes or fails while the app is still
-     * backgrounded, unless live background audio is explicitly allowed.
+     * H40 / U02: Suspends slot 0 when iOS/iPadOS Picture-in-Picture closes or fails while the app is still
+     * backgrounded, unless live background audio is explicitly allowed. Guards against stale close events
+     * from an older playback generation so a newly started player or recording is never paused.
      */
-    fun onPictureInPictureStoppedWhileBackgrounded() {
+    fun onPictureInPictureStoppedWhileBackgrounded(generation: Long? = null) {
         if (isHostForeground || backgroundLiveAudioActive) return
+        val currentGeneration = pipPlaybackGeneration
+        if (generation != null && generation != currentGeneration) return
         val state = store.uiStateHolder.value
-        if (!state.singlePlayer.isSinglePlayerOpen) return
+        if (!state.singlePlayer.isSinglePlayerOpen) {
+            if (!savedRecordingOpen) return
+            val alreadyPaused = savedRecordingPausedByBackgroundStop
+            savedRecordingPipActive = false
+            savedRecordingPipGeneration = 0L
+            if (alreadyPaused) return
+            savedRecordingPausedByBackgroundStop = true
+            if (store.playbackEngine.hasSlot(0)) {
+                store.slot0HandleInternal().pause()
+            }
+            val nextRev = _backgroundPipEndedRevision.value + 1
+            _backgroundPipEndedRevision.value = nextRev
+            store.uiStateHolder.update { cur ->
+                if (cur.backgroundPipEndedRevision == nextRev) cur else cur.copy(backgroundPipEndedRevision = nextRev)
+            }
+            onSavedRecordingBackgroundPipEnded?.invoke()
+            return
+        }
         val canKeepBgAudio = !state.isTvDevice &&
             state.bgAudioEnabled &&
             SinglePlaybackCoordinator.permitsUnattendedAudio(state) &&
@@ -500,7 +581,7 @@ internal class HostLifecycleCoordinator(
             return
         }
         store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = state.cast.isConnected)
-        val bgPosMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs()?.takeIf { it >= 0L } else null
+        val bgPosMs = store.singlePlayback.confirmedSlot0PositionMs()?.takeIf { it >= 0L }
         if (store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget && bgPosMs != null && bgPosMs > 0L) {
             store.jellyfin.jellyfinBackgroundResumePosMs = bgPosMs
         }
@@ -562,7 +643,7 @@ internal class HostLifecycleCoordinator(
     suspend fun flushShutdownStopReports(timeoutMs: Long = 1_500L) {
         val isCasting = store.uiStateHolder.value.cast.isConnected
         val target = store.activeTarget
-        val posMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
+        val posMs = store.singlePlayback.confirmedSlot0PositionMs()
         withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
             coroutineScope {
                 val jfJob = async {
@@ -597,7 +678,7 @@ internal class HostLifecycleCoordinator(
                 putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true)
             }
         }
-        val posMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
+        val posMs = store.singlePlayback.confirmedSlot0PositionMs()
         store.jellyfin.onCleared(
             isCasting = store.uiStateHolder.value.cast.isConnected,
             activeTarget = store.activeTarget,
@@ -615,6 +696,7 @@ internal class HostLifecycleCoordinator(
         store.jobs.cancelAll()
         store.diagnostics.clear()
         store.uxPersonalization.onCleared()
+        store.localMediaController.onCleared()
         store.vodDownloadController.onCleared()
         store.userSync.onCleared()
         store.profileController.onCleared()
@@ -631,6 +713,10 @@ internal class HostLifecycleCoordinator(
         pausedByAfrResync = false
         pausedByBackgroundStop = false
         backgroundLiveAudioActive = false
+        savedRecordingPipActive = false
+        savedRecordingPipGeneration = 0L
+        savedRecordingPausedByBackgroundStop = false
+        onSavedRecordingBackgroundPipEnded = null
         store.singlePlayback.promotedMultiViewSnapshot = null
         store.singlePlayback.resetSessionTrackAndUpNextState()
         store.singlePlayback.activePlaybackOwnerProfileId = null

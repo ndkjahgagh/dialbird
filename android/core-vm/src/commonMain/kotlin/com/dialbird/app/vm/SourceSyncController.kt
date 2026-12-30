@@ -543,6 +543,48 @@ class SourceSyncController(
 
     fun readGuideHealthSnapshot() = syncRepository.readGuideHealthSnapshot()
 
+    /** T01: Clears guide-health shrinkage baselines after legitimate EPG URL, group filter, or mapping edits. */
+    fun resetGuideBaselinesForSource(sourceId: String) {
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return
+        runCatching { syncRepository.resetGuideBaselinesForSource(cleanId) }
+    }
+
+    /** T01: Explicitly accepts a held reduced guide feed for [sourceId]/[feedKey] and triggers a guide refresh. */
+    suspend fun acceptHeldGuideFeed(sourceId: String, feedKey: String = "*") {
+        if (ui.value.isMutationRestricted) {
+            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return
+        val cleanFeedKey = feedKey.trim().ifEmpty { "*" }
+        val result = withContext(ioDispatcher) {
+            configMutex.withLock {
+                if (ui.value.isMutationRestricted) return@withLock null
+                val isExtra = db.extraEpgSourceDao().getById(cleanId) != null
+                syncRepository.acceptHeldGuideFeed(cleanId, cleanFeedKey)
+                isExtra to runCatching { syncRepository.readGuideHealthSnapshot() }.getOrNull()
+            }
+        }
+        if (result == null) {
+            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val (isExtraEpg, snapshot) = result
+        host.onGuideHealthUpdated()
+        withContext(mainImmediate) {
+            if (snapshot != null) {
+                ui.update { cur -> cur.copy(guideHealthBySource = snapshot) }
+            }
+            if (isExtraEpg) {
+                syncExtraEpgSourcesNow()
+            } else {
+                retryGuideForSource(cleanId)
+            }
+        }
+    }
+
     /** A9: Apply a suggested EPG offset (minutes) using a metadata-only save (zero download). */
     fun acceptSuggestedEpgOffset(sourceId: String, offsetMinutes: Int) {
         if (ui.value.isMutationRestricted) {
@@ -1059,6 +1101,7 @@ class SourceSyncController(
                                     epgLastModified = "",
                                 )
                             )
+                            resetGuideBaselinesForSource(sourceId)
                         }
                     }
                 }
@@ -1178,6 +1221,7 @@ class SourceSyncController(
                 showToast(str(VmStringKey.ERR_LIMIT_EXTRA_EPG_SOURCES, ConfigBackupCodec.MAX_EXTRA_EPG_SOURCES))
                 return@launch
             }
+            resetGuideBaselinesForSource(entity.id)
             refreshActiveConfiguredSecrets()
             val extraHosts = buildExtraEpgDisplayHosts()
             withContext(mainImmediate) {
@@ -2087,6 +2131,7 @@ class SourceSyncController(
                             throw failure
                         }
                         if (newFilter != null) writeSourceFilter(source.id, newFilter)
+                        resetGuideBaselinesForSource(source.id)
                         refreshActiveConfiguredSecrets()
                         evictDispatcharrLogins(previous, mergedSecrets)
                         host.onSourceSecretsChanged(source.id)
@@ -2240,6 +2285,7 @@ class SourceSyncController(
                                 throw failure
                             }
                             if (newFilter != null) writeSourceFilter(source.id, newFilter)
+                            if (!keepCaches) resetGuideBaselinesForSource(source.id)
                             refreshActiveConfiguredSecrets()
                             evictDispatcharrLogins(previous, mergedSecrets)
                             host.onSourceSecretsChanged(source.id)
@@ -2513,6 +2559,7 @@ class SourceSyncController(
         is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId == sourceId
         is ActivePlaybackTarget.JellyfinItemTarget,
         is ActivePlaybackTarget.PlexItemTarget,
+        is ActivePlaybackTarget.LocalMediaItem,
         null -> false
     }
 

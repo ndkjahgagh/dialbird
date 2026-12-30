@@ -573,6 +573,10 @@ class AndroidCastBridge(
                     )
                 }
             }
+            is ActivePlaybackTarget.LocalMediaItem -> {
+                // Local device files cannot be cast directly without a streaming server (G01).
+                ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_REJECT_LOCAL_RECORDING))
+            }
         }
         ops.updateScoreAlertPolling()
     }
@@ -719,6 +723,7 @@ class AndroidCastBridge(
                     is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
                     is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
                     is ActivePlaybackTarget.PlexItemTarget -> "plex"
+                    is ActivePlaybackTarget.LocalMediaItem -> "local_media"
                 }
                 val quota = if (sourceId == "jellyfin" || sourceId == "plex") {
                     ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
@@ -807,6 +812,10 @@ class AndroidCastBridge(
                             overrideStartPositionMs = plexTitleStartMs,
                         )
                     }
+                    is ActivePlaybackTarget.LocalMediaItem -> {
+                        localPlaybackStarted = false
+                        ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_REJECT_LOCAL_RECORDING))
+                    }
                 }
             } finally {
                 if (!localPlaybackStarted && ops.ui.value.singlePlayer.isBuffering) {
@@ -823,6 +832,10 @@ class AndroidCastBridge(
     }
 
     override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) {
+        if (target is ActivePlaybackTarget.LocalMediaItem) {
+            ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_REJECT_LOCAL_RECORDING))
+            return
+        }
         val st = ops.ui.value
         if (st.isTvDevice || !castDevice.state.value.isConnected) return
         if (!isTargetAllowedByRules(target, st.parent)) {
@@ -886,6 +899,11 @@ class AndroidCastBridge(
     }
 
     override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) {
+        if (target is ActivePlaybackTarget.LocalMediaItem) {
+            ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_REJECT_LOCAL_RECORDING))
+            rollbackInitialCastHandoffIfNeeded()
+            return
+        }
         val st = ops.ui.value
         if (st.isTvDevice || !castDevice.state.value.isConnected) return
         if (!isTargetAllowedByRules(target, st.parent)) return
@@ -942,6 +960,11 @@ class AndroidCastBridge(
                 is ActivePlaybackTarget.IptvVodItem -> target
                 is ActivePlaybackTarget.JellyfinItemTarget -> target
                 is ActivePlaybackTarget.PlexItemTarget -> target
+                is ActivePlaybackTarget.LocalMediaItem -> {
+                    ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_REJECT_LOCAL_RECORDING))
+                    rollbackInitialCastHandoffIfNeeded()
+                    return@launch
+                }
             }
             if (!canFinishLoad(resolvedTarget)) {
                 return@launch
@@ -954,6 +977,7 @@ class AndroidCastBridge(
                 is ActivePlaybackTarget.IptvVodItem -> resolvedTarget.item.sourceId
                 is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
                 is ActivePlaybackTarget.PlexItemTarget -> "plex"
+                is ActivePlaybackTarget.LocalMediaItem -> "local_media"
             }
             val sourceEntity = ops.ui.value.sources.firstOrNull { it.id == sourceId }
             val sourceType = sourceEntity?.let { SourceType.fromString(it.sourceType) }
@@ -973,6 +997,7 @@ class AndroidCastBridge(
                         is ActivePlaybackTarget.IptvVodItem -> ops.iptvVodRequest(resolvedTarget.item, resolvedTarget.episode)?.materialize()
                         is ActivePlaybackTarget.JellyfinItemTarget -> ops.buildJellyfinCastRequest(resolvedTarget)
                         is ActivePlaybackTarget.PlexItemTarget -> buildPlexCastRequest(resolvedTarget)
+                        is ActivePlaybackTarget.LocalMediaItem -> null
                     }
                 }.getOrNull()
                 req to secrets
@@ -1047,6 +1072,13 @@ class AndroidCastBridge(
                         resolvedTarget.item.title
                     }
                     subtitle = ops.ui.value.plex.serverName.ifBlank { ops.strings.str(VmStringKey.PLEX_LABEL) }
+                    logoUrl = ""
+                    streamRefHint = ""
+                    chCustomUa = ""
+                }
+                is ActivePlaybackTarget.LocalMediaItem -> {
+                    title = resolvedTarget.title
+                    subtitle = resolvedTarget.cutLabel
                     logoUrl = ""
                     streamRefHint = ""
                     chCustomUa = ""
@@ -1342,7 +1374,8 @@ class AndroidCastBridge(
                     owner = target.plan.owner,
                 )
             }
-            is ActivePlaybackTarget.LiveChannel -> Unit
+            is ActivePlaybackTarget.LiveChannel,
+            is ActivePlaybackTarget.LocalMediaItem -> Unit
         }
     }
 

@@ -89,6 +89,15 @@ internal class JellyfinControllerContext(
 
     var jellyfinBackgroundResumePosMs: Long = PlaybackConstants.TIME_UNSET
     @Volatile var jellyfinClientInstance: JellyfinClient? = null
+    @Volatile private var activeServerIdValue: String = ""
+
+    /** Verified Jellyfin server ID of the currently configured session (P03). */
+    val activeServerId: String
+        get() = activeServerIdValue
+
+    internal fun updateActiveServerId(serverId: String) {
+        activeServerIdValue = serverId.trim()
+    }
 
     fun getOrCreateJellyfinClient(): JellyfinClient =
         jellyfinClientInstance ?: synchronized(clientLock) {
@@ -100,21 +109,28 @@ internal class JellyfinControllerContext(
         return if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird Android"
     }
 
-    fun jellyfinConfigToUiState(cfg: JellyfinConfig, prev: JellyfinUiState = JellyfinUiState()): JellyfinUiState =
-        prev.copy(
+    fun jellyfinConfigToUiState(cfg: JellyfinConfig, prev: JellyfinUiState = JellyfinUiState()): JellyfinUiState {
+        activeServerIdValue = if (cfg.isConfigured) cfg.serverId.trim() else ""
+        return prev.copy(
             enabled = cfg.enabled,
             isConfigured = cfg.isConfigured,
+            serverId = if (cfg.isConfigured) cfg.serverId.trim() else "",
             serverUrl = cfg.serverUrl,
             serverName = cfg.serverName,
             username = cfg.username,
             userId = cfg.userId,
             maxStreamingBitrateBps = cfg.maxStreamingBitrateBps,
         )
+    }
 
     fun syncJellyfinArtworkAuth(cfg: JellyfinConfig) {
         if (!cfg.isConfigured) {
+            activeServerIdValue = ""
             platform.clearJellyfinArtworkAuth()
             return
+        }
+        if (cfg.serverId.isNotBlank()) {
+            activeServerIdValue = cfg.serverId.trim()
         }
         val origin = cfg.serverUrl.trim().toParsedHttpUrlOrNull() ?: run {
             platform.clearJellyfinArtworkAuth()

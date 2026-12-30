@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.jellyfin.JellyfinPlayMethod
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.PlaybackRecoveryAction
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -24,11 +25,23 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okio.IOException
+
+/**
+ * Thrown when Jellyfin Live TV cannot allocate a tuner because all server tuners are currently
+ * busy or a previous tuner release did not complete within the grace window (T03).
+ * Recovery delegates must treat this as a tuner allocation failure rather than a decoder error.
+ */
+class JellyfinTunerBusyException(
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
 
 /** The server calls that [JellyfinLiveTuner] needs. */
 internal interface JellyfinLiveServer {
@@ -61,14 +74,20 @@ internal class JellyfinLiveTuner(
     private val nowMs: () -> Long,
     /** Runs one thing at a time. The state below is only used on it. */
     private val serial: CoroutineDispatcher,
+    private val onWaitingForPreviousTuner: ((Boolean) -> Unit)? = null,
+    private val onRecoveryAction: ((PlaybackRecoveryAction, String) -> Unit)? = null,
 ) {
     private class Tuner(val slotId: Int, val channelId: String, val config: JellyfinConfig) {
         var opening: Deferred<JellyfinPlaybackPlan>? = null
         var plan: JellyfinPlaybackPlan? = null
         val liveStreamIds = linkedSetOf<String>()
+        val claimedForCloseIds = mutableSetOf<String>()
         var wasActive = false
         var expiry: Job? = null
         var closing: Job? = null
+        var releaseWaitJob: Job? = null
+        val partialCloses = mutableListOf<Job>()
+        var isWaiting = false
     }
 
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
@@ -77,6 +96,7 @@ internal class JellyfinLiveTuner(
     private var slotObserver: Job? = null
     private var retryJob: Job? = null
     private val releasing = mutableSetOf<String>()
+    private var waitingTuners = 0
 
     /** The channel in each slot whose original stream failed to play. Its next attempt asks for a conversion. */
     private val failedDirect = HashMap<Int, String>()
@@ -84,12 +104,25 @@ internal class JellyfinLiveTuner(
     /** The channel in each slot that the server gave no stream for. Players read it on their own threads. */
     private val unopened = MutableStateFlow<Map<Int, String>>(emptyMap())
 
+    /** The channel in each slot that failed specifically because server tuners were busy/exhausted (T03). */
+    private val tunerBusy = MutableStateFlow<Map<Int, String>>(emptyMap())
+
+    private val _waitingForPreviousTuner = MutableStateFlow(false)
+    val waitingForPreviousTuner: StateFlow<Boolean> = _waitingForPreviousTuner.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
     /** True when [slotId] shows a channel that failed because the server did not open a tuner for it. */
     fun couldNotOpen(slotId: Int): Boolean = unopened.value[slotId].let { it != null && it == slots.value[slotId]?.channelId }
+
+    /** True when [slotId] shows a channel whose last failure was tuner capacity exhaustion. */
+    fun isTunerBusy(slotId: Int): Boolean = tunerBusy.value[slotId].let { it != null && it == slots.value[slotId]?.channelId }
 
     /** Attaches the tuner to a request that is about to open in [slotId]. Other requests are returned unchanged. */
     fun prepare(slotId: Int, channelId: String, request: ResolvedPlaybackRequest): ResolvedPlaybackRequest {
         unopened.update { it - slotId }
+        tunerBusy.update { it - slotId }
         return if (request.url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)) {
             request.copy(resolvePortalLinkSuspend = { open(slotId, channelId, request) })
         } else {
@@ -117,36 +150,189 @@ internal class JellyfinLiveTuner(
                 val opened = Tuner(slotId, channelId, config())
                 tuner = opened
                 // Give back what is no longer needed first, because it may be the server's only tuner.
-                val released = tuners
+                val releasedPairs = tuners
                     .filter { it.slotId == slotId || it.closing != null || (it.wasActive && it.expiry != null) }
-                    .map(::close)
+                    .map { it to close(it) }
                 tuners += opened
-                withTimeoutOrNull(RELEASE_WAIT_MS) { (released + closeLeftovers()).joinAll() }
+                val leftoverJob = closeLeftovers()
+                withTimeoutOrNull(RELEASE_WAIT_MS) { (releasedPairs.map { it.second } + leftoverJob).joinAll() }
                 ensureWanted(opened)
-                val opening = scope.async {
-                    server.open(
-                        config = opened.config,
-                        itemId = request.url.removePrefix(StreamUrlResolver.JELLYFIN_LIVE_SCHEME),
-                        forceTranscode = slotId in failedDirect,
-                        onOpened = { id -> remember(opened, id) },
-                    ).also { opened.plan = it }
+                val itemId = request.url.removePrefix(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)
+
+                suspend fun attemptOpen(): JellyfinPlaybackPlan {
+                    val opening = scope.async {
+                        server.open(
+                            config = opened.config,
+                            itemId = itemId,
+                            forceTranscode = slotId in failedDirect,
+                            onOpened = { id -> remember(opened, id) },
+                        ).also { opened.plan = it }
+                    }
+                    opened.opening = opening
+                    return opening.await()
                 }
-                opened.opening = opening
-                val plan = opening.await()
+
+                val hadActiveReleaseBeforeAttempt1 =
+                    collectActiveSameAccountReleases(opened, releasedPairs, leftoverJob).isNotEmpty()
+
+                val plan = try {
+                    attemptOpen()
+                } catch (firstFailure: Throwable) {
+                    if (firstFailure is CancellationException) throw firstFailure
+                    closePartialIds(opened)
+                    ensureWanted(opened)
+                    val stillClosing = collectActiveSameAccountReleases(opened, releasedPairs, leftoverJob)
+                    val capacityError = isTunerCapacityError(firstFailure)
+                    val authError = isAuthOrClientNotFoundError(firstFailure)
+                    if ((stillClosing.isNotEmpty() || hadActiveReleaseBeforeAttempt1) &&
+                        firstFailure is IOException &&
+                        !authError
+                    ) {
+                        if (stillClosing.isNotEmpty()) {
+                            setWaiting(opened, true)
+                            onRecoveryAction?.invoke(
+                                PlaybackRecoveryAction.TUNER_RELEASE_WAIT,
+                                "waiting_for_previous_tuner",
+                            )
+                            val waitJob = scope.launch {
+                                withTimeoutOrNull(CLOSE_GRACE_WAIT_MS) {
+                                    stillClosing.joinAll()
+                                }
+                            }
+                            opened.releaseWaitJob = waitJob
+                            try {
+                                waitJob.join()
+                            } finally {
+                                opened.releaseWaitJob = null
+                                waitJob.cancel()
+                                setWaiting(opened, false)
+                            }
+                        } else {
+                            onRecoveryAction?.invoke(
+                                PlaybackRecoveryAction.TUNER_RELEASE_WAIT,
+                                "previous_tuner_released_during_open",
+                            )
+                        }
+                        ensureWanted(opened)
+                        try {
+                            attemptOpen()
+                        } catch (retryFailure: Throwable) {
+                            if (retryFailure is CancellationException) throw retryFailure
+                            closePartialIds(opened)
+                            ensureWanted(opened)
+                            if (isAuthOrClientNotFoundError(retryFailure)) throw retryFailure
+                            if (retryFailure is JellyfinTunerBusyException) throw retryFailure
+                            throw JellyfinTunerBusyException(STATUS_ALL_TUNERS_BUSY, retryFailure)
+                        }
+                    } else if (capacityError) {
+                        throw JellyfinTunerBusyException(STATUS_ALL_TUNERS_BUSY, firstFailure)
+                    } else {
+                        throw firstFailure
+                    }
+                }
                 ensureWanted(opened)
                 review()
                 requestFor(plan).copy(preferredEngine = request.preferredEngine)
             }
         } catch (failure: Throwable) {
             // Nobody received the stream: the caller has gone, or the reply cannot be played.
-            tuner?.let { scope.launch { close(it) } }
-            if (failure !is CancellationException) unopened.update { it + (slotId to channelId) }
+            tuner?.let {
+                scope.launch {
+                    setWaiting(it, false)
+                    close(it)
+                }
+            }
+            if (failure !is CancellationException) {
+                unopened.update { it + (slotId to channelId) }
+                if (failure is JellyfinTunerBusyException) {
+                    tunerBusy.update { it + (slotId to channelId) }
+                }
+            }
             throw failure
         }
     }
 
+    private fun collectActiveSameAccountReleases(
+        opened: Tuner,
+        releasedPairs: List<Pair<Tuner, Job>>,
+        leftoverJob: Job,
+    ): List<Job> = buildList {
+        for ((t, job) in releasedPairs) {
+            if (job.isActive && sameAccount(t.config, opened.config) && job !in this) {
+                add(job)
+            }
+        }
+        for (other in tuners) {
+            val job = other.closing
+            if (other !== opened && job != null && job.isActive && sameAccount(other.config, opened.config) && job !in this) {
+                add(job)
+            }
+        }
+        if (leftoverJob.isActive && sameAccount(opened.config, config()) && leftoverJob !in this) {
+            add(leftoverJob)
+        }
+    }
+
+    private fun setWaiting(tuner: Tuner, waiting: Boolean) {
+        if (tuner.isWaiting == waiting) return
+        tuner.isWaiting = waiting
+        if (waiting) {
+            waitingTuners++
+            if (waitingTuners == 1) {
+                _waitingForPreviousTuner.value = true
+                _statusMessage.value = STATUS_WAITING_FOR_PREVIOUS_TUNER
+                onWaitingForPreviousTuner?.invoke(true)
+            }
+        } else {
+            waitingTuners = (waitingTuners - 1).coerceAtLeast(0)
+            if (waitingTuners == 0) {
+                _waitingForPreviousTuner.value = false
+                _statusMessage.value = null
+                onWaitingForPreviousTuner?.invoke(false)
+            }
+        }
+    }
+
+    private fun launchCloseIds(
+        tuner: Tuner,
+        ids: List<String>,
+        transcodeSessionId: String?,
+        removeFromLiveIdsWhenDone: Boolean,
+    ): Job = scope.launch {
+        for (id in ids) {
+            val closed = runSuspendCatching { server.close(tuner.config, id) }.getOrDefault(false)
+            if (closed) {
+                runSuspendCatching { forget { it.endsWith(" ${tuner.config.serverUrl} $id") } }
+            } else {
+                scheduleRetry()
+            }
+            if (removeFromLiveIdsWhenDone) {
+                tuner.liveStreamIds.remove(id)
+            }
+        }
+        transcodeSessionId?.let { runSuspendCatching { server.stopTranscode(tuner.config, it) } }
+    }
+
+    private suspend fun closePartialIds(tuner: Tuner) {
+        tuner.opening?.join()
+        tuner.opening = null
+        val ids = tuner.liveStreamIds.filter { tuner.claimedForCloseIds.add(it) }
+        val transcodeSessionId = tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }?.playSessionId
+        tuner.plan = null
+        if (ids.isEmpty() && transcodeSessionId == null) return
+        val job = launchCloseIds(
+            tuner = tuner,
+            ids = ids,
+            transcodeSessionId = transcodeSessionId,
+            removeFromLiveIdsWhenDone = true,
+        )
+        tuner.partialCloses += job
+        job.join()
+    }
+
     private fun ensureWanted(tuner: Tuner) {
         if (tuner.closing != null) throw CancellationException("Another channel took this player")
+        if (!sameLiveSession(tuner.config, config())) throw CancellationException("Jellyfin account changed")
     }
 
     /** Compares the open tuners with what the slots play now. */
@@ -177,24 +363,33 @@ internal class JellyfinLiveTuner(
     }
 
     /** Closes [tuner] once, with the account that opened it, and waits for its id if it is still opening. */
-    private fun close(tuner: Tuner): Job = tuner.closing ?: scope.launch {
-        try {
-            tuner.expiry?.cancel()
-            tuner.opening?.join()
-            for (id in tuner.liveStreamIds) {
-                val closed = runSuspendCatching { server.close(tuner.config, id) }.getOrDefault(false)
-                if (closed) {
-                    runSuspendCatching { forget { it.endsWith(" ${tuner.config.serverUrl} $id") } }
-                } else {
-                    scheduleRetry()
+    private fun close(tuner: Tuner): Job {
+        tuner.releaseWaitJob?.cancel()
+        return tuner.closing ?: scope.launch {
+            try {
+                tuner.expiry?.cancel()
+                tuner.releaseWaitJob?.cancel()
+                tuner.opening?.join()
+                tuner.partialCloses.joinAll()
+                val ids = tuner.liveStreamIds.filter { tuner.claimedForCloseIds.add(it) }
+                for (id in ids) {
+                    val closed = runSuspendCatching { server.close(tuner.config, id) }.getOrDefault(false)
+                    if (closed) {
+                        runSuspendCatching { forget { it.endsWith(" ${tuner.config.serverUrl} $id") } }
+                    } else {
+                        scheduleRetry()
+                    }
+                    tuner.liveStreamIds.remove(id)
                 }
+                val transcodeSessionId = tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }?.playSessionId
+                tuner.plan = null
+                transcodeSessionId?.let { runSuspendCatching { server.stopTranscode(tuner.config, it) } }
+            } finally {
+                setWaiting(tuner, false)
+                tuners -= tuner
             }
-            tuner.plan?.takeIf { it.playMethod != JellyfinPlayMethod.DIRECT_PLAY }
-                ?.let { runSuspendCatching { server.stopTranscode(tuner.config, it.playSessionId) } }
-        } finally {
-            tuners -= tuner
-        }
-    }.also { tuner.closing = it }
+        }.also { tuner.closing = it }
+    }
 
     fun closeAll(): Job = scope.launch { tuners.map(::close).joinAll() }
 
@@ -262,8 +457,17 @@ internal class JellyfinLiveTuner(
     internal companion object {
         const val PREF_OPEN_TUNERS = "jellyfin_open_tuners"
 
-        /** How long opening waits for another tuner to be given back. */
+        /** How long opening waits for another tuner to be given back before attempt 1. */
         const val RELEASE_WAIT_MS = 2_000L
+
+        /** Bounded grace wait for an active same-account tuner release after attempt 1 capacity failure (T03). */
+        const val CLOSE_GRACE_WAIT_MS = 45_000L
+
+        /** Viewer-facing status emitted while awaiting a slow tuner release on retry. */
+        const val STATUS_WAITING_FOR_PREVIOUS_TUNER = "Waiting for previous tuner"
+
+        /** Clear error message when all server tuners are exhausted. */
+        const val STATUS_ALL_TUNERS_BUSY = "All Jellyfin Live TV tuners are currently busy"
 
         /** A slot is briefly idle while its player is rebuilt. */
         const val IDLE_GRACE_MS = 2_000L
@@ -272,5 +476,63 @@ internal class JellyfinLiveTuner(
         const val START_LIMIT_MS = 15_000L
         const val LEFTOVER_LIFETIME_MS = 86_400_000L
         private val PLAYING = setOf(SlotPlaybackStatus.BUFFERING, SlotPlaybackStatus.READY)
+        private val CAPACITY_ERROR_TOKENS = listOf(
+            "quota",
+            "tuner",
+            "busy",
+            "capacity",
+            "exhaust",
+            "limit",
+            "no available",
+            "too many",
+            "in use",
+            "http 429",
+            "(429)",
+            "http 503",
+            "(503)",
+            "http 500",
+            "(500)",
+        )
+
+        internal fun sameAccount(a: JellyfinConfig, b: JellyfinConfig): Boolean =
+            a.serverUrl.trim().trimEnd('/').equals(b.serverUrl.trim().trimEnd('/'), ignoreCase = true) &&
+                a.userId == b.userId
+
+        internal fun sameLiveSession(opened: JellyfinConfig, current: JellyfinConfig): Boolean =
+            (current.enabled || !opened.enabled) &&
+                sameAccount(opened, current) &&
+                opened.accessToken == current.accessToken
+
+        internal fun isAuthOrClientNotFoundError(failure: Throwable): Boolean {
+            var cur: Throwable? = failure
+            var depth = 0
+            while (cur != null && depth < 6) {
+                val msg = cur.message.orEmpty()
+                if (msg.contains("(401)") || msg.contains("HTTP 401", ignoreCase = true) ||
+                    msg.contains("(403)") || msg.contains("HTTP 403", ignoreCase = true) ||
+                    msg.contains("(404)") || msg.contains("HTTP 404", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun isTunerCapacityError(failure: Throwable): Boolean {
+            var cur: Throwable? = failure
+            var depth = 0
+            while (cur != null && depth < 6) {
+                if (cur is JellyfinTunerBusyException) return true
+                val msg = cur.message.orEmpty().lowercase()
+                if (CAPACITY_ERROR_TOKENS.any { token -> token in msg }) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
     }
 }

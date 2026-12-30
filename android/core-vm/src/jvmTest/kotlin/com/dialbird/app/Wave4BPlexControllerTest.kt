@@ -260,7 +260,8 @@ class Wave4BPlexControllerTest {
             assertTrue("/library/parts/202?" in androidPut.second)
             assertTrue("audioStreamID=22" in androidPut.second)
             assertTrue("subtitleStreamID=23" in androidPut.second)
-            assertTrue("allParts=1" in androidPut.second)
+            // P05: Default allParts=false avoids clobbering sibling parts/editions unless explicitly requested.
+            assertFalse("allParts=1" in androidPut.second)
             assertEquals("Android", androidPut.third["X-Plex-Platform"])
             assertEquals(202L, controller.selectedPartIdFor("888"))
 
@@ -280,8 +281,12 @@ class Wave4BPlexControllerTest {
             val desktopPut = recorded.last { it.first == "PUT" }
             assertTrue("/library/parts/202?" in desktopPut.second)
             assertTrue("subtitleStreamID=0" in desktopPut.second)
-            assertTrue("allParts=1" in desktopPut.second)
+            // P05: Default allParts=false; verify explicit allParts=true still sends allParts=1.
+            assertFalse("allParts=1" in desktopPut.second)
             assertEquals("Windows", desktopPut.third["X-Plex-Platform"])
+            assertTrue(controller.persistSelectedPartStreams(partId = trackedPart, subtitleStreamId = 0L, allParts = true))
+            val explicitAllPartsPut = recorded.last { it.first == "PUT" }
+            assertTrue("allParts=1" in explicitAllPartsPut.second)
 
             // 3. Retry / re-open (part = null, audio/sub = null) preserves selected partId=202, audio=22, sub=0!
             val (_, retryPlan) = controller.planPlayback(multiItem, part = null)

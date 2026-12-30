@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoAspectMode
@@ -16,13 +17,18 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.StreamConsumerKind
 import com.dialbird.app.vm.core.CastBridge
 import com.dialbird.app.vm.core.CastStoreOps
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.LanPlatform
+import com.dialbird.app.vm.core.LocalMediaPlatform
+import com.dialbird.app.vm.core.NoOpLocalMediaPlatform
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
@@ -86,6 +92,9 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val trackCalls = CopyOnWriteArrayList<Pair<TrackType, String?>>()
 
     val slotPositions = ConcurrentHashMap<Int, Long>()
+    val slotConfirmedPositions = ConcurrentHashMap<Int, Long>()
+    val slotPendingSeeks = ConcurrentHashMap<Int, Long>()
+    val slotSeekableRanges = ConcurrentHashMap<Int, SeekableRangeMs>()
     val slotDurations = ConcurrentHashMap<Int, Long>()
     val slotLiveOffsets = ConcurrentHashMap<Int, Long>()
     val slotVolumes = ConcurrentHashMap<Int, Float>()
@@ -97,14 +106,26 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     @Volatile var autoEmitReadyOnOpen: Boolean = false
     @Volatile var openedBackend: String = ""
     @Volatile var ownsCapacityLeaseFlag: Boolean = false
+    @Volatile var deferSeekConfirmation: Boolean = false
+    @Volatile var enforceStreamCapacity: Boolean = false
 
     private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
+    private val leaseOwners = ConcurrentHashMap<Int, Any>()
+
+    override fun capacityLeaseOwner(slotId: Int): Any =
+        leaseOwners.computeIfAbsent(slotId) { "StoreTestSlotLease#$slotId" }
 
     override fun acquireSlot(slotId: Int): PlayerSlotHandle =
         handles.computeIfAbsent(slotId) { FakeSlotHandle(slotId) }
 
     override fun releaseSlot(slotId: Int) {
+        if (enforceStreamCapacity) {
+            leaseOwners[slotId]?.let { StreamCapacity.device.release(it) }
+        }
         handles.remove(slotId)
+        slotPendingSeeks.remove(slotId)
+        slotConfirmedPositions.remove(slotId)
+        slotSeekableRanges.remove(slotId)
         _slots.update { it - slotId }
         listeners.forEach { it.onPoolChanged() }
     }
@@ -149,6 +170,21 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         listeners.forEach { it.onFirstVideoFrame(0, shown.currentStreamUrl) }
     }
 
+    fun emitSeekCompleted(slotId: Int, confirmedPositionMs: Long) {
+        slotPendingSeeks.remove(slotId)
+        slotConfirmedPositions[slotId] = confirmedPositionMs
+        slotPositions[slotId] = confirmedPositionMs
+        listeners.forEach { it.onSeekCompleted(slotId, confirmedPositionMs) }
+    }
+
+    fun emitSlotError(slotId: Int, event: SlotErrorEvent) {
+        _slots.update { map ->
+            val cur = map[slotId] ?: return@update map
+            map + (slotId to cur.copy(status = SlotPlaybackStatus.ERROR, isPlaying = false, isBuffering = false))
+        }
+        listeners.forEach { it.onSlotError(slotId, event) }
+    }
+
     fun seedSlotState(state: PlayerSlotState) {
         handles.computeIfAbsent(state.slotId) { FakeSlotHandle(state.slotId) }
         _slots.update { it + (state.slotId to state) }
@@ -156,6 +192,21 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
 
     private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            if (enforceStreamCapacity) {
+                val owner = capacityLeaseOwner(slotId)
+                val q = request.quota
+                if (q != null) {
+                    StreamCapacity.device.watch(
+                        owner = owner,
+                        quota = q,
+                        consumerKind = StreamConsumerKind.LIVE_VIEWER,
+                        isAudible = { true },
+                        pause = { stop() },
+                    )
+                } else {
+                    StreamCapacity.device.release(owner)
+                }
+            }
             val gen = prepGenCounter.incrementAndGet()
             openCalls.add(OpenCall(slotId, request, config))
             val initialStatus = if (autoEmitReadyOnOpen) SlotPlaybackStatus.READY else SlotPlaybackStatus.BUFFERING
@@ -188,8 +239,10 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                 ))
             }
             val startPos = config.startPositionMs
+            slotPendingSeeks.remove(slotId)
             if (startPos != null && startPos >= 0L) {
                 slotPositions[slotId] = startPos
+                slotConfirmedPositions[slotId] = startPos
             }
             listeners.forEach { it.onPoolChanged() }
             listeners.forEach { it.onPlaybackActivityChanged() }
@@ -215,11 +268,20 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         }
 
         override fun seekTo(positionMs: Long) {
-            slotPositions[slotId] = positionMs
             seekCalls.add(slotId to positionMs)
+            if (deferSeekConfirmation) {
+                slotPendingSeeks[slotId] = positionMs
+            } else {
+                slotPendingSeeks.remove(slotId)
+                slotPositions[slotId] = positionMs
+                slotConfirmedPositions[slotId] = positionMs
+            }
         }
 
         override fun stop() {
+            if (enforceStreamCapacity) {
+                leaseOwners[slotId]?.let { StreamCapacity.device.release(it) }
+            }
             _slots.update { map ->
                 val cur = map[slotId] ?: return@update map
                 map + (slotId to cur.copy(status = SlotPlaybackStatus.IDLE, isPlaying = false, playWhenReady = false))
@@ -279,8 +341,14 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
             isLive = _slots.value[slotId]?.isLive == true,
             playbackSpeed = slotPlaybackSpeeds[slotId] ?: 1f,
         )
-        override fun ownsCapacityLease(): Boolean = ownsCapacityLeaseFlag
-        override fun currentPositionMs(): Long? = slotPositions[slotId]
+        override fun ownsCapacityLease(): Boolean =
+            if (enforceStreamCapacity) leaseOwners[slotId]?.let { StreamCapacity.device.owns(it) } == true
+            else ownsCapacityLeaseFlag
+        override fun currentPositionMs(): Long? = slotPendingSeeks[slotId] ?: slotPositions[slotId]
+        override fun confirmedPositionMs(): Long? =
+            if (deferSeekConfirmation) slotConfirmedPositions[slotId] else (slotConfirmedPositions[slotId] ?: slotPositions[slotId])
+        override fun pendingSeekPositionMs(): Long? = slotPendingSeeks[slotId]
+        override fun seekableRangeMs(): SeekableRangeMs? = slotSeekableRanges[slotId]
         override fun durationMs(): Long? = slotDurations[slotId]
         override fun currentLiveOffsetMs(): Long? = slotLiveOffsets[slotId]
     }
@@ -332,6 +400,7 @@ internal fun runIsolatedStoreTest(
     httpClient: IptvHttpClient? = null,
     runCustomSeedBootstrap: (suspend () -> CustomSeedBootstrapResult)? = null,
     initialCustomSeedPresent: Boolean = false,
+    localMediaPlatform: LocalMediaPlatform = NoOpLocalMediaPlatform,
     block: suspend (
         store: DialbirdStore,
         db: DialbirdDatabase,
@@ -389,6 +458,7 @@ internal fun runIsolatedStoreTest(
             sourceSyncPlatform = sourceSyncPlatform,
             initialCustomSeedPresent = initialCustomSeedPresent,
             runCustomSeedBootstrap = runCustomSeedBootstrap,
+            localMediaPlatform = localMediaPlatform,
         ).also { store = it }
         withContext(mainDisp) {
             if (!autoStartStartupLoads && runCustomSeedBootstrap == null) {

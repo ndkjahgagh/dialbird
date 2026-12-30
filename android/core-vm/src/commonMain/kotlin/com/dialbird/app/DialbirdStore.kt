@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PersonalizationReadResult
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexDownloadMode
@@ -32,6 +33,7 @@ import com.dialbird.app.data.config.TmdbSecretStore
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.data.config.UserSyncSecretStore
+import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.WebDavSyncTransport
 import com.dialbird.app.data.db.ChannelEntity
@@ -40,10 +42,12 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.GroupPrefEntity
+import com.dialbird.app.data.db.LocalMediaRootEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.db.StorageMaintenancePolicy
@@ -105,6 +109,7 @@ import com.dialbird.app.vm.JellyfinController
 import com.dialbird.app.vm.LanOnboardingController
 import com.dialbird.app.vm.MultiViewController
 import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.app.vm.PlexController
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.ProviderDiagnostics
@@ -136,9 +141,11 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LazyEspnFetcher
 import com.dialbird.app.vm.core.LazyRoomReminderStore
+import com.dialbird.app.vm.core.LocalMediaPlatform
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.vm.core.MultiViewPlatform
 import com.dialbird.app.vm.core.MultiViewStore
+import com.dialbird.app.vm.core.NoOpLocalMediaPlatform
 import com.dialbird.app.vm.core.PlaybackEngineTilePlayback
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlaybackServiceHook
@@ -164,6 +171,9 @@ import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.vmIoDispatcher
+import com.dialbird.app.vm.localmedia.LocalMediaController
+import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
+import com.dialbird.app.vm.ux.WorkCopyOption
 import com.dialbird.app.vod.IntroDbClient
 import com.dialbird.app.vod.IntroDbSegment
 import com.dialbird.app.vod.VodCatalogItem
@@ -258,6 +268,7 @@ class DialbirdStore(
     internal val speedTestRunnerOverride: (suspend (String?, String?) -> SpeedTestHistoryEntry?)? = null,
     private val initialCustomSeedPresent: Boolean = false,
     internal val runCustomSeedBootstrap: (suspend () -> CustomSeedBootstrapResult)? = null,
+    localMediaPlatform: LocalMediaPlatform = NoOpLocalMediaPlatform,
 ) {
     internal val bootstrap = StoreBootstrapCoordinator(this)
     internal val db: DialbirdDatabase get() = dbProvider()
@@ -373,6 +384,7 @@ class DialbirdStore(
     internal val resolvedEspnFetcher: EspnFetcher = espnFetcher ?: LazyEspnFetcher { EspnClient(httpClient) }
     internal val resolvedLanPlatform: LanPlatform = lanPlatform ?: JvmLanPlatform(localeHost)
     internal val resolvedVodDownloadPlatform: VodDownloadPlatformHost = vodDownloadPlatform ?: VodDownloadPlatformHost.NoOp
+    internal val resolvedLocalMediaPlatform: LocalMediaPlatform = localMediaPlatform
 
     internal fun slotState0Internal(): PlayerSlotState? = playbackEngine.slots.value[0]
     internal fun slot0HandleInternal(): PlayerSlotHandle = playbackEngine.acquireSlot(0)
@@ -395,6 +407,9 @@ class DialbirdStore(
     // ==================== DOMAIN CONTROLLERS (wired via StoreControllerWiring.kt) ====================
     internal val jellyfinLiveTuner: JellyfinLiveTuner = createJellyfinLiveTuner()
     val uxPersonalization: UxPersonalizationAndDiagnosticsController = createUxPersonalization()
+    val localMediaController: LocalMediaController = createLocalMediaController()
+    val playbackDiagnosticsFlow: StateFlow<PlaybackDiagnosticsUiState>
+        get() = uxPersonalization.playbackDiagnosticsFlow
     val channelDiagnostics30sFlow: StateFlow<ChannelDiagnostics30sState>
         get() = uxPersonalization.channelDiagnostics30sFlow
 
@@ -504,8 +519,12 @@ class DialbirdStore(
 
     fun cancelReminder(reminderId: String) = reminders.cancelReminder(reminderId)
 
-    fun handleReminderDeepLink(reminderId: String, channelId: String, gameId: String = "") =
-        deepLinks.handleReminderDeepLink(reminderId, channelId, gameId)
+    fun handleReminderDeepLink(
+        reminderId: String,
+        channelId: String = "",
+        gameId: String = "",
+        expectedTriggerEpochSec: Long? = null,
+    ) = deepLinks.handleReminderDeepLink(reminderId, channelId, gameId, expectedTriggerEpochSec)
     fun handleDeepLinkChannel(channelId: String) = deepLinks.handleDeepLinkChannel(channelId)
     fun handleDeepLinkReplay(replayId: String) = deepLinks.handleDeepLinkReplay(replayId)
     fun handleDeepLinkRecording(recordingId: String) = deepLinks.handleDeepLinkRecording(recordingId)
@@ -1290,7 +1309,8 @@ class DialbirdStore(
         keepPictureInPicture: Boolean = false,
     ) = hostLifecycle.onBackgroundStop(keepLiveAudioAlive, bgHandoffAttemptId, keepPictureInPicture)
 
-    fun onPictureInPictureStoppedWhileBackgrounded() = hostLifecycle.onPictureInPictureStoppedWhileBackgrounded()
+    fun onPictureInPictureStoppedWhileBackgrounded(generation: Long? = null) =
+        hostLifecycle.onPictureInPictureStoppedWhileBackgrounded(generation)
 
     /** H42: Desktop window focus hook to re-race stale Plex routes after roaming/sleep without full foreground reset. */
     fun onHostWindowRefocused() {
@@ -1628,7 +1648,15 @@ class DialbirdStore(
         singlePlayback.mediaPipelines.enqueueIptvVodDownload(item, episode)
     fun downloadActiveIptvVodItem(): Boolean {
         val target = activeTarget as? ActivePlaybackTarget.IptvVodItem ?: return false
-        return enqueueIptvVodDownload(target.item, target.episode).isNotBlank()
+        val item = target.item
+        val episode = target.episode
+        val quota = singlePlayback.quotaFor(uiStateHolder.value, item.sourceId)
+        // T05: On single-connection plans, close slot 0 first so the viewer capacity lease is
+        // released before the download acquires the single provider slot without overcommit.
+        if (quota.limit <= 1) {
+            closeSinglePlayer(resumeGuidePreview = false)
+        }
+        return enqueueIptvVodDownload(item, episode).isNotBlank()
     }
     fun enqueueJellyfinDownload(item: JellyfinItem) = singlePlayback.mediaPipelines.enqueueJellyfinDownload(item)
     fun pauseVodDownload(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = true)
@@ -1737,6 +1765,287 @@ class DialbirdStore(
         catalogProjection.refreshUnifiedContinueWatching()
     fun openUnifiedContinueWatchingItem(item: UnifiedContinueWatchingItem, startOver: Boolean = false) =
         uxPersonalization.openUnifiedContinueWatchingItem(item, startOver)
+
+    // ==================== WAVE 2B HUB INTEGRATIONS (T01, P01, D01, S01, S03/S04/P03, G01, G02) ====================
+
+    /** T01: Accepts a guide feed that was held by the shrink guard so future syncs adopt the new baseline. */
+    @Throws(Exception::class)
+    suspend fun acceptHeldGuideFeed(sourceId: String, feedKey: String = "*") =
+        sync.acceptHeldGuideFeed(sourceId, feedKey)
+
+    /** P01: Confirms playing the downloaded alternate Plex version without changing the pinned edition. */
+    fun confirmPlayPlexOfflineAlternate() =
+        singlePlayback.mediaPipelines.confirmPlayPlexOfflineAlternate()
+
+    /** P01: Dismisses the pending offline alternate Plex version prompt. */
+    fun dismissPlexOfflineAlternatePrompt() =
+        singlePlayback.mediaPipelines.dismissPlexOfflineAlternatePrompt()
+
+    /** S01: Reads personalization store health and publishes damage / recoverable counts into [MainUiState]. */
+    fun refreshPersonalizationHealth(): PersonalizationHealthState {
+        val watchResult = UxPreferencesStore.readVodWatchlistResult(prefs)
+        val followResult = UxPreferencesStore.readFollowedProgrammesResult(prefs)
+        val watchDamaged = watchResult.isDamaged
+        val followDamaged = followResult.isDamaged
+        val watchRecoverable = (watchResult as? PersonalizationReadResult.RecoverableBase)?.baseItems?.size ?: 0
+        val followRecoverable = (followResult as? PersonalizationReadResult.RecoverableBase)?.baseItems?.size ?: 0
+        val parts = buildList {
+            if (watchDamaged) {
+                add(
+                    if (watchRecoverable > 0) "Watchlist damaged ($watchRecoverable recoverable)"
+                    else "Watchlist data damaged",
+                )
+            }
+            if (followDamaged) {
+                add(
+                    if (followRecoverable > 0) "Followed programmes damaged ($followRecoverable recoverable)"
+                    else "Followed programmes data damaged",
+                )
+            }
+        }
+        val health = PersonalizationHealthState(
+            watchlistDamaged = watchDamaged,
+            watchlistRecoverableCount = watchRecoverable,
+            followedDamaged = followDamaged,
+            followedRecoverableCount = followRecoverable,
+            message = parts.joinToString("; "),
+        )
+        uiStateHolder.update { cur ->
+            if (cur.personalizationHealth == health) cur else cur.copy(personalizationHealth = health)
+        }
+        return health
+    }
+
+    /** S01: Explicitly repairs damaged watchlist and/or followed-programme stores after user confirmation. */
+    fun repairPersonalizationStore(
+        watchlist: Boolean,
+        followed: Boolean,
+        keepRecoverableBase: Boolean,
+    ): PersonalizationHealthState {
+        if (uiStateHolder.value.isMutationRestricted) {
+            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return uiStateHolder.value.personalizationHealth
+        }
+        if (watchlist) {
+            UxPreferencesStore.repairVodWatchlistStore(prefs, keepRecoverableBase = keepRecoverableBase)
+        }
+        if (followed) {
+            UxPreferencesStore.repairFollowedProgrammesStore(prefs, keepRecoverableBase = keepRecoverableBase)
+        }
+        bootstrap.reloadUxAndProfilePrefs(uiStateHolder.value.activeProfile.id)
+        return refreshPersonalizationHealth()
+    }
+
+    /** S03 / S04 / P03: Refreshes pending, conflicted, and blocked Plex offline outbox entries into [MainUiState]. */
+    @Throws(Exception::class)
+    suspend fun refreshOutboxSyncStatus(): OutboxSyncStatus {
+        val serverId = uiStateHolder.value.plex.serverMachineId.trim().takeIf { it.isNotEmpty() }
+        val (pendingCount, conflicts, blocked) = withContext(ioDispatcher) {
+            val actionable = runCatching { plexController.getOutboxActionable(serverId) }.getOrDefault(emptyList())
+            val conflictRows = runCatching { plexController.getOutboxConflicts(serverId) }.getOrDefault(emptyList())
+            val blockedRows = runCatching { plexController.getOutboxBlocked(serverId) }.getOrDefault(emptyList())
+            val pending = actionable.count { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING }
+            Triple(pending, conflictRows, blockedRows)
+        }
+        val status = OutboxSyncStatus(
+            pendingCount = pendingCount,
+            conflictCount = conflicts.size,
+            blockedCount = blocked.size,
+            conflicts = conflicts,
+            blocked = blocked,
+        )
+        withContext(mainImmediate) {
+            uiStateHolder.update { cur ->
+                if (cur.outboxSyncStatus == status) cur else cur.copy(outboxSyncStatus = status)
+            }
+        }
+        return status
+    }
+
+    @Throws(Exception::class)
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val ok = plexController.resolveOutboxConflictUseLocal(entry)
+        refreshOutboxSyncStatus()
+        return ok
+    }
+
+    @Throws(Exception::class)
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val ok = plexController.resolveOutboxConflictUseServer(entry)
+        refreshOutboxSyncStatus()
+        return ok
+    }
+
+    @Throws(Exception::class)
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean {
+        val ok = plexController.retryBlockedOutboxEntry(entry)
+        refreshOutboxSyncStatus()
+        return ok
+    }
+
+    /** D01: Explicitly dismisses a pending/checking/ambiguous Dispatcharr booking from review. */
+    @Throws(Exception::class)
+    suspend fun dismissPendingDispatcharrBooking(requestId: String) {
+        dvr.dismissPendingDispatcharrBooking(requestId)
+        val latest = dvr.pendingDispatcharrBookings.value
+        withContext(mainImmediate) {
+            uiStateHolder.update { cur ->
+                if (cur.pendingDispatcharrBookings == latest) cur else cur.copy(pendingDispatcharrBookings = latest)
+            }
+        }
+    }
+
+    /** D01: Explicitly reconciles and retries a pending Dispatcharr booking. */
+    @Throws(Exception::class)
+    suspend fun retryPendingDispatcharrBooking(requestId: String): String? {
+        val err = dvr.retryPendingDispatcharrBooking(requestId)
+        val latest = dvr.pendingDispatcharrBookings.value
+        withContext(mainImmediate) {
+            uiStateHolder.update { cur ->
+                if (cur.pendingDispatcharrBookings == latest) cur else cur.copy(pendingDispatcharrBookings = latest)
+            }
+        }
+        return err
+    }
+
+    /** D01: Reconciles persisted pending Dispatcharr booking intents against server recordings. */
+    @Throws(Exception::class)
+    suspend fun reconcilePendingDispatcharrBookings(sourceId: String? = null) {
+        dvr.reconcilePendingDispatcharrBookings(sourceId)
+        val latest = dvr.pendingDispatcharrBookings.value
+        withContext(mainImmediate) {
+            uiStateHolder.update { cur ->
+                if (cur.pendingDispatcharrBookings == latest) cur else cur.copy(pendingDispatcharrBookings = latest)
+            }
+        }
+    }
+
+    // ---- Local Media Library (G01) ----
+
+    private fun publishLocalMediaStateSnapshot() {
+        val snap = localMediaController.state.value
+        uiStateHolder.update { cur ->
+            if (cur.localMedia == snap) cur else cur.copy(localMedia = snap)
+        }
+    }
+
+    @Throws(Exception::class)
+    suspend fun openLocalMediaSingleFile(
+        platformAccessRef: String,
+        displayName: String? = null,
+    ): Boolean {
+        val profileId = uiStateHolder.value.activeProfile.id
+        val req = localMediaController.openSingleFile(
+            platformAccessRef = platformAccessRef,
+            displayName = displayName,
+            profileId = profileId,
+        )
+        withContext(mainImmediate) {
+            publishLocalMediaStateSnapshot()
+            if (req != null) {
+                singlePlayback.mediaPipelines.openLocalMediaRequest(req, startOver = false)
+            }
+        }
+        return req != null
+    }
+
+    @Throws(Exception::class)
+    suspend fun addLocalMediaRoot(
+        platformAccessRef: String,
+        displayName: String,
+    ): LocalMediaRootEntity {
+        val root = localMediaController.addLibraryRootAndScan(
+            platformAccessRef = platformAccessRef,
+            displayName = displayName,
+            profileId = uiStateHolder.value.activeProfile.id,
+        )
+        withContext(mainImmediate) { publishLocalMediaStateSnapshot() }
+        return root
+    }
+
+    fun scanLocalMediaRoot(rootId: String): Job =
+        localMediaController.startScanRoot(rootId = rootId, profileId = uiStateHolder.value.activeProfile.id)
+
+    fun cancelLocalMediaScan() {
+        localMediaController.cancelActiveScan()
+        publishLocalMediaStateSnapshot()
+    }
+
+    @Throws(Exception::class)
+    suspend fun reconnectLocalMediaRoot(
+        rootId: String,
+        newPlatformAccessRef: String,
+        newDisplayName: String? = null,
+    ): Boolean {
+        val ok = localMediaController.reconnectRoot(
+            rootId = rootId,
+            newPlatformAccessRef = newPlatformAccessRef,
+            newDisplayName = newDisplayName,
+            profileId = uiStateHolder.value.activeProfile.id,
+        )
+        withContext(mainImmediate) { publishLocalMediaStateSnapshot() }
+        return ok
+    }
+
+    @Throws(Exception::class)
+    suspend fun forgetLocalMediaRoot(
+        rootId: String,
+        clearProgress: Boolean = false,
+    ) {
+        val activeLocal = activeTarget as? ActivePlaybackTarget.LocalMediaItem
+        if (activeLocal?.rootId == rootId) {
+            withContext(mainImmediate) { closeSinglePlayer(resumeGuidePreview = false) }
+        }
+        localMediaController.forgetRoot(
+            rootId = rootId,
+            profileId = uiStateHolder.value.activeProfile.id,
+            clearProgress = clearProgress,
+        )
+        withContext(mainImmediate) { publishLocalMediaStateSnapshot() }
+    }
+
+    fun playLocalMediaEdition(editionId: String, startOver: Boolean = false) {
+        singlePlayback.mediaPipelines.openLocalMediaEdition(editionId = editionId, startOver = startOver)
+    }
+
+    // ---- Cross-Provider Work Copy Chooser (G02) ----
+
+    fun openUnifiedContinueWatchingCopy(copy: WorkCopyOption, startOver: Boolean = false): Boolean =
+        uxPersonalization.openUnifiedContinueWatchingCopy(copy, startOver)
+
+    @Throws(Exception::class)
+    suspend fun groupWorkCopies(copyKeys: List<String>, targetGroupId: String) {
+        uxPersonalization.groupWorkCopies(copyKeys, targetGroupId)
+        refreshUnifiedWorkCopyGroups()
+    }
+
+    @Throws(Exception::class)
+    suspend fun ungroupWorkCopy(copyKey: String) {
+        uxPersonalization.ungroupWorkCopy(copyKey)
+        refreshUnifiedWorkCopyGroups()
+    }
+
+    @Throws(Exception::class)
+    suspend fun resetWorkCopyGroupingOverride(copyKey: String) {
+        uxPersonalization.resetWorkCopyGroupingOverride(copyKey)
+        refreshUnifiedWorkCopyGroups()
+    }
+
+    @Throws(Exception::class)
+    suspend fun refreshUnifiedWorkCopyGroups(): List<UnifiedWorkCopyGroup> {
+        val state = uiStateHolder.value
+        val localEditions = localMediaController.state.value.editions
+        val computed = uxPersonalization.computeUnifiedWorkCopyGroupsWithOverrides(
+            state = state,
+            localEditions = localEditions,
+        ) ?: return uiStateHolder.value.unifiedWorkCopyGroups
+        withContext(mainImmediate) {
+            uiStateHolder.update { cur ->
+                if (cur.unifiedWorkCopyGroups == computed) cur else cur.copy(unifiedWorkCopyGroups = computed)
+            }
+        }
+        return computed
+    }
 
     companion object {
         internal const val PREF_OFFLINE_MAX_STORAGE_GB = "plex_offline_max_storage_gb"

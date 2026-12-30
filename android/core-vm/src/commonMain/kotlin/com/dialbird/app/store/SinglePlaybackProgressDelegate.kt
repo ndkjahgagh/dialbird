@@ -10,6 +10,7 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.localmedia.LocalMultipartResolver
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -440,7 +441,8 @@ internal class SinglePlaybackProgressDelegate(
             playback.activePlexSpan() == null &&
                 (slotStatus == SlotPlaybackStatus.ENDED || slotStatus == SlotPlaybackStatus.IDLE)
         }
-        val posMs = soughtMs ?: slot?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
+        // P06: Strictly persist backend-confirmed position (never unconfirmed pendingSeekPositionMs).
+        val posMs = soughtMs ?: playback.confirmedSlot0PositionMs() ?: 0L
         val durMs = slot?.durationMs()?.takeIf { it > 0L } ?: 0L
         // M32: Refresh remembered non-live title position once playback has actually rendered a frame.
         if (posMs > 0L && store.slotState0Internal()?.firstFrameRendered == true) {
@@ -554,6 +556,37 @@ internal class SinglePlaybackProgressDelegate(
                         state = if (store.uiStateHolder.value.singlePlayer.isPaused) "paused" else "playing",
                         overridePositionMs = posMs,
                     )
+                }
+            }
+            is ActivePlaybackTarget.LocalMediaItem -> {
+                if (!alreadyFinished || markCompleted) {
+                    val partAssetId = target.partAssetIds.getOrElse(target.activePartIndex) { "" }
+                    val effectiveDur = durMs.takeIf { it > 0L } ?: target.durationMs
+                    val isLastPart = target.partAssetIds.isEmpty() || target.activePartIndex >= target.partAssetIds.lastIndex
+                    val reachedThreshold = isLastPart && (markCompleted || hasReachedWatchedThreshold(posMs, effectiveDur))
+                    val knownTitlePosMs = if (target.partAssetIds.size <= 1) {
+                        posMs
+                    } else {
+                        val partDurs = LongArray(target.partAssetIds.size) { idx ->
+                            if (idx == target.activePartIndex && durMs > 0L) durMs else -1L
+                        }
+                        LocalMultipartResolver.createTimeline(target.partAssetIds, partDurs)
+                            .knownTitlePositionMsOrNull(partAssetId, posMs)
+                    }
+                    // G01: Write confirmed local progress strictly to local_media_progress (ZERO remote outbox writes).
+                    if (markCompleted || posMs >= 5_000L || target.activePartIndex > 0) {
+                        store.jobs.launchTracked(store.parentScope) {
+                            store.localMediaController.recordConfirmedLocalProgress(
+                                profileId = ownerProfileId,
+                                editionId = target.editionId,
+                                partAssetId = partAssetId,
+                                confirmedPartPositionMs = posMs,
+                                knownTitlePositionMs = knownTitlePosMs,
+                                durationMs = effectiveDur,
+                                completed = reachedThreshold,
+                            )
+                        }
+                    }
                 }
             }
             is ActivePlaybackTarget.LiveChannel -> Unit

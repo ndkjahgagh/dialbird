@@ -207,29 +207,11 @@ class StorePlaybackFacade internal constructor(
         )
     }
 
-    fun buildRedactedPlaybackDetailsText(): String {
-        val st = store.uiStateHolder.value
-        val sp = st.singlePlayer
-        val diag = store.singlePlayback.captureCurrentDiagnostics(0)
-        val category = PlaybackRecoveryPolicy.classifyFailure(
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            isDecoderFailure = sp.isDecoderFailure,
-        )
-        val effDecMode = (sp.videoDecoderOverride ?: st.videoDecoderMode).name
-        return PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
+    fun buildRedactedPlaybackDetailsText(): String =
+        store.uxPersonalization.buildRedactedSupportExport(
             appVersion = store.storePlatform.appVersionName(),
-            category = category,
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            errorSummary = sp.errorMessage,
-            diag = diag,
-            fallbackDecoderMode = effDecMode,
-            audioOutputMode = st.audioOutputMode.name,
-            loudnessMode = st.broadcastLoudnessMode.name,
             redactor = store.storePlatform::redactDiagnosticText,
         )
-    }
 
     fun addGameToMultiView(game: GameEventItem, feedIndex: Int) {
         val state = store.uiStateHolder.value

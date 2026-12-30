@@ -89,6 +89,13 @@ class UserSyncController(
     val userSyncConfig: UserSyncConfig get() = ui.value.userSyncConfig
     val userSyncStatus: UserSyncStatus get() = ui.value.userSyncStatus
 
+    /** S02: Replays or recovers any interrupted two-phase sync apply checkpoint before normal startup sync. */
+    suspend fun recoverPendingApplyCheckpointIfNeeded(): Boolean = withContext(ioDispatcher) {
+        syncMutex.withLock {
+            runSuspendCatching { repository.recoverPendingApplyCheckpointIfNeeded() }.getOrDefault(false)
+        }
+    }
+
     suspend fun initialize() {
         val stored = withContext(ioDispatcher) {
             configMutex.withLock {

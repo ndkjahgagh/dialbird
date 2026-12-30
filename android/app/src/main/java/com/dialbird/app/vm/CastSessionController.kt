@@ -243,6 +243,7 @@ class CastSessionController(
             is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
             is ActivePlaybackTarget.JellyfinItemTarget -> return "jellyfin"
             is ActivePlaybackTarget.PlexItemTarget -> return "plex"
+            is ActivePlaybackTarget.LocalMediaItem,
             null -> return null
         }
         return ui.value.quotaFor(sourceId).account
@@ -301,6 +302,11 @@ class CastSessionController(
                     span = target.plan.partSpan,
                 )
             },
+        )
+        is ActivePlaybackTarget.LocalMediaItem -> CastTargetRef(
+            type = "local_media",
+            sourceId = "local_media",
+            vodItemId = target.editionId,
         )
     }
 
@@ -545,6 +551,10 @@ class CastSessionController(
             is ActivePlaybackTarget.IptvVodItem -> resolved.item.sourceId
             is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
             is ActivePlaybackTarget.PlexItemTarget -> "plex"
+            is ActivePlaybackTarget.LocalMediaItem -> {
+                disconnectCast()
+                return
+            }
         }
         val quota = st.quotaFor(sourceId)
         if (!acquireCastLease(quota)) {

@@ -59,15 +59,32 @@ internal class EpgGuideCoordinator(
     val epgIndexGen = VmAtomicLong(0L)
     val savedGuideSearches = SavedGuideSearches(store.prefs) { store.uiStateHolder.value }
 
-    // P41: Persistent now/next summary cache retained across rebuilds (hide/unhide, short resumes).
+    // P41 / Section 9: Persistent now/next summary cache retained warm across epgRevision bumps,
+    // cleared immediately on profile/parental/mapping/priority/source-removal changes.
     private val summaryCacheLock = SynchronizedObject()
     private var cachedSummaryPolicy: Pair<String, ParentRules>? = null
     private var cachedSummaryEpgRev: Long = Long.MIN_VALUE
     private var cachedSummarySourcesSig: Int = 0
+    private var cachedSummaryMappingSig: Int = 0
     private val cachedSummaryByChannelId = HashMap<String, List<EpgProgramEntity>>()
     private val cachedSummaryRefreshAt = HashMap<String, Long>()
-    private val cachedSummaryChannelSig = HashMap<String, Long>()
+    private val cachedSummaryChannelSig = HashMap<String, String>()
     @Volatile private var lastReplayLoadKey: Pair<EpgRebuildKey, Int>? = null
+
+    internal fun clearSummaryCache() {
+        synchronized(summaryCacheLock) {
+            cachedSummaryPolicy = null
+            cachedSummaryEpgRev = Long.MIN_VALUE
+            cachedSummarySourcesSig = 0
+            cachedSummaryMappingSig = 0
+            cachedSummaryByChannelId.clear()
+            cachedSummaryRefreshAt.clear()
+            cachedSummaryChannelSig.clear()
+        }
+    }
+
+    internal fun summaryCacheSnapshotForTest(): Map<String, List<EpgProgramEntity>> =
+        synchronized(summaryCacheLock) { cachedSummaryByChannelId.toMap() }
 
     // P47: Cache past-window named provider events per (epgRevision, sourcesSig) so 300 s ticks
     // query only now..now+24h instead of re-reading up to 14 days of full EPG rows every 5 minutes.
@@ -155,8 +172,36 @@ internal class EpgGuideCoordinator(
 
     fun rebuildEpgAndSportsIndex(fromForeground: Boolean = false) {
         val currentState = store.uiStateHolder.value
-        if (!currentState.enabledModules.iptvLive) return
+        if (!currentState.enabledModules.iptvLive) {
+            clearSummaryCache()
+            return
+        }
         val currentRebuildKey = guideKey(currentState)
+        // Section 9: Clear summary cache IMMEDIATELY on profile, parental, mapping/priority, or
+        // sign-out/source-removal changes (preserving privacy/parental isolation), while retaining
+        // warm entries across pure epgRevision bumps to eliminate transient guide blanking.
+        val preEnabledSources = currentState.sources.filter { it.enabled }
+        val prePolicy = currentState.activeProfile.id to currentState.effectiveParentRules
+        val preSafePrefs = store.parentalSession.sanitizeChannelPrefsForParental(
+            currentState.channelPrefs,
+            currentState.effectiveParentRules,
+        )
+        val preMappingSig = 31 * currentState.guideMappingRevision + guidePrefs(preSafePrefs).hashCode()
+        synchronized(summaryCacheLock) {
+            if (preEnabledSources.isEmpty() ||
+                cachedSummaryPolicy != prePolicy ||
+                cachedSummarySourcesSig != currentRebuildKey.sourcesSig ||
+                cachedSummaryMappingSig != preMappingSig
+            ) {
+                cachedSummaryPolicy = prePolicy
+                cachedSummarySourcesSig = currentRebuildKey.sourcesSig
+                cachedSummaryMappingSig = preMappingSig
+                cachedSummaryByChannelId.clear()
+                cachedSummaryRefreshAt.clear()
+                cachedSummaryChannelSig.clear()
+                cachedSummaryEpgRev = Long.MIN_VALUE
+            }
+        }
         // Never leave cards from a previous profile or guide mapping on screen
         // during the deferred cold sports sweep.
         if (currentState.providerEvents.isNotEmpty() &&
@@ -256,30 +301,49 @@ internal class EpgGuideCoordinator(
             val sourcesSig = enabledSources.fold(1) { acc, s ->
                 31 * acc + (s.id.hashCode() * 31 + s.epgOffsetMinutes) * 31 + s.priority
             }
+            val policy = state.activeProfile.id to effParent
+            val mappingSig = 31 * state.guideMappingRevision + guidePrefs(safeChPrefs).hashCode()
             val customTvgLowerByChannelId = HashMap<String, String>().apply {
                 for ((id, pref) in safeChPrefs) {
                     val custom = pref.customEpgTvgId.trim().lowercase()
                     if (custom.isNotEmpty()) put(id, custom)
                 }
             }
-            fun channelSig(ch: ChannelEntity): Long {
-                val pref = safeChPrefs[ch.channelId]
-                val effTvg = customTvgLowerByChannelId[ch.channelId]
-                    ?: resolvedEffectiveIds[ch.channelId]?.takeIf { it.isNotEmpty() }
-                    ?: ch.tvgIdLower
-                val offMin = (pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
-                val h1 = (effTvg.hashCode() * 31 + ch.sourceId.hashCode()).toLong()
-                return (h1 shl 20) xor (offMin.toLong() and 0xFFFFFL)
+            // Section 9 Fix 2: Precompute channel signatures ONCE outside summaryCacheLock whenever
+            // the channel list or effective guide-mapping snapshot changes for O(1) lookups under lock.
+            fun buildChannelSigMap(
+                channels: List<ChannelEntity>,
+                effIds: Map<String, String>,
+            ): Map<String, String> = HashMap<String, String>((channels.size * 4) / 3 + 1).apply {
+                for (ch in channels) {
+                    val pref = safeChPrefs[ch.channelId]
+                    val effTvg = customTvgLowerByChannelId[ch.channelId]
+                        ?: effIds[ch.channelId]?.takeIf { it.isNotEmpty() }
+                        ?: ch.tvgIdLower
+                    val offMin = (pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
+                    put(ch.channelId, "$effTvg\u0000${ch.sourceId}\u0000$offMin")
+                }
             }
+            var sigByChannelId: Map<String, String> = buildChannelSigMap(epgChannels, resolvedEffectiveIds)
             synchronized(summaryCacheLock) {
-                val policy = state.activeProfile.id to effParent
-                if (cachedSummaryEpgRev != revision || cachedSummarySourcesSig != sourcesSig || cachedSummaryPolicy != policy) {
+                val hardInvalidation = enabledSources.isEmpty() ||
+                    cachedSummaryPolicy != policy ||
+                    cachedSummarySourcesSig != sourcesSig ||
+                    cachedSummaryMappingSig != mappingSig
+                if (hardInvalidation) {
                     cachedSummaryPolicy = policy
+                    cachedSummarySourcesSig = sourcesSig
+                    cachedSummaryMappingSig = mappingSig
                     cachedSummaryByChannelId.clear()
                     cachedSummaryRefreshAt.clear()
                     cachedSummaryChannelSig.clear()
                     cachedSummaryEpgRev = revision
-                    cachedSummarySourcesSig = sourcesSig
+                } else if (cachedSummaryEpgRev != revision) {
+                    // Section 9 Fix 1: Preserve warm cachedSummaryByChannelId across epgRevision bumps;
+                    // only clear refreshAt & channelSig so entries refresh lazily/in-order without blanking.
+                    cachedSummaryRefreshAt.clear()
+                    cachedSummaryChannelSig.clear()
+                    cachedSummaryEpgRev = revision
                 }
             }
             var lastFollowEvaluation = Long.MIN_VALUE
@@ -315,7 +379,9 @@ internal class EpgGuideCoordinator(
                     slim = true,
                 )
                 synchronized(summaryCacheLock) {
-                    if (cachedSummaryEpgRev == revision) {
+                    if (cachedSummaryEpgRev == revision && cachedSummaryPolicy == policy &&
+                        cachedSummarySourcesSig == sourcesSig && cachedSummaryMappingSig == mappingSig
+                    ) {
                         for (ch in batch) {
                             val (cur, nxt) = EpgSelectionPolicy.selectCurrentAndNext(rows[ch.channelId].orEmpty(), nowSec)
                             val slimPair = listOfNotNull(cur, nxt)
@@ -335,7 +401,9 @@ internal class EpgGuideCoordinator(
                                 } else {
                                     rawNext.coerceAtLeast(nowSec + MIN_BOUNDARY_STEP_SEC)
                                 }
-                                cachedSummaryChannelSig[ch.channelId] = channelSig(ch)
+                                sigByChannelId[ch.channelId]?.let { sig ->
+                                    cachedSummaryChannelSig[ch.channelId] = sig
+                                }
                             }
                         }
                     }
@@ -490,12 +558,26 @@ internal class EpgGuideCoordinator(
                     if (epgIndexGen.get() != expectedEpgGen) break
                     epgChannels = buildEpgChannels(resolvedEffectiveIds)
                     epgChannelIdSet = epgChannels.mapTo(HashSet(epgChannels.size)) { it.channelId }
+                    sigByChannelId = buildChannelSigMap(epgChannels, resolvedEffectiveIds)
                     synchronized(summaryCacheLock) {
-                        cachedSummaryByChannelId.clear()
-                        cachedSummaryRefreshAt.clear()
-                        cachedSummaryChannelSig.clear()
-                        cachedSummaryEpgRev = revision
-                        cachedSummarySourcesSig = sourcesSig
+                        // Section 9 Fix 1: Keep cachedSummaryByChannelId warm during the refresh sweep;
+                        // dropped channel IDs are purged only once the sweep completes.
+                        if (cachedSummaryPolicy == policy &&
+                            cachedSummarySourcesSig == sourcesSig &&
+                            cachedSummaryMappingSig == mappingSig
+                        ) {
+                            cachedSummaryRefreshAt.clear()
+                            cachedSummaryChannelSig.clear()
+                            cachedSummaryEpgRev = revision
+                        } else {
+                            cachedSummaryPolicy = policy
+                            cachedSummarySourcesSig = sourcesSig
+                            cachedSummaryMappingSig = mappingSig
+                            cachedSummaryByChannelId.clear()
+                            cachedSummaryRefreshAt.clear()
+                            cachedSummaryChannelSig.clear()
+                            cachedSummaryEpgRev = revision
+                        }
                     }
                     lastSummaryClock = Long.MIN_VALUE
                     nextEventRefresh = 0L
@@ -508,7 +590,7 @@ internal class EpgGuideCoordinator(
                 val dueChannels = synchronized(summaryCacheLock) {
                     epgChannels.filter { ch ->
                         clockMovedBack ||
-                            cachedSummaryChannelSig[ch.channelId] != channelSig(ch) ||
+                            cachedSummaryChannelSig[ch.channelId] != sigByChannelId[ch.channelId] ||
                             (cachedSummaryRefreshAt[ch.channelId] ?: Long.MIN_VALUE) <= now
                     }
                 }
@@ -575,9 +657,28 @@ internal class EpgGuideCoordinator(
                             }
                         }
                     }
+                    // Section 9 Fix 1: Purge dropped channel IDs only after the refresh sweep completes.
+                    synchronized(summaryCacheLock) {
+                        if (cachedSummaryEpgRev == revision && cachedSummaryPolicy == policy &&
+                            cachedSummarySourcesSig == sourcesSig && cachedSummaryMappingSig == mappingSig
+                        ) {
+                            cachedSummaryByChannelId.keys.retainAll(epgChannelIdSet)
+                            cachedSummaryRefreshAt.keys.retainAll(epgChannelIdSet)
+                            cachedSummaryChannelSig.keys.retainAll(epgChannelIdSet)
+                        }
+                    }
                     publishedInitialForRebuild = publishSummarySnapshot(now)
                     recordRebuildResult(publishedInitialForRebuild)
                 } else if (!publishedInitialForRebuild) {
+                    synchronized(summaryCacheLock) {
+                        if (cachedSummaryEpgRev == revision && cachedSummaryPolicy == policy &&
+                            cachedSummarySourcesSig == sourcesSig && cachedSummaryMappingSig == mappingSig
+                        ) {
+                            cachedSummaryByChannelId.keys.retainAll(epgChannelIdSet)
+                            cachedSummaryRefreshAt.keys.retainAll(epgChannelIdSet)
+                            cachedSummaryChannelSig.keys.retainAll(epgChannelIdSet)
+                        }
+                    }
                     publishedInitialForRebuild = isFreshForegroundReturn || publishSummarySnapshot(now)
                     recordRebuildResult(publishedInitialForRebuild)
                 }

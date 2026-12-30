@@ -2,6 +2,7 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.ChannelDiagnostics30sState
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
 import com.dialbird.app.data.config.CaptionStylePrefs
@@ -18,33 +19,141 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodMetadataCacheEntity
+import com.dialbird.app.data.db.WorkCopyGroupingOverrideEntity
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.localmedia.LocalMediaEditionWithDetails
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackFailureCategory
+import com.dialbird.app.player.PlaybackRecoveryAction
+import com.dialbird.app.player.PlaybackRecoveryEvent
+import com.dialbird.app.player.PlaybackRecoveryPolicy
+import com.dialbird.app.player.PlaybackRouteSummary
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmElapsedRealtimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vm.ux.FollowAndWatchlistDelegate
 import com.dialbird.app.vm.ux.NetworkAndChannelDiagnosticsDelegate
 import com.dialbird.app.vm.ux.UnifiedContinueWatchingProjector
+import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
 import com.dialbird.app.vm.ux.UxPreferencesDelegate
 import com.dialbird.app.vm.ux.UxSharedContext
+import com.dialbird.app.vm.ux.WorkCopyGroupingService
+import com.dialbird.app.vm.ux.WorkCopyOption
+import com.dialbird.app.vm.ux.WorkCopySourceKind
 import com.dialbird.app.vod.IntroDbClient
 import com.dialbird.app.vod.IntroDbSegment
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+
+/**
+ * Immutable UI state for active playback route explanation and bounded recovery diagnostics (G03).
+ * Published on a dedicated [StateFlow] separate from 1 Hz playback progress to avoid churning [MainUiState].
+ */
+data class PlaybackDiagnosticsUiState(
+    val routeSummary: PlaybackRouteSummary? = null,
+    val viewerExplanation: String = "",
+    val recoveryEvents: List<PlaybackRecoveryEvent> = emptyList(),
+)
+
+/**
+ * Thread-safe, bounded ring buffer of playback recovery events paired with the current
+ * confirmed-facts-only route summary and viewer explanation (G03).
+ */
+class PlaybackDiagnosticsLog(
+    private val maxEvents: Int = DEFAULT_MAX_EVENTS,
+) {
+    private val lock = SynchronizedObject()
+    private val ring = ArrayDeque<PlaybackRecoveryEvent>()
+    private val _state = MutableStateFlow(PlaybackDiagnosticsUiState())
+    val state: StateFlow<PlaybackDiagnosticsUiState> = _state.asStateFlow()
+
+    fun updateRouteSummary(summary: PlaybackRouteSummary) {
+        val explanation = PlaybackDiagnosticsClipboardFormatter.formatViewerExplanation(summary)
+        synchronized(lock) {
+            _state.value = _state.value.copy(
+                routeSummary = summary,
+                viewerExplanation = explanation,
+            )
+        }
+    }
+
+    fun recordRecoveryEvent(
+        sessionId: String,
+        selectionRevision: Long,
+        action: PlaybackRecoveryAction,
+        detailCode: String = "",
+        timestampMs: Long = vmCurrentTimeMs(),
+    ) {
+        val cleanSession = sessionId.trim()
+        val cleanDetail = detailCode.trim()
+        synchronized(lock) {
+            val prev = ring.lastOrNull()
+            if (prev != null &&
+                prev.sessionId == cleanSession &&
+                prev.selectionRevision == selectionRevision &&
+                prev.action == action &&
+                prev.detailCode == cleanDetail
+            ) {
+                ring.removeLast()
+                ring.addLast(
+                    prev.copy(
+                        timestampMs = maxOf(prev.timestampMs, timestampMs),
+                        repeatCount = prev.repeatCount + 1,
+                    ),
+                )
+            } else {
+                val cap = maxEvents.coerceAtLeast(1)
+                while (ring.size >= cap) {
+                    ring.removeFirst()
+                }
+                ring.addLast(
+                    PlaybackRecoveryEvent(
+                        sessionId = cleanSession,
+                        selectionRevision = selectionRevision,
+                        action = action,
+                        detailCode = cleanDetail,
+                        timestampMs = timestampMs,
+                        repeatCount = 1,
+                    ),
+                )
+            }
+            _state.value = _state.value.copy(recoveryEvents = ring.toList())
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            ring.clear()
+            _state.value = PlaybackDiagnosticsUiState()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_EVENTS: Int = 64
+    }
+}
 
 /** Host callbacks required by [UxPersonalizationAndDiagnosticsController]. */
 interface UxPersonalizationHost {
@@ -88,6 +197,7 @@ interface UxPersonalizationHost {
     fun openPlexPlayback(item: PlexMediaItem, startOver: Boolean)
     fun openJellyfinPlayback(item: JellyfinItem, startOver: Boolean)
     fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean)
+    fun openLocalMediaEdition(editionId: String, startOver: Boolean) {}
     fun captureCurrentDiagnostics(slotIndex: Int = 0): StreamDiagnosticsSnapshot?
     // M240: Open the requested channel in single player when 30 s diagnostics is launched from Settings.
     fun openChannelForDiagnostics(channel: ChannelEntity) {}
@@ -143,6 +253,13 @@ class UxPersonalizationAndDiagnosticsController(
     private val uxPrefs = UxPreferencesDelegate(shared, continueWatching, introDbClientOverride)
     private val followWatchlist = FollowAndWatchlistDelegate(shared)
     private val diagnostics = NetworkAndChannelDiagnosticsDelegate(shared, speedTestRunnerOverride)
+
+    val playbackDiagnosticsLog: PlaybackDiagnosticsLog = PlaybackDiagnosticsLog()
+    val playbackDiagnosticsFlow: StateFlow<PlaybackDiagnosticsUiState>
+        get() = playbackDiagnosticsLog.state
+
+    private val workCopyProfileGen = VmAtomicLong(0L)
+    private val lastLoadedProfileIdRef = VmAtomicReference<String?>(null)
 
     val channelDiagnostics30sFlow: StateFlow<ChannelDiagnostics30sState>
         get() = diagnostics.channelDiagnostics30sFlow
@@ -202,6 +319,13 @@ class UxPersonalizationAndDiagnosticsController(
     internal fun reconcileFollowAlerts() = followWatchlist.reconcileFollowAlerts()
 
     fun reloadUxAndProfilePrefs(profileId: String) {
+        val cleanProfileId = profileId.trim().ifBlank { UserProfileEntity.DEFAULT_ID }
+        val prevProfileId = lastLoadedProfileIdRef.get()
+        lastLoadedProfileIdRef.set(cleanProfileId)
+        workCopyProfileGen.incrementAndGet()
+        if (prevProfileId != null && prevProfileId != cleanProfileId) {
+            clearPlaybackDiagnostics()
+        }
         uxPrefs.reloadUxAndProfilePrefs(profileId)
         // This is also the post-sync and backup restore path. Profile projection
         // may already have replaced the UI rules before this call.
@@ -276,6 +400,140 @@ class UxPersonalizationAndDiagnosticsController(
     fun openUnifiedContinueWatchingItem(item: UnifiedContinueWatchingItem, startOver: Boolean = false) =
         continueWatching.openUnifiedContinueWatchingItem(item, startOver)
 
+    fun computeUnifiedWorkCopyGroups(
+        state: MainUiState = ui.value,
+        localEditions: List<LocalMediaEditionWithDetails> = emptyList(),
+        overrides: List<WorkCopyGroupingOverrideEntity> = emptyList(),
+        preferredSourceOrder: List<WorkCopySourceKind> = emptyList(),
+        allowsCopy: (WorkCopyOption) -> Boolean = { true },
+    ): List<UnifiedWorkCopyGroup> = continueWatching.computeUnifiedWorkCopyGroups(
+        state = state,
+        localEditions = localEditions,
+        overrides = overrides,
+        preferredSourceOrder = preferredSourceOrder,
+        allowsCopy = allowsCopy,
+    )
+
+    /**
+     * Loads persisted copy-grouping overrides on IO and computes grouped Continue Watching copy
+     * choices, returning `null` if the active profile changed while the lookup was in flight (G02).
+     */
+    suspend fun computeUnifiedWorkCopyGroupsWithOverrides(
+        state: MainUiState = ui.value,
+        localEditions: List<LocalMediaEditionWithDetails> = emptyList(),
+        preferredSourceOrder: List<WorkCopySourceKind> = emptyList(),
+        allowsCopy: (WorkCopyOption) -> Boolean = { true },
+    ): List<UnifiedWorkCopyGroup>? {
+        val startGen = workCopyProfileGen.get()
+        val startProfileId = state.activeProfile.id
+        val overrides = withContext(shared.ioDispatcher) {
+            shared.db.workCopyGroupingDao().getAll()
+        }
+        if (workCopyProfileGen.get() != startGen || ui.value.activeProfile.id != startProfileId) {
+            return null
+        }
+        return continueWatching.computeUnifiedWorkCopyGroups(
+            state = state,
+            localEditions = localEditions,
+            overrides = overrides,
+            preferredSourceOrder = preferredSourceOrder,
+            allowsCopy = allowsCopy,
+        )
+    }
+
+    fun openUnifiedContinueWatchingCopy(copy: WorkCopyOption, startOver: Boolean = false): Boolean =
+        continueWatching.openUnifiedContinueWatchingCopy(copy, startOver)
+
+    suspend fun groupWorkCopies(copyKeys: List<String>, targetGroupId: String) {
+        withContext(shared.ioDispatcher) {
+            WorkCopyGroupingService.groupWorkCopies(
+                dao = shared.db.workCopyGroupingDao(),
+                copyKeys = copyKeys,
+                targetGroupId = targetGroupId,
+                nowMs = shared.nowMs(),
+            )
+        }
+    }
+
+    suspend fun ungroupWorkCopy(copyKey: String) {
+        withContext(shared.ioDispatcher) {
+            WorkCopyGroupingService.ungroupWorkCopy(
+                dao = shared.db.workCopyGroupingDao(),
+                copyKey = copyKey,
+                nowMs = shared.nowMs(),
+            )
+        }
+    }
+
+    suspend fun resetWorkCopyGroupingOverride(copyKey: String) {
+        withContext(shared.ioDispatcher) {
+            WorkCopyGroupingService.resetGroupingOverride(
+                dao = shared.db.workCopyGroupingDao(),
+                copyKey = copyKey,
+            )
+        }
+    }
+
+    // ==================== PLAYBACK ROUTE & RECOVERY DIAGNOSTICS (G03) ====================
+
+    fun updateRouteSummary(summary: PlaybackRouteSummary) =
+        playbackDiagnosticsLog.updateRouteSummary(summary)
+
+    fun recordRecoveryEvent(
+        sessionId: String,
+        selectionRevision: Long,
+        action: PlaybackRecoveryAction,
+        detailCode: String = "",
+        timestampMs: Long = shared.nowMs(),
+    ) = playbackDiagnosticsLog.recordRecoveryEvent(
+        sessionId = sessionId,
+        selectionRevision = selectionRevision,
+        action = action,
+        detailCode = detailCode,
+        timestampMs = timestampMs,
+    )
+
+    fun clearPlaybackDiagnostics() = playbackDiagnosticsLog.clear()
+
+    fun buildRedactedSupportExport(
+        snapshot: StreamDiagnosticsSnapshot? = null,
+        appVersion: String = DialbirdBuildConstants.VERSION_NAME,
+        category: PlaybackFailureCategory? = null,
+        errorCode: PlaybackErrorCode? = null,
+        httpStatusCode: Int? = null,
+        errorSummary: String? = null,
+        redactor: (String) -> String = DomainController::redactControllerError,
+    ): String {
+        val st = ui.value
+        val sp = st.singlePlayer
+        val effDiag = snapshot ?: shared.host.captureCurrentDiagnostics(0)
+        val effErrorCode = errorCode ?: sp.errorCode
+        val effHttpStatus = httpStatusCode ?: sp.lastFailureHttpCode
+        val effCategory = category ?: PlaybackRecoveryPolicy.classifyFailure(
+            errorCode = effErrorCode,
+            httpStatusCode = effHttpStatus,
+            isDecoderFailure = sp.isDecoderFailure,
+        )
+        val effSummary = errorSummary ?: sp.errorMessage
+        val effDecoderMode = (sp.videoDecoderOverride ?: st.videoDecoderMode).name
+        val diagState = playbackDiagnosticsLog.state.value
+        return PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
+            appVersion = appVersion,
+            category = effCategory,
+            errorCode = effErrorCode,
+            httpStatusCode = effHttpStatus,
+            errorSummary = effSummary,
+            diag = effDiag,
+            fallbackDecoderMode = effDecoderMode,
+            audioOutputMode = st.audioOutputMode.name,
+            loudnessMode = st.broadcastLoudnessMode.name,
+            nowMs = shared.nowMs(),
+            redactor = redactor,
+            routeSummary = diagState.routeSummary,
+            recoveryEvents = diagState.recoveryEvents,
+        )
+    }
+
     // ==================== OPT-IN INTRODB SEGMENT LOOKUP ====================
 
     fun launchIntroDbLookupIfEnabled(item: VodCatalogItem, episode: VodEpisodeItem? = null) =
@@ -332,6 +590,7 @@ class UxPersonalizationAndDiagnosticsController(
         uxPrefs.onCleared()
         followWatchlist.onCleared()
         diagnostics.onCleared()
+        playbackDiagnosticsLog.clear()
     }
 
     companion object {

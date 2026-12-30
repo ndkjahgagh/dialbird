@@ -72,6 +72,8 @@ interface SportsHost {
     ): Map<String, List<EpgProgramEntity>> = queryChannelProgramsAsync(channels, windowStartSec, windowEndSec)
     fun scheduleTvHomeChannelSync()
     fun reclassifyLocalChannelsAsync()
+    /** D02 / D07: Notifies DVR Auto-DVR rules when newly matched sports games are published. */
+    fun onSportsMatchesUpdated() {}
 }
 
 /**
@@ -881,6 +883,7 @@ class SportsController(
                     }
                 }
                 host.scheduleTvHomeChannelSync()
+                host.onSportsMatchesUpdated()
             }
         }
     }

@@ -132,6 +132,7 @@ internal class DeepLinkAndSearchRouter(
                         plexUserUuid = state.plex.activeHomeUserUuid,
                         partSpan = target.plan.partSpan,
                     )
+                    is ActivePlaybackTarget.LocalMediaItem -> null
                 }
             }
         }
@@ -396,12 +397,11 @@ internal class DeepLinkAndSearchRouter(
 
     internal fun dispatchReminderDeepLink(vm: MainViewModel, parsed: ParsedReminderDeepLink) {
         lastReminderDeepLinkTriggerEpochSec = parsed.expectedTriggerEpochSec
-        // Wave 2B adds optional expectedTriggerEpochSec to DialbirdStore.handleReminderDeepLink;
-        // parsed.expectedTriggerEpochSec is captured here for 1-line wiring once Wave 2A lands.
         vm.handleReminderDeepLink(
             reminderId = parsed.reminderId,
             channelId = parsed.channelId,
             gameId = parsed.gameId,
+            expectedTriggerEpochSec = parsed.expectedTriggerEpochSec,
         )
     }
 
