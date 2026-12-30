@@ -393,9 +393,12 @@ class SourceGroupFilterDialogTest {
                 }
             }
         }
+        // Existing sources load their secrets on Dispatchers.IO before the editor is composed.
+        val nameField = hasSetTextAction() and hasText(source.name)
+        waitUntil(timeoutMillis = 5_000) { onAllNodes(nameField).fetchSemanticsNodes().isNotEmpty() }
         onNodeWithText(label(Res.string.source_type_jellyfin_live)).assertExists()
         onNodeWithText(label(Res.string.source_type_m3u)).assertDoesNotExist()
-        onNode(hasSetTextAction() and hasText("Home TV")).performTextReplacement("Attic")
+        onNode(nameField).performTextReplacement("Attic")
         onNodeWithText(label(Res.string.source_save_and_sync)).performClick()
         waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
         assertEquals(source.copy(name = "Attic"), saved.single())
