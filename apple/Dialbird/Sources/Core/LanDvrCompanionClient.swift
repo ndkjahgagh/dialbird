@@ -34,11 +34,84 @@ struct CompanionWindowTrimPayload: Codable, Equatable, Sendable {
 }
 
 /// D04: Structured companion segment entry returned by newer LAN DVR Companion servers.
+/// Matches `CompanionSegmentDto` (`segmentId`, `partIndex`, `storage`, `availability`, `fileName`, `sizeBytes`)
+/// while remaining resilient to legacy `{index, kind, available, bytes}` payloads.
 struct CompanionSegmentItem: Codable, Equatable, Sendable {
-    var index: Int
-    var kind: String
-    var available: Bool
-    var bytes: Int64? = nil
+    var segmentId: String
+    var partIndex: Int
+    var storage: String
+    var availability: String
+    var fileName: String = ""
+    var sizeBytes: Int64 = 0
+
+    var isAvailable: Bool {
+        availability.caseInsensitiveCompare("PRESENT") == .orderedSame ||
+            availability.caseInsensitiveCompare("AVAILABLE") == .orderedSame
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case segmentId
+        case partIndex
+        case storage
+        case availability
+        case fileName
+        case sizeBytes
+        // Legacy fallback keys
+        case index
+        case kind
+        case available
+        case bytes
+    }
+
+    init(
+        segmentId: String,
+        partIndex: Int,
+        storage: String,
+        availability: String,
+        fileName: String = "",
+        sizeBytes: Int64 = 0
+    ) {
+        self.segmentId = segmentId
+        self.partIndex = partIndex
+        self.storage = storage
+        self.availability = availability
+        self.fileName = fileName
+        self.sizeBytes = sizeBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let idx = try c.decodeIfPresent(Int.self, forKey: .partIndex)
+            ?? c.decodeIfPresent(Int.self, forKey: .index)
+            ?? 0
+        partIndex = idx
+        let stor = try c.decodeIfPresent(String.self, forKey: .storage)
+            ?? c.decodeIfPresent(String.self, forKey: .kind)
+            ?? "LOCAL"
+        storage = stor
+        segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId) ?? "seg_\(stor.lowercased())_\(idx)"
+        if let avail = try c.decodeIfPresent(String.self, forKey: .availability) {
+            availability = avail
+        } else if let boolAvail = try c.decodeIfPresent(Bool.self, forKey: .available) {
+            availability = boolAvail ? "PRESENT" : "UNREACHABLE"
+        } else {
+            availability = "PRESENT"
+        }
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+            ?? c.decodeIfPresent(Int64.self, forKey: .bytes)
+            ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(segmentId, forKey: .segmentId)
+        try c.encode(partIndex, forKey: .partIndex)
+        try c.encode(storage, forKey: .storage)
+        try c.encode(availability, forKey: .availability)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(sizeBytes, forKey: .sizeBytes)
+    }
 }
 
 /// D04: Explicit probe outcome distinguishing HTTP 404 (confirmed absent) from HTTP 502/503 or transport errors.
@@ -76,7 +149,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var contentRating: String? = nil
     /// D04: Authoritative segment list and manifest revision from Companion (nil from older companions).
     var segments: [CompanionSegmentItem]? = nil
-    var manifestRevision: Int64? = nil
+    var manifestRevision: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -129,7 +202,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         adMarkersJson: String? = nil,
         contentRating: String? = nil,
         segments: [CompanionSegmentItem]? = nil,
-        manifestRevision: Int64? = nil
+        manifestRevision: String? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -182,7 +255,13 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         adMarkersJson = try c.decodeIfPresent(String.self, forKey: .adMarkersJson)
         contentRating = try c.decodeIfPresent(String.self, forKey: .contentRating)
         segments = try c.decodeIfPresent([CompanionSegmentItem].self, forKey: .segments)
-        manifestRevision = try c.decodeIfPresent(Int64.self, forKey: .manifestRevision)
+        if let strRev = try? c.decodeIfPresent(String.self, forKey: .manifestRevision) {
+            manifestRevision = strRev
+        } else if let intRev = try? c.decodeIfPresent(Int64.self, forKey: .manifestRevision) {
+            manifestRevision = String(intRev)
+        } else {
+            manifestRevision = nil
+        }
     }
 }
 

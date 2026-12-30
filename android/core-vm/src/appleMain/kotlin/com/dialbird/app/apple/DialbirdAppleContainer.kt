@@ -135,6 +135,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -1701,6 +1702,83 @@ class AppleVodDownloadPlatformHost(
     }
 }
 
+/**
+ * Synchronous Swift-friendly local-media filesystem bridge for Apple targets (G01).
+ * Avoids exporting `KotlinSuspendFunction1` batch callbacks across ObjC/SKIE boundaries;
+ * [AppleLocalMediaDelegateAdapter] dispatches every call on [Dispatchers.IO] and streams
+ * directory entries in bounded chunks with cooperative coroutine cancellation.
+ */
+interface AppleLocalMediaDelegate {
+    val deviceId: String
+    val supportsFolderPicker: Boolean
+    val supportsSingleFilePicker: Boolean
+    fun probeRoot(platformAccessRef: String, scope: LocalRootScope): LocalRootProbeResult
+    fun enumerateDirectoryEntries(platformAccessRef: String): List<LocalMediaFsEntry>
+    fun inspectSingleFile(platformAccessRef: String): LocalMediaFsEntry?
+    fun computeLightweightFingerprint(
+        platformAccessRef: String,
+        relativePath: String,
+        providerFileId: String,
+        sizeBytes: Long,
+    ): String
+    fun resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity): String?
+}
+
+private class AppleLocalMediaDelegateAdapter(
+    private val delegate: AppleLocalMediaDelegate,
+) : LocalMediaPlatform {
+    override val supportsFolderPicker: Boolean get() = delegate.supportsFolderPicker
+    override val supportsSingleFilePicker: Boolean get() = delegate.supportsSingleFilePicker
+
+    override val platformFs: LocalMediaPlatformFs = object : LocalMediaPlatformFs {
+        override val deviceId: String get() = delegate.deviceId
+
+        override suspend fun probeRoot(
+            platformAccessRef: String,
+            scope: LocalRootScope,
+        ): LocalRootProbeResult = withContext(Dispatchers.IO) {
+            delegate.probeRoot(platformAccessRef, scope)
+        }
+
+        override suspend fun enumerateDirectoryBatches(
+            platformAccessRef: String,
+            batchSize: Int,
+            onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
+        ) {
+            val entries = withContext(Dispatchers.IO) {
+                delegate.enumerateDirectoryEntries(platformAccessRef)
+            }
+            val safeBatchSize = batchSize.coerceAtLeast(1)
+            for (chunk in entries.chunked(safeBatchSize)) {
+                currentCoroutineContext().ensureActive()
+                onBatch(chunk)
+            }
+        }
+
+        override suspend fun inspectSingleFile(platformAccessRef: String): LocalMediaFsEntry? =
+            withContext(Dispatchers.IO) {
+                delegate.inspectSingleFile(platformAccessRef)
+            }
+
+        override suspend fun computeLightweightFingerprint(
+            platformAccessRef: String,
+            relativePath: String,
+            providerFileId: String,
+            sizeBytes: Long,
+        ): String = withContext(Dispatchers.IO) {
+            delegate.computeLightweightFingerprint(
+                platformAccessRef = platformAccessRef,
+                relativePath = relativePath,
+                providerFileId = providerFileId,
+                sizeBytes = sizeBytes,
+            )
+        }
+
+        override fun resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity): String? =
+            delegate.resolvePlayableUri(rootAccessRef, asset)
+    }
+}
+
 private class DelegatingLocalMediaPlatform(
     initial: LocalMediaPlatform = NoOpLocalMediaPlatform,
 ) : LocalMediaPlatform {
@@ -2208,6 +2286,10 @@ class DialbirdAppleContainer(
     // Local Media (G01)
     fun setLocalMediaPlatform(platform: LocalMediaPlatform) {
         localMediaPlatformHolder.setDelegate(platform)
+    }
+
+    fun setLocalMediaDelegate(delegate: AppleLocalMediaDelegate) {
+        localMediaPlatformHolder.setDelegate(AppleLocalMediaDelegateAdapter(delegate))
     }
 
     @Throws(Exception::class)

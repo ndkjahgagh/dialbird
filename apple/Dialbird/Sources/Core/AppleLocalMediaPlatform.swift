@@ -336,236 +336,187 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
     }
 }
 
-/// Strictly read-only Apple implementation of KMP `LocalMediaPlatformFs` (G01).
-final class AppleLocalMediaFs: NSObject, LocalMediaPlatformFs, @unchecked Sendable {
-    private let bookmarks: AppleLocalMediaBookmarkManager
-    private let workQueue = DispatchQueue(label: "com.dialbird.localmedia.fs", qos: .userInitiated)
+/// Strictly read-only Apple implementation of KMP `AppleLocalMediaDelegate` (G01).
+final class AppleLocalMediaPlatform: NSObject, AppleLocalMediaDelegate, @unchecked Sendable {
+    let bookmarkManager: AppleLocalMediaBookmarkManager
 
-    init(bookmarks: AppleLocalMediaBookmarkManager) {
-        self.bookmarks = bookmarks
+    init(bookmarkManager: AppleLocalMediaBookmarkManager = AppleLocalMediaBookmarkManager()) {
+        self.bookmarkManager = bookmarkManager
         super.init()
     }
 
-    var deviceId: String { bookmarks.deviceId }
+    var deviceId: String { bookmarkManager.deviceId }
 
-    func __probeRoot(
-        platformAccessRef: String,
-        scope: LocalRootScope,
-        completionHandler: @escaping (LocalRootProbeResult?, Error?) -> Void
-    ) {
-        let mgr = bookmarks
-        workQueue.async {
-            let result: LocalRootProbeResult = mgr.withScopedAccess(ref: platformAccessRef) { url in
-                var isDir: ObjCBool = false
-                let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                guard exists else {
-                    return LocalRootProbeResult(
-                        permissionStatus: .disconnected,
-                        volumeId: "",
-                        displayName: url.lastPathComponent
-                    )
-                }
-                if scope == .directory && !isDir.boolValue {
-                    return LocalRootProbeResult(
-                        permissionStatus: .disconnected,
-                        volumeId: "",
-                        displayName: url.lastPathComponent
-                    )
-                }
-                guard FileManager.default.isReadableFile(atPath: url.path) else {
-                    return LocalRootProbeResult(
-                        permissionStatus: .revoked,
-                        volumeId: "",
-                        displayName: url.lastPathComponent
-                    )
-                }
+    #if os(tvOS)
+    var supportsFolderPicker: Bool { false }
+    var supportsSingleFilePicker: Bool { false }
+    #else
+    var supportsFolderPicker: Bool { true }
+    var supportsSingleFilePicker: Bool { true }
+    #endif
+
+    func probeRoot(platformAccessRef: String, scope: LocalRootScope) -> LocalRootProbeResult {
+        bookmarkManager.withScopedAccess(ref: platformAccessRef) { url in
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            guard exists else {
                 return LocalRootProbeResult(
-                    permissionStatus: .granted,
-                    volumeId: AppleLocalMediaBookmarkManager.volumeIdentifier(for: url),
+                    permissionStatus: .disconnected,
+                    volumeId: "",
                     displayName: url.lastPathComponent
                 )
-            } ?? LocalRootProbeResult(permissionStatus: .disconnected, volumeId: "", displayName: "")
-            completionHandler(result, nil)
-        }
-    }
-
-    func __enumerateDirectoryBatches(
-        platformAccessRef: String,
-        batchSize: Int32,
-        onBatch: KotlinSuspendFunction1,
-        completionHandler: @escaping (Error?) -> Void
-    ) {
-        let mgr = bookmarks
-        let cap = max(1, Int(batchSize))
-        workQueue.async {
-            var batchError: Error?
-            _ = mgr.withScopedAccess(ref: platformAccessRef) { rootURL in
-                let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-                let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : "\(rootResolved)/"
-                let keys: [URLResourceKey] = [
-                    .isDirectoryKey,
-                    .fileSizeKey,
-                    .contentModificationDateKey,
-                    .isReadableKey,
-                    .fileResourceIdentifierKey,
-                    .contentTypeKey,
-                ]
-                var pendingBatch: [LocalMediaFsEntry] = []
-                pendingBatch.reserveCapacity(cap)
-
-                func flushBatch() -> Bool {
-                    guard !pendingBatch.isEmpty else { return true }
-                    let toSend = pendingBatch
-                    pendingBatch.removeAll(keepingCapacity: true)
-                    let sem = DispatchSemaphore(value: 0)
-                    var callbackErr: Error?
-                    onBatch.invoke(p1: toSend) { _, err in
-                        callbackErr = err
-                        sem.signal()
-                    }
-                    sem.wait()
-                    if let callbackErr {
-                        batchError = callbackErr
-                        return false
-                    }
-                    return true
-                }
-
-                let enumerator = FileManager.default.enumerator(
-                    at: rootURL,
-                    includingPropertiesForKeys: keys,
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) { failedURL, err in
-                    let failedResolved = failedURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    let rel = failedResolved.hasPrefix(rootPrefix)
-                        ? String(failedResolved.dropFirst(rootPrefix.count))
-                        : failedURL.lastPathComponent
-                    pendingBatch.append(
-                        LocalMediaFsEntry(
-                            providerFileId: "",
-                            relativePath: rel,
-                            fileName: failedURL.lastPathComponent,
-                            isDirectory: true,
-                            sizeBytes: 0,
-                            modifiedEpochMs: 0,
-                            mimeType: "",
-                            accessible: false,
-                            inaccessibleReason: err.localizedDescription
-                        )
-                    )
-                    return true
-                }
-
-                while let item = enumerator?.nextObject() as? URL {
-                    if batchError != nil { break }
-                    let itemResolved = item.resolvingSymlinksInPath().standardizedFileURL.path
-                    guard itemResolved.hasPrefix(rootPrefix) else { continue }
-                    let rel = String(itemResolved.dropFirst(rootPrefix.count))
-                    guard !rel.isEmpty else { continue }
-                    let vals = try? item.resourceValues(forKeys: Set(keys))
-                    let isDir = vals?.isDirectory ?? false
-                    let readable = vals?.isReadable ?? FileManager.default.isReadableFile(atPath: item.path)
-                    let size = Int64(vals?.fileSize ?? 0)
-                    let modMs = Int64(((vals?.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000.0)
-                    let mime = vals?.contentType?.preferredMIMEType ?? ""
-                    let fileId = vals?.fileResourceIdentifier.map { String(describing: $0) } ?? ""
-                    pendingBatch.append(
-                        LocalMediaFsEntry(
-                            providerFileId: fileId,
-                            relativePath: rel,
-                            fileName: item.lastPathComponent,
-                            isDirectory: isDir,
-                            sizeBytes: size,
-                            modifiedEpochMs: modMs,
-                            mimeType: mime,
-                            accessible: readable,
-                            inaccessibleReason: readable ? "" : "Permission denied"
-                        )
-                    )
-                    if pendingBatch.count >= cap {
-                        if !flushBatch() { break }
-                    }
-                }
-                if batchError == nil {
-                    _ = flushBatch()
-                }
             }
-            completionHandler(batchError)
-        }
+            if scope == .directory && !isDir.boolValue {
+                return LocalRootProbeResult(
+                    permissionStatus: .disconnected,
+                    volumeId: "",
+                    displayName: url.lastPathComponent
+                )
+            }
+            guard FileManager.default.isReadableFile(atPath: url.path) else {
+                return LocalRootProbeResult(
+                    permissionStatus: .revoked,
+                    volumeId: "",
+                    displayName: url.lastPathComponent
+                )
+            }
+            return LocalRootProbeResult(
+                permissionStatus: .granted,
+                volumeId: AppleLocalMediaBookmarkManager.volumeIdentifier(for: url),
+                displayName: url.lastPathComponent
+            )
+        } ?? LocalRootProbeResult(permissionStatus: .disconnected, volumeId: "", displayName: "")
     }
 
-    func __inspectSingleFile(
-        platformAccessRef: String,
-        completionHandler: @escaping (LocalMediaFsEntry?, Error?) -> Void
-    ) {
-        let mgr = bookmarks
-        workQueue.async {
-            let entry: LocalMediaFsEntry? = mgr.withScopedAccess(ref: platformAccessRef) { url in
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
-                      !isDir.boolValue else {
-                    return nil
-                }
-                let vals = try? url.resourceValues(forKeys: [
-                    .fileSizeKey, .contentModificationDateKey, .isReadableKey,
-                    .fileResourceIdentifierKey, .contentTypeKey,
-                ])
-                let readable = vals?.isReadable ?? FileManager.default.isReadableFile(atPath: url.path)
+    func enumerateDirectoryEntries(platformAccessRef: String) -> [LocalMediaFsEntry] {
+        bookmarkManager.withScopedAccess(ref: platformAccessRef) { rootURL in
+            let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : "\(rootResolved)/"
+            let keys: [URLResourceKey] = [
+                .isDirectoryKey,
+                .fileSizeKey,
+                .contentModificationDateKey,
+                .isReadableKey,
+                .fileResourceIdentifierKey,
+                .contentTypeKey,
+            ]
+            var results: [LocalMediaFsEntry] = []
+
+            let enumerator = FileManager.default.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) { failedURL, err in
+                let failedResolved = failedURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let rel = failedResolved.hasPrefix(rootPrefix)
+                    ? String(failedResolved.dropFirst(rootPrefix.count))
+                    : failedURL.lastPathComponent
+                results.append(
+                    LocalMediaFsEntry(
+                        providerFileId: "",
+                        relativePath: rel,
+                        fileName: failedURL.lastPathComponent,
+                        isDirectory: true,
+                        sizeBytes: 0,
+                        modifiedEpochMs: 0,
+                        mimeType: "",
+                        accessible: false,
+                        inaccessibleReason: err.localizedDescription
+                    )
+                )
+                return true
+            }
+
+            while let item = enumerator?.nextObject() as? URL {
+                let itemResolved = item.resolvingSymlinksInPath().standardizedFileURL.path
+                guard itemResolved.hasPrefix(rootPrefix) else { continue }
+                let rel = String(itemResolved.dropFirst(rootPrefix.count))
+                guard !rel.isEmpty else { continue }
+                let vals = try? item.resourceValues(forKeys: Set(keys))
+                let isDir = vals?.isDirectory ?? false
+                let readable = vals?.isReadable ?? FileManager.default.isReadableFile(atPath: item.path)
                 let size = Int64(vals?.fileSize ?? 0)
                 let modMs = Int64(((vals?.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000.0)
                 let mime = vals?.contentType?.preferredMIMEType ?? ""
                 let fileId = vals?.fileResourceIdentifier.map { String(describing: $0) } ?? ""
-                return LocalMediaFsEntry(
-                    providerFileId: fileId,
-                    relativePath: url.lastPathComponent,
-                    fileName: url.lastPathComponent,
-                    isDirectory: false,
-                    sizeBytes: size,
-                    modifiedEpochMs: modMs,
-                    mimeType: mime,
-                    accessible: readable,
-                    inaccessibleReason: readable ? "" : "Permission denied"
+                results.append(
+                    LocalMediaFsEntry(
+                        providerFileId: fileId,
+                        relativePath: rel,
+                        fileName: item.lastPathComponent,
+                        isDirectory: isDir,
+                        sizeBytes: size,
+                        modifiedEpochMs: modMs,
+                        mimeType: mime,
+                        accessible: readable,
+                        inaccessibleReason: readable ? "" : "Permission denied"
+                    )
                 )
-            } ?? nil
-            completionHandler(entry, nil)
-        }
+            }
+            return results
+        } ?? []
     }
 
-    func __computeLightweightFingerprint(
+    func inspectSingleFile(platformAccessRef: String) -> LocalMediaFsEntry? {
+        bookmarkManager.withScopedAccess(ref: platformAccessRef) { url in
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                  !isDir.boolValue else {
+                return nil
+            }
+            let vals = try? url.resourceValues(forKeys: [
+                .fileSizeKey, .contentModificationDateKey, .isReadableKey,
+                .fileResourceIdentifierKey, .contentTypeKey,
+            ])
+            let readable = vals?.isReadable ?? FileManager.default.isReadableFile(atPath: url.path)
+            let size = Int64(vals?.fileSize ?? 0)
+            let modMs = Int64(((vals?.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000.0)
+            let mime = vals?.contentType?.preferredMIMEType ?? ""
+            let fileId = vals?.fileResourceIdentifier.map { String(describing: $0) } ?? ""
+            return LocalMediaFsEntry(
+                providerFileId: fileId,
+                relativePath: url.lastPathComponent,
+                fileName: url.lastPathComponent,
+                isDirectory: false,
+                sizeBytes: size,
+                modifiedEpochMs: modMs,
+                mimeType: mime,
+                accessible: readable,
+                inaccessibleReason: readable ? "" : "Permission denied"
+            )
+        } ?? nil
+    }
+
+    func computeLightweightFingerprint(
         platformAccessRef: String,
         relativePath: String,
         providerFileId: String,
-        sizeBytes: Int64,
-        completionHandler: @escaping (String?, Error?) -> Void
-    ) {
+        sizeBytes: Int64
+    ) -> String {
         _ = (providerFileId, sizeBytes)
-        let mgr = bookmarks
-        workQueue.async {
-            let fp: String = mgr.withScopedAccess(ref: platformAccessRef) { rootURL in
-                var isDir: ObjCBool = false
-                let exists = FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDir)
-                guard exists else { return "" }
-                let targetURL: URL
-                if isDir.boolValue {
-                    guard let child = AppleLocalMediaBookmarkManager.resolveSafeChildURL(
-                        rootURL: rootURL,
-                        relativePath: relativePath
-                    ) else {
-                        return ""
-                    }
-                    targetURL = child
-                } else {
-                    targetURL = rootURL
+        return bookmarkManager.withScopedAccess(ref: platformAccessRef) { rootURL in
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDir)
+            guard exists else { return "" }
+            let targetURL: URL
+            if isDir.boolValue {
+                guard let child = AppleLocalMediaBookmarkManager.resolveSafeChildURL(
+                    rootURL: rootURL,
+                    relativePath: relativePath
+                ) else {
+                    return ""
                 }
-                return AppleLocalMediaBookmarkManager.computeFingerprint(for: targetURL)
-            } ?? ""
-            completionHandler(fp, nil)
-        }
+                targetURL = child
+            } else {
+                targetURL = rootURL
+            }
+            return AppleLocalMediaBookmarkManager.computeFingerprint(for: targetURL)
+        } ?? ""
     }
 
     func resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity) -> String? {
-        guard let resolved = bookmarks.resolveURL(forRef: rootAccessRef) else { return nil }
-        guard let rootURL = bookmarks.acquirePlaybackURL(forRef: rootAccessRef, isDirectory: resolved.isDirectory) else {
+        guard let resolved = bookmarkManager.resolveURL(forRef: rootAccessRef) else { return nil }
+        guard let rootURL = bookmarkManager.acquirePlaybackURL(forRef: rootAccessRef, isDirectory: resolved.isDirectory) else {
             return nil
         }
         let targetURL: URL
@@ -585,37 +536,5 @@ final class AppleLocalMediaFs: NSObject, LocalMediaPlatformFs, @unchecked Sendab
             return nil
         }
         return targetURL.absoluteString
-    }
-}
-
-/// Apple implementation of KMP `LocalMediaPlatform` (G01).
-final class AppleLocalMediaPlatform: NSObject, LocalMediaPlatform, @unchecked Sendable {
-    let bookmarkManager: AppleLocalMediaBookmarkManager
-    private let fs: AppleLocalMediaFs
-
-    init(bookmarkManager: AppleLocalMediaBookmarkManager = AppleLocalMediaBookmarkManager()) {
-        self.bookmarkManager = bookmarkManager
-        self.fs = AppleLocalMediaFs(bookmarks: bookmarkManager)
-        super.init()
-    }
-
-    var platformFs: LocalMediaPlatformFs { fs }
-
-    #if os(tvOS)
-    var supportsFolderPicker: Bool { false }
-    var supportsSingleFilePicker: Bool { false }
-    #else
-    var supportsFolderPicker: Bool { true }
-    var supportsSingleFilePicker: Bool { true }
-    #endif
-
-    func __pickFolder(completionHandler: @escaping (PickedLocalMediaRef?, Error?) -> Void) {
-        // SwiftUI `.fileImporter` drives interactive folder selection on iOS/iPadOS and invokes `addLocalMediaRoot(url:)`.
-        completionHandler(nil, nil)
-    }
-
-    func __pickSingleFile(completionHandler: @escaping (PickedLocalMediaRef?, Error?) -> Void) {
-        // SwiftUI `.fileImporter` drives interactive file selection on iOS/iPadOS and invokes `openLocalMediaSingleFile(url:)`.
-        completionHandler(nil, nil)
     }
 }

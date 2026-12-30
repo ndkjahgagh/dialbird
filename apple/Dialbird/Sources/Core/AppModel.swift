@@ -385,7 +385,7 @@ final class AppModel {
             reminderDelegate: AppleReminderBridge.shared
         )
         weakContainerRef = builtContainer
-        builtContainer.setLocalMediaPlatform(platform: localMedia)
+        builtContainer.setLocalMediaDelegate(delegate: localMedia)
         self.container = builtContainer
         companion.setMutationRestrictedProvider { [weak weakContainerRef] in
             // Fail closed if the container is gone.

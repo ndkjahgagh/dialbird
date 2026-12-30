@@ -540,20 +540,22 @@ final class Wave3BAppleRemediationTests: XCTestCase {
           "status": "Complete",
           "detail": "",
           "partCount": 2,
-          "manifestRevision": 7,
+          "manifestRevision": "rev-7",
           "segments": [
-            {"index": 0, "kind": "nas", "available": false, "bytes": 0},
-            {"index": 1, "kind": "local", "available": true, "bytes": 4096}
+            {"segmentId": "seg_nas_0", "partIndex": 0, "storage": "NAS", "availability": "UNREACHABLE", "fileName": "part0.ts", "sizeBytes": 0},
+            {"segmentId": "seg_local_part1.ts", "partIndex": 1, "storage": "LOCAL", "availability": "PRESENT", "fileName": "part1.ts", "sizeBytes": 4096}
           ]
         }
         """
         let decoded = try JSONDecoder().decode(CompanionRecordingItem.self, from: Data(json.utf8))
-        XCTAssertEqual(decoded.manifestRevision, 7)
+        XCTAssertEqual(decoded.manifestRevision, "rev-7")
         XCTAssertEqual(decoded.segments?.count, 2)
-        XCTAssertEqual(decoded.segments?[0].index, 0)
-        XCTAssertEqual(decoded.segments?[0].available, false)
-        XCTAssertEqual(decoded.segments?[1].index, 1)
-        XCTAssertEqual(decoded.segments?[1].available, true)
+        XCTAssertEqual(decoded.segments?[0].segmentId, "seg_nas_0")
+        XCTAssertEqual(decoded.segments?[0].partIndex, 0)
+        XCTAssertEqual(decoded.segments?[0].isAvailable, false)
+        XCTAssertEqual(decoded.segments?[1].segmentId, "seg_local_part1.ts")
+        XCTAssertEqual(decoded.segments?[1].partIndex, 1)
+        XCTAssertEqual(decoded.segments?[1].isAvailable, true)
     }
 
     // MARK: - D06: Reminder Notification Epoch Extraction
