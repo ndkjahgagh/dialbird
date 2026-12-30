@@ -19,7 +19,13 @@ data class SyncedProfile(
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
     val plexHomeUserUuid: String? = null,
-)
+    /** Older clients omit a null Plex field. A known null explicitly unlinks the profile. */
+    val plexHomeBindingKnown: Boolean = plexHomeUserUuid != null,
+) {
+    internal fun effectivePlexHomeUserUuid(previous: String?): String? =
+        if (!plexHomeBindingKnown && plexHomeUserUuid == null) previous
+        else plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Serializable
 data class SyncedFavorite(
@@ -199,6 +205,8 @@ data class UserSyncPayload(
     // Legacy 3.8.1 source digests (e.g., Dispatcharr keys that included dispatcharrApiUsername)
     // mapped from sourceId -> legacy digests for mixed 3.8.1/3.9.0 sync compatibility (DA-7).
     val legacySourceKeys: Map<String, List<String>> = emptyMap(),
+    /** First publication of each deleted profile, independent of its edit timestamp. */
+    val profileDeletionPublishedAtEpochMs: Map<String, Long> = emptyMap(),
 ) {
     companion object {
         const val CURRENT_SYNC_SCHEMA_VERSION = 3

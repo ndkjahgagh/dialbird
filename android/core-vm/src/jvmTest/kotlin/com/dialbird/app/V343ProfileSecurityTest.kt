@@ -604,6 +604,7 @@ class V343ProfileSecurityTest {
             channelsByIdOverride: Map<String, ChannelEntity>?,
             channelsByFeedKey: Map<String, List<ChannelEntity>>?,
             channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+            canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
         ) {
             watchNextSyncs.incrementAndGet()
         }

@@ -660,6 +660,12 @@ class Wave3BRemediationTest {
                 assertEquals("good-token", secrets.getPlexConfig().serverAccessToken)
                 assertEquals(1, secrets.getPlexConfig().smbPathMappings.size)
             }
+            val fresh = InMemorySecretStore()
+            withTestStore(secretStore = fresh, httpClient = IptvHttpClient(client)) { store, _ ->
+                assertFalse(store.configurePlexServerManually("http://192.168.1.99:32400", "wrong-token"))
+                assertFalse(store.configurePlexServerManually("http://192.168.1.250:32400", "offline"))
+                assertFalse(fresh.getPlexConfig().isConfigured)
+            }
         } finally {
             client.shutdownForTest()
         }

@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import Darwin
 import os
 import Network
@@ -108,7 +109,19 @@ final class AppModel {
     private(set) var offlineStorageCapGb: Int = 0
     /// The guide's chosen time window, kept while the player replaces the guide. Nil follows the current time.
     var guideWindowStartSec: Int64?
-    var companionStatus: CompanionStatusResponse?
+    private var cachedCompanionStatus: CompanionStatusResponse?
+    private var cachedCompanionServer: CompanionServerRecord?
+    private var cachedCompanionProfile: String?
+
+    private var companionCacheIsCurrent: Bool {
+        _ = companionPairingRevision
+        return cachedCompanionServer != nil && cachedCompanionServer == companionClient.currentServer &&
+            cachedCompanionProfile == _latestUiState.activeProfile.id
+    }
+
+    var companionStatus: CompanionStatusResponse? {
+        companionCacheIsCurrent ? cachedCompanionStatus : nil
+    }
     private(set) var companionPairingRevision: Int = 0
     /// Raw `/api/dvr/recordings` reply. Never render this directly: use `companionRecordings`.
     private var companionRecordingsRaw: [CompanionRecordingItem] = []
@@ -150,7 +163,7 @@ final class AppModel {
     /// parental/profile policy as local recordings (`DialbirdStore.canAccessRecording`, which fails
     /// closed for unknown channels while restricted), and hidden entirely while replays are locked.
     var companionRecordings: [CompanionRecordingItem] {
-        guard !isCompanionReplayLocked else { return [] }
+        guard companionCacheIsCurrent, !isCompanionReplayLocked else { return [] }
         return companionRecordingsRaw.filter { canAccessCompanionRecording($0) }
     }
 
@@ -310,10 +323,15 @@ final class AppModel {
             onClearPlexArtworkCache: {
                 ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
             },
+            dolbyVisionAvailable: {
+                // Query on each negotiation so a route change never reuses the prior
+                // display. Generic HDR eligibility alone cannot identify Dolby Vision.
+                return KotlinBoolean(bool: AVPlayer.availableHDRModes.contains(.dolbyVision))
+            },
             onLocalPlaybackActive: { active in
                 let on = active.boolValue
                 DispatchQueue.main.async {
-                    UIApplication.shared.isIdleTimerDisabled = on
+                    UIApplication.shared.isIdleTimerDisabled = on && UIApplication.shared.applicationState == .active
                 }
             },
             platformDownloadsDir: downloadManager.downloadsDirPath(),
@@ -399,7 +417,9 @@ final class AppModel {
         }
         companion.setOnPairingChanged { [weak self] in
             Task { @MainActor [weak self] in
-                self?.companionPairingRevision &+= 1
+                guard let self else { return }
+                self.companionPairingRevision &+= 1
+                self.refreshCompanionStatus()
             }
         }
 
@@ -505,6 +525,7 @@ final class AppModel {
         switch phase {
         case .active:
             isAppBackgrounded = false
+            UIApplication.shared.isIdleTimerDisabled = container.displayPlaybackActive
             container.onForeground()
             vodDownloadManager.handleSceneActive()
             refreshCompanionStatus()
@@ -517,9 +538,7 @@ final class AppModel {
             #endif
             let keepLiveAudio = uiState.bgAudioEnabled && uiState.singlePlayer.isSinglePlayerOpen && uiState.singlePlayer.isLiveStream && !uiState.singlePlayer.isPaused
             let keepPipAlive = playbackEngine.isPictureInPictureActive(slotId: 0)
-            if !keepLiveAudio && !keepPipAlive {
-                UIApplication.shared.isIdleTimerDisabled = false
-            }
+            UIApplication.shared.isIdleTimerDisabled = false
             container.onBackground(keepLiveAudioAlive: keepLiveAudio, keepPictureInPicture: keepPipAlive)
         default:
             break
@@ -689,18 +708,24 @@ final class AppModel {
     func refreshCompanionStatus() {
         companionRefreshTask?.cancel()
         companionRefreshTask = nil
-        guard let server = companionClient.currentServer else {
-            companionStatus = nil
+        let requestedProfileId = _latestUiState.activeProfile.id
+        let current = companionClient.currentServer
+        if cachedCompanionServer != current || cachedCompanionProfile != requestedProfileId {
+            cachedCompanionServer = current
+            cachedCompanionProfile = requestedProfileId
+            cachedCompanionStatus = nil
             companionRecordingsRaw = []
+        }
+        guard let server = current else {
             AppleDvrBridge.pruneOrphanedReceipts(retainingIds: Set(_latestUiState.recordings.map(\.id)))
             return
         }
-        let requestedProfileId = _latestUiState.activeProfile.id
         companionRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let status = try? await self.companionClient.fetchStatus()
-            guard !Task.isCancelled, self.companionClient.currentServer == server else { return }
-            self.companionStatus = status
+            guard !Task.isCancelled, self.companionClient.currentServer == server,
+                  self._latestUiState.activeProfile.id == requestedProfileId else { return }
+            self.cachedCompanionStatus = status
             let recs = try? await self.companionClient.fetchRecordings(server: server)
             guard !Task.isCancelled, self.companionClient.currentServer == server else { return }
             if let recs, self._latestUiState.activeProfile.id == requestedProfileId {

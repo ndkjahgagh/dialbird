@@ -690,7 +690,7 @@ struct OnDemandView: View {
                                 vodPosterCard(
                                     title: item.name,
                                     subtitle: jellyfinPosterSubtitle(item),
-                                    imageUrl: jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl),
+                                    imageUrl: jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl, hideSpoilers: st.hideUnstartedEpisodeSpoilers),
                                     ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
                             }
@@ -732,27 +732,18 @@ struct OnDemandView: View {
         return out
     }
 
-    private func jellyfinPosterUrl(for item: JellyfinItem, serverUrl: String) -> String {
-        let targetId = item.primaryImageItemId.isEmpty ? item.id : item.primaryImageItemId
-        if !item.primaryImageTag.isEmpty {
-            return JellyfinClient.Companion.shared.buildPrimaryImageUrl(
-                serverUrl: serverUrl,
-                itemId: targetId,
-                tag: item.primaryImageTag,
-                maxWidth: 360,
-                forceJpg: false,
-                rawOriginal: false
-            )
-        }
-        if !item.backdropImageTag.isEmpty {
-            return JellyfinClient.Companion.shared.buildBackdropImageUrl(
-                serverUrl: serverUrl,
-                itemId: item.id,
-                tag: item.backdropImageTag,
-                maxWidth: 640
-            )
-        }
-        return ""
+    private func jellyfinPosterUrl(for item: JellyfinItem, serverUrl: String, hideSpoilers: Bool) -> String {
+        guard let image = item.posterImage(hideSpoilers: hideSpoilers) else { return "" }
+        return JellyfinClient.Companion.shared.buildItemImageUrl(
+            serverUrl: serverUrl,
+            itemId: image.itemId,
+            imageType: image.imageType,
+            tag: image.tag,
+            maxWidth: 360,
+            allowTagless: true,
+            forceJpg: false,
+            rawOriginal: false
+        )
     }
 
     private func deduplicateJellyfinItemLists(_ lists: [[JellyfinItem]]) -> [JellyfinItem] {
@@ -1045,7 +1036,7 @@ struct OnDemandView: View {
                         Button {
                             _ = model.store.toggleJellyfinWatchlist(
                                 item: item,
-                                posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl)
+                                posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl, hideSpoilers: true)
                             )
                         } label: {
                             Label(

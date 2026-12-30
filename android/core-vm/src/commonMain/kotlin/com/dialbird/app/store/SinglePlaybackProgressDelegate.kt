@@ -282,7 +282,7 @@ internal class SinglePlaybackProgressDelegate(
                     if (!isStillValid()) return@launchKeyed
                     val nowSec = store.storePlatform.currentTimeMs() / 1000L
                     val matched = targetStartSec?.let { ts ->
-                        progs.firstOrNull { it.providerStartEpochSec() == ts || it.startEpochSec == ts }
+                        progs.findArchivedProgramme(ts)
                     }
                     val isEligible = { prog: EpgProgramEntity ->
                         StreamUrlResolver.isCatchupAvailable(ch, prog, nowSec) ||

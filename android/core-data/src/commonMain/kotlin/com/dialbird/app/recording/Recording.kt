@@ -203,6 +203,10 @@ interface RecordingDao {
     @Query("UPDATE recordings SET channelId=:newChannelId WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledChannelId(id: String, newChannelId: String): Int
 
+    // Confirmation of a scheduled cancellation never authorizes deleting captured media.
+    @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND status='Scheduled'")
+    suspend fun claimScheduledCancellation(id: String): Int
+
     @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND status != 'Recording' AND status != 'Deleting'")
     suspend fun claimDeleting(id: String): Int
 

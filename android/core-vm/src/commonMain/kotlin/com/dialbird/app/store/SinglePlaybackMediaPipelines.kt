@@ -163,7 +163,10 @@ internal class SinglePlaybackMediaPipelines(
             return
         }
         if (st.selectedOnDemandSourceKey == "jellyfin" || (st.selectedOnDemandSourceKey.isEmpty() && st.enabledModules.jellyfin && st.jellyfin.isConfigured)) {
-            if (st.enabledModules.jellyfin) store.loadJellyfinHome(forceRefresh = true)
+            if (st.enabledModules.jellyfin) {
+                if (st.jellyfin.searchQuery.isNotBlank()) store.retryActiveJellyfinView()
+                else store.loadJellyfinHome(forceRefresh = true)
+            }
             return
         }
         val sourceId = st.iptvVod.selectedSourceId ?: st.vodCapableSources.firstOrNull()?.id ?: return

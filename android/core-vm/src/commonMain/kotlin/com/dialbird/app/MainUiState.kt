@@ -454,6 +454,7 @@ data class ActivePlaybackState(
     val subtitleTracks: List<MediaTrackOption> = emptyList(),
     val currentProgramTitle: String = "",
     val currentProgramStartSec: Long = 0L,
+    val currentProgramProviderStartSec: Long? = null,
     val currentProgramEndSec: Long = 0L,
     val videoDecoderOverride: VideoDecoderMode? = null,
     val isJellyfinPlayback: Boolean = false,

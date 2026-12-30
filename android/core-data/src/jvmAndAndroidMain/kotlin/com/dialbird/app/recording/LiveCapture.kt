@@ -9,6 +9,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.platformElapsedRealtimeMs
+import com.dialbird.app.vod.HttpRangeTransferEngine
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.internal.http2.ConnectionShutdownException
@@ -1522,6 +1523,13 @@ class LiveCapture(
         try {
             val expected = fetch(url, range) { response ->
                 val body = response.body
+                // Login and quota pages sometimes arrive with status 200 and even a video MIME.
+                // Sniff the bytes before publishing or counting either a map or a segment.
+                // HLS also supports fMP4, packed audio and captions, so do not require TS sync.
+                val prefix = response.peekBody(512L).bytes()
+                if (HttpRangeTransferEngine.isNonMediaPayloadPrefix(prefix, prefix.size)) {
+                    throw java.net.ProtocolException("Provider returned a document instead of HLS media")
+                }
                 BufferedOutputStream(tmp.outputStream(), STREAM_BUFFER_BYTES).use {
                     copy(body.byteStream(), it, checkInternalSpace = true, reportProgress = false, feedScte35 = false)
                 }

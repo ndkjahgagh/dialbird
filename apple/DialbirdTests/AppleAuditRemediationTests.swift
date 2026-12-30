@@ -423,6 +423,11 @@ final class AppleAuditRemediationTests: XCTestCase {
             showOnDemandTab: true,
             isMultiViewSupported: true
         )
+        let narrow = AppleNavPolicy.compactNavLayout(
+            modules: allEnabled, showOnDemandTab: true, availableSlots: 3
+        )
+        XCTAssertEqual(narrow.primaryTabs.count, 2)
+        XCTAssertEqual(narrow.primaryTabs + narrow.overflowItems, fullLayout.primaryTabs + fullLayout.overflowItems)
         XCTAssertEqual(fullLayout.primaryTabs.count, 4)
         XCTAssertTrue(fullLayout.showMoreButton)
         XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .settings })

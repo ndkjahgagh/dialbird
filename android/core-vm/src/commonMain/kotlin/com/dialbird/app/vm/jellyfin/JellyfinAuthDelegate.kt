@@ -214,6 +214,7 @@ internal class JellyfinAuthDelegate(
                                 if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                                 cur.copy(
                                     jellyfin = cur.jellyfin.copy(
+                                        quickConnectCode = "",
                                         authError = ctx.scrubErrorMessage(err.message, VmStringKey.ERR_SOURCE_SAVE_FAILED),
                                     ),
                                 )
@@ -228,6 +229,7 @@ internal class JellyfinAuthDelegate(
                             if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                             cur.copy(
                                 jellyfin = cur.jellyfin.copy(
+                                    quickConnectCode = "",
                                     authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_AUTH_FAILED),
                                 ),
                             )

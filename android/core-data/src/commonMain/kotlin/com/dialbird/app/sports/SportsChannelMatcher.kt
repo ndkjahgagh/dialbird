@@ -192,7 +192,12 @@ class SportsChannelMatcher(
         val catchupChannelId: String?,
         val catchupProgram: EpgProgramEntity?,
         val matchedReplay: SportsReplayEntity?,
+        private val replayChannel: ChannelEntity? = null,
     ) {
+        fun replayStillAvailable(nowSec: Long): Boolean =
+            catchupProgram == null || (replayChannel != null &&
+                StreamUrlResolver.isCatchupAvailable(replayChannel, catchupProgram, nowSec))
+
         fun applyTo(game: GameEventItem): GameEventItem = game.copy(
             feeds = feeds,
             primaryChannelId = primaryChannelId,
@@ -718,6 +723,7 @@ class SportsChannelMatcher(
             feeds = feeds,
             primaryChannelId = feeds.firstOrNull()?.channelId,
             catchupChannelId = catchupChanId,
+            replayChannel = catchupChanId?.let { id -> finalScored.first { it.channel.channelId == id }.channel },
             catchupProgram = catchupProg,
             matchedReplay = matchedReplay,
         )

@@ -140,6 +140,7 @@ class WaveP32A1CoreVmTest {
                     channelsByIdOverride: Map<String, ChannelEntity>?,
                     channelsByFeedKey: Map<String, List<ChannelEntity>>?,
                     channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+                    canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
                 ) = Unit
             },
             dvrPlatform = dvrPlatform,
@@ -365,6 +366,7 @@ class WaveP32A1CoreVmTest {
                 channelsByIdOverride: Map<String, ChannelEntity>?,
                 channelsByFeedKey: Map<String, List<ChannelEntity>>?,
                 channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+                canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
             ) {
                 publishedWatchNextRecIds += recordings.map { it.id }
             }

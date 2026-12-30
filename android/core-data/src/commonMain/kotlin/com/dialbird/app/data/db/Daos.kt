@@ -1584,6 +1584,18 @@ interface MyTeamDao {
     suspend fun deleteByKey(teamKey: String)
 }
 
+// IPTV VOD stores its category in channelId. Only the owner tag or an
+// exact download can identify an M3U item. Never guess from a category.
+private const val SOURCE_PROGRESS =
+    "(itemType NOT IN ('iptv_vod','vod') AND channelId IN (SELECT channelId FROM channels WHERE sourceId = :sourceId)) OR " +
+    "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId)) OR " +
+    "(itemType IN ('iptv_vod','vod') AND substr(itemId, 1, instr(itemId, ':') - 1) IN " +
+    "('xc_vod','xc_ser','xc_ep','st_vod','st_ep') AND " +
+    "instr(substr(itemId, instr(itemId, ':') + 1), :sourceId || ':') = 1) OR " +
+    "(itemType IN ('iptv_vod','vod') AND (itemId GLOB 'm3u_vod_*' OR itemId GLOB 'm3u_ep_*') AND " +
+    "(substr(itemId, -17) = ':' || :ownerTag OR " +
+    "(instr(itemId, ':') = 0 AND itemId IN (SELECT itemId FROM vod_downloads WHERE sourceId = :sourceId))))"
+
 @Dao
 interface PlaybackProgressDao {
     // Server DVR bookmarks are device-local and only surfaced after checking recording access.
@@ -1632,25 +1644,18 @@ interface PlaybackProgressDao {
     @Query("DELETE FROM playback_progress WHERE profileId = :profileId")
     suspend fun deleteForProfile(profileId: String)
 
-    @Query(
-        "SELECT * FROM playback_progress WHERE " +
-            "(channelId IS NOT NULL AND channelId IN (SELECT channelId FROM channels WHERE sourceId = :sourceId)) OR " +
-            "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId)) OR " +
-            "(itemType IN ('iptv_vod','vod') AND substr(itemId, 1, instr(itemId, ':') - 1) IN " +
-            "('xc_vod','xc_ser','xc_ep','st_vod','st_ep') AND " +
-            "instr(substr(itemId, instr(itemId, ':') + 1), :sourceId || ':') = 1)"
-    )
-    suspend fun progressForSource(sourceId: String): List<PlaybackProgressEntity>
+    @Query("SELECT * FROM playback_progress WHERE " + SOURCE_PROGRESS)
+    suspend fun progressForOwner(sourceId: String, ownerTag: String): List<PlaybackProgressEntity>
 
-    @Query(
-        "DELETE FROM playback_progress WHERE " +
-            "(channelId IS NOT NULL AND channelId IN (SELECT channelId FROM channels WHERE sourceId = :sourceId)) OR " +
-            "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId)) OR " +
-            "(itemType IN ('iptv_vod','vod') AND substr(itemId, 1, instr(itemId, ':') - 1) IN " +
-            "('xc_vod','xc_ser','xc_ep','st_vod','st_ep') AND " +
-            "instr(substr(itemId, instr(itemId, ':') + 1), :sourceId || ':') = 1)"
-    )
-    suspend fun deleteForSource(sourceId: String)
+    suspend fun progressForSource(sourceId: String): List<PlaybackProgressEntity> =
+        progressForOwner(sourceId, SmartChannelMapper.sha256Hex16(sourceId, "m3u-progress"))
+
+    @Query("DELETE FROM playback_progress WHERE " + SOURCE_PROGRESS)
+    suspend fun deleteForOwner(sourceId: String, ownerTag: String)
+
+    suspend fun deleteForSource(sourceId: String) =
+        deleteForOwner(sourceId, SmartChannelMapper.sha256Hex16(sourceId, "m3u-progress"))
+
 
     @Query("DELETE FROM playback_progress WHERE updatedAtEpochMs < :cutoffMs")
     suspend fun pruneOlderThan(cutoffMs: Long)
@@ -1718,6 +1723,9 @@ interface ExtraEpgSourceDao {
 
 @Dao
 interface AutoDvrRuleDao {
+    @Query("SELECT * FROM auto_dvr_rules WHERE id = :id AND enabled = 1")
+    suspend fun getEnabledById(id: String): AutoDvrRuleEntity?
+
     @Query("SELECT * FROM auto_dvr_rules ORDER BY createdAtEpochMs DESC, label ASC")
     fun observeAll(): Flow<List<AutoDvrRuleEntity>>
 

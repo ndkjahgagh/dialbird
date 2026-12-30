@@ -513,6 +513,8 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
             }
         }
 
+        override fun onProfilePersonalizationRemoved() = uxPersonalization.reconcileFollowAlerts()
+
         override fun onProfileMutated(profileId: String, deleted: Boolean) {
             if (deleted) jobs.launchTracked(parentScope, ioDispatcher) {
                 catalogProjection.channelGroupingMutex.withLock { ChannelGrouping.EMPTY.save(prefs, profileId) }
@@ -633,13 +635,15 @@ internal fun DialbirdStore.createReminders(): ReminderController = ReminderContr
             reminder: com.dialbird.app.data.db.ReminderEntity,
             rules: com.dialbird.app.data.config.ParentRules,
         ): Boolean {
-            val channel = catalogProjection.enabledChannelsById[reminder.channelId]
-                ?: db.channelDao().getById(reminder.channelId)
-            val pref = uiStateHolder.value.channelPrefs[reminder.channelId]
-                ?: db.channelPrefDao().getById(reminder.channelId)
-            return com.dialbird.app.vm.ReminderProgrammePolicy.allows(
-                db, reminder, channel, pref, rules, rules,
-            )
+            return com.dialbird.app.data.config.runSuspendCatching {
+                val channel = catalogProjection.enabledChannelsById[reminder.channelId]
+                    ?: db.channelDao().getById(reminder.channelId)
+                val pref = uiStateHolder.value.channelPrefs[reminder.channelId]
+                    ?: db.channelPrefDao().getById(reminder.channelId)
+                com.dialbird.app.vm.ReminderProgrammePolicy.allows(
+                    db, reminder, channel, pref, rules, rules,
+                )
+            }.getOrDefault(false)
         }
         override fun allowsChannelId(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
         override fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean =

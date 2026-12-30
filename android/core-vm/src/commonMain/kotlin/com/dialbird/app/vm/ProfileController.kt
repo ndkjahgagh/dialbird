@@ -63,6 +63,7 @@ internal fun ChannelEntity.withProviderTitle(raw: ChannelEntity): ChannelEntity 
 interface ProfileHost {
     suspend fun onBeforeProfileSwitchCommitted(previous: UserProfileEntity, next: UserProfileEntity) = Unit
     suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity)
+    fun onProfilePersonalizationRemoved() {}
     fun onProfileMutated(profileId: String, deleted: Boolean) {}
     suspend fun onPurgeProfileDownloads(profileId: String) = Unit
 }
@@ -823,6 +824,7 @@ class ProfileController(
             }
             runCatching {
                 UxPreferencesStore.removeProfilePersonalization(prefs, cleanId)
+                host.onProfilePersonalizationRemoved()
             }
         }
         withContext(mainImmediate) {

@@ -23,6 +23,21 @@ import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import kotlin.math.abs
 
+/**
+ * A booking can spend time in a platform queue after evaluation. Carry the exact
+ * rule through that suspend call, without storing planning data in Recording.
+ * Local schedulers must check again inside their write transaction before trims.
+ */
+private class EvaluatedRule(val rule: AutoDvrRuleEntity) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<EvaluatedRule>
+}
+
+suspend fun requireCurrentAutoDvrRule(db: com.dialbird.app.data.db.DialbirdDatabase) {
+    val expected = kotlin.coroutines.coroutineContext[EvaluatedRule]?.rule ?: return
+    check(db.autoDvrRuleDao().getEnabledById(expected.id) == expected) { "Recording rule changed" }
+}
+
 object AutoDvrRuleTypes {
     const val TEAM = "TEAM"
     const val KEYWORD = "KEYWORD"
@@ -371,8 +386,9 @@ object AutoDvrRuleEvaluator {
     private fun overlapsMajority(startA: Long, endA: Long, startB: Long, endB: Long): Boolean {
         val overlap = minOf(endA, endB) - maxOf(startA, startB)
         if (overlap <= 0L) return false
-        val minDur = minOf(endA - startA, endB - startB).coerceAtLeast(1L)
-        return overlap * 2L > minDur
+        // Simulcasts cover most of both broadcasts. A brief update wholly within a
+        // game cannot stand in for the game, even if the update is in higher quality.
+        return overlap > maxOf(endA - startA, endB - startB) / 2L
     }
 
     /**
@@ -936,6 +952,8 @@ object AutoDvrRuleEvaluator {
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
         effectiveGuideIds: Map<String, String> = emptyMap(),
         guideDb: com.dialbird.app.data.db.DialbirdDatabase? = null,
+        // Followed programmes are preference-backed and do not have a rule table row.
+        persistedRules: Set<AutoDvrRuleEntity> = emptySet(),
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -1104,7 +1122,14 @@ object AutoDvrRuleEvaluator {
             )
             val effectiveTrims = revalidateTrims(cand.requiredTrims)
             try {
-                executor(recording, cand.prePaddingMinutes, cand.postPaddingMinutes, effectiveTrims)
+                if (cand.rule in persistedRules) {
+                    kotlinx.coroutines.withContext(EvaluatedRule(cand.rule)) {
+                        requireCurrentAutoDvrRule(requireNotNull(guideDb))
+                        executor(recording, cand.prePaddingMinutes, cand.postPaddingMinutes, effectiveTrims)
+                    }
+                } else {
+                    executor(recording, cand.prePaddingMinutes, cand.postPaddingMinutes, effectiveTrims)
+                }
                 if (scheduleWithTrimsFn != null) {
                     for (t in effectiveTrims) {
                         currentWindowByRecId[t.recordingId] = t

@@ -27,9 +27,32 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
+
+internal suspend fun findSavedVodItem(
+    sourceId: String,
+    itemId: String,
+    kind: VodKind,
+    loadPage: suspend (Int) -> com.dialbird.app.vod.VodCategoryPageResult,
+): VodCatalogItem? {
+    var page = 1
+    val seen = hashSetOf<List<String>>()
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val result = loadPage(page)
+        result.items.firstOrNull {
+            it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
+        }?.let { return it }
+        if (!result.hasMore || result.truncated || page == Int.MAX_VALUE) return null
+        // A portal may ignore pagination. Keep cycle detection across repository cache evictions.
+        if (!seen.add(result.items.map { it.providerItemId.ifBlank { it.id } })) return null
+        page++
+    }
+}
 
 /**
  * IPTV provider VOD catalogue (Xtream, Stalker, M3U): the lazy repository instance,
@@ -447,9 +470,9 @@ class IptvVodController(
                                     seriesId = null,
                                 )?.first
                         }
-                        repo.getItemsAsync(source, secrets, kind, "*", "", searchQuery = query,
-                            globalDefaultUserAgent = initial.defaultUserAgent).items.firstOrNull {
-                            it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
+                        findSavedVodItem(sourceId, itemId, kind) { page ->
+                            repo.getItemsAsync(source, secrets, kind, "*", "", page = page, searchQuery = query,
+                                globalDefaultUserAgent = initial.defaultUserAgent)
                         }
                     }
                 }.getOrNull()

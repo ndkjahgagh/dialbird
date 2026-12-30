@@ -63,6 +63,7 @@ import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
 import com.dialbird.app.plex.PLEX_WATCH_HISTORY_HUB_ID
 import com.dialbird.app.recording.Recording
@@ -555,6 +556,7 @@ class AppleDvrPlatform(
                 postPaddingMinutes = postPaddingMinutes,
                 status = Recording.SCHEDULED,
             )
+            com.dialbird.app.recording.requireCurrentAutoDvrRule(db)
             val (scheduled, appliedTrims) = when (
                 val result = dvrDelegate.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims)
             ) {
@@ -1029,7 +1031,7 @@ class AppleStorePlatformHost(
     private val supportsPip: Boolean,
     private val keychain: AppleKeychainStringStore? = null,
     private val sportsBundleJsonLoader: () -> String? = { null },
-    private val onLocalPlaybackActive: (Boolean) -> Unit = {},
+    private val dolbyVisionAvailable: () -> Boolean = { false },
     storageDirPath: String? = null,
     private val syncMessages: com.dialbird.app.data.ingest.SyncMessageResolver? = null,
     private val reminderDelegate: AppleReminderDelegate? = null,
@@ -1388,7 +1390,7 @@ class AppleStorePlatformHost(
 
     override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
         videoCodecs = setOf("h264", "hevc", "vp9"),
-        supportsDolbyVisionDisplay = isTvDeviceFlag,
+        supportsDolbyVisionDisplay = dolbyVisionAvailable(),
         passthroughAudioCodecs = if (isTvDeviceFlag) setOf("ac3", "eac3") else emptySet(),
     )
 
@@ -1409,7 +1411,6 @@ class AppleStorePlatformHost(
         return out
     }
 
-    override fun onLocalPlaybackActiveChanged(active: Boolean) = onLocalPlaybackActive(active)
     override fun createSportsConfigLoader(prefs: PreferencesStore): com.dialbird.app.sports.SportsConfigLoader =
         com.dialbird.app.sports.SportsConfigLoader(
             rawConfigProvider = sportsBundleJsonLoader,
@@ -1695,6 +1696,7 @@ class DialbirdAppleContainer(
     onLocaleChanged: (String) -> Unit = {},
     onClearJellyfinArtworkCache: () -> Unit = {},
     onClearPlexArtworkCache: () -> Unit = {},
+    dolbyVisionAvailable: () -> Boolean = { false },
     onLocalPlaybackActive: (Boolean) -> Unit = {},
     platformDownloadsDir: String? = null,
     vodDownloadPlatformHost: VodDownloadPlatformHost? = null,
@@ -1734,6 +1736,7 @@ class DialbirdAppleContainer(
         )
     val db: DialbirdDatabase = DialbirdDatabase.buildAppleDatabase(dbPath = dbPath)
     val localeHost: LocaleHost = AppleLocaleHost(prefs = prefs, onLocaleChanged = onLocaleChanged)
+    private val storeRef = VmAtomicReference<DialbirdStore?>(null)
     private val appleStorePlatform = AppleStorePlatformHost(
         syncMessages = strings as? com.dialbird.app.data.ingest.SyncMessageResolver,
         reminderDelegate = reminderDelegate,
@@ -1743,11 +1746,14 @@ class DialbirdAppleContainer(
         supportsPip = supportsPip,
         keychain = keychainStore,
         sportsBundleJsonLoader = sportsBundleJsonLoader,
-        onLocalPlaybackActive = onLocalPlaybackActive,
+        dolbyVisionAvailable = {
+            val config = storeRef.get()?.currentEngineConfig()
+            config != null && config.playbackEnginePreference != PlaybackEnginePreference.COMPATIBILITY &&
+                config.videoDecoderMode != VideoDecoderMode.SOFTWARE && dolbyVisionAvailable()
+        },
         storageDirPath = dbPath.substringBeforeLast('/', "").ifBlank { null },
     )
     val storePlatform: StorePlatformHost = appleStorePlatform
-    private val storeRef = VmAtomicReference<DialbirdStore?>(null)
     private val periodicSyncScheduler = InProcessPeriodicSyncScheduler(
         scope = scope,
         refresh = { allowWhileBusy ->
@@ -1828,7 +1834,17 @@ class DialbirdAppleContainer(
     private val lastInteractionMs = VmAtomicLong(platformOsElapsedRealtimeMs())
     fun noteParentalActivity() { lastInteractionMs.set(platformOsElapsedRealtimeMs()) }
 
+    private val displaySlots = playbackEngine.slots
+    val displayPlaybackActive: Boolean get() = displaySlots.value.values.any {
+        it.status == SlotPlaybackStatus.READY && it.playWhenReady && it.isPlaying
+    }
+
     init {
+        // The shared activity gate also covers open, paused recordings for sync
+        // and reminders. Display wake follows actual local playback separately.
+        scope.launch {
+            displaySlots.map { displayPlaybackActive }.distinctUntilChanged().collectLatest { onLocalPlaybackActive(it) }
+        }
         scope.launch {
             uiState.map { state ->
                 Triple(

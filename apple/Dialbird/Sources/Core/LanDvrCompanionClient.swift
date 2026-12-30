@@ -444,11 +444,14 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         }
         try Task.checkCancellation()
         try ensurePairingMutationAllowed()
-        let notify = try lock.withLock {
+        let (oldProxy, notify) = try lock.withLock {
             try keychain.writeString(str, forKey: Self.keychainKey)
+            let previous = loopbackProxy
+            loopbackProxy = nil
             pairedServer = record
-            return onPairingChanged
+            return (previous, onPairingChanged)
         }
+        oldProxy?.stop()
         invalidateApiSessions()
         notify?()
         return record

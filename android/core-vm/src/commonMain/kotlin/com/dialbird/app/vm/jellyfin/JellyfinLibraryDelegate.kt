@@ -309,6 +309,7 @@ internal class JellyfinLibraryDelegate(
                 startIndex = 0,
                 searchTerm = cleanQuery,
                 append = false,
+                forceRefresh = true,
             )
         } else {
             loadJellyfinHome(forceRefresh = true)
@@ -345,6 +346,7 @@ internal class JellyfinLibraryDelegate(
         searchTerm: String,
         append: Boolean,
         debounceMs: Long = 0L,
+        forceRefresh: Boolean = false,
     ) {
         val initialSt = ctx.ui.value
         val initialRules = ParentalGate.effectiveRules(initialSt.parent, initialSt.activeProfile)
@@ -392,6 +394,7 @@ internal class JellyfinLibraryDelegate(
                     return@launch
                 }
                 val client = ctx.getOrCreateJellyfinClient()
+                if (forceRefresh) client.clearCache()
                 val offsets = (if (append) libraryCursors else emptyMap()).toMutableMap()
                 var cursorStart = startIndex
                 var pagesScanned = 0
@@ -748,7 +751,7 @@ internal class JellyfinLibraryDelegate(
         ) {
             return
         }
-        ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(selectedSeasonId = seasonId, isLoadingDetail = true)) }
+        ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingDetail = true)) }
         val loadGen = detailLoadGen.incrementAndGet()
         jellyfinDetailJob?.cancel()
         val sessionGen = ctx.jellyfinSessionGen.get()
@@ -774,9 +777,6 @@ internal class JellyfinLibraryDelegate(
                     return@launch
                 }
                 val eps = episodeResult.getOrElse { failure ->
-                    ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(
-                        selectedSeasonId = st.jellyfin.selectedSeasonId, isLoadingDetail = false,
-                    )) }
                     ctx.showToast(ctx.scrubErrorMessage(failure.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED))
                     return@launch
                 }
@@ -792,8 +792,10 @@ internal class JellyfinLibraryDelegate(
                     }
                 }
                 ctx.ui.update { cur ->
-                    if (cur.jellyfin.selectedSeasonId == seasonId) {
-                        cur.copy(jellyfin = cur.jellyfin.copy(detailEpisodes = filteredEps, isLoadingDetail = false))
+                    if (detailLoadGen.get() == loadGen && ctx.jellyfinSessionGen.get() == sessionGen &&
+                        cur.jellyfin.selectedDetailItem?.id == series.id
+                    ) {
+                        cur.copy(jellyfin = cur.jellyfin.copy(selectedSeasonId = seasonId, detailEpisodes = filteredEps, isLoadingDetail = false))
                     } else {
                         cur
                     }

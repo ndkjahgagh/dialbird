@@ -9,6 +9,22 @@ import DialbirdCore
 @testable import Dialbird
 
 final class ApplePlaybackAndFormatTests: XCTestCase {
+    @MainActor
+    func testEarlySeekReplacesPendingResumeEvenWhenSeekingToZero() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        slot.backend = .avPlayer
+        slot.pendingAvStartPositionMs = (slot.openGeneration, 92_000)
+        slot.seekTo(positionMs: 107_000)
+        XCTAssertEqual(slot.pendingAvStartPositionMs?.positionMs, 107_000)
+        slot.seekTo(positionMs: 0)
+        XCTAssertEqual(slot.pendingAvStartPositionMs?.generation, slot.openGeneration)
+        XCTAssertEqual(slot.pendingAvStartPositionMs?.positionMs, 0)
+        slot.openGeneration &+= 1
+        XCTAssertNil(slot.pendingAvStartPositionMs)
+    }
+
     func testAnamorphicTrickplaySheetsUseTheDecodedBudgetWithoutStretchingSquareSheets() {
         XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 3520, height: 1980, columns: 10, rows: 10), 2730)
         XCTAssertEqual(TrickplaySpriteCache.sheetPixelLimit(width: 1980, height: 3520, columns: 10, rows: 10), 2730)

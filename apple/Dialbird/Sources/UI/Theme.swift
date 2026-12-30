@@ -561,12 +561,20 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             .appendingPathComponent("Dialbird", isDirectory: true)
             .appendingPathComponent("LogoCache", isDirectory: true)
     }()
-    private var diskWriteCount: Int = 0
+    // Only accessed on diskQueue. Overwrites overestimate usage until the next
+    // scan, so the estimate can trigger early but cannot skip a full cache.
+    private var diskFileEstimate = 0
+    private var diskByteEstimate: Int64 = 0
     private static let maxDiskLogoCacheBytes: Int64 = 64 * 1024 * 1024
     private static let maxDiskLogoCacheFiles: Int = 2_000
     private static let maxSingleLogoDiskBytes: Int = 2 * 1024 * 1024
 
-    private init() {}
+    private init() {
+        diskQueue.async { [weak self] in
+            guard let self else { return }
+            self.pruneDiskLogoCacheLocked(dir: self.diskLogoCacheDir)
+        }
+    }
 
     @MainActor var observedEpoch: UInt64 {
         _ = ApplePlexArtworkImageRevision.shared.value
@@ -684,10 +692,10 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             if !fm.fileExists(atPath: dir.path) {
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
-            try? data.write(to: fileURL, options: .atomic)
-            guard let self else { return }
-            self.diskWriteCount += 1
-            if self.diskWriteCount % 64 == 0 {
+            guard let self, (try? data.write(to: fileURL, options: .atomic)) != nil else { return }
+            self.diskFileEstimate += 1
+            self.diskByteEstimate += Int64(data.count)
+            if self.diskFileEstimate > Self.maxDiskLogoCacheFiles || self.diskByteEstimate > Self.maxDiskLogoCacheBytes {
                 self.pruneDiskLogoCacheLocked(dir: dir)
             }
         }
@@ -709,9 +717,13 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             totalBytes += sz
             items.append((u, sz, dt))
         }
+        var remainingCount = items.count
+        defer {
+            diskByteEstimate = totalBytes
+            diskFileEstimate = remainingCount
+        }
         guard totalBytes > Self.maxDiskLogoCacheBytes || items.count > Self.maxDiskLogoCacheFiles else { return }
         items.sort { $0.mtime < $1.mtime }
-        var remainingCount = items.count
         for entry in items {
             if totalBytes <= (Self.maxDiskLogoCacheBytes * 3) / 4 && remainingCount <= (Self.maxDiskLogoCacheFiles * 3) / 4 {
                 break

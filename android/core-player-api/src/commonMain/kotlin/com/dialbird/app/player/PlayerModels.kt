@@ -340,6 +340,14 @@ data class TextCue(
     val size: Float? = null,
     /** Opaque playback-scoped key. Keep native bitmaps out of the shared delay queue. */
     val bitmapId: Long? = null,
+    // Preserve native placement through delayed rendering. In particular, negative
+    // line numbers count up from the bottom and are not fractions of the viewport.
+    val lineType: Int? = null,
+    val lineAnchor: Int? = null,
+    val positionAnchor: Int? = null,
+    val textAlignment: String? = null,
+    val multiRowAlignment: String? = null,
+    val verticalType: Int? = null,
 )
 
 data class VideoLimits(val maxWidth: Int, val maxHeight: Int, val maxBitDepth: Int) {

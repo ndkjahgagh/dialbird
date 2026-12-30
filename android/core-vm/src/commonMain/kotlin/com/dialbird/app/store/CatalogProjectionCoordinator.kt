@@ -469,7 +469,17 @@ internal class CatalogProjectionCoordinator(
             val raw = catalogIndex.takeIf { it.channels.isNotEmpty() }
             if (!st.hasLoadedCatalog || !hasLoadedRecordings || !hasLoadedReplays) return@launchKeyed
             val trashed = st.trashedRecordingIds
-            val visibleProgress = if (trashed.isEmpty()) progressItems else progressItems.filterNot {
+            val downloads = currentRawDownloads(st).associateBy { it.downloadId }
+            fun canPublish(dl: VodDownloadEntity): Boolean {
+                val current = store.uiStateHolder.value
+                return dl.status == VodDownloadEntity.STATUS_COMPLETED && dl.localPath.isNotBlank() &&
+                    !current.isProfileSelectionRequired && current.activeProfile.id == st.activeProfile.id &&
+                    store.parentalSession.canAccessOfflineDownload(dl, current)
+            }
+            val visibleProgress = progressItems.filterNot {
+                if (it.itemType.equals("offline_vod", ignoreCase = true)) {
+                    return@filterNot downloads[it.itemId]?.let(::canPublish) != true
+                }
                 (it.itemType.equals("recording", ignoreCase = true) || it.itemType.equals("dvr", ignoreCase = true)) &&
                     it.itemId in trashed
             }
@@ -477,6 +487,7 @@ internal class CatalogProjectionCoordinator(
             val restricted = st.effectiveParentRules.restricted
             store.tvHomeHook.publishWatchNext(
                 progressItems = visibleProgress,
+                canPublishDownload = ::canPublish,
                 recordings = visibleRecordings,
                 allEnabledChannels = raw?.channels ?: st.allEnabledChannels,
                 liveReplayIds = st.sportsReplays.map { it.replayId }.toSet(),
@@ -1262,6 +1273,7 @@ internal class CatalogProjectionCoordinator(
                     )
                 }
                 lastDownloadEmitAtMs = store.storePlatform.currentTimeMs()
+                val priorDownloadStatus = lastDownloadStatusSignature
                 lastDownloadStatusSignature = statusSignature
                 publishContinueWatchingSnapshot(
                     snap = snap,
@@ -1273,6 +1285,7 @@ internal class CatalogProjectionCoordinator(
                     },
                 )
                 hasLoadedVodDownloads = true
+                if (statusSignature != priorDownloadStatus) scheduleTvHomeWatchNextSync(allProgressRows)
                 store.deepLinks.maybeExecutePendingDeepLink()
             }
         }
@@ -1355,6 +1368,7 @@ internal class CatalogProjectionCoordinator(
                     )
                 }
                 hasLoadedReplays = true
+                scheduleTvHomeWatchNextSync(allProgressRows)
                 store.sports.catalogIndex?.replays = store.uiStateHolder.value.sportsReplays
                 store.sports.recomputeMatchedSports()
                 store.rehydratePendingCastTargetIfNeededInternal()
@@ -1464,6 +1478,7 @@ internal class CatalogProjectionCoordinator(
                             )
                         },
                     )
+                    scheduleTvHomeWatchNextSync(allProgressRows, force = true)
                 }
         }
         dbObserverJobs = observed

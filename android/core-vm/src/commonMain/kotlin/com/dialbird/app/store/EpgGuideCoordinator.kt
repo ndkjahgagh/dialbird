@@ -426,6 +426,7 @@ internal class EpgGuideCoordinator(
                                 subtitle = nowProg?.title.orEmpty(),
                                 currentProgramTitle = nowProg?.title.orEmpty(),
                                 currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                                currentProgramProviderStartSec = nowProg?.providerStartEpochSec(),
                                 currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
                                 canStartOverCurrentProgram = canStartOver,
                             )
@@ -958,12 +959,12 @@ internal class EpgGuideCoordinator(
             val days = replayDays(channel, 30)
             val defaultStart = nowSec - (days * 86_400L) - 3600L
             val windowStart = if (targetStartSec != null && targetStartSec > 0L) {
-                minOf(defaultStart, targetStartSec - 7200L)
+                minOf(defaultStart, targetStartSec - 86_401L)
             } else {
                 defaultStart
             }
             val windowEnd = if (targetStartSec != null && targetStartSec > 0L) {
-                maxOf(nowSec + 3600L, targetStartSec + 86_400L)
+                maxOf(nowSec + 3600L, targetStartSec + 86_401L)
             } else {
                 nowSec + 3600L
             }
@@ -1155,6 +1156,14 @@ internal class EpgGuideCoordinator(
         }
     }
 
+    private fun MainUiState.directoryShelfScope(): MainUiState {
+        if (!directoryFavoritesOnly && (showUnhealthyFeeds || unhealthyChannelIds.isEmpty())) return this
+        return copy(visibleChannels = visibleChannels.filter { channel ->
+            (!directoryFavoritesOnly || channel.channelId in favoriteChannelIds) &&
+                (showUnhealthyFeeds || channel.channelId !in unhealthyChannelIds)
+        })
+    }
+
     fun setDirectorySearchQuery(query: String) {
         val q = query.take(256)
         store.jobs.cancel(ParentalSessionCoordinator.JOB_SEARCH)
@@ -1200,13 +1209,15 @@ internal class EpgGuideCoordinator(
             } else emptySet()
             ensureActive()
             val mergedHits: Set<String> = directAndPrefHits + ftsHits.orEmpty() + likeHits
+            // Filter before ranking and limiting. Otherwise other channels can fill both shelves.
+            val shelfScope = stSnap.directoryShelfScope()
             val epgMatched = if (trimmed.length >= 2) {
-                collectEligibleGuideMatches(stSnap, trimmed, includeCatchupDays = 0, limit = 30)
+                collectEligibleGuideMatches(shelfScope, trimmed, includeCatchupDays = 0, limit = 30)
             } else {
                 emptyList()
             }
             val liveNowMatched = collectLiveNowMatches(
-                state = stSnap,
+                state = shelfScope,
                 trimmed = trimmed,
                 limit = 40,
                 precomputedEpg = epgMatched,
@@ -1214,7 +1225,10 @@ internal class EpgGuideCoordinator(
             )
             ensureActive()
             store.uiStateHolder.update { current ->
-                if (current.directorySearchQuery == q && current.catalogRevision == stSnap.catalogRevision) {
+                if (current.directorySearchQuery == q && current.catalogRevision == stSnap.catalogRevision &&
+                    current.directoryFavoritesOnly == stSnap.directoryFavoritesOnly &&
+                    current.showUnhealthyFeeds == stSnap.showUnhealthyFeeds
+                ) {
                     current.copy(
                         ftsSearchChannelIds = mergedHits,
                         epgSearchResults = epgMatched,

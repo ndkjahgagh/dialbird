@@ -18,6 +18,7 @@ data class LiveHandoffBookmark(
     val programEndEpochSec: Long,
     val resumePositionMs: Long,
     val savedAtEpochSec: Long,
+    val providerStartEpochSec: Long? = null,
 )
 
 object LiveHandoffPolicy {

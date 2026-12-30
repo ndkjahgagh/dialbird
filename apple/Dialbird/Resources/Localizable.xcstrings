@@ -79616,6 +79616,119 @@
         }
       }
     },
+    "profile_kids_admin_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a separate profile to use Kids Mode. The default profile stays an administrator."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crea otro perfil para usar el modo infantil. El perfil predeterminado sigue siendo administrador."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créez un autre profil pour utiliser le mode Enfants. Le profil par défaut reste administrateur."
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أنشئ ملفًا شخصيًا منفصلًا لاستخدام وضع الأطفال. يظل الملف الافتراضي مسؤولًا."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "बच्चों के मोड के लिए अलग प्रोफ़ाइल बनाएँ। डिफ़ॉल्ट प्रोफ़ाइल एडमिन बनी रहेगी।"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crie outro perfil para usar o modo infantil. O perfil padrão continua sendo administrador."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请另建个人资料以使用儿童模式。默认个人资料将保留管理员身份。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erstelle ein eigenes Profil für den Kindermodus. Das Standardprofil bleibt Administrator."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crea un profilo separato per la modalità bambini. Il profilo predefinito rimane amministratore."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maak een apart profiel voor de kindermodus. Het standaardprofiel blijft beheerder."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utwórz osobny profil do trybu dziecięcego. Profil domyślny pozostaje administratorem."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Çocuk modu için ayrı bir profil oluşturun. Varsayılan profil yönetici olarak kalır."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キッズモードを使用するには別のプロフィールを作成してください。既定のプロフィールは管理者のままです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키즈 모드를 사용하려면 별도의 프로필을 만드세요. 기본 프로필은 관리자로 유지됩니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Створіть окремий профіль для дитячого режиму. Типовий профіль залишається адміністратором."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skapa en separat profil för barnläget. Standardprofilen förblir administratör."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δημιουργήστε ξεχωριστό προφίλ για την παιδική λειτουργία. Το προεπιλεγμένο προφίλ παραμένει διαχειριστής."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Создайте отдельный профиль для детского режима. Профиль по умолчанию остаётся администратором."
+          }
+        }
+      }
+    },
     "profile_kids_badge": {
       "extractionState": "manual",
       "localizations": {

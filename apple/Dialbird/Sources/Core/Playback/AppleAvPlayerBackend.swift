@@ -516,7 +516,7 @@ extension ApplePlayerSlotHandle {
             if let subtitle, subtitle == "no" || subtitle.hasPrefix("av:sub:") {
                 selectAvPlayerTrack(type: .text, trackId: subtitle)
             }
-            if let startMs = pendingStartMs, startMs > 0, let player = currentAvPlayerRef() {
+            if let startMs = pendingStartMs, let player = currentAvPlayerRef() {
                 let target = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
                 beginSeek(generation: expectedGeneration)
                 player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in

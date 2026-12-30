@@ -29,7 +29,7 @@ import kotlinx.coroutines.withContext
 
 /** Follow IDs end with the full channel ID and provider timestamp. Both the channel
  * and rule can contain underscores, so match the exact suffix instead of a prefix. */
-internal fun ReminderEntity.followRuleId(): String? {
+fun ReminderEntity.followRuleId(): String? {
     if (!reminderId.startsWith("follow_") || reminderId.substringAfterLast('_').toLongOrNull() == null) return null
     val head = reminderId.substringBeforeLast('_').removePrefix("follow_")
     val suffix = "_$channelId"

@@ -670,6 +670,10 @@ class SportsController(
                     sportsMatchCacheRef.set(env to it)
                 }
             }
+            // Refresh the attachment and its EPG inputs together when the first
+            // feed expires. A lower-ranked feed can still have a longer archive.
+            fun cachedMatch(key: SportsMatchGameKey) =
+                activeCache[key]?.takeIf { it.replayStillAvailable(nowSec) }
             fun epgBucketStartForGame(startTs: Long): Long {
                 val gWinStart = startTs - 1_800L
                 return (gWinStart / ON_DEMAND_EPG_BUCKET_STEP_SEC) * ON_DEMAND_EPG_BUCKET_STEP_SEC
@@ -693,7 +697,7 @@ class SportsController(
                         awayName = g.awayTeam.name,
                         broadcasts = g.broadcastNetworks,
                     )
-                    activeCache[gk] == null
+                    cachedMatch(gk) == null
                 }
                 val horizonStart = nowSec - ON_DEMAND_EPG_MAX_PAST_SEC
                 val horizonEnd = nowSec + ON_DEMAND_EPG_MAX_FUTURE_SEC
@@ -785,7 +789,7 @@ class SportsController(
                     val gWinStart = game.startTs - 1_800L
                     val gWinEnd = game.startTs + 14_400L
                     val bucketStart = epgBucketStartForGame(game.startTs)
-                    val attachment = activeCache[gameKey] ?: matcher.matchFeeds(game, idx, nowMs) { candidates ->
+                    val attachment = cachedMatch(gameKey) ?: matcher.matchFeeds(game, idx, nowMs) { candidates ->
                         buildMap(candidates.size) {
                             for (c in candidates) {
                                 val rows = preloadedByBucketAndChannel[bucketStart to c.channelId]?.filter {

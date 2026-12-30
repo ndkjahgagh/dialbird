@@ -197,6 +197,8 @@ class UxPersonalizationAndDiagnosticsController(
 
     fun setHideUnstartedEpisodeSpoilers(enabled: Boolean) = uxPrefs.setHideUnstartedEpisodeSpoilers(enabled)
 
+    internal fun reconcileFollowAlerts() = followWatchlist.reconcileFollowAlerts()
+
     fun reloadUxAndProfilePrefs(profileId: String) {
         uxPrefs.reloadUxAndProfilePrefs(profileId)
         // This is also the post-sync and backup restore path. Profile projection

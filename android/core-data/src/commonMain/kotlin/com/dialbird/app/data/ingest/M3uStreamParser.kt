@@ -1287,6 +1287,9 @@ object M3uStreamParser {
         val seriesEpisodes = LinkedHashMap<String, LinkedHashMap<Int, MutableList<VodEpisodeItem>>>()
         val seenMovieIds = HashSet<String>()
         val seenEpisodeIds = HashSet<String>()
+        // A one-way item hash alone cannot identify a removed playlist. Keep that
+        // legacy key as the first component and append an opaque ownership tag.
+        val ownerTag = SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, "m3u-progress")
 
         val pending = PendingM3uEntryState()
         var totalCaptured = 0
@@ -1383,7 +1386,7 @@ object M3uStreamParser {
                     val catName = rawGrp.ifBlank { "Series" }
                     val seriesKey = "${catName.lowercase()}|${seriesName.lowercase()}"
                     val seriesId = "m3u_ser_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, seriesKey)}"
-                    val epId = "m3u_ep_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedRef)}"
+                    val epId = "m3u_ep_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedRef)}:$ownerTag"
                     if (!seenEpisodeIds.add(epId)) continue
                     val catSeries = seriesByCat.getOrPut(catName) { LinkedHashMap() }
                     if (seriesId !in catSeries) {
@@ -1421,7 +1424,8 @@ object M3uStreamParser {
                     val catName = rawGrp.ifBlank { "Movies" }
                     moviesByCat.getOrPut(catName) { ArrayList() }.add(
                         VodCatalogItem(
-                            id = movieId,
+                            id = "$movieId:$ownerTag",
+                            providerItemId = movieId,
                             sourceId = redactionCtx.sourceId,
                             kind = VodKind.MOVIE,
                             title = cleanTitle,

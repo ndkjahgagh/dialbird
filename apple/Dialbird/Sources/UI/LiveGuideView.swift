@@ -145,6 +145,7 @@ struct LiveGuideView: View {
         )
         let selectedChannel = currentInspection ?? displayed.first
         let canShowPreview = canShowInlinePreview(for: st)
+        let previewFocus = focusedProgramKey?.channelId ?? focusedChannelId
         let dwellTargetId: String? = (
             canShowPreview &&
             st.autoPreviewInGuide &&
@@ -154,7 +155,7 @@ struct LiveGuideView: View {
             !showKeypadSheet &&
             !showSavedSearchesSheet &&
             !showProviderHealthSheet
-        ) ? focusedChannelId.flatMap({ $0 != manuallyStoppedPreviewId ? $0 : nil }) : nil
+        ) ? previewFocus.flatMap({ $0 != manuallyStoppedPreviewId ? $0 : nil }) : nil
         let dwellKey = ApplePreviewDwellKey(
             targetChannelId: dwellTargetId,
             autoPreviewEnabled: st.autoPreviewInGuide,
@@ -176,7 +177,7 @@ struct LiveGuideView: View {
 
             if !isInspectorSplit,
                canShowPreview,
-               ((st.autoPreviewInGuide && (st.isTvDevice || focusedChannelId != nil) && focusedChannelId != manuallyStoppedPreviewId) || st.guidePreviewChannelId != nil),
+               ((st.autoPreviewInGuide && (st.isTvDevice || previewFocus != nil) && previewFocus != manuallyStoppedPreviewId) || st.guidePreviewChannelId != nil),
                !displayed.isEmpty,
                !showCompactInspector,
                !showChannelOptions,
@@ -224,6 +225,9 @@ struct LiveGuideView: View {
             }
             let curSt = model.currentState
             guard let fid, let ch = cachedChannel(fid) else { return }
+            if let preview = curSt.guidePreviewChannelId, preview != fid {
+                model.store.stopGuidePreview()
+            }
             if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
                 cancelReplayReturn()
             }
@@ -245,10 +249,10 @@ struct LiveGuideView: View {
                 cancelReplayReturn()
             }
             focusRestoreTask?.cancel()
+            if let preview = curSt.guidePreviewChannelId, preview != pKey.channelId {
+                model.store.stopGuidePreview()
+            }
             if pKey.programStartEpochSec == AppleGuideProgramFocusKey.emptyRow {
-                if let preview = curSt.guidePreviewChannelId, preview != pKey.channelId {
-                    model.store.stopGuidePreview()
-                }
                 inspectedSearchKey = nil
                 inspectedChannel = cachedChannel(pKey.channelId)
                 inspectedProgram = nil
@@ -318,7 +322,7 @@ struct LiveGuideView: View {
                   !showKeypadSheet,
                   !showSavedSearchesSheet,
                   !showProviderHealthSheet,
-                  focusedChannelId == ch.channelId,
+                  (focusedProgramKey?.channelId ?? focusedChannelId) == ch.channelId,
                   manuallyStoppedPreviewId != ch.channelId,
                   cur.guidePreviewChannelId != ch.channelId else {
                 return
@@ -326,7 +330,9 @@ struct LiveGuideView: View {
             let nowSec = Int64(Date().timeIntervalSince1970)
             inspectedSearchKey = nil
             inspectedChannel = ch
-            inspectedProgram = AppleModelBuilders.shared.nowAndNextProgram(state: cur, channelId: ch.channelId, nowSec: nowSec).current
+            if focusedProgramKey == nil {
+                inspectedProgram = AppleModelBuilders.shared.nowAndNextProgram(state: cur, channelId: ch.channelId, nowSec: nowSec).current
+            }
             model.store.previewChannelInGuide(channel: ch)
         }
         .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {

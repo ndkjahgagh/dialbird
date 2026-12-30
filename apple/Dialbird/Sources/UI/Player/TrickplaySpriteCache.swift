@@ -117,9 +117,9 @@ struct TrickplayTilePreviewView: View {
     @State private var loadedSheet: UIImage?
     @State private var loadedKey = ""
     @State private var preview: UIImage?
-    @State private var previewScope = ""
+    @State private var previewTileKey = ""
 
-    // Retain a thumbnail across page changes only within one authorized media item.
+    // Reuse a decoded sheet within the same authorized media item.
     // Hash length-delimited fields so no credential is embedded in cache keys.
     private var scope: String {
         let fields = mediaIdentity + [
@@ -134,7 +134,11 @@ struct TrickplayTilePreviewView: View {
         "\(scope)|\(spec.gridColumns)x\(spec.gridRows)|\(spec.imageUrl)"
     }
 
-    private func renderTile(key: String, scope: String) async {
+    private var tileKey: String {
+        "\(sheetKey)|\(spec.row),\(spec.column)"
+    }
+
+    private func renderTile(key: String, tileKey: String) async {
         guard key == loadedKey, let image = loadedSheet?.cgImage else { return }
         let cols = Int(spec.gridColumns), rows = Int(spec.gridRows)
         let col = Int(spec.column), row = Int(spec.row)
@@ -152,7 +156,7 @@ struct TrickplayTilePreviewView: View {
             worker.cancel()
         }
         guard !Task.isCancelled, key == loadedKey, let tile else { return }
-        previewScope = scope
+        previewTileKey = tileKey
         preview = tile
     }
 
@@ -171,7 +175,7 @@ struct TrickplayTilePreviewView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(theme.overlayCard)
-                if previewScope == scope, let preview {
+                if previewTileKey == tileKey, let preview {
                     Image(uiImage: preview)
                         .resizable()
                         .scaledToFill()
@@ -192,15 +196,15 @@ struct TrickplayTilePreviewView: View {
                 .background(Capsule().fill(theme.overlayCard))
         }
         .task(id: sheetKey) {
-            if previewScope != scope {
+            if loadedKey != sheetKey {
                 preview = nil
                 loadedSheet = nil
                 loadedKey = ""
             }
             await loadSheet(key: sheetKey)
         }
-        .task(id: "\(loadedKey)|\(sheetKey)|\(spec.row),\(spec.column)") {
-            await renderTile(key: sheetKey, scope: scope)
+        .task(id: "\(loadedKey)|\(tileKey)") {
+            await renderTile(key: sheetKey, tileKey: tileKey)
         }
     }
 

@@ -134,6 +134,7 @@ class WaveP32B2CoreVmTest {
                 channelsByIdOverride: Map<String, ChannelEntity>?,
                 channelsByFeedKey: Map<String, List<ChannelEntity>>?,
                 channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+                canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
             ) = Unit
         },
         ioDispatcher = Dispatchers.IO,

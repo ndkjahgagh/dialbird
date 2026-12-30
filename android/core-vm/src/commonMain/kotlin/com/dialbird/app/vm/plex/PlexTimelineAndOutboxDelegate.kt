@@ -32,6 +32,10 @@ internal class PlexTimelineAndOutboxDelegate(
 ) {
     private var heartbeatJob: Job? = null
     private var debouncedOutboxFlushJob: Job? = null
+    // A slow network operation holds plexReportMutex. Local shutdown checkpoints must
+    // still be able to advance the outbox revision without waiting on the network.
+    private val outboxWriteMutex = kotlinx.coroutines.sync.Mutex()
+    private var checkpointedSession: String? = null
     private val stoppedSessions = LinkedHashSet<String>()
     private val scrobbledSessions = LinkedHashSet<Pair<String, String>>()
     private var lastOutboxWallClockMs: Long = Long.MIN_VALUE
@@ -180,7 +184,7 @@ internal class PlexTimelineAndOutboxDelegate(
                     if (transcodeToStopOnStopped != null) ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
                 }
                 suspend fun queue(markedWatched: Boolean = reachedThreshold) =
-                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, safeDur, markedWatched, owner)
+                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, safeDur, markedWatched, owner, sessionIdentifier)
                 val token = if (forceOffline || ep == null) "" else reportToken(cfg, owner)
                 if (ep == null || token.isBlank()) {
                     stopTranscode()
@@ -314,6 +318,8 @@ internal class PlexTimelineAndOutboxDelegate(
         durationMs: Long,
         markedWatched: Boolean,
         owner: PlexSessionOwner?,
+        sessionIdentifier: String? = null,
+        shutdown: Boolean = false,
     ) = queueOfflineProgressLocked(
         cfg = cfg,
         ratingKey = ratingKey,
@@ -323,6 +329,8 @@ internal class PlexTimelineAndOutboxDelegate(
         expectedProfileId = owner?.profileId,
         serverMachineIdOverride = owner?.serverMachineId,
         userUuidOverride = owner?.homeUserUuid,
+        sessionIdentifier = sessionIdentifier,
+        shutdown = shutdown,
     )
 
     private suspend fun queueOfflineProgressLocked(
@@ -334,9 +342,12 @@ internal class PlexTimelineAndOutboxDelegate(
         expectedProfileId: String?,
         serverMachineIdOverride: String?,
         userUuidOverride: String?,
-    ) {
+        sessionIdentifier: String? = null,
+        shutdown: Boolean = false,
+    ) = outboxWriteMutex.withLock {
+        if (!sessionIdentifier.isNullOrBlank() && sessionIdentifier == checkpointedSession) return@withLock
         val cleanKey = ratingKey.trim()
-        if (cleanKey.isEmpty()) return
+        if (cleanKey.isEmpty()) return@withLock
         val profileId = expectedProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: ctx.ui.value.activeProfile.id
         val userUuid = userUuidOverride?.trim() ?: cfg.activeHomeUserUuid.trim()
         val machineId = serverMachineIdOverride?.trim()?.takeIf { it.isNotEmpty() }
@@ -380,7 +391,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 lastError = "",
             ),
         )
-        scheduleDebouncedOutboxFlush()
+        if (shutdown) checkpointedSession = sessionIdentifier else scheduleDebouncedOutboxFlush()
     }
 
     private fun scheduleDebouncedOutboxFlush() {
@@ -440,6 +451,12 @@ internal class PlexTimelineAndOutboxDelegate(
         return flushedCount
     }
 
+    private fun stopDuration(plan: PlexPlaybackPlan, item: PlexMediaItem): Long = when {
+        plan.partSpan != null -> plan.partSpan?.totalMs ?: 0L
+        !plan.isOffline && (item.primaryMedia?.parts?.size ?: 0) > 1 -> 0L
+        else -> item.durationMs.takeIf { it > 0L } ?: item.primaryPart?.durationMs ?: 0L
+    }
+
     suspend fun reportStoppedSafely(
         plexClient: PlexClient,
         cfg: PlexConfig,
@@ -448,11 +465,7 @@ internal class PlexTimelineAndOutboxDelegate(
         positionMs: Long,
         fallbackBaseUrl: String = "",
     ) {
-        val dur = when {
-            plan.partSpan != null -> plan.partSpan?.totalMs ?: 0L
-            !plan.isOffline && (item.primaryMedia?.parts?.size ?: 0) > 1 -> 0L
-            else -> item.durationMs.takeIf { it > 0L } ?: item.primaryPart?.durationMs ?: 0L
-        }
+        val dur = stopDuration(plan, item)
         val safePos = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
         val thresholdPercent = ctx.ui.value.watchedThresholdPercent.coerceIn(75, 98)
         val scrobbleKey = plan.sessionIdentifier to item.ratingKey
@@ -471,7 +484,7 @@ internal class PlexTimelineAndOutboxDelegate(
             val canQueue = cfg.isConfigured &&
                 (stillCurrent || stored?.isConfigured != true || !plan.owner?.homeUserUuid.isNullOrBlank())
             suspend fun queue(markedWatched: Boolean = reachedThreshold) {
-                if (canQueue) queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner)
+                if (canQueue) queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner, plan.sessionIdentifier)
             }
             val baseUrl = resolvedBaseUrl
             val token = if (capturedBase != null) plan.token else reportToken(cfg, plan.owner)
@@ -578,8 +591,10 @@ internal class PlexTimelineAndOutboxDelegate(
 
     suspend fun executeShutdownStopSnapshot(snapshot: PendingShutdownStopSnapshot) {
         withContext(NonCancellable + ctx.ioDispatcher) {
+            val cfg = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+            val target = snapshot.activeTarget
+            var needsCheckpoint = cfg.isConfigured && target != null
             withTimeoutOrNull(SHUTDOWN_STOP_TIMEOUT_MS) {
-                val cfg = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
                 if (cfg.isConfigured && snapshot.activeTarget != null) {
                     reportStoppedSafely(
                         plexClient = snapshot.client,
@@ -589,9 +604,23 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = snapshot.positionMs,
                         fallbackBaseUrl = snapshot.fallbackBaseUrl,
                     )
+                    needsCheckpoint = false
                 }
                 if (snapshot.transcodeSession != null) {
                     ctx.stopTranscodeSessionBestEffort(snapshot.client, snapshot.transcodeSession)
+                }
+            }
+            if (needsCheckpoint && target != null) {
+                // The deadline may expire in the HTTP call or while waiting for the
+                // reporting mutex. Do not let either discard the final seek position.
+                val dur = stopDuration(target.plan, target.item)
+                val pos = if (dur > 0L) snapshot.positionMs.coerceIn(0L, dur) else snapshot.positionMs.coerceAtLeast(0L)
+                val threshold = ctx.ui.value.watchedThresholdPercent.coerceIn(75, 98)
+                runSuspendCatching {
+                    queueOfflineProgressLocked(
+                        cfg, target.item.ratingKey, pos, dur, dur > 0L && pos * 100.0 >= dur * threshold.toDouble(),
+                        target.plan.owner, target.plan.sessionIdentifier, shutdown = true,
+                    )
                 }
             }
             runCatching { snapshot.client.clearCache() }

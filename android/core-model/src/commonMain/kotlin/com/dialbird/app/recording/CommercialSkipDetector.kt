@@ -607,6 +607,18 @@ class Scte35TsScanner(
         when (type) {
             0x22, 0x30, 0x32, 0x34, 0x36 -> {
                 val key = eventId to type
+                // Splice times may lead the media clock by 120 s or trail it by 30 s.
+                // Keep that window for out-of-order ends and cancellations. A fresh
+                // start reusing a completed ID must also get its own tracking slot.
+                val pending = segments.iterator()
+                while (pending.hasNext()) {
+                    val (id, segment) = pending.next()
+                    val end = segment.plannedEndMs ?: continue
+                    if (end <= cueMs && (id == key || cueMs - end >= 150_000L)) {
+                        appendMarker(segment.marker(end))
+                        pending.remove()
+                    }
+                }
                 val existing = segments[key]
                 if (existing == null && segments.size >= 64) return
                 segments[key] = Segment(
@@ -615,7 +627,10 @@ class Scte35TsScanner(
                 )
             }
             0x23, 0x31, 0x33, 0x35, 0x37 -> {
-                val segment = segments.remove(eventId to (type - 1)) ?: return
+                val key = eventId to (type - 1)
+                val segment = segments[key] ?: return
+                if (cueMs <= segment.startMs) return // Late end for a previous use of this ID.
+                segments.remove(key)
                 appendMarker(segment.marker(cueMs))
                 if (type == 0x23) {
                     val end = segment.plannedEndMs?.coerceAtMost(cueMs) ?: cueMs

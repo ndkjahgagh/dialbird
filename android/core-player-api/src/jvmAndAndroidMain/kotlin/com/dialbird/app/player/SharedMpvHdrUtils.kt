@@ -76,6 +76,8 @@ object SharedMpvHdrUtils {
         RegexOption.IGNORE_CASE,
     )
     private val DV_CODEC_EXACT_RE = Regex("""(?:dvhe|dvh1|dvav|dva1|dav1)(?:\.(\d{2})(?:\.\d{2})?)?""")
+    // A codec can be embedded in mpv's display name. "dav1d" is an AV1 decoder.
+    private val DV_CODEC_TOKEN_RE = Regex("""\b(?:dvhe|dvh1|dvav|dva1|dav1|dovi|dolby[\s-]*vision)\b""")
 
     private val PQ_TRANSFERS = setOf("pq", "st2084", "smpte2084", "smptest2084")
     private val HLG_TRANSFERS = setOf("hlg", "aribstdb67")
@@ -161,13 +163,8 @@ object SharedMpvHdrUtils {
         val isDv = doviProfileProp > 0 ||
             "dolbyvision" in cm ||
             "dovi" in cm ||
-            "dvhe" in vc ||
-            "dvh1" in vc ||
-            "dvav" in vc ||
-            "dva1" in vc ||
-            "dav1" in vc ||
-            "dolby" in vc ||
-            "dovi" in vf
+            DV_CODEC_TOKEN_RE.containsMatchIn(vc) ||
+            DV_CODEC_TOKEN_RE.containsMatchIn(vf)
         if (isDv) {
             val profile = doviProfileProp.takeIf { it > 0 } ?: parseDolbyVisionProfile(vc, vf, cm)
             return SharedMpvHdrInfo(
@@ -183,7 +180,7 @@ object SharedMpvHdrUtils {
         val isHdr10Plus = hasHdr10PlusSceneMetadata ||
             "hdr10+" in dynCombined ||
             "hdr10plus" in dynCombined ||
-            "2094" in dynCombined ||
+            "2094" in dynLower ||
             "yes" in dynLower ||
             "true" in dynLower ||
             "hdr10+" in vc ||

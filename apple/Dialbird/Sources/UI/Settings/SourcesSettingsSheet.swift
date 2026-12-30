@@ -549,24 +549,10 @@ struct SourcesManagerSheet: View {
                 udpxyField = model.store.getUdpxyBaseUrl()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background {
-                    passField = ""
-                    dispatcharrLogin.xcPassword = ""
-                    dispatcharrLogin.apiPassword = ""
-                    dispatcharrLogin.token = ""
-                    exportHeaderValueField = ""
-                    portalIdentity.signature = ""
-                }
+                if phase == .background { invalidateSourceDraft() }
             }
             .onChange(of: restricted) { _, locked in
-                if locked {
-                    passField = ""
-                    dispatcharrLogin.xcPassword = ""
-                    dispatcharrLogin.apiPassword = ""
-                    dispatcharrLogin.token = ""
-                    exportHeaderValueField = ""
-                    portalIdentity.signature = ""
-                }
+                if locked { invalidateSourceDraft() }
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -602,9 +588,7 @@ struct SourcesManagerSheet: View {
             Text(model.loc("settings_delete_source_body", source.name))
         }
         .onChange(of: model.shellSlice.activeProfile.id) { _, _ in
-            groupRequest = nil
-            pendingDelete = nil
-            resetEditor()
+            invalidateSourceDraft()
         }
     }
 
@@ -837,6 +821,16 @@ struct SourcesManagerSheet: View {
         default:
             urlField = sec.playlistUrl
         }
+    }
+
+    // Never convert cleared credentials into a saveable edit. A new edit reloads
+    // the saved source and its secrets together. A submitted save owns its snapshot.
+    private func invalidateSourceDraft() {
+        let pendingSave = isSaving
+        groupRequest = nil
+        pendingDelete = nil
+        resetEditor()
+        isSaving = pendingSave
     }
 
     private func resetEditor() {

@@ -110,6 +110,12 @@ class Patch391CoreVmAuditTest {
             db.epgProgramDao().insertBatch(listOf(programme))
             assertTrue(allowed())
             assertFalse(allowed(pref.copy(hidden = true)))
+            val auto = ch.copy(tvgIdLower = "obsolete", canonicalKey = "station")
+            val donor = ch.copy(channelId = "donor", canonicalKey = "station")
+            db.channelDao().insertBatch(listOf(auto, donor))
+            assertTrue(ReminderProgrammePolicy.allows(db, event, auto, pref, rules, ParentRules()))
+            assertTrue(ReminderProgrammePolicy.allows(db, event, auto, pref.copy(customEpgTvgId = "live"), rules, rules))
+            assertFalse(ReminderProgrammePolicy.allows(db, event, auto, pref.copy(customEpgTvgId = "unknown"), rules, rules))
             db.epgProgramDao().insertBatch(listOf(programme.copy(contentRating = "R")))
             assertFalse(allowed())
         }

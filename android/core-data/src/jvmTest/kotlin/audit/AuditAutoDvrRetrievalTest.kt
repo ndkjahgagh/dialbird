@@ -37,6 +37,26 @@ class AuditAutoDvrRetrievalTest {
         sourceId = source.id, tvgIdLower = "t1", title = "Concert", startEpochSec = 100L, endEpochSec = 1200L,
     )
 
+    @Test
+    fun disabledRuleCannotBookAfterPlanning() = runBlocking {
+        val candidate = rule("Concert")
+        db.autoDvrRuleDao().upsert(candidate)
+        val result = AutoDvrRuleEvaluator.evaluateAndSchedule(
+            rules = listOf(candidate), upcomingPrograms = listOf(episode), channels = channels.take(1),
+            existingRecordings = emptyList(), nowSec = 0L, guideDb = db, persistedRules = setOf(candidate),
+            scheduleWithTrimsFn = { item, _, _, _ ->
+                db.autoDvrRuleDao().setEnabled(candidate.id, false)
+                db.runInWriteTransaction {
+                    com.dialbird.app.recording.requireCurrentAutoDvrRule(db)
+                    db.recordingDao().insert(item)
+                }
+            },
+        )
+        assertEquals(1, result.skippedCount)
+        assertEquals(false, db.autoDvrRuleDao().getAll().single().enabled)
+        assertEquals(0, db.recordingDao().getAll().size)
+    }
+
     @Before
     fun seed() {
         runBlocking {

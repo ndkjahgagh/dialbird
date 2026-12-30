@@ -68,18 +68,20 @@ enum AppleNavPolicy {
         return list
     }
 
-    static func compactNavLayout(for st: MainUiState) -> AppleCompactNavLayout {
+    static func compactNavLayout(for st: MainUiState, availableSlots: Int = 5) -> AppleCompactNavLayout {
         compactNavLayout(
             modules: st.enabledModules,
             showOnDemandTab: st.showOnDemandTab,
-            isMultiViewSupported: st.multiViewBudget.isMultiViewSupported
+            isMultiViewSupported: st.multiViewBudget.isMultiViewSupported,
+            availableSlots: availableSlots
         )
     }
 
     static func compactNavLayout(
         modules mods: EnabledAppModules,
         showOnDemandTab: Bool,
-        isMultiViewSupported: Bool = true
+        isMultiViewSupported: Bool = true,
+        availableSlots: Int = 5
     ) -> AppleCompactNavLayout {
         var list: [AppleNavItem] = []
         if mods.iptvLive || mods.hasAnyVod {
@@ -109,12 +111,13 @@ enum AppleNavPolicy {
         }
         list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
 
-        // Mirror DialbirdNavPolicy.phoneBottomLayoutFor: cap visible slots at 5 (4 primary + More).
-        if list.count <= 5 {
+        // Reserve room for localized labels at narrow widths or large type.
+        let slots = min(5, max(3, availableSlots))
+        if list.count <= slots {
             return AppleCompactNavLayout(primaryTabs: list, overflowItems: [], showMoreButton: false)
         }
         let primaryCandidates = list.filter { $0.section != .settings }
-        let visibleTabs = Array(primaryCandidates.prefix(4))
+        let visibleTabs = Array(primaryCandidates.prefix(slots - 1))
         let visibleSet = Set(visibleTabs.map(\.section))
         let overflow = list.filter { !visibleSet.contains($0.section) }
         return AppleCompactNavLayout(primaryTabs: visibleTabs, overflowItems: overflow, showMoreButton: true)
@@ -225,6 +228,9 @@ struct HybridRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var railCollapsed = false
     @State private var showMoreNavSheet = false
+    @State private var tabBarWidth: CGFloat = 390
+    @ScaledMetric(relativeTo: .caption) private var minimumTabWidth: CGFloat = 76
+    private var availableTabSlots: Int { Int(tabBarWidth / max(1, minimumTabWidth)) }
     // Invalidate the task on wake without using the old wake time to choose today's palette.
     @State private var themeScheduleRevision: UInt64 = 0
     #if os(tvOS)
@@ -487,7 +493,7 @@ struct HybridRootView: View {
                         .overlay(
                             Text(String(st.activeProfile.name.prefix(1)).uppercased())
                                 .font(DialbirdTheme.font(11, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: st.activeProfile.avatarColor) ? Color.black : Color.white)
                         )
                     if !railCollapsed {
                         VStack(alignment: .leading, spacing: 1) {
@@ -538,7 +544,7 @@ struct HybridRootView: View {
 
     @ViewBuilder
     private func compactPhoneShell(_ st: MainUiState) -> some View {
-        let navLayout = AppleNavPolicy.compactNavLayout(for: st)
+        let navLayout = AppleNavPolicy.compactNavLayout(for: st, availableSlots: availableTabSlots)
         let moreSelected = navLayout.overflowItems.contains { isTabHighlighted($0.section, active: st.activeSection) }
 
         VStack(spacing: 0) {
@@ -556,9 +562,9 @@ struct HybridRootView: View {
                             Image(systemName: item.icon)
                                 .font(.system(size: 17, weight: selected ? .semibold : .regular))
                             Text(model.loc(item.titleKey))
-                                .font(DialbirdTheme.font(10, weight: selected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                                .font(DialbirdTheme.font(11, weight: selected ? .semibold : .medium))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .padding(.vertical, 4)
@@ -577,9 +583,9 @@ struct HybridRootView: View {
                             Image(systemName: moreSelected ? "ellipsis.circle.fill" : "ellipsis.circle")
                                 .font(.system(size: 17, weight: moreSelected ? .semibold : .regular))
                             Text(model.loc("common_more"))
-                                .font(DialbirdTheme.font(10, weight: moreSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                                .font(DialbirdTheme.font(11, weight: moreSelected ? .semibold : .medium))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .padding(.vertical, 4)
@@ -590,13 +596,18 @@ struct HybridRootView: View {
                     .accessibilityAddTraits(moreSelected ? [.isSelected] : [])
                 }
             }
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.onChange(of: geometry.size.width, initial: true) { _, width in tabBarWidth = width }
+                }
+            }
             .background(theme.drawer.overlay(alignment: .top) { Divider().overlay(theme.cardDivider) })
         }
     }
 
     @ViewBuilder
     private func compactMoreSheet(_ st: MainUiState) -> some View {
-        let navLayout = AppleNavPolicy.compactNavLayout(for: st)
+        let navLayout = AppleNavPolicy.compactNavLayout(for: st, availableSlots: availableTabSlots)
         NavigationStack {
             List {
                 ForEach(navLayout.overflowItems, id: \.section) { item in

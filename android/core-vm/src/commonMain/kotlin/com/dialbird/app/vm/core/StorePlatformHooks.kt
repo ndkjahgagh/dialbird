@@ -65,6 +65,7 @@ interface TvHomeHook {
         channelsByIdOverride: Map<String, ChannelEntity>?,
         channelsByFeedKey: Map<String, List<ChannelEntity>>?,
         channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+        canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
     )
 
     companion object {
@@ -90,6 +91,7 @@ private object NoOpTvHomeHook : TvHomeHook {
         channelsByIdOverride: Map<String, ChannelEntity>?,
         channelsByFeedKey: Map<String, List<ChannelEntity>>?,
         channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+        canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
     ) = Unit
 }
 

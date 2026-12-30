@@ -456,6 +456,7 @@ class UserSyncRepository(
                 updatedAtEpochMs = updatedAt,
                 deleted = false,
                 plexHomeUserUuid = p.plexHomeUserUuid,
+                plexHomeBindingKnown = p.plexHomeUserUuid != null || p.id in state.profileUpdatedAt,
             )
         }.toMutableList()
         val activeProfileIds = profiles.mapTo(HashSet()) { it.id }
@@ -621,6 +622,9 @@ class UserSyncRepository(
             exportedAtEpochMs = exportedAtMs,
             deviceId = deviceId,
             profiles = profiles,
+            profileDeletionPublishedAtEpochMs = profiles.asSequence()
+                .filter { it.deleted && it.updatedAtEpochMs > state.lastSuccessfulUploadEpochMs }
+                .associate { it.id to exportedAtMs },
             favorites = favs,
             watchProgress = progress,
             channelPrefs = channelPrefs,
@@ -835,8 +839,8 @@ class UserSyncRepository(
                         allowedGroupsJson = if (preserveRestrictedFields) existing!!.allowedGroupsJson else p.allowedGroupsJson,
                         countryFilterJson = if (preserveRestrictedFields) existing!!.countryFilterJson else p.countryFilterJson,
                         createdAtEpochMs = p.createdAtEpochMs,
-                        plexHomeUserUuid = p.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: existing?.plexHomeUserUuid,
+                        plexHomeUserUuid = if (preserveRestrictedFields) existing!!.plexHomeUserUuid
+                            else p.effectivePlexHomeUserUuid(existing?.plexHomeUserUuid),
                     )
                     if (preserveRestrictedFields && localModTs > 0L) {
                         nextProfileUpdatedAt[p.id] = localModTs
@@ -1710,12 +1714,14 @@ class UserSyncRepository(
             val curCountry = parseCountryFilterForSync(local.countryFilterJson)
             val nextCountry = parseCountryFilterForSync(incoming.countryFilterJson)
             val countryWidens = curCountry != null && nextCountry != curCountry
-            return groupsWiden || countryWidens
+            val currentUser = local.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
+            val nextUser = incoming.effectivePlexHomeUserUuid(currentUser)
+            return groupsWiden || countryWidens || !nextUser.equals(currentUser, ignoreCase = true)
         }
 
         /**
          * M09 (D-18): Detects incoming sync changes that delete a Kids profile, turn Kids Mode off,
-         * change or clear a profile PIN, or widen a Kids profile's allowed groups / country filter.
+         * change or clear a profile PIN, or change a Kids profile's scope or Plex Home user.
          */
         fun detectIncomingParentalRelaxations(
             localProfiles: List<UserProfileEntity>,
@@ -1767,7 +1773,9 @@ class UserSyncRepository(
         private fun limitTombstones(payload: UserSyncPayload, maxDeleted: Int, cutoffMs: Long = 0L): UserSyncPayload {
             fun cap(minimum: Int) = maxOf(minimum, maxDeleted)
             val limited = payload.copy(
-                profiles = compactDeletedItems(payload.profiles, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
+                profiles = compactDeletedItems(payload.profiles, { it.deleted }, {
+                    payload.profileDeletionPublishedAtEpochMs[it.id] ?: it.updatedAtEpochMs
+                }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
                 favorites = compactDeletedItems(payload.favorites, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_FAVORITE_TOMBSTONES), cutoffMs),
                 watchProgress = compactDeletedItems(payload.watchProgress, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROGRESS_TOMBSTONES), cutoffMs),
                 channelPrefs = compactDeletedItems(payload.channelPrefs, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_CHANNEL_PREF_TIMESTAMPS), cutoffMs),
@@ -1776,7 +1784,11 @@ class UserSyncRepository(
                 followedProgrammes = compactDeletedItems(payload.followedProgrammes, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
             )
             val used = limited.referencedChannels()
-            return limited.copy(channelKeys = limited.channelKeys.filterKeys { it in used })
+            val retainedDeletes = limited.profiles.filter { it.deleted }.mapTo(HashSet()) { it.id }
+            return limited.copy(
+                channelKeys = limited.channelKeys.filterKeys { it in used },
+                profileDeletionPublishedAtEpochMs = limited.profileDeletionPublishedAtEpochMs.filterKeys { it in retainedDeletes },
+            )
         }
 
         internal fun describeOversizedSyncPayload(payload: UserSyncPayload): String {
@@ -1900,30 +1912,24 @@ class UserSyncRepository(
             requireCompatiblePayload(local)
             requireCompatiblePayload(remote)
             val aligned = UserSyncIdentity.align(local, remote)
+            val localProfiles = local.profiles.associateBy { it.id }
+            val remoteProfiles = aligned.profiles.associateBy { it.id }
             val mergedProfiles = mergeByKey(
                 local = local.profiles,
                 remote = aligned.profiles,
                 keyOf = { it.id },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
-                    val chosen = if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.name != b.name) (if (a.name > b.name) a else b)
+                    if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.name != b.name) (if (a.name > b.name) a else b)
                     else if (syncPayloadJson.encodeToString(a) <= syncPayloadJson.encodeToString(b)) a else b
-                    if (!chosen.deleted && chosen.plexHomeUserUuid == null) {
-                        val fallbackUuid = a.plexHomeUserUuid ?: b.plexHomeUserUuid
-                        if (fallbackUuid != null) chosen.copy(plexHomeUserUuid = fallbackUuid) else chosen
-                    } else {
-                        chosen
-                    }
                 },
             ).map { chosen ->
-                if (!chosen.deleted && chosen.plexHomeUserUuid == null) {
-                    val localUuid = local.profiles.firstOrNull { it.id == chosen.id }?.plexHomeUserUuid
-                    val remoteUuid = aligned.profiles.firstOrNull { it.id == chosen.id }?.plexHomeUserUuid
-                    val fallbackUuid = localUuid ?: remoteUuid
-                    if (fallbackUuid != null) chosen.copy(plexHomeUserUuid = fallbackUuid) else chosen
-                } else {
-                    chosen
-                }
+                if (chosen.deleted || chosen.plexHomeBindingKnown || chosen.plexHomeUserUuid != null) return@map chosen
+                // Only an older client can send a profile with no binding information.
+                val fallback = listOfNotNull(localProfiles[chosen.id], remoteProfiles[chosen.id]).firstOrNull {
+                    !it.deleted && (it.plexHomeBindingKnown || it.plexHomeUserUuid != null)
+                } ?: return@map chosen
+                chosen.copy(plexHomeUserUuid = fallback.plexHomeUserUuid, plexHomeBindingKnown = true)
             }
             val mergedFavorites = mergeByKey(
                 local = local.favorites,
@@ -2041,6 +2047,18 @@ class UserSyncRepository(
                 exportedAtEpochMs = mergedAtMs,
                 deviceId = if (aligned.exportedAtEpochMs > local.exportedAtEpochMs) aligned.deviceId else local.deviceId,
                 profiles = mergedProfiles,
+                profileDeletionPublishedAtEpochMs = mergedProfiles.asSequence().filter { it.deleted }.associate { deletion ->
+                    val id = deletion.id
+                    val existing = remoteProfiles[id]
+                    // Re-exporting a deletion never resets its lifetime. A device that
+                    // was offline for months still gets a full window on first upload.
+                    val publishedAt = if (existing?.deleted == true && existing.updatedAtEpochMs == deletion.updatedAtEpochMs) {
+                        aligned.profileDeletionPublishedAtEpochMs[id] ?: existing.updatedAtEpochMs
+                    } else {
+                        local.profileDeletionPublishedAtEpochMs[id] ?: local.exportedAtEpochMs
+                    }
+                    id to maxOf(deletion.updatedAtEpochMs, publishedAt.coerceAtMost(mergedAtMs))
+                },
                 favorites = mergedFavorites,
                 watchProgress = mergedProgress.filter {
                     it.deleted || it.updatedAtEpochMs >= mergedAtMs - 30L * 86_400_000L

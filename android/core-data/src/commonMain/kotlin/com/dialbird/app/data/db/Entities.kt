@@ -601,7 +601,15 @@ data class PlaybackProgressEntity(
     @ColumnInfo(defaultValue = "''") val contentRating: String = "",
 ) {
     companion object {
-        fun buildKey(itemType: String, itemId: String): String = "$itemType:$itemId"
+        fun buildKey(itemType: String, itemId: String): String {
+            // Keep existing bookmarks addressable after M3U items gain a source tag.
+            val id = if (itemType == "iptv_vod" || itemType == "vod") legacyM3uId(itemId) else itemId
+            return "$itemType:$id"
+        }
+
+        internal fun legacyM3uId(itemId: String): String =
+            if (itemId.startsWith("m3u_vod_") || itemId.startsWith("m3u_ep_")) itemId.substringBefore(':')
+            else itemId
     }
 }
 

@@ -71,7 +71,22 @@ data class JellyfinItem(
 ) {
     val durationMs: Long get() = if (runTimeTicks > 0L) runTimeTicks / 10_000L else 0L
     val resumePositionMs: Long get() = if (playbackPositionTicks > 0L) playbackPositionTicks / 10_000L else 0L
+
+    fun posterImage(hideSpoilers: Boolean): JellyfinPosterImage? {
+        val episode = type.equals("Episode", ignoreCase = true)
+        fun String.isParent() = isNotBlank() && !equals(id, ignoreCase = true)
+        if (hideSpoilers && episode && !played && resumePositionMs <= 0L && !primaryImageItemId.isParent()) {
+            return seriesId.takeIf { it.isParent() }?.let { JellyfinPosterImage(it, "Primary", "") }
+        }
+        val owner = primaryImageItemId.ifBlank {
+            if (episode && primaryImageTag.isBlank() && seriesId.isNotBlank()) seriesId else id
+        }
+        return JellyfinPosterImage(owner, primaryImageType.ifBlank { "Primary" }, primaryImageTag)
+    }
 }
+
+/** Resolved image owner, tag and endpoint shared by Apple and Compose poster cards. */
+data class JellyfinPosterImage(val itemId: String, val imageType: String, val tag: String)
 
 data class JellyfinExternalSubtitle(
     val index: Int,

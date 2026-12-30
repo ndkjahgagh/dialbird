@@ -375,9 +375,8 @@ internal class AutoDvrDelegate(
                 ctx.showToast(ctx.str(VmStringKey.RECURRING_ERR_OVERLAP, overlapping.label))
                 return@launchDvr
             }
-            if (enabled) {
-                evaluateAutoDvrRules()
-            }
+            // Invalidate the snapshot on disable too. Continue evaluating other enabled rules.
+            evaluateAutoDvrRules()
         }
     }
 
@@ -389,7 +388,11 @@ internal class AutoDvrDelegate(
         if (id.isBlank()) return
         ctx.launchDvr(ctx.ioDispatcher) {
             if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
-            ctx.db.autoDvrRuleDao().deleteById(id)
+            ctx.configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+                ctx.db.autoDvrRuleDao().deleteById(id)
+            }
+            evaluateAutoDvrRules()
         }
     }
 
@@ -489,6 +492,7 @@ internal class AutoDvrDelegate(
                 },
                 teamAliasesByQuery = teamAliases,
                 winningSourceByChannelId = winningSourceByChannelId,
+                persistedRules = rules.toSet(),
                 scheduleWithTrimsFn = ctx.platform::scheduleAutoDvrRecording,
                 effectiveGuideIds = effectiveGuideIds,
             )

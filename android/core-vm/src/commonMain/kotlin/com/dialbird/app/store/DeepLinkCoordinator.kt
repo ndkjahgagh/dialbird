@@ -7,7 +7,6 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 /**
  * Owns external & reminder deep-link queueing, D-17 cold-start profile-gate deferral, freshness
@@ -293,18 +292,10 @@ internal class DeepLinkCoordinator(
                     val prog = withContext(store.ioDispatcher) {
                         val candidates = store.epgGuide.queryChannelPrograms(
                             channels = listOf(ch),
-                            windowStartSec = pending.startEpochSec - 3600L,
-                            windowEndSec = pending.startEpochSec + 3600L,
+                            windowStartSec = pending.startEpochSec - 86_401L,
+                            windowEndSec = pending.startEpochSec + 86_401L,
                         )[ch.channelId].orEmpty()
-                        candidates.minByOrNull {
-                            minOf(
-                                abs(it.providerStartEpochSec() - pending.startEpochSec),
-                                abs(it.startEpochSec - pending.startEpochSec),
-                            )
-                        }?.takeIf {
-                            abs(it.providerStartEpochSec() - pending.startEpochSec) <= 600L ||
-                                abs(it.startEpochSec - pending.startEpochSec) <= 600L
-                        }
+                        candidates.findArchivedProgramme(pending.startEpochSec)
                     }
                     val current = store.uiStateHolder.value
                     if (!store.hostLifecycle.isHostForeground || current.isProfileSelectionRequired ||
@@ -324,7 +315,7 @@ internal class DeepLinkCoordinator(
                         }
                         store.openCatchupProgram(ch, prog)
                     } else {
-                        store.openChannelInSinglePlayer(ch)
+                        store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
                     }
                 }
                 return true

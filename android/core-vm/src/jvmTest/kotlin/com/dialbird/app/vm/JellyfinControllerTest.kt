@@ -1320,6 +1320,7 @@ class JellyfinControllerTest {
         advanceTimeBy(3_001)
         awaitCondition { e.ui.value.jellyfin.authError != null }
         assertNotNull(e.ui.value.jellyfin.authError)
+        assertEquals("", e.ui.value.jellyfin.quickConnectCode)
         assertStillOnCurrentServer("sign-in rejected")
 
         authCode = 200
@@ -1331,6 +1332,20 @@ class JellyfinControllerTest {
         assertEquals("Loft", e.ui.value.jellyfin.serverName)
         assertEquals(otherServer, e.secrets.cfg.serverUrl)
         assertFalse(OfflineDownloadPolicy.canAccess(download, e.ui.value))
+    }
+
+    @Test fun failedRapidSeasonChangesRetainLastLoadedEpisodes() = runTest(dispatcher) {
+        val initial = configuredUi { it.copy(
+            selectedDetailItem = item(), detailSeasons = listOf(item("s1"), item("s2"), item("s3")),
+            selectedSeasonId = "s1", detailEpisodes = listOf(item("e1")),
+        ) }
+        val e = mockEnv(initial = initial) { req, _ -> throw java.io.IOException("unavailable: ${req.url.encodedPath}") }
+        e.c.selectJellyfinSeason("s2")
+        e.c.selectJellyfinSeason("s3")
+        assertEquals("s1", e.ui.value.jellyfin.selectedSeasonId)
+        awaitCondition { !e.ui.value.jellyfin.isLoadingDetail }
+        assertEquals("s1", e.ui.value.jellyfin.selectedSeasonId)
+        assertEquals(listOf("e1"), e.ui.value.jellyfin.detailEpisodes.map { it.id })
     }
 
     // ---- abandoned sign-ins and account changes ----

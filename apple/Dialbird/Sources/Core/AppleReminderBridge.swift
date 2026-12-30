@@ -76,6 +76,7 @@ final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sen
         content.userInfo = [
             "reminderId": reminder.reminderId,
             "channelId": reminder.channelId,
+            "gameId": reminder.gameId,
         ]
         return content
     }
@@ -182,8 +183,9 @@ extension AppleReminderBridge: UNUserNotificationCenterDelegate {
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
               let reminderId = info["reminderId"] as? String,
               let channelId = info["channelId"] as? String else { return }
+        let gameId = info["gameId"] as? String ?? ""
         await MainActor.run {
-            container?.store.handleReminderDeepLink(reminderId: reminderId, channelId: channelId, gameId: "")
+            container?.store.handleReminderDeepLink(reminderId: reminderId, channelId: channelId, gameId: gameId)
         }
     }
 }

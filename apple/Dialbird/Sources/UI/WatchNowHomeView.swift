@@ -677,21 +677,28 @@ struct WatchNowHomeView: View {
                 }
                 ProgressView(value: pct)
                     .tint(theme.accent)
-                HStack(spacing: 8) {
-                    Button(model.loc("common_resume")) {
-                        model.store.openUnifiedContinueWatchingItem(item: item, startOver: false)
-                    }
-                    .buttonStyle(.dialbirdPrimary)
-                    .playbackLaunchFocus()
-                    .tint(theme.accent)
-                    Button(model.loc("vod_play_from_start")) {
-                        model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)
-                    }
-                    .buttonStyle(.bordered)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { continueWatchingActions(item) }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 8) { continueWatchingActions(item) }
                 }
             }
             .frame(width: 248, alignment: .leading)
         }
+    }
+
+    @ViewBuilder
+    private func continueWatchingActions(_ item: UnifiedContinueWatchingItem) -> some View {
+        Button(model.loc("common_resume")) {
+            model.store.openUnifiedContinueWatchingItem(item: item, startOver: false)
+        }
+        .buttonStyle(.dialbirdPrimary)
+        .playbackLaunchFocus()
+        .tint(theme.accent)
+        Button(model.loc("vod_play_from_start")) {
+            model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)
+        }
+        .buttonStyle(.bordered)
     }
 
     private func continueWatchingSourceLabel(_ source: ContinueWatchingSource) -> String {

@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 data class UrlRedactionContext(
     val sourceId: String,
@@ -1216,24 +1217,42 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             )
         }
         val opened = openStreamRefForPlayback(replay.streamRef, secrets)
-        val parts = if (opened.startsWith("m3u-replay-v1\n")) opened.split('\n', limit = 5) else emptyList()
-        val ref = parts.getOrNull(4) ?: opened
+        val entry = unpackReplayRef(opened)
+        val ref = entry?.ref ?: opened
         val url = resolveOpenedRef(ref, secrets, backupDnsIndex)
         val headers = LinkedHashMap<String, String>()
-        val entryUa = sanitizeHeaderValue(parts.getOrNull(1).orEmpty()).ifBlank { ua }
-        if (parts.size == 5) {
+        val entryUa = sanitizeHeaderValue(entry?.userAgent.orEmpty()).ifBlank { ua }
+        if (entry != null) {
             val original = resolveOpenedRef(ref, secrets, 0)
-            sanitizeHeaderValue(parts[2]).takeIf { it.isNotBlank() }?.let { headers["Referer"] = it }
-            headers.putAll(scopeEntryHeadersToOrigin(StoredStreamHeaders.decode(parts[3]), original, url))
+            sanitizeHeaderValue(entry.referer).takeIf { it.isNotBlank() }?.let { headers["Referer"] = it }
+            headers.putAll(scopeEntryHeadersToOrigin(StoredStreamHeaders.decode(entry.headers), original, url))
         }
         headers.putAll(safeCustomHeadersForUrl(url, secrets))
         return ResolvedPlaybackRequest(url = url, userAgent = entryUa, headers = headers, allowPrivateLan = allowPrivateLan)
     }
 
+    @Serializable
+    private data class ReplayRef(val ref: String, val userAgent: String, val referer: String, val headers: String)
+
+    private const val REPLAY_PREFIX = "m3u-replay-v2\n"
+
+    private fun unpackReplayRef(opened: String): ReplayRef? {
+        if (opened.startsWith(REPLAY_PREFIX)) {
+            return Json.decodeFromString<ReplayRef>(opened.removePrefix(REPLAY_PREFIX))
+        }
+        if (!opened.startsWith("m3u-replay-v1\n")) return null
+        // Legacy rows put a multiline header block between two single-line fields.
+        val parts = opened.split('\n', limit = 4)
+        require(parts.size == 4 && '\n' in parts[3]) { "Incomplete replay reference" }
+        return ReplayRef(parts[3].substringAfterLast('\n'), parts[1], parts[2], parts[3].substringBeforeLast('\n'))
+    }
+
     // The entire value is sealed by the existing replay storage path.
     internal fun packReplayRef(ref: String, userAgent: String, referer: String, headers: String): String {
         if (userAgent.isBlank() && referer.isBlank() && headers.isBlank()) return ref
-        return listOf("m3u-replay-v1", sanitizeHeaderValue(userAgent), sanitizeHeaderValue(referer), headers, ref).joinToString("\n")
+        return REPLAY_PREFIX + Json.encodeToString(
+            ReplayRef(ref, sanitizeHeaderValue(userAgent), sanitizeHeaderValue(referer), headers),
+        )
     }
 
     fun isCatchupAvailable(channel: ChannelEntity, program: EpgProgramEntity, nowSec: Long): Boolean =

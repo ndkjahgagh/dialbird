@@ -124,11 +124,18 @@ internal class StoreNavigationCoordinator(
 
     fun setDirectoryFavoritesOnly(favOnly: Boolean) {
         store.uiStateHolder.update { it.copy(directoryFavoritesOnly = favOnly) }
+        refreshDirectoryShelves()
     }
 
     fun setShowUnhealthyFeeds(show: Boolean) {
         store.prefs.edit { putBoolean("show_unhealthy_feeds", show) }
         store.uiStateHolder.update { it.copy(showUnhealthyFeeds = show) }
+        refreshDirectoryShelves()
+    }
+
+    private fun refreshDirectoryShelves() {
+        val query = store.uiStateHolder.value.directorySearchQuery
+        if (query.isNotBlank()) store.epgGuide.setDirectorySearchQuery(query)
     }
 
     fun consumePendingDirectoryFocusRestore() {

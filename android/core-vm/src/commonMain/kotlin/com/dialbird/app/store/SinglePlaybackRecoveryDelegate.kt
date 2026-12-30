@@ -305,6 +305,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     activeFeedIndex = nextFeedIdx,
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                    currentProgramProviderStartSec = nowProg?.providerStartEpochSec(),
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
                     canStartOverCurrentProgram = canStartOver,
                     streamVariants = peerVariants,

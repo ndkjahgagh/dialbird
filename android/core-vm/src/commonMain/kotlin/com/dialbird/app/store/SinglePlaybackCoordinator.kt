@@ -1523,6 +1523,7 @@ internal class SinglePlaybackCoordinator(
                     subtitle = nowProg?.title.orEmpty(),
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                    currentProgramProviderStartSec = nowProg?.providerStartEpochSec(),
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
                     isBuffering = stillBuffering,
                     errorMessage = null,
@@ -1645,6 +1646,7 @@ internal class SinglePlaybackCoordinator(
                     audioGainPercent = store.settings.resolveEffectiveAudioGainPercent(channel.channelId, cur),
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                    currentProgramProviderStartSec = nowProg?.providerStartEpochSec(),
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
                     streamVariants = channelVariants,
                     activeStreamVariantId = activeVariantId,
@@ -1876,6 +1878,7 @@ internal class SinglePlaybackCoordinator(
                     audioGainPercent = store.settings.resolveEffectiveAudioGainPercent(rawChannel.channelId, cur),
                     currentProgramTitle = program.title,
                     currentProgramStartSec = program.startEpochSec,
+                    currentProgramProviderStartSec = program.providerStartEpochSec(),
                     currentProgramEndSec = program.endEpochSec,
                 ),
             )
@@ -2457,6 +2460,7 @@ internal class SinglePlaybackCoordinator(
                         subtitle = nowProg.title,
                         currentProgramTitle = nowProg.title,
                         currentProgramStartSec = nowProg.startEpochSec,
+                        currentProgramProviderStartSec = nowProg.providerStartEpochSec(),
                         currentProgramEndSec = nowProg.endEpochSec,
                         canStartOverCurrentProgram = canStartOver,
                     )
@@ -2759,6 +2763,7 @@ internal class SinglePlaybackCoordinator(
                     subtitle = nowProg?.title.orEmpty(),
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                    currentProgramProviderStartSec = nowProg?.providerStartEpochSec(),
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
                     isBuffering = true,
                     errorMessage = null,
@@ -3357,9 +3362,17 @@ internal class SinglePlaybackCoordinator(
                 programEndEpochSec = progEnd,
                 resumePositionMs = resumeMs,
                 savedAtEpochSec = nowSec,
+                providerStartEpochSec = sp.currentProgramProviderStartSec
+                    ?: state.epgByChannelId[ch.channelId]?.firstOrNull { it.startEpochSec == progStart }?.providerStartEpochSec(),
             ),
         )
     }
+
+    private fun com.dialbird.app.data.config.LiveHandoffBookmark.lookup(state: MainUiState): EpgProgramEntity? =
+        state.epgByChannelId[channelId]?.firstOrNull { row ->
+            if (providerStartEpochSec != null) row.providerStartEpochSec() == providerStartEpochSec
+            else row.startEpochSec == programStartEpochSec
+        }
 
     fun loadFreshLiveHandoff(): com.dialbird.app.data.config.LiveHandoffBookmark? {
         val st = store.uiStateHolder.value
@@ -3371,9 +3384,9 @@ internal class SinglePlaybackCoordinator(
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val bookmark = liveHandoffStore.loadFresh(profileId, nowSec) ?: return null
         val ch = store.catalogProjection.rawEnabledChannelsById[bookmark.channelId] ?: return null
-        if (!ch.hasCatchup || st.sources.none { it.enabled && it.id == ch.sourceId }) return null
+        if (ch.sourceId != bookmark.sourceId || !ch.hasCatchup || st.sources.none { it.enabled && it.id == ch.sourceId }) return null
         if (!store.parentalSession.allowsChannelWithPrefs(ch, st.parent, st.channelPrefs, st.activeProfile)) return null
-        val prog = st.epgByChannelId[ch.channelId]?.firstOrNull { it.startEpochSec == bookmark.programStartEpochSec }
+        val prog = bookmark.lookup(st)
         if (effRules.restricted && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(prog?.contentRating, effRules, failClosedUnrated = prog == null)) {
             return null
         }
@@ -3384,16 +3397,19 @@ internal class SinglePlaybackCoordinator(
         val bookmark = loadFreshLiveHandoff() ?: return false
         val st = store.uiStateHolder.value
         val ch = store.catalogProjection.rawEnabledChannelsById[bookmark.channelId] ?: return false
-        val prog = st.epgByChannelId[ch.channelId]?.firstOrNull { it.startEpochSec == bookmark.programStartEpochSec }
+        val providerStart = bookmark.providerStartEpochSec ?: bookmark.programStartEpochSec
+        val displayOffsetSec = bookmark.programStartEpochSec - providerStart
+        val prog = bookmark.lookup(st)
             ?: EpgProgramEntity(
                 sourceId = bookmark.sourceId,
                 tvgIdLower = ch.tvgIdLower,
-                startEpochSec = bookmark.programStartEpochSec,
-                endEpochSec = bookmark.programEndEpochSec,
+                startEpochSec = providerStart,
+                endEpochSec = bookmark.programEndEpochSec - displayOffsetSec,
                 title = bookmark.programTitle,
-            )
-        liveHandoffStore.clear(st.activeProfile.id)
+            ).withDisplayOffsetSeconds(displayOffsetSec)
+        if (!canOfferCatchup(ch, prog, store.storePlatform.currentTimeMs() / 1000L)) return false
         openCatchupProgram(ch, prog, startOver = false, overrideStartPositionMs = bookmark.resumePositionMs)
+        liveHandoffStore.clear(st.activeProfile.id)
         return true
     }
 

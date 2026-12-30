@@ -396,7 +396,14 @@ struct ProfilePickerSheet: View {
                         }
                     }
 
+                    let isDefaultAdmin = editingProfileId == UserProfileEntity.companion.DEFAULT_ID
                     Toggle(model.loc("profile_kids_mode_toggle"), isOn: $isKidsProfile)
+                        .disabled(isDefaultAdmin)
+                    if isDefaultAdmin {
+                        Text(model.loc("profile_kids_admin_hint"))
+                            .font(DialbirdTheme.font(13))
+                            .foregroundStyle(.secondary)
+                    }
 
                     SecureField(model.loc("profile_pin_optional_placeholder"), text: $profilePinInput)
                     #if os(iOS)

@@ -1317,7 +1317,7 @@ internal class PlexAuthAndHomeDelegate(
         val preCheckPrev = withContext(ctx.ioDispatcher) {
             readCredentials(recoverCorruptAsEmpty = true)
         } ?: return false
-        if (preCheckPrev.isConfigured) {
+        val requiresVerification = if (preCheckPrev.isConfigured) {
             val preTokenChanged = cleanToken != preCheckPrev.accountToken.trim() &&
                 (preCheckPrev.serverAccessToken.trim().isEmpty() || cleanToken != preCheckPrev.serverAccessToken.trim())
             val preMachineId = preCheckPrev.serverMachineId.trim()
@@ -1330,26 +1330,27 @@ internal class PlexAuthAndHomeDelegate(
                 !preMachineId.equals(resolvedMachineId, ignoreCase = true)) ||
                 ((preMachineId.isEmpty() || resolvedMachineId.isEmpty()) &&
                     prePrimaryUrl != null && !preHost.equals(newHostPre, ignoreCase = true))
-            if (preTokenChanged || preServerChanged) {
-                if (probe == null) {
-                    ctx.ui.update { cur ->
-                        cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)))
-                    }
-                    return false
+            preTokenChanged || preServerChanged
+        } else true
+        if (requiresVerification) {
+            if (probe == null) {
+                ctx.ui.update { cur ->
+                    cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)))
                 }
-                val verifyClientId = preCheckPrev.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
-                val authOk = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        plexClient.fetchSections(normalizedUrl, cleanToken, verifyClientId)
-                        true
-                    }.getOrDefault(false)
+                return false
+            }
+            val verifyClientId = preCheckPrev.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
+            val authOk = withContext(ctx.ioDispatcher) {
+                runSuspendCatching {
+                    plexClient.fetchSections(normalizedUrl, cleanToken, verifyClientId)
+                    true
+                }.getOrDefault(false)
+            }
+            if (!authOk) {
+                ctx.ui.update { cur ->
+                    cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ERR_AUTH_FAILED)))
                 }
-                if (!authOk) {
-                    ctx.ui.update { cur ->
-                        cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ERR_AUTH_FAILED)))
-                    }
-                    return false
-                }
+                return false
             }
         }
         val saveResult = withContext(NonCancellable + ctx.ioDispatcher) {

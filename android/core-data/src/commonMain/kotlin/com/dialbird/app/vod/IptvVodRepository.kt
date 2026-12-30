@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
@@ -136,7 +137,9 @@ class IptvVodRepository(
                     if (k.sourceId != sourceId) continue
                     for ((sId, seasonsMap) in m3u.seriesEpisodesById) {
                         if (!seriesId.isNullOrBlank() && sId != seriesId) continue
-                        val ep = seasonsMap.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
+                        val ep = seasonsMap.values.asSequence().flatten().firstOrNull {
+                            it.id == itemId || PlaybackProgressEntity.legacyM3uId(it.id) == itemId
+                        } ?: continue
                         val parentItem = m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == sId }
                             ?: continue
                         return parentItem to ep
@@ -159,7 +162,9 @@ class IptvVodRepository(
         }
         for ((k, m3u) in m3uCatalogCache.entriesSnapshot()) {
             if ("${k.sourceId}|" != prefix) continue
-            m3u.moviesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
+            m3u.moviesByCategory.values.asSequence().flatten().firstOrNull {
+                it.id == itemId || it.providerItemId == itemId
+            }?.let { return it }
             m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
         }
         return null
