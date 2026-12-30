@@ -1124,6 +1124,9 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
     override fun bindCastProgressOwner(profileId: String?) {
         singlePlayback.activeCastOwnerProfileId = profileId
     }
+    override fun confirmCastHandoff(request: ActivePlaybackTarget.CatchupProgram) {
+        singlePlayback.confirmCastHandoff(request)
+    }
     override fun recordRecentChannelAsync(channelId: String) {
         val profileId = singlePlayback.activeCastOwnerProfileId ?: return
         if (profileId == uiStateHolder.value.activeProfile.id && profileId != ProfileController.LOCKED_PROFILE_ID) {

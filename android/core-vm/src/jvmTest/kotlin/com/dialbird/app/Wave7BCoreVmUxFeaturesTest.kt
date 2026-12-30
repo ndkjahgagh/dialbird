@@ -34,7 +34,9 @@ import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexHub
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
@@ -702,6 +704,156 @@ class Wave7BCoreVmUxFeaturesTest {
         // Re-opening Movie A restores 1500L
         store.openIptvVodPlayback(movieA)
         assertEquals(1500L, store.uiState.value.captionStyle.offsetMs)
+    }
+
+    @Test
+    fun liveHandoffColdAndWarmOpenTheSameProviderStartAndAFailedLookupKeepsItsBookmark() {
+        val prefs = InMemoryPreferencesStore()
+        val source = PlaylistSourceEntity(
+            id = "archive", name = "Archive", sourceType = SourceType.XTREAM.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true,
+        )
+        val channel = ChannelEntity(
+            channelId = "channel", sourceId = source.id, title = "TV", streamRef = "xtream:live:4456.ts",
+            tvgIdLower = "tv", hasCatchup = true, catchupType = "xc", catchupDays = 7,
+        )
+        val now = 1_796_500_000L
+        val providerStart = now - 2400L
+        val show = EpgProgramEntity(
+            sourceId = source.id, tvgIdLower = "tv", title = "Show",
+            startEpochSec = providerStart, endEpochSec = providerStart + 3600L,
+        ).withDisplayOffset(30)
+        fun seed(store: DialbirdStore, ch: ChannelEntity, warm: Boolean) {
+            store.catalogProjection.catalogIndex = com.dialbird.app.store.CatalogIndex(listOf(ch))
+            store.mutableUiState.update {
+                it.copy(
+                    sources = listOf(source), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch),
+                    epgByChannelId = if (warm) mapOf(ch.channelId to listOf(show)) else emptyMap(),
+                )
+            }
+        }
+        fun save() = runStoreTest(prefs = prefs) { store, _, _, _, _ ->
+            seed(store, channel, true)
+            store.singlePlayback.liveWatchStartedEpochSec = now - 150L
+            store.singlePlayback.liveWatchChannelId = channel.channelId
+            val state = store.uiState.value
+            val live = state.singlePlayer.copy(
+                currentProgramStartSec = show.startEpochSec, currentProgramEndSec = show.endEpochSec,
+                currentProgramTitle = show.title, currentProgramProviderStartSec = providerStart,
+            )
+            store.singlePlayback.recordLiveHandoffIfEligible(state.copy(singlePlayer = live), channel)
+            assertEquals(providerStart, store.singlePlayback.loadFreshLiveHandoff()?.providerStartEpochSec)
+        }
+        save()
+        runStoreTest(prefs = prefs) { store, _, engine, _, _ ->
+            seed(store, channel.copy(streamRef = ""), false)
+            assertTrue(store.singlePlayback.resumeLiveHandoff())
+            kotlinx.coroutines.withTimeout(5000L) {
+                while (store.uiState.value.singlePlayer.isBuffering) kotlinx.coroutines.delay(10L)
+            }
+            assertTrue(engine.openedCalls.isEmpty())
+            assertNotNull(store.singlePlayback.loadFreshLiveHandoff())
+        }
+        val urls = mutableListOf<String>()
+        for (warm in listOf(false, true)) {
+            if (warm) save()
+            runStoreTest(prefs = prefs) { store, _, engine, secrets, _ ->
+                seed(store, channel, warm)
+                secrets.setSecrets(source.id, SourceSecrets(
+                    xtreamBaseUrl = "https://xt.example.com", xtreamUsername = "u", xtreamPassword = "p",
+                ))
+                assertTrue(store.singlePlayback.resumeLiveHandoff())
+                kotlinx.coroutines.withTimeout(5000L) {
+                    while (engine.openedCalls.isEmpty()) kotlinx.coroutines.delay(10L)
+                }
+                val opened = engine.openedCalls.single()
+                assertTrue(opened.request.url.contains("/timeshift/u/p/"))
+                urls += opened.request.url
+                assertEquals(providerStart, store.uiState.value.singlePlayer.currentProgramProviderStartSec)
+                assertNull(store.singlePlayback.loadFreshLiveHandoff())
+            }
+        }
+        assertEquals(urls.first(), urls.last())
+
+        save()
+        runStoreTest(prefs = prefs) { store, _, _, _, _ ->
+            seed(store, channel, false)
+            store.mutableUiState.update { state ->
+                state.copy(cast = state.cast.copy(connectionState = com.dialbird.app.cast.CastConnectionState.CONNECTING))
+            }
+            try {
+                assertTrue(store.singlePlayback.resumeLiveHandoff())
+                val request = store.castBridge.pendingCastTarget as ActivePlaybackTarget.CatchupProgram
+                assertNotNull(store.singlePlayback.loadFreshLiveHandoff())
+                store.singlePlayback.confirmCastHandoff(request.copy())
+                assertNotNull(store.singlePlayback.loadFreshLiveHandoff())
+                store.singlePlayback.confirmCastHandoff(request)
+                assertNull(store.singlePlayback.loadFreshLiveHandoff())
+            } finally {
+                store.castBridge.pendingCastTarget = null
+                store.castBridge.pendingCastStartPosMs = 0L
+            }
+        }
+    }
+
+    @Test
+    fun externalSearchBypassesDisconnectedPlexAndReentersJellyfinSearch() = runStoreTest { store, _, _, _, _ ->
+        store.mutableUiState.update {
+            it.copy(
+                modulesConfigured = true,
+                enabledModules = it.enabledModules.copy(plex = true, jellyfin = true),
+                selectedOnDemandSourceKey = "plex",
+                plex = it.plex.copy(isConfigured = false),
+                jellyfin = it.jellyfin.copy(isConfigured = true),
+            )
+        }
+        val initial = store.uiState.value.onDemandSearchRevision
+        for (query in listOf("First", "Second")) {
+            assertTrue(store.openOnDemandSearch(query))
+            val state = store.uiState.value
+            assertEquals(NavSection.VOD_LIBRARY, state.activeSection)
+            assertEquals("jellyfin", state.selectedOnDemandSourceKey)
+            assertEquals(query, state.jellyfin.searchQuery)
+        }
+        assertEquals(initial + 2, store.uiState.value.onDemandSearchRevision)
+    }
+
+    @Test
+    fun liveMatchAppendWaitsForRecordingCapacityBeforeAccepting() = runStoreTest { store, _, _, secrets, _ ->
+        val src = PlaylistSourceEntity(
+            id = "mv-rec", name = "Recorder", sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true, maxConnections = 1,
+        )
+        val other = src.copy(id = "mv-other")
+        secrets.setSecrets(src.id, SourceSecrets(playlistUrl = "https://cdn.example.com/mv.m3u"))
+        val ch = ChannelEntity(channelId = "mv-game", sourceId = src.id, streamRef = "https://cdn.example.com/3.m3u8", title = "Live")
+        val game = GameEventItem(
+            gameId = "nba_901", league = "nba", title = "BOS vs LAL", isLive = true,
+            feeds = listOf(GameFeedOption(channelId = ch.channelId, sourceId = src.id, title = ch.title)),
+        )
+        store.mutableUiState.update {
+            it.copy(
+                activeSection = NavSection.MULTI_VIEW, sources = listOf(src, other),
+                allEnabledChannels = listOf(ch), visibleChannels = listOf(ch), games = listOf(game),
+                multiViewBudget = MultiViewBudget(
+                    sourceConnectionSum = 2, deviceDecoderCap = 2, maxConcurrentTiles = 2,
+                    isMultiViewSupported = true, allowedLayouts = listOf("2-split"),
+                ),
+            )
+        }
+        val recorder = Any()
+        assertTrue(StreamCapacity.device.record(recorder, ProviderQuota(src.id, 1)))
+        var accepted = 0
+        try {
+            store.pickLiveMatchToTile(0, game, 0) { accepted++ }
+            assertEquals(0, accepted)
+            assertTrue(store.uiState.value.multiView.tileChannels.isEmpty())
+        } finally {
+            StreamCapacity.device.release(recorder)
+        }
+        store.pickLiveMatchToTile(0, game, 0) { accepted++ }
+        assertEquals(1, accepted)
+        assertEquals(ch.channelId, store.uiState.value.multiView.tileChannels.single().channelId)
     }
 
     @Test

@@ -33,9 +33,11 @@ private class EvaluatedRule(val rule: AutoDvrRuleEntity) :
     companion object Key : kotlin.coroutines.CoroutineContext.Key<EvaluatedRule>
 }
 
+private class ChangedAutoDvrRule : IllegalStateException("Recording rule changed")
+
 suspend fun requireCurrentAutoDvrRule(db: com.dialbird.app.data.db.DialbirdDatabase) {
     val expected = kotlin.coroutines.coroutineContext[EvaluatedRule]?.rule ?: return
-    check(db.autoDvrRuleDao().getEnabledById(expected.id) == expected) { "Recording rule changed" }
+    if (db.autoDvrRuleDao().getEnabledById(expected.id) != expected) throw ChangedAutoDvrRule()
 }
 
 object AutoDvrRuleTypes {
@@ -82,6 +84,8 @@ data class AutoDvrEvaluationResult(
     val candidatesMatched: Int,
     val scheduledCount: Int,
     val skippedCount: Int,
+    /** Subset of skipped submissions that failed outside booking validation or a changed rule. */
+    val failedCount: Int = 0,
 )
 
 object AutoDvrRuleEvaluator {
@@ -1105,6 +1109,7 @@ object AutoDvrRuleEvaluator {
 
         var scheduled = 0
         var skipped = 0
+        var failed = 0
         for (cand in candidates) {
             val effectiveGroup = channelPrefs[cand.channel.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() }
                 ?: cand.channel.bucket
@@ -1138,14 +1143,18 @@ object AutoDvrRuleEvaluator {
                 scheduled++
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 skipped++
+                // Keep evaluating other candidates while allowing a worker to retry
+                // unavailable storage. Duplicate windows and quota checks use require().
+                if (error !is ChangedAutoDvrRule && error !is IllegalArgumentException) failed++
             }
         }
         return AutoDvrEvaluationResult(
             candidatesMatched = candidates.size,
             scheduledCount = scheduled,
             skippedCount = skipped,
+            failedCount = failed,
         )
     }
 

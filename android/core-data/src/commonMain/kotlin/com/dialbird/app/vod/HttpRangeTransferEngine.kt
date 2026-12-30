@@ -1675,7 +1675,7 @@ internal class HttpRangeTransferEngine(
                 "mpegurl" in ct
         }
 
-        internal fun isNonMediaPayloadPrefix(bytes: ByteArray, length: Int): Boolean {
+        internal fun isNonMediaPayloadPrefix(bytes: ByteArray, length: Int, rejectBlank: Boolean = false): Boolean {
             val n = minOf(bytes.size, length)
             var i = 0
             if (n >= 3 &&
@@ -1690,7 +1690,7 @@ internal class HttpRangeTransferEngine(
             ) {
                 i++
             }
-            if (i >= n) return false
+            if (i >= n) return rejectBlank
             val first = bytes[i].toInt() and 0xFF
             if (first == '<'.code || first == '{'.code || first == '['.code) return true
             if (first == '#'.code && n - i >= 7) {

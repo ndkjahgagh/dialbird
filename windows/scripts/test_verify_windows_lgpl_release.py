@@ -56,6 +56,18 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             verify_package_paths([source], [archive, self.root / "APP.ZIP"])
         self.assertEqual(main(["--package-input", str(source), "--package-output", str(archive)]), 0)
 
+    def test_preflight_preserves_inputs_and_old_outputs_during_staging(self):
+        layout = self.root / "msix-layout"
+        source = layout / "licenses" / "source.zip"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"only copy")
+        outside = self.root / "msix-layout-backup" / "release.msix"
+        for inputs, outputs in (([source], [outside]), ([], [source])):
+            with self.assertRaisesRegex(ValueError, "overlaps staging"):
+                verify_package_paths(inputs, outputs, [self.root / "MSIX-LAYOUT"])
+        self.assertEqual(main(["--package-staging", str(layout), "--package-output", str(outside)]), 0)
+        self.assertEqual(source.read_bytes(), b"only copy")
+
     def make_fixture(self, extra_dll_bytes=b"", omit_marker=None):
         components = {
             "libmpv": {

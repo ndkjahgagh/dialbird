@@ -53,8 +53,29 @@ class AuditAutoDvrRetrievalTest {
             },
         )
         assertEquals(1, result.skippedCount)
+        assertEquals(0, result.failedCount)
         assertEquals(false, db.autoDvrRuleDao().getAll().single().enabled)
         assertEquals(0, db.recordingDao().getAll().size)
+    }
+
+    @Test
+    fun transientBookingFailureRemainsRetryableUntilCommittedOnce() = runBlocking {
+        val candidate = rule("Concert")
+        db.autoDvrRuleDao().upsert(candidate)
+        suspend fun attempt(error: Exception? = null) = AutoDvrRuleEvaluator.evaluateAndSchedule(
+            rules = listOf(candidate), upcomingPrograms = listOf(episode), channels = channels.take(1),
+            existingRecordings = db.recordingDao().getAll(), nowSec = 0L,
+            guideDb = db, persistedRules = setOf(candidate),
+            scheduleWithTrimsFn = { item, _, _, _ ->
+                if (error != null) throw error
+                db.recordingDao().insert(item)
+            },
+        )
+        assertEquals(0, attempt(IllegalArgumentException("duplicate window")).failedCount)
+        assertEquals(1, attempt(IllegalStateException("storage unavailable")).failedCount)
+        assertEquals(1, attempt().scheduledCount)
+        assertEquals(0, attempt().scheduledCount)
+        assertEquals(1, db.recordingDao().getAll().size)
     }
 
     @Before

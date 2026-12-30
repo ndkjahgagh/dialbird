@@ -95,6 +95,46 @@ class RecorderDeviceTest {
 
     private fun feed() = Feed(instrument.context.assets.open("one-second.ts").use { it.readBytes() })
 
+    @Test fun cancellationAndListOnlyRemovalPreserveLocalRecordingParts() = runBlocking {
+        val dao = DialbirdDatabase.getInstance(context).recordingDao()
+        val id = UUID.randomUUID().toString()
+        val item = Recording(
+            channelId = id, sourceId = id, channelTitle = "Test", groupKey = "", feedKey = id,
+            title = "Interrupted", startMs = 1L, endMs = 2L,
+        )
+        val folder = item.directory(context)
+        val part = folder.resolve("session-1/stream.ts")
+        val bytes = instrument.context.assets.open("one-second.ts").use { it.readBytes() }
+        try {
+            check(part.parentFile!!.mkdirs())
+            part.writeBytes(bytes)
+            dao.upsert(item)
+            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, item))
+            val kept = checkNotNull(dao.find(item.id))
+            assertEquals(Recording.PARTIAL, kept.status)
+            assertArrayEquals(bytes, part.readBytes())
+            val recovered = item.copy(smbRelativePath = "film.ts", smbTargetId = "old-nas")
+            dao.upsert(recovered)
+            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, item, forceRemoveRowOnly = true))
+            val preserved = checkNotNull(dao.find(item.id))
+            assertEquals(Recording.PARTIAL, preserved.status)
+            assertEquals("film.ts", preserved.smbRelativePath)
+            assertEquals("old-nas", preserved.smbTargetId)
+            val split = kept.copy(safDocumentUri = "content://offline.example/film")
+            dao.upsert(split)
+            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, split, forceRemoveRowOnly = true))
+            val local = checkNotNull(dao.find(item.id))
+            assertNull(local.safDocumentUri)
+            assertEquals(listOf(Uri.fromFile(part)), local.resolvePlaybackUris(context))
+            assertArrayEquals(bytes, part.readBytes())
+            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, local))
+            assertFalse(folder.exists())
+        } finally {
+            dao.deleteIdle(item.id)
+            folder.deleteRecursively()
+        }
+    }
+
     @Test fun liveStopOfflinePlaybackAndAlarmWithActivityStopped() = adjacentRecordings(delaySecondAlarm = false)
 
     @Test fun adjacentRecordingSurvivesSecondAlarmDeliveredAfterEnd() = adjacentRecordings(delaySecondAlarm = true)

@@ -48,7 +48,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
@@ -323,6 +325,32 @@ class PlexAccountChangeTest {
                 executor.shutdownNow()
             }
         }
+    }
+
+    @Test fun shutdownWhileWaitingForHeartbeatPersistsTheFinalPosition() = withPlex(tracked) {
+        controller.getOrCreateClient()
+        controller.plexReportMutex.lock()
+        try {
+            controller.flushActiveSessionStops(false, target("u-first"), 414_000L)
+            assertTrue(timelines.isEmpty())
+            val pending = db.plexOfflineProgressOutboxDao().getPending().single()
+            assertEquals(414_000L, pending.positionMs)
+            assertEquals("u-first", pending.plexUserUuid)
+        } finally {
+            controller.plexReportMutex.unlock()
+        }
+    }
+
+    @Test fun shutdownTimeoutCannotPublishProgressToAReplacementAccount() = withPlex(untracked, delayTimeline = true) {
+        controller.getOrCreateClient()
+        coroutineScope {
+            launch {
+                awaitUntil("the stop report") { timelines.isNotEmpty() }
+                secrets.setPlexConfig(untracked.copy(accountToken = "token-next", serverAccessToken = "token-next"))
+            }
+            controller.flushActiveSessionStops(false, target(""), 414_000L)
+        }
+        assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
     }
 
     @Test fun slowShutdownPreservesFinalPositionInOutbox() = withPlex(tracked, delayTimeline = true) {

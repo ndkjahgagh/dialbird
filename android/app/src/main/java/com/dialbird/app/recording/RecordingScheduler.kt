@@ -807,7 +807,15 @@ object RecordingScheduler {
                 } else {
                     claimedDeleting = true
                     var preDeleteError: RecordingRemoveResult? = null
-                    if (!forceRemoveRowOnly) {
+                    // Cancelling a booking never authorizes deleting an earlier capture.
+                    // Check after the claim so a new writer cannot start between the two.
+                    val cancelling = item.status == Recording.SCHEDULED
+                    val hasLocalPart = (cancelling || forceRemoveRowOnly) &&
+                        current.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
+                        current.mediaParts(context).any { it.isFile && it.length() > 0L }
+                    val retainCapture = cancelling &&
+                        (hasLocalPart || !current.smbRelativePath.isNullOrBlank() || !current.safDocumentUri.isNullOrBlank())
+                    if (!forceRemoveRowOnly && !retainCapture) {
                         val smbRel = current.smbRelativePath
                         if (!smbRel.isNullOrBlank()) {
                             val smbConfig = CredentialStore.getInstance(context).getSmbDvrConfig()
@@ -847,13 +855,14 @@ object RecordingScheduler {
                             withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }
                         preDeleteError
-                    } else if (forceRemoveRowOnly && current.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
-                        current.mediaParts(context).any { it.isFile && it.length() > 0L }
-                    ) {
+                    } else if (retainCapture || (forceRemoveRowOnly && hasLocalPart)) {
                         withContext(NonCancellable) {
                             db.runInWriteTransaction {
                                 check(dao.find(current.id)?.status == Recording.DELETING)
-                                dao.upsert(retainedLocalPart(current))
+                                val retained = if (retainCapture) current.copy(
+                                    status = Recording.PARTIAL, detail = "", detailCode = RecordingDetailCodes.PARTIAL,
+                                ) else retainedLocalPart(current)
+                                dao.upsert(retained)
                             }
                         }
                         claimedDeleting = false

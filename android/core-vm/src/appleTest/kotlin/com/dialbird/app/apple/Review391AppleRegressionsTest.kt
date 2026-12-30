@@ -4,7 +4,10 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.vm.ReminderController
 import com.dialbird.app.vm.ReminderHost
 import com.dialbird.app.vm.ReminderProgrammePolicy
@@ -19,6 +22,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -29,6 +33,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSTemporaryDirectory
 
 /**
  * Pure Apple/KMP regression tests covering `VM-H-17` (Apple system-delivered reminder gating under
@@ -36,6 +42,37 @@ import kotlinx.coroutines.test.runTest
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class Review391AppleRegressionsTest {
+
+    @OptIn(ExperimentalForeignApi::class)
+    @Test
+    fun staleCompanionCancellationCannotDetachAnActiveOrFinishedRecording() = runTest {
+        val booking = Recording(
+            channelId = "channel", sourceId = "source", channelTitle = "Channel",
+            groupKey = "", feedKey = "", title = "Film", startMs = 1L, endMs = 2L,
+        )
+        val path = NSTemporaryDirectory().trimEnd('/') + "/dialbird-${booking.id}.db"
+        val db = DialbirdDatabase.buildAppleDatabase(dbPath = path)
+        try {
+            val dvr = AppleDvrPlatform(AppleUserDefaultsPreferencesStore(), dbProvider = { db })
+            val dao = db.recordingDao()
+            for (status in listOf(Recording.ACTIVE, Recording.COMPLETE, Recording.PARTIAL)) {
+                val current = booking.copy(status = status)
+                dao.upsert(current)
+                for (force in listOf(false, true)) {
+                    assertEquals(RecordingRemoveResult.BlockedActive, dvr.removeRecording(booking, force))
+                    assertEquals(current, dao.find(booking.id))
+                }
+            }
+            dao.upsert(booking)
+            assertEquals(RecordingRemoveResult.Removed, dvr.removeRecording(booking, forceRemoveRowOnly = true))
+            assertNull(dao.find(booking.id))
+        } finally {
+            db.close()
+            for (suffix in listOf("", "-wal", "-shm")) {
+                NSFileManager.defaultManager.removeItemAtPath(path + suffix, error = null)
+            }
+        }
+    }
 
     private class InMemoryUi(initial: MainUiState) : UiStateAccess {
         val flow = MutableStateFlow(initial)

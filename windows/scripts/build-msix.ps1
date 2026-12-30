@@ -161,6 +161,17 @@ if ([string]::IsNullOrWhiteSpace($OutputMsixPath)) {
 $outputFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputMsixPath)
 $pythonExe = Get-ReleasePython
 $pathArguments = @("-B", (Join-Path $scriptDir "verify_windows_lgpl_release.py"))
+$jpackageInputDir = Join-Path $androidDir "app-desktop\build\jpackage-input"
+$appImageParent = Join-Path $buildDir "app-image-out"
+$agentPropsFile = Join-Path $buildDir "dialbird-dvr-agent.properties"
+$customRuntime = Join-Path $buildDir "jlink-runtime"
+$msixLayout = Join-Path $buildDir "msix-layout"
+$wackOut = Join-Path $buildDir "wack-report.xml"
+# Protect inputs and previously published outputs from the staging cleanup itself.
+foreach ($stagingPath in @($jpackageInputDir, $appImageParent, $agentPropsFile, $customRuntime, $msixLayout)) {
+    $pathArguments += @("--package-staging", $stagingPath)
+}
+if ($RunWack) { $pathArguments += @("--package-staging", $wackOut) }
 if (-not $SkipMsixPack) { $pathArguments += @("--package-output", $outputFullPath) }
 if (-not [string]::IsNullOrWhiteSpace($OutputPortableZipPath)) {
     $portableFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPortableZipPath)
@@ -331,7 +342,6 @@ foreach ($dllFile in $dllsToScan) {
 Write-Host "LGPL assertion passed across $($dllsToScan.Count) DLL(s) (no prohibited encoder or build markers detected)."
 
 # 2. Stage Gradle JARs via a free temporary subst drive (avoids KMP/KSP comma-in-path bug).
-$jpackageInputDir = Join-Path $androidDir "app-desktop\build\jpackage-input"
 if (-not $SkipGradleStage) {
     $substDrive = @("Z:", "Y:", "X:", "W:", "V:", "U:", "T:") | Where-Object { -not (Test-Path "$_\\") } | Select-Object -First 1
     if (-not $substDrive) {
@@ -411,7 +421,6 @@ foreach ($rule in $nativeJarRules) {
 Write-Host "Native libraries in staged jars match Windows x64."
 
 # 3. Build dual-launcher app-image (`DialbirdDesktop.exe` + `dialbird-dvr-agent.exe`) via jpackage.
-$appImageParent = Join-Path $buildDir "app-image-out"
 if (Test-Path $appImageParent) {
     Remove-Item $appImageParent -Recurse -Force
 }
@@ -419,13 +428,11 @@ New-Item -ItemType Directory -Path $appImageParent -Force | Out-Null
 
 # Zero-arg MSIX StartupTask launch defaults cleanly to `--daemon` in DvrAgentMainKt while preserving
 # explicit `--probe` / `--record` / `--recover` / `--daemon` invocations via AppExecutionAlias.
-$agentPropsFile = Join-Path $buildDir "dialbird-dvr-agent.properties"
 @(
     "main-class=com.dialbird.app.windows.agent.DvrAgentMainKt"
     "java-options=-Dfile.encoding=UTF-8 -Xmx384m"
 ) | Set-Content -Path $agentPropsFile -Encoding ASCII
 
-$customRuntime = Join-Path $buildDir "jlink-runtime"
 if (Test-Path $customRuntime) {
     Remove-Item $customRuntime -Recurse -Force
 }
@@ -520,7 +527,6 @@ if (!(Test-Path (Join-Path $packagedAppRoot "dialbird-dvr-agent.exe"))) {
 }
 
 # 4. Assemble MSIX layout with LGPL libmpv-2.dll, licenses, AppxManifest.xml, and Assets.
-$msixLayout = Join-Path $buildDir "msix-layout"
 if (Test-Path $msixLayout) {
     Remove-Item $msixLayout -Recurse -Force
 }
@@ -953,7 +959,6 @@ try {
             if (-not $appcert -or -not (Test-Path -LiteralPath $appcert -PathType Leaf)) {
                 throw "Windows App Certification Kit (appcert.exe) is required when -RunWack is specified, but was not found."
             }
-            $wackOut = Join-Path $buildDir "wack-report.xml"
             if (Test-Path -LiteralPath $wackOut) {
                 Remove-Item -LiteralPath $wackOut -Force
             }

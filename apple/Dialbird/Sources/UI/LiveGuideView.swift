@@ -62,12 +62,28 @@ struct LiveGuideView: View {
     @State var hasComputedChannels = false
     @State var lastFilterKey: AppleGuideChannelListKey?
     @State var manuallyStoppedPreviewId: String?
+    @State private var requestedPreviewId: String?
     @State var lastFocusRestoreKey: AppleGuideProgramFocusKey?
     @State var lastChannelFocusRestoreId: String?
     @State var focusRestoreTask: Task<Void, Never>?
     @FocusState var focusedChannelId: String?
     @FocusState var focusedProgramKey: AppleGuideProgramFocusKey?
     @FocusState var isSearchFieldFocused: Bool
+
+    static func shouldStopPreview(active: String?, requested: String?, focus: String) -> Bool {
+        // The shared store can be hydrating the channel or checking its rating
+        // before it publishes an active preview. Stop cancels that job too.
+        if let requested, requested != focus { return true }
+        return active.map { $0 != focus } ?? false
+    }
+
+    private func previewFocusChanged(to id: String) {
+        if id != manuallyStoppedPreviewId { manuallyStoppedPreviewId = nil }
+        if Self.shouldStopPreview(active: model.currentState.guidePreviewChannelId, requested: requestedPreviewId, focus: id) {
+            requestedPreviewId = nil
+            model.store.stopGuidePreview()
+        }
+    }
 
     var isInspectorSplit: Bool {
         #if os(tvOS)
@@ -220,14 +236,10 @@ struct LiveGuideView: View {
             }
         }
         .onChange(of: focusedChannelId) { previous, fid in
-            if let fid, fid != manuallyStoppedPreviewId {
-                manuallyStoppedPreviewId = nil
-            }
+            guard let fid else { return }
+            previewFocusChanged(to: fid)
             let curSt = model.currentState
-            guard let fid, let ch = cachedChannel(fid) else { return }
-            if let preview = curSt.guidePreviewChannelId, preview != fid {
-                model.store.stopGuidePreview()
-            }
+            guard let ch = cachedChannel(fid) else { return }
             if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
                 cancelReplayReturn()
             }
@@ -249,9 +261,7 @@ struct LiveGuideView: View {
                 cancelReplayReturn()
             }
             focusRestoreTask?.cancel()
-            if let preview = curSt.guidePreviewChannelId, preview != pKey.channelId {
-                model.store.stopGuidePreview()
-            }
+            previewFocusChanged(to: pKey.channelId)
             if pKey.programStartEpochSec == AppleGuideProgramFocusKey.emptyRow {
                 inspectedSearchKey = nil
                 inspectedChannel = cachedChannel(pKey.channelId)
@@ -285,9 +295,6 @@ struct LiveGuideView: View {
             }
             lastFocusRestoreKey = pKey
             lastChannelFocusRestoreId = pKey.channelId
-            if pKey.channelId != manuallyStoppedPreviewId {
-                manuallyStoppedPreviewId = nil
-            }
             guard let ch = cachedChannel(pKey.channelId) else { return }
             inspectedSearchKey = nil
             inspectedChannel = ch
@@ -333,6 +340,7 @@ struct LiveGuideView: View {
             if focusedProgramKey == nil {
                 inspectedProgram = AppleModelBuilders.shared.nowAndNextProgram(state: cur, channelId: ch.channelId, nowSec: nowSec).current
             }
+            requestedPreviewId = ch.channelId
             model.store.previewChannelInGuide(channel: ch)
         }
         .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
@@ -943,6 +951,7 @@ struct LiveGuideView: View {
         if canShowPreview {
             if st.guidePreviewChannelId != ch.channelId && (!st.autoPreviewInGuide || (!st.isTvDevice && focusedChannelId == nil)) {
                 manuallyStoppedPreviewId = nil
+                requestedPreviewId = ch.channelId
                 model.store.previewChannelInGuide(channel: ch)
             } else {
                 model.store.openChannelInSinglePlayer(

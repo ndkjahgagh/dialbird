@@ -526,7 +526,7 @@ class WindowsRecordingScheduler(
         try {
             val dao = dbProvider().recordingDao()
             val current = dao.find(item.id)
-            if (current == null && item.status == Recording.SCHEDULED) {
+            if ((current?.status == Recording.SCHEDULED) != (item.status == Recording.SCHEDULED)) {
                 return@withContext RecordingRemoveResult.BlockedActive
             }
             val isExpiredSharedNasActive = current != null &&
@@ -560,8 +560,19 @@ class WindowsRecordingScheduler(
             lockTargetId = target.id
             val rollbackStatus = priorStatus?.takeUnless { it == Recording.DELETING } ?: Recording.PARTIAL
             try {
+                // Interrupted captures briefly become Scheduled again while waiting
+                // to resume. Cancel only the remaining window, never the saved part.
+                val cancelSchedule = item.status == Recording.SCHEDULED
+                val deleteMedia = !cancelSchedule && !forceRemoveRowOnly
+                val keepCapturedPart = cancelSchedule && when {
+                    target.isSmbStored -> true
+                    target.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED ->
+                        DesktopRecordingRecovery.checkRecoverableMedia(target, paths, prefs, smbSecretStore::getSmbDvrConfig) !=
+                            DesktopRecordingRecovery.MediaCheck.ABSENT
+                    else -> WindowsRecordingStorage.hasLocalMediaParts(target, paths, prefs)
+                }
                 val smbRel = target.smbRelativePath?.takeIf { it.isNotBlank() }
-                if (smbRel != null && !forceRemoveRowOnly) {
+                if (smbRel != null && deleteMedia) {
                     val cfg = smbSecretStore.getSmbDvrConfig()
                     if (!cfg.isConfigured) {
                         if (claimedDeleting) {
@@ -604,7 +615,7 @@ class WindowsRecordingScheduler(
                     }
                 }
 
-                if (!forceRemoveRowOnly && !WindowsRecordingStorage.deleteLocalMediaResult(target, paths, prefs)) {
+                if (deleteMedia && !WindowsRecordingStorage.deleteLocalMediaResult(target, paths, prefs)) {
                     if (claimedDeleting) {
                         withContext(NonCancellable) { dao.releaseDeleting(target.id, rollbackStatus) }
                     }
@@ -622,7 +633,14 @@ class WindowsRecordingScheduler(
                     val shouldDismiss = (priorStatus == Recording.SCHEDULED ||
                         (priorStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
                         current.endMs > System.currentTimeMillis()
-                    if (current.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
+                    if (keepCapturedPart) {
+                        dao.transitionWithCode(
+                            id = current.id,
+                            expected = Recording.DELETING,
+                            next = Recording.PARTIAL,
+                            detailCode = RecordingDetailCodes.STOPPED_BY_USER,
+                        )
+                    } else if (current.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
                         dao.deleteClaimedSharedIndexRow(current.id)
                     } else if (shouldDismiss) {
                         dao.dismissClaimedScheduled(current.id)

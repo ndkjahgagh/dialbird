@@ -268,7 +268,9 @@ class WindowsTaskScheduler(
             taskName.startsWith("${base}_", ignoreCase = true)
     }
 
-    override fun listScheduledRecordingIds(): Set<String> {
+    override fun listScheduledRecordingIds(): Set<String> = registrationIdsForReconciliation(emptySet())
+
+    override fun registrationIdsForReconciliation(desired: Set<String>): Set<String> {
         val scopedPrefix = "${taskFolder.trimEnd('\\')}\\$scopeDigest\\DVR_"
         val folderQuery = "${taskFolder.trimEnd('\\')}\\$scopeDigest\\"
         val res = runSchtasksWithLimit(
@@ -281,7 +283,15 @@ class WindowsTaskScheduler(
             "CSV",
             "/NH",
         )
-        if (res.isFailure) return emptySet()
+        if (res.isFailure || res.getOrNull()?.endsWith("[truncated]") == true) {
+            // /Create /F would silently re-enable a disabled job omitted from
+            // the inventory. Check desired names individually before proceeding.
+            return desired.filterTo(linkedSetOf()) { id ->
+                if (!isValidRecordingId(id)) return@filterTo false
+                val result = runSchtasks("schtasks", "/Query", "/TN", recordingTaskName(id))
+                result.isSuccess || !isTaskNotFoundMessage(result.exceptionOrNull()?.message.orEmpty())
+            }
+        }
         val ids = LinkedHashSet<String>()
         for (line in res.getOrDefault("").lineSequence()) {
             val trimmed = line.trim()

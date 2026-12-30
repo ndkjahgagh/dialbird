@@ -48,7 +48,10 @@ class AuditDvrCasesHtml {
         assertContentEquals(media, dir.resolve("index-1.ts").readBytes())
     }
 
-    @Test fun htmlIsNotARecording() {
+    @Test fun htmlIsNotARecording() = assertRejectedDocument("")
+    @Test fun paddedSignInPageIsNotARecording() = assertRejectedDocument("\uFEFF" + " ".repeat(1024))
+
+    private fun assertRejectedDocument(padding: String) {
         val folder=scratch.newFolder()
         val manifest="""#EXTM3U
 #EXT-X-TARGETDURATION:10
@@ -57,7 +60,7 @@ class AuditDvrCasesHtml {
 a.ts
 #EXT-X-ENDLIST
 """
-        val html = "<html><body>Sign in" + " ".repeat(64*1024) + "</body></html>"
+        val html = padding + "<html><body>Sign in" + " ".repeat(64*1024) + "</body></html>"
         val client=OkHttpClient.Builder().addInterceptor { c ->
             val segment = c.request().url.encodedPath == "/a.ts"
             Response.Builder().request(c.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
@@ -65,9 +68,11 @@ a.ts
                 .body((if(segment) html else manifest).toResponseBody()).build()
         }.build()
         var reported=0L
-        val result=runCatching { LiveCapture(dir=folder,request=ResolvedPlaybackRequest("https://test.invalid/index.m3u8","test"),
+        val outcome = runCatching { LiveCapture(dir=folder,request=ResolvedPlaybackRequest("https://test.invalid/index.m3u8","test"),
                 endMs=System.currentTimeMillis()+10000L,client=client,onBytesWritten={reported=it}).run() }
-        assertFalse(result.isSuccess && result.getOrNull().isNullOrBlank() && reported>=Recording.MIN_VALID_TS_BYTES,
-            "No warning and $reported bytes of HTML counted as recorded media. Files "+folder.listFiles()?.map { it.name })
+        assertTrue(outcome.isFailure || !outcome.getOrNull().isNullOrBlank())
+        assertEquals(0L, reported)
+        assertFalse(folder.resolve("index-0.ts").exists())
+        assertFalse(folder.resolve("segment.tmp").exists())
     }
 }

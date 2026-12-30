@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -294,15 +295,9 @@ internal fun findGuideRecording(
         index.byName[channel.sourceId to it.lowercase()]
     } ?: return scheduled
     // Dispatcharr includes padding in the interval. Mere overlap cannot authorize cancellation.
-    val serverMatches = index.byId[channel.sourceId to serverId].orEmpty().filter { rec ->
-        val exact = rec.startEpochSec == progStart && rec.endEpochSec == progEnd
-        val sameTitle = program.title.isNotBlank() && rec.title.trim().equals(program.title.trim(), ignoreCase = true)
-        val coversAiring = rec.startEpochSec <= progStart && rec.endEpochSec >= progEnd
-        val middle = rec.startEpochSec + (rec.endEpochSec - rec.startEpochSec) / 2
-        (exact || (sameTitle && coversAiring && middle in progStart until progEnd)) &&
-            (rec.status == DispatcharrRecordingStatus.SCHEDULED || rec.status == DispatcharrRecordingStatus.RECORDING)
-    }
-    serverMatches.singleOrNull()?.let { rec ->
+    index.byId[channel.sourceId to serverId].orEmpty().singleOrNull { rec ->
+        rec.matchesGuideAiring(program)
+    }?.let { rec ->
         when (rec.status) {
             DispatcharrRecordingStatus.RECORDING -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, server = rec)
             DispatcharrRecordingStatus.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, server = rec)
@@ -310,6 +305,28 @@ internal fun findGuideRecording(
         }
     }
     return scheduled
+}
+
+private fun DispatcharrServerRecording.matchesGuideAiring(program: EpgProgramEntity): Boolean {
+    if (status != DispatcharrRecordingStatus.SCHEDULED && status != DispatcharrRecordingStatus.RECORDING) return false
+    val start = program.startEpochSec
+    val end = program.endEpochSec
+    if (start >= end || startEpochSec >= end || endEpochSec < end) return false
+    if (startEpochSec == start && endEpochSec == end) return true
+    if (program.title.isBlank() || !title.trim().equals(program.title.trim(), ignoreCase = true)) return false
+
+    // A booking made during a show starts near "now". Before a show, the server may
+    // shorten pre-padding, but it cannot start a half-hour early for a five-minute pad.
+    val maxPreSec = DvrPaddingPolicy.PRE_OPTIONS_MIN.max() * 60L
+    if (startEpochSec < start - maxPreSec) return false
+    if (startEpochSec > start && status != DispatcharrRecordingStatus.RECORDING) return false
+    if (DvrPaddingPolicy.POST_OPTIONS_MIN.none { endEpochSec == end + it * 60L }) return false
+
+    // A long tail can put the midpoint on the next same-title show. Unless the
+    // interval ends with this airing and starts inside it, require more than a
+    // pre-pad of overlap. Two adjacent rows cannot both pass these bounds.
+    if (startEpochSec >= start && endEpochSec == end) return true
+    return end - maxOf(start, startEpochSec) > maxPreSec
 }
 
 /** Single shared action ordering & eligibility resolver for Spotlight, ProgramDetailDialog, and Search (G01, G03, G11). */

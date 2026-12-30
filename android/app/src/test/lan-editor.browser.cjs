@@ -7,7 +7,7 @@ const os = require('node:os');
 const {pathToFileURL} = require('node:url');
 const {spawnSync} = require('node:child_process');
 
-function probe() {
+async function probe() {
   const checks = [];
   function check(ok, name) { if (!ok) checks.push(name); }
   try {
@@ -55,6 +55,20 @@ function probe() {
     check(one('#chBody .ct').value === 'Evening News' && one('#chBody .fav').checked, 'search preserves edits');
     one('#chSearch').value = '';
     renderChannels();
+    const originalApi = window.api;
+    let finishSave;
+    window.api = () => new Promise(resolve => { finishSave = resolve; });
+    const saving = saveChannelRow(one('#chBody tr button'));
+    // Editing back to the old value still counts as a new change after Save.
+    one('#chBody .ct').value = '';
+    one('#chBody .fav').checked = false;
+    one('#nextPg').click();
+    finishSave({});
+    await saving;
+    window.api = originalApi;
+    one('#prevPg').click();
+    check(CAT.channels[0].favorite && CAT.channels[0].customTitle === 'Evening News', 'submitted values committed');
+    check(!one('#chBody .fav').checked && one('#chBody .ct').value === '', 'reverted fields survive an in-flight save');
     const first = one('#tab-ch');
     first.focus();
     const fire = key => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true}));

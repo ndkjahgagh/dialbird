@@ -90,6 +90,7 @@ interface CastStoreOps {
         stopped: Boolean,
     )
     fun bindCastProgressOwner(profileId: String?) {}
+    fun confirmCastHandoff(request: ActivePlaybackTarget.CatchupProgram) {}
     fun recordRecentChannelAsync(channelId: String)
     fun saveWatchProgressInternal(
         itemType: String,

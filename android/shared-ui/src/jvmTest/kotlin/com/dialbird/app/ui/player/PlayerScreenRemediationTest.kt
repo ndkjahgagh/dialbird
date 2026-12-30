@@ -2223,6 +2223,52 @@ class PlayerScreenRemediationTest {
     }
 
     @Test
+    fun replacingCatchupProgressResamplesTheSamePlayerSlot() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            val state = fixture.store.uiState.value
+            val first = PlayerProgressState()
+            val next = PlayerProgressState()
+            var progress by mutableStateOf(first)
+            val opens = fixture.engine.openCount.get()
+            fixture.engine.streamDurationMs = 120_000L
+            mainClock.autoAdvance = false
+            try {
+                setContent {
+                    PlayerProgressPollerLeaf(
+                        viewModel = fixture.store,
+                        sp = state.singlePlayer.copy(
+                            isCatchupPlayback = true, title = "News",
+                            currentProgramStartSec = if (progress === first) 3_600L else 7_200L,
+                        ),
+                        liveTimeshiftSec = 0,
+                        jellyfinSkipMode = state.jellyfinSkipMode,
+                        positiveSubtitleDelayActive = false,
+                        showOsd = true, isTabletopMode = false,
+                        progressState = progress,
+                        onAutoSkipSegment = { error("No segments in fixture") },
+                        onSeekDiscontinuity = {},
+                    )
+                }
+                mainClock.advanceTimeBy(80L)
+                assertEquals(120_000L, first.durationMs)
+                runOnIdle {
+                    fixture.engine.streamDurationMs = 240_000L
+                    fixture.engine.currentPosMs = 1_000L
+                    progress = next
+                }
+                mainClock.advanceTimeBy(600L)
+                assertEquals(240_000L, next.durationMs)
+                assertEquals(1_000L, next.positionMs)
+                assertEquals(120_000L, first.durationMs)
+                assertEquals(opens, fixture.engine.openCount.get())
+            } finally {
+                mainClock.autoAdvance = true
+            }
+        }
+    }
+
+    @Test
     fun changingSpeedRestartsPositionSamplingWithoutLosingDelayedSubtitleSeekDetection() = runComposeUiTest {
         createStoreFixture().use { fixture ->
             openTestVodSession(fixture)

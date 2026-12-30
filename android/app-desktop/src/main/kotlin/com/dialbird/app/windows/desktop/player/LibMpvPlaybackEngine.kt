@@ -41,10 +41,10 @@ import com.sun.jna.Pointer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -467,9 +467,10 @@ class LibMpvPlaybackEngine(
         releaseAllSlotsAndTransientResources()
         // Keep the engine reusable after backgrounding/mode resets (`HostLifecycleCoordinator.onAppBackgrounded`
         // and `VP1-DSK-07`); final process exit uses [shutdown].
-        hotplugMonitor.updateActiveSlots(false)
-        runCatching { displayHdrController.restoreIfModified() }
-        engineScope.coroutineContext.cancelChildren()
+        hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
+        // Each retiring slot withdrew its own HDR request. Retry outstanding
+        // restores without clearing the requests of newly acquired players.
+        displayHdrController.onDisplayTopologyChanged()
         listeners.forEach {
             runCatching { it.onPoolChanged() }
             runCatching { it.onPlaybackActivityChanged() }
@@ -493,31 +494,37 @@ class LibMpvPlaybackEngine(
     }
 
     private fun releaseAllSlotsAndTransientResources() {
-        val removedPlayers = buildList {
-            for (id in slotPlayers.keys) {
-                retireSlot(id)?.let { add(id to it) }
-            }
+        // Snapshot jobs and players together. New acquisitions during native
+        // teardown must keep their command dispatchers and their proxy sessions.
+        val (removedPlayers, oldJobs) = synchronized(slotOwnershipLock) {
+            val jobs = engineScope.coroutineContext[Job]?.children?.toList().orEmpty()
+            slotPlayers.keys.toList().mapNotNull { id -> retireSlot(id) } to jobs
         }
         // Tear down all active slots concurrently within a single bounded 5s global shutdown deadline.
         MpvParallelShutdown.releaseAllBounded(
             items = removedPlayers,
             globalDeadlineMs = MpvParallelShutdown.DEFAULT_GLOBAL_SHUTDOWN_DEADLINE_MS,
             threadNamePrefix = "dialbird-mpv-shutdown",
-        ) { (_, player), budgetMs ->
+        ) { player, budgetMs ->
             player.releaseInternal(teardownTimeoutMs = budgetMs)
         }
-        for ((id, player) in removedPlayers) {
+        for (player in removedPlayers) {
             // A bounded shutdown may return while a native handle is still being released.
             player.clearPublishedFrames()
         }
-        runCatching { File(paths.cacheDir, cacheSubdirName).deleteRecursively() }
-        synchronized(proxyLock) {
-            // Only close the proxy we created; never close an externally injected shared proxy.
-            runCatching { ownedPlaybackProxy?.close() }
-            ownedPlaybackProxy = null
-            runCatching { plexSmbProxy?.close() }
-            plexSmbProxy = null
+        oldJobs.forEach { it.cancel() }
+        val (oldProxy, oldSmbProxy) = synchronized(slotOwnershipLock) {
+            if (slotPlayers.isNotEmpty()) return
+            synchronized(proxyLock) {
+                val owned = ownedPlaybackProxy to plexSmbProxy
+                ownedPlaybackProxy = null
+                plexSmbProxy = null
+                owned
+            }
         }
+        runCatching { File(paths.cacheDir, cacheSubdirName).deleteRecursively() }
+        runCatching { oldProxy?.close() }
+        runCatching { oldSmbProxy?.close() }
     }
 
     override fun addListener(listener: PlaybackEngineListener) {
@@ -602,6 +609,7 @@ class LibMpvPlaybackEngine(
         @Volatile private var latestAspectMode: VideoAspectMode = VideoAspectMode.FIT
         @Volatile private var selectedSubtitleCodec: String? = null
         @Volatile private var sidecarToSelect: ExternalSubtitleConfig? = null
+        @Volatile private var registeredSidecars = emptyList<MpvTrackController.ResolvedExternalSubtitle>()
         private val compositeOffscreenCaptions: Boolean
             get() = selectedSubtitleCodec != null && !initializedInWidMode && !currentConfig.isMultiView
         @Volatile private var currentRequest: ResolvedPlaybackRequest? = null
@@ -689,15 +697,17 @@ class LibMpvPlaybackEngine(
             onFramePublished = { frame, hasFrame, gen, owner ->
                 val videoFrame = hasFrame && videoTrackGen == gen
                 val accepted = synchronized(openGenerationLock) {
-                    if (!ownsOutput(gen) || videoOutputOwner !== owner) {
-                        frame.release()
-                        false
-                    } else {
-                        if (videoFrame) frame.outputOwner = owner
-                        renderPipeline.publishRenderFrame(frame)
-                        true
+                    synchronized(slotOwnershipLock) {
+                        if (!ownsOutput(gen) || videoOutputOwner !== owner) {
+                            false
+                        } else {
+                            if (videoFrame) frame.outputOwner = owner
+                            renderPipeline.publishRenderFrame(frame)
+                            true
+                        }
                     }
                 }
+                if (!accepted) frame.release()
                 if (accepted && videoFrame) recordFirstVideoOutput(gen)
             },
             currentVideoOutputOwner = { videoOutputOwner },
@@ -960,9 +970,9 @@ class LibMpvPlaybackEngine(
         }
 
         private fun dispatchListeners(action: (PlaybackEngineListener) -> Unit) {
-            if (released.get()) return
+            if (released.get() || slotPlayers[slotId] !== this) return
             engineScope.launch {
-                if (released.get()) return@launch
+                if (released.get() || slotPlayers[slotId] !== this@MpvSlotPlayer) return@launch
                 listeners.forEach { runCatching { action(it) } }
             }
         }
@@ -1158,19 +1168,26 @@ class LibMpvPlaybackEngine(
             val sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() }
             val selected = _slots.value[slotId]?.subtitleTracks?.firstOrNull { it.trackId == sid && it.isExternal }
             val sidecar = selected?.let { track ->
-                currentConfig.activeSubtitles.singleOrNull { sub ->
-                    when {
-                        track.externalStreamId != null -> sub.streamId == track.externalStreamId
-                        track.rawLabel.isNotBlank() -> sub.label == track.rawLabel
-                        else -> MpvTrackList.normalizeLanguageCode(sub.language) == MpvTrackList.normalizeLanguageCode(track.language)
-                    }
+                // mpv can generate a title from the filename and different
+                // languages often have the same label. Prefer the actual source.
+                val filename = withLiveMpvResult(mpv) {
+                    LibMpvNative.getStringProp(it, "track-list/${track.trackIndex}/external-filename")
                 }
+                val candidates = registeredSidecars.map { it.config }
+                val language = MpvTrackList.normalizeLanguageCode(track.language)
+                val labeled = candidates.filter { track.rawLabel.isNotBlank() && it.label == track.rawLabel }
+                registeredSidecars.singleOrNull { it.mpvTargetUrl == filename }?.config
+                    ?: candidates.singleOrNull { track.externalStreamId != null && it.streamId == track.externalStreamId }
+                    ?: labeled.singleOrNull()
+                    ?: labeled.ifEmpty { candidates }.singleOrNull {
+                        language.isNotEmpty() && MpvTrackList.normalizeLanguageCode(it.language) == language
+                    }
             }
             return InternalReopenState(
                 speed = currentSpeed,
                 aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
                 // mpv assigns external track IDs again when the sidecars are added.
-                sid = if (sidecar != null) "no" else sid,
+                sid = if (selected != null) "no" else sid,
                 selectedSidecar = sidecar,
                 vid = withLiveMpvResult(mpv) {
                     // Background audio turns the live track off, so keep the one that must come back.
@@ -1636,7 +1653,6 @@ class LibMpvPlaybackEngine(
                 classified.hdrFormat != "Dolby Vision"
             val snapChanged: Boolean
             val bt2408Changed: Boolean
-            val hdrDispatchChanged: Boolean
             synchronized(videoFormatMemoLock) {
                 if (snap.fpsFloat > 0f && shouldAcceptFpsUpdate(latchedFpsFloat, snap.fpsFloat)) {
                     latchedFpsFloat = snap.fpsFloat
@@ -1648,14 +1664,6 @@ class LibMpvPlaybackEngine(
                 bt2408Changed = bt2408 != lastAppliedBt2408
                 if (bt2408Changed) {
                     lastAppliedBt2408 = bt2408
-                }
-                if (unknownTransferPreFrame) {
-                    hdrDispatchChanged = false
-                } else {
-                    hdrDispatchChanged = hdrKey != lastHdrDispatchKey
-                    if (hdrDispatchChanged) {
-                        lastHdrDispatchKey = hdrKey
-                    }
                 }
             }
 
@@ -1689,11 +1697,14 @@ class LibMpvPlaybackEngine(
             }
 
             // Offload DisplayConfigSetDeviceInfo to the coalesced HDR worker so mpv event/render threads never stall.
-            if (hdrDispatchChanged) synchronized(slotOwnershipLock) {
+            if (!unknownTransferPreFrame) synchronized(slotOwnershipLock) {
                 val status = _slots.value[slotId]?.status
                 if (!ownsOutput(generation) || audioOnlyGen == generation ||
-                    status == SlotPlaybackStatus.ENDED || status == SlotPlaybackStatus.ERROR
+                    status == SlotPlaybackStatus.ENDED || status == SlotPlaybackStatus.ERROR ||
+                    hdrKey == lastHdrDispatchKey || (hdrKey.active && hdrKey.targetHwnd != attachedNativeWid)
                 ) return@synchronized
+                // Only a delivered request can suppress a subsequent observation.
+                lastHdrDispatchKey = hdrKey
                 if (hdrKey.active) {
                     displayHdrController.onSlotFormatChangedAsync(
                         slotId = slotId,
@@ -1741,11 +1752,14 @@ class LibMpvPlaybackEngine(
                     renderPipeline.triggerPausedFrameDrain()
                 }
             }
-            synchronized(slotOwnershipLock) {
+            val lostAudioOnlyStatus = synchronized(slotOwnershipLock) {
                 if (!ownsOutput(generation)) return
+                val wasAudioOnly = audioOnlyGen == generation
                 audioOnlyGen = if (parsed.audioOnly) generation else -1L
                 if (parsed.audioOnly && positionGen == generation) retireHdrRequest()
+                wasAudioOnly && !parsed.audioOnly && arr.isNotEmpty()
             }
+            if (lostAudioOnlyStatus) syncVideoDimensions(mpv)
             updateSlotState(slotId) { st ->
                 st.copy(
                     audioTracks = parsed.audioTracks,
@@ -1789,6 +1803,7 @@ class LibMpvPlaybackEngine(
                             if (released.get() || openGeneration.get() != expectedGen || mpvPtr !== mpv) {
                                 false
                             } else {
+                                registeredSidecars = resolvedSubs.toList()
                                 for (entry in resolvedSubs) {
                                     entry.proxySessionUrl?.let(activeSubtitleProxySessionUrls::add)
                                 }
@@ -1922,6 +1937,7 @@ class LibMpvPlaybackEngine(
                 runCatching { plexSmbProxy?.revokeUrl(smbUrl) }
             }
             activeSmbProxyTargetUrl = null
+            registeredSidecars = emptyList()
             val subUrls = ArrayList(activeSubtitleProxySessionUrls)
             activeSubtitleProxySessionUrls.clear()
             for (subProxyUrl in subUrls) {
@@ -2820,6 +2836,7 @@ class LibMpvPlaybackEngine(
         override fun stop() {
             val stopGen: Long
             synchronized(openGenerationLock) {
+                if (released.get() || slotPlayers[slotId] !== this) return
                 stopGen = openGeneration.incrementAndGet()
                 externalPrepGen = stopGen
                 loadedOpenGen = 0L
@@ -2878,6 +2895,7 @@ class LibMpvPlaybackEngine(
                 }
             }
             listeners.forEach {
+                if (slotPlayers[slotId] !== this || openGeneration.get() != stopGen) return
                 runCatching { it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.IDLE) }
                 runCatching { it.onPlaybackActivityChanged() }
             }

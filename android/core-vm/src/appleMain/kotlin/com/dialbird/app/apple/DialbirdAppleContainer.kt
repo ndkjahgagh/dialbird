@@ -724,7 +724,14 @@ class AppleDvrPlatform(
             val dao = dbProvider()?.recordingDao()
             val isSharedNas = item.sourceId == Recording.NAS_SHARED_SOURCE_ID
             var claimedPreviousStatus: String? = null
-            if (!forceRemoveRowOnly && !isSharedNas && dao != null) {
+            if (!isSharedNas && item.status == Recording.SCHEDULED) {
+                // A Companion refresh can advance the local row while the confirmation
+                // (including a list-only retry) is open. Keep its receipt intact.
+                if (dao?.claimScheduledCancellation(item.id) != 1) {
+                    return@withContext RecordingRemoveResult.BlockedActive
+                }
+                claimedPreviousStatus = Recording.SCHEDULED
+            } else if (!isSharedNas && dao != null) {
                 val existing = dao.find(item.id)
                 if (existing != null) {
                     if (existing.status == Recording.ACTIVE || existing.status == Recording.DELETING) {
@@ -824,9 +831,6 @@ class AppleDvrPlatform(
                     if (isSharedNas) {
                         dao?.deleteSharedIndexCacheRow(item.id)
                     } else {
-                        if (forceRemoveRowOnly) {
-                            dao?.transition(item.id, Recording.ACTIVE, Recording.FAILED, "Removed")
-                        }
                         val shouldDismiss = claimedPreviousStatus == Recording.SCHEDULED &&
                             item.endMs > Clock.System.now().toEpochMilliseconds()
                         if (shouldDismiss) {

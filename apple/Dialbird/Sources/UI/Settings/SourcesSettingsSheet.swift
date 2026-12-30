@@ -19,6 +19,13 @@ struct DispatcharrLogin {
 
     var hasCredentials: Bool { !xcUser.isEmpty || !apiUser.isEmpty || !token.isEmpty }
 
+    mutating func changeServer(from current: String, to updated: String) {
+        let builders = AppleModelBuilders.shared
+        if let base = builders.dispatcharrBase(url: current), builders.dispatcharrBase(url: updated) != base {
+            self = DispatcharrLogin()
+        }
+    }
+
     mutating func trim() {
         xcUser = xcUser.trimmingCharacters(in: .whitespacesAndNewlines)
         xcPassword = xcPassword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,6 +78,21 @@ struct PortalIdentity {
     }
 }
 
+// A submitted snapshot can finish saving after its editor has been discarded.
+// Keep the single-save guard until completion, without mutating a new draft.
+enum SourceEditorSave: Equatable {
+    case idle, saving, detached
+
+    mutating func discardDraft() {
+        if self == .saving { self = .detached }
+    }
+
+    mutating func finish() -> Bool {
+        defer { self = .idle }
+        return self == .saving
+    }
+}
+
 struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -106,7 +128,8 @@ struct SourcesManagerSheet: View {
     @State private var includeUnmatchedGroups = false
     @State private var includeSportsReplayVod = true
     @State private var saveError: String?
-    @State private var isSaving = false
+    @State private var submission = SourceEditorSave.idle
+    private var isSaving: Bool { submission != .idle }
     @State private var editorRequest: UInt64 = 0
     @State private var editingId: String?
     @State private var editingSource: PlaylistSourceEntity?
@@ -177,7 +200,7 @@ struct SourcesManagerSheet: View {
                                         beginEditing(src)
                                     }
                                     .buttonStyle(.bordered)
-                                    .disabled(restricted)
+                                    .disabled(restricted || submission == .saving)
                                     if src.enabled {
                                         Button(model.loc("common_sync_now")) {
                                             model.store.syncSingleSource(sourceId: src.id)
@@ -262,13 +285,7 @@ struct SourcesManagerSheet: View {
                             get: { urlField },
                             set: { updated in
                                 // Avoid reusing a stored login on a replacement server.
-                                if type == .dispatcharr, let previous = editingSecrets,
-                                   let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
-                                   AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
-                                   AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
-                                    dispatcharrLogin = DispatcharrLogin()
-                                }
-                                urlField = updated
+                                updateSourceUrl(updated)
                             }
                         )).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
@@ -348,7 +365,7 @@ struct SourcesManagerSheet: View {
                                     if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         name = srv.friendlyName.isEmpty ? "Dispatcharr" : srv.friendlyName
                                     }
-                                    urlField = srv.baseUrl
+                                    updateSourceUrl(srv.baseUrl)
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -533,7 +550,7 @@ struct SourcesManagerSheet: View {
                         }
                     }
                 }
-                .disabled(restricted)
+                .disabled(restricted || submission == .saving)
 
                 extraEpgSection
                     .disabled(restricted)
@@ -763,6 +780,11 @@ struct SourcesManagerSheet: View {
         }
     }
 
+    private func updateSourceUrl(_ updated: String) {
+        if type == .dispatcharr { dispatcharrLogin.changeServer(from: urlField, to: updated) }
+        urlField = updated
+    }
+
     private func beginEditing(_ src: PlaylistSourceEntity) {
         guard !model.sourceSettingsState.isMutationRestricted else { return }
         let sec = model.container.secretStore.getSecrets(sourceId: src.id)
@@ -826,11 +848,9 @@ struct SourcesManagerSheet: View {
     // Never convert cleared credentials into a saveable edit. A new edit reloads
     // the saved source and its secrets together. A submitted save owns its snapshot.
     private func invalidateSourceDraft() {
-        let pendingSave = isSaving
         groupRequest = nil
         pendingDelete = nil
         resetEditor()
-        isSaving = pendingSave
     }
 
     private func resetEditor() {
@@ -839,7 +859,7 @@ struct SourcesManagerSheet: View {
         editingSecrets = nil
         if type == .jellyfinLive { type = .xtream }
         saveError = nil
-        isSaving = false
+        submission.discardDraft()
         name = ""
         urlField = ""
         backupUrlField = ""
@@ -1058,11 +1078,11 @@ struct SourcesManagerSheet: View {
 
     private func persistSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets, filter: String) {
         guard !isSaving, !model.sourceSettingsState.isMutationRestricted else { return }
-        isSaving = true
+        submission = .saving
         model.store.saveSourceWithFilterAndSync(source: src, secrets: secrets, filterExpression: filter) { saved in
             let ok = dialbirdUnwrapBool(saved)
             Task { @MainActor in
-                isSaving = false
+                guard submission.finish() else { return }
                 if ok {
                     saveError = nil
                     resetEditor()

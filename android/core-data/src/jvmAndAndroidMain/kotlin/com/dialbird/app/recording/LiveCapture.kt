@@ -1527,7 +1527,8 @@ class LiveCapture(
                 // Sniff the bytes before publishing or counting either a map or a segment.
                 // HLS also supports fMP4, packed audio and captions, so do not require TS sync.
                 val prefix = response.peekBody(512L).bytes()
-                if (HttpRangeTransferEngine.isNonMediaPayloadPrefix(prefix, prefix.size)) {
+                // A whitespace-only prefix can hide a document beyond the bounded sniff window.
+                if (HttpRangeTransferEngine.isNonMediaPayloadPrefix(prefix, prefix.size, rejectBlank = true)) {
                     throw java.net.ProtocolException("Provider returned a document instead of HLS media")
                 }
                 BufferedOutputStream(tmp.outputStream(), STREAM_BUFFER_BYTES).use {

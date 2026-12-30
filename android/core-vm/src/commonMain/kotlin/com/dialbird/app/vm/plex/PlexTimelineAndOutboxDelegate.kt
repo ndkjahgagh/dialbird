@@ -457,6 +457,15 @@ internal class PlexTimelineAndOutboxDelegate(
         else -> item.durationMs.takeIf { it > 0L } ?: item.primaryPart?.durationMs ?: 0L
     }
 
+    // A stop without a Home user would be flushed as whichever account is configured later.
+    // Recheck at the write boundary, since the account can change during the network call.
+    private suspend fun canQueueStop(cfg: PlexConfig, plan: PlexPlaybackPlan): Boolean {
+        if (!cfg.isConfigured) return false
+        if (!plan.owner?.homeUserUuid.isNullOrBlank()) return true
+        val stored = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull() ?: return false
+        return !stored.isConfigured || isSamePlexIdentity(stored, cfg)
+    }
+
     suspend fun reportStoppedSafely(
         plexClient: PlexClient,
         cfg: PlexConfig,
@@ -480,11 +489,10 @@ internal class PlexTimelineAndOutboxDelegate(
             }
             val stored = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull()
             val stillCurrent = stored != null && isSamePlexIdentity(stored, cfg)
-            // A row without a Home user is later sent with whichever account is configured by then.
-            val canQueue = cfg.isConfigured &&
-                (stillCurrent || stored?.isConfigured != true || !plan.owner?.homeUserUuid.isNullOrBlank())
             suspend fun queue(markedWatched: Boolean = reachedThreshold) {
-                if (canQueue) queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner, plan.sessionIdentifier)
+                if (canQueueStop(cfg, plan)) {
+                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner, plan.sessionIdentifier)
+                }
             }
             val baseUrl = resolvedBaseUrl
             val token = if (capturedBase != null) plan.token else reportToken(cfg, plan.owner)
@@ -610,7 +618,7 @@ internal class PlexTimelineAndOutboxDelegate(
                     ctx.stopTranscodeSessionBestEffort(snapshot.client, snapshot.transcodeSession)
                 }
             }
-            if (needsCheckpoint && target != null) {
+            if (needsCheckpoint && target != null && canQueueStop(cfg, target.plan)) {
                 // The deadline may expire in the HTTP call or while waiting for the
                 // reporting mutex. Do not let either discard the final seek position.
                 val dur = stopDuration(target.plan, target.item)

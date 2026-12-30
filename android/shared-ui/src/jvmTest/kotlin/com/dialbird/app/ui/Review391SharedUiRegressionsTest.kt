@@ -12,6 +12,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -20,8 +21,11 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
@@ -38,12 +42,15 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.ui.vod.canResumeDetail
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
+import com.dialbird.app.data.ingest.GuideHealthStatus
+import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.i18n.ComposeTemplateFormatter
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.guide.TimelineChannelRowVirtualized
+import com.dialbird.app.ui.guide.GuideHealthBanner
 import com.dialbird.app.ui.settings.SourceEditorFormState
 import com.dialbird.app.ui.settings.SourceValidationOutcome
 import com.dialbird.app.ui.settings.validateHdHomeRunSourceInputs
@@ -52,6 +59,7 @@ import com.dialbird.app.ui.sports.GameReplaysTab
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.err_provider_requires_https
 import com.dialbird.shared.ui.generated.resources.source_hdhr_dispatcharr_hint
@@ -74,6 +82,49 @@ class Review391SharedUiRegressionsTest {
     private val keyboardInputMode = object : InputModeManager {
         override val inputMode: InputMode = InputMode.Keyboard
         override fun requestInputMode(inputMode: InputMode): Boolean = true
+    }
+
+    @Test
+    fun wrappedGuideHealthActionsStayReachableWithTheRemote() = runComposeUiTest {
+        var exits = 0
+        setContent {
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides true,
+                        LocalDensity provides Density(1f, 2f),
+                        LocalInputModeManager provides keyboardInputMode,
+                    ) {
+                        Box(Modifier.size(320.dp, 500.dp)) {
+                            GuideHealthBanner(
+                                health = GuideHealthSummary(
+                                    status = GuideHealthStatus.GUIDE_STALE,
+                                    hasPlaylistSyncError = true, errorSummary = "Sync failed",
+                                ),
+                                isSyncing = false, isTvDevice = true, activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                use24HourTime = true, primaryActionFocusRequester = null,
+                                onNavigateUp = { exits++; true }, onNavigateDown = { exits++; true },
+                                onSyncAll = {}, onRetryGuide = {}, onOpenSettings = {},
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        onNodeWithText("Sync failed").assertIsDisplayed()
+        val sync = onNode(hasText("Sync Now") and isFocusable())
+        val settings = onNode(hasText("Open settings") and isFocusable())
+        sync.requestFocus()
+        sync.assertIsFocused()
+        assertTrue(settings.fetchSemanticsNode().boundsInRoot.top >= sync.fetchSemanticsNode().boundsInRoot.bottom)
+        sync.performKeyInput { pressKey(Key.DirectionDown) }
+        runOnIdle { assertEquals(0, exits) }
+        settings.assertIsFocused()
+        settings.performKeyInput { pressKey(Key.DirectionUp) }
+        sync.assertIsFocused()
+        runOnIdle { assertEquals(0, exits) }
+        sync.performKeyInput { pressKey(Key.DirectionUp) }
+        runOnIdle { assertEquals(1, exits) }
     }
 
     @Test
@@ -269,6 +320,10 @@ class Review391SharedUiRegressionsTest {
                     }
                 }
                 waitForIdle()
+                val start = formatEpochClock(continued.startEpochSec, utc, true, Locale.ENGLISH)
+                val end = formatEpochClock(continued.endEpochSec, utc, true, Locale.ENGLISH)
+                // The clipped cell starts at 02:00. Its spoken range must still start at 01:00.
+                onNodeWithContentDescription("$start – $end", substring = true).assertIsDisplayed()
                 if (direction == LayoutDirection.Ltr) {
                     val expected = "\u200E◂\uFE0E\u00A0\u2068Earlier Broadcast\u2069"
                     onNodeWithText(expected, useUnmergedTree = true).assertIsDisplayed()

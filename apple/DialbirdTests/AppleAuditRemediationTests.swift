@@ -4,6 +4,14 @@ import DialbirdCore
 
 final class AppleAuditRemediationTests: XCTestCase {
 
+    @MainActor
+    func testGuideFocusCancelsPendingAndPlayingPreviewsOnlyWhenChangingChannels() {
+        XCTAssertTrue(LiveGuideView.shouldStopPreview(active: nil, requested: "A", focus: "B"))
+        XCTAssertTrue(LiveGuideView.shouldStopPreview(active: "A", requested: nil, focus: "B"))
+        XCTAssertFalse(LiveGuideView.shouldStopPreview(active: nil, requested: "A", focus: "A"))
+        XCTAssertFalse(LiveGuideView.shouldStopPreview(active: "A", requested: "A", focus: "A"))
+    }
+
     func testGuidePinsOnlyAtLeadingEdgeAndLeavesRoomForAiringActions() {
         func offset(_ origin: CGFloat, rtl: Bool = false, width: CGFloat = 320) -> CGFloat {
             GuideTimelineGeometry.channelPinOffset(

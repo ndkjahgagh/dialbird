@@ -123,6 +123,9 @@ interface DesktopDvrScheduler {
     /** Lists recording IDs currently registered in the OS scheduler (excluding logon recovery). */
     fun listScheduledRecordingIds(): Set<String> = emptySet()
 
+    /** A failed bulk query must not authorize overwriting uninspected registrations. */
+    fun registrationIdsForReconciliation(desired: Set<String>): Set<String> = listScheduledRecordingIds()
+
     /** P58: Directory where per-recording schedule hashes are persisted to skip unchanged OS task updates. */
     fun scheduleHashCacheDir(): File? = null
 
@@ -192,7 +195,7 @@ interface DesktopDvrScheduler {
         /** Optional `recordingId -> padded endEpochMs`, so re-created tasks get a window-sized run-time limit. */
         desiredEnds: Map<String, Long> = emptyMap(),
     ): SchedulerReconcileResult {
-        val existingIds = listScheduledRecordingIds()
+        val existingIds = registrationIdsForReconciliation(desiredSchedules.keys)
         val removed = ArrayList<String>()
         val updated = ArrayList<String>()
         val failed = ArrayList<String>()

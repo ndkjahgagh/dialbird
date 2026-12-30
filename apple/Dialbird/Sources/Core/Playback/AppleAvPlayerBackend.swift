@@ -171,9 +171,17 @@ extension ApplePlayerSlotHandle {
             return
         }
         teardownBackends(syncMain: false, preserveAvPlayerForReuse: true)
-        guard isCurrentGeneration(expectedGeneration) else { return }
         stateLock.lock()
+        guard openGeneration == expectedGeneration else {
+            stateLock.unlock()
+            return
+        }
         boundRenderView = renderView
+        // Route registration can suspend before the player is attached. Queue
+        // the resume now so a seek during that wait can replace it too.
+        if let startMs = config.startPositionMs?.int64Value, startMs > 0 {
+            pendingAvStartPositionMs = (expectedGeneration, startMs)
+        }
         stateLock.unlock()
 
         // H12: App-owned Companion / SMB loopback proxies already enforce token auth and TLS pinning;
@@ -399,27 +407,30 @@ extension ApplePlayerSlotHandle {
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         }
 
-        if let startMs = config.startPositionMs?.int64Value, startMs > 0 {
-            if item.status == .readyToPlay {
-                let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
-                beginSeek(generation: expectedGeneration)
-                player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                    Self.runOnMainAsync {
-                        guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
-                        self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
-                    }
-                }
-            } else {
-                // Defer initial seek until AVPlayerItem reaches .readyToPlay so HLS VOD assets never drop it.
-                stateLock.lock()
-                if openGeneration == expectedGeneration {
-                    pendingAvStartPositionMs = (expectedGeneration, startMs)
-                }
-                stateLock.unlock()
-                applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
-            }
+        if item.status == .readyToPlay, (config.startPositionMs?.int64Value ?? 0) > 0 {
+            startPendingAvSeek(expectedGeneration: expectedGeneration)
         } else {
             applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+        }
+    }
+
+    // Both immediate readiness and a later KVO notification consume the same target once.
+    private func startPendingAvSeek(expectedGeneration: UInt64) {
+        stateLock.lock()
+        guard openGeneration == expectedGeneration, let player = avPlayer,
+              let pending = pendingAvStartPositionMs, pending.generation == expectedGeneration else {
+            stateLock.unlock()
+            return
+        }
+        pendingAvStartPositionMs = nil
+        stateLock.unlock()
+        let target = CMTime(seconds: Double(pending.positionMs) / 1000.0, preferredTimescale: 1000)
+        beginSeek(generation: expectedGeneration)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Self.runOnMainAsync {
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+            }
         }
     }
 
@@ -503,12 +514,6 @@ extension ApplePlayerSlotHandle {
             stateLock.lock()
             let audio = selectedAudioOverride
             let subtitle = selectedSubtitleOverride
-            let pendingStartMs = (pendingAvStartPositionMs?.generation == expectedGeneration)
-                ? pendingAvStartPositionMs?.positionMs
-                : nil
-            if pendingAvStartPositionMs?.generation == expectedGeneration {
-                pendingAvStartPositionMs = nil
-            }
             stateLock.unlock()
             if let audio, audio == "no" || audio.hasPrefix("av:audio:") {
                 selectAvPlayerTrack(type: .audio, trackId: audio)
@@ -516,16 +521,7 @@ extension ApplePlayerSlotHandle {
             if let subtitle, subtitle == "no" || subtitle.hasPrefix("av:sub:") {
                 selectAvPlayerTrack(type: .text, trackId: subtitle)
             }
-            if let startMs = pendingStartMs, let player = currentAvPlayerRef() {
-                let target = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
-                beginSeek(generation: expectedGeneration)
-                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                    Self.runOnMainAsync {
-                        guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
-                        self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
-                    }
-                }
-            }
+            startPendingAvSeek(expectedGeneration: expectedGeneration)
             let control = currentAvPlayerRef()?.timeControlStatus
             let waiting = control == .waitingToPlayAtSpecifiedRate
             engine?.updateSlotPlaybackStatus(

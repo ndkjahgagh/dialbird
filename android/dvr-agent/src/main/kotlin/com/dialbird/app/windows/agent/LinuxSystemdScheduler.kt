@@ -224,7 +224,7 @@ class LinuxSystemdScheduler(
             if (id !in keep && WindowsTaskScheduler.isValidRecordingId(id) &&
                 ownsLegacyService(it) && !WindowsRecordingStorage.isRecordingLockHeld(paths, id) &&
                 !isServiceUnitActive(name)
-            ) deleteTask(name)
+            ) removeTriggerWithoutStoppingService(name)
         }
     }
 
@@ -465,7 +465,10 @@ class LinuxSystemdScheduler(
     override fun deleteOrphanedTrigger(recordingId: String): Boolean {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return false
         if (isRecordingActiveOrLocked(recordingId)) return false
-        val taskName = recordingTaskName(recordingId)
+        return removeTriggerWithoutStoppingService(recordingTaskName(recordingId))
+    }
+
+    private fun removeTriggerWithoutStoppingService(taskName: String): Boolean {
         val timerFile = timerUnitFile(taskName)
         val serviceFile = serviceUnitFile(taskName)
         val hadFiles = timerFile.exists() || serviceFile.exists()

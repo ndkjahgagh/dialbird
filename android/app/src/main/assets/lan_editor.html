@@ -467,6 +467,7 @@ function hydrateBackupSelect(sel){
 }
 // Keep only edited fields. Bulk edits and undo still update the rest of each row.
 var channelDrafts=new Map();
+var savingChannelId=null;
 var channelFields=['ct','cg','tvg','bk','fav','vis'];
 function readChannelFields(row){
   var values={};
@@ -481,19 +482,22 @@ function collectChannelDrafts(){
     if(!row.originalFields)return;
     var values=readChannelFields(row),draft={};
     channelFields.forEach(function(key){
-      if(values[key]!==row.originalFields[key])draft[key]=values[key];
+      // During a save the old value can itself be a new edit, even on another page.
+      if(row.dataset.id===savingChannelId||values[key]!==row.originalFields[key])draft[key]=values[key];
     });
     if(Object.keys(draft).length)channelDrafts.set(row.dataset.id,draft);
     else channelDrafts.delete(row.dataset.id);
   });
 }
+function settleChannelDraft(id,baseline){
+  var draft=channelDrafts.get(id);
+  if(!draft||!baseline)return;
+  Object.keys(draft).forEach(function(key){if(draft[key]===baseline[key])delete draft[key];});
+  if(!Object.keys(draft).length)channelDrafts.delete(id);
+}
 function renderChannels(savedId,submitted){
   collectChannelDrafts();
-  var saved=channelDrafts.get(savedId);
-  if(saved&&submitted){
-    Object.keys(saved).forEach(function(key){if(saved[key]===submitted[key])delete saved[key];});
-    if(!Object.keys(saved).length)channelDrafts.delete(savedId);
-  }
+  if(submitted)settleChannelDraft(savedId,submitted);
   var list=filteredChannels(),maxPg=Math.max(0,Math.ceil(list.length/PG_SIZE)-1);
   if(chPage>maxPg)chPage=maxPg;if(chPage<0)chPage=0;
   var slice=list.slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
@@ -547,7 +551,7 @@ async function saveChannelRow(btn){
     delete patch.backupChannelId;
     delete prev.backupChannelId;
   }
-  busy=true;btn.disabled=true;
+  busy=true;btn.disabled=true;savingChannelId=id;
   try{
     var oldCustomGroup=orig.customGroup||'';
     await api('/api/editor/channels','POST',{patches:[patch]});
@@ -555,9 +559,12 @@ async function saveChannelRow(btn){
     Object.assign(orig,patch);
     if(oldCustomGroup!==patch.customGroup){rebuildGroupsFromChannels();fillFilters();renderGroups();}
     renderChannels(id,submitted);renderDups();
+    savingChannelId=null;
     showStatus(true,T.savedPrefix+(orig.customTitle||orig.title));
-  }catch(e){showStatus(false,e.message||e);}
-  finally{busy=false;btn.disabled=false;}
+  }catch(e){
+    if(savingChannelId===id)settleChannelDraft(id,tr.originalFields);
+    showStatus(false,e.message||e);
+  }finally{savingChannelId=null;busy=false;btn.disabled=false;}
 }
 async function bulkHide(hideVal,btn){
   if(busy)return;

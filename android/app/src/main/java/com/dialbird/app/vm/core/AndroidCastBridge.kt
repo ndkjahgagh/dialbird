@@ -1206,6 +1206,9 @@ class AndroidCastBridge(
                         }
                     } else if (resolvedTarget is ActivePlaybackTarget.LiveChannel) {
                         confirmLiveCast(resolvedTarget, stampedRef)
+                    } else if (target is ActivePlaybackTarget.CatchupProgram) {
+                        // Loading can fail or be cancelled after a warning, connection or channel lookup.
+                        if (controller.activeCastTarget === resolvedTarget) ops.confirmCastHandoff(target)
                     } else if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
                         val durFallback = resolvedTarget.plan.partSpan?.totalMs?.takeIf { it > 0L }
                             ?: resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }

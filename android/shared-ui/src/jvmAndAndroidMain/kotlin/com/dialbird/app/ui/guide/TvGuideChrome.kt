@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -57,6 +58,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -798,12 +801,20 @@ internal fun GuideHealthBanner(
             }
         }
         val actions: @Composable () -> Unit = {
+            val syncFocus = primaryActionFocusRequester ?: remember { FocusRequester() }
+            val settingsFocus = remember { FocusRequester() }
+            val wrapped = remember(health.status, health.hasPlaylistSyncError) { mutableStateOf(false) }
+            val settingsFocused = remember(health.status, health.hasPlaylistSyncError) { mutableStateOf(false) }
             FlowRow(
                 modifier = Modifier
                     .focusGroup()
                     .onPreviewKeyEvent { ev ->
                         if (!isTvDevice || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        // Move between wrapped rows before leaving the banner.
+                        val twoRows = !isSyncing && wrapped.value
                         when {
+                            twoRows && settingsFocused.value && ev.isDpadUpKey() -> syncFocus.requestFocus()
+                            twoRows && !settingsFocused.value && ev.isDpadDownKey() -> settingsFocus.requestFocus()
                             ev.isDpadUpKey() -> onNavigateUp()
                             ev.isDpadDownKey() -> onNavigateDown()
                             else -> false
@@ -826,12 +837,14 @@ internal fun GuideHealthBanner(
                             selected = true,
                             accentTint = DialbirdGold,
                             enabled = !isSyncing,
-                            focusRequester = if (!isSyncing) primaryActionFocusRequester else null,
+                            focusRequester = if (!isSyncing) syncFocus else null,
                             onClick = onSyncAll,
                         )
                         DialbirdActionPill(
                             label = stringResource(Res.string.guide_health_settings_btn),
-                            focusRequester = if (isSyncing) primaryActionFocusRequester else null,
+                            modifier = Modifier.onPlaced { wrapped.value = it.positionInParent().y > 0f },
+                            onPillFocusChanged = { settingsFocused.value = it },
+                            focusRequester = if (isSyncing) primaryActionFocusRequester else settingsFocus,
                             onClick = onOpenSettings,
                         )
                     } else {

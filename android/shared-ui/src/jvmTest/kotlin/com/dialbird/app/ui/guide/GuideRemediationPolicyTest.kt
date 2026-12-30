@@ -202,6 +202,54 @@ class GuideRemediationPolicyTest {
     }
 
     @Test
+    fun serverPaddingDoesNotTransferControlsToTheNextSameTitleAiring() {
+        val ch = channel()
+        val first = program("News", nowSec, nowSec + 1_800L)
+        val second = program(first.title, first.endEpochSec, nowSec + 3_600L)
+        val server = DispatcharrServerRecording(
+            id = 9L, channelId = 7, channelName = ch.title, sourceId = ch.sourceId,
+            title = first.title, startEpochSec = first.startEpochSec, endEpochSec = second.endEpochSec,
+            status = DispatcharrRecordingStatus.SCHEDULED,
+        )
+        val third = program(first.title, second.endEpochSec, nowSec + 5_400L)
+        for (status in listOf(DispatcharrRecordingStatus.SCHEDULED, DispatcharrRecordingStatus.RECORDING)) {
+            for (pre in listOf(0L, 300L)) {
+                for (post in listOf(1_800L, 3_600L)) {
+                    val row = server.copy(
+                        status = status, startEpochSec = first.startEpochSec - pre, endEpochSec = first.endEpochSec + post,
+                    )
+                    assertEquals(row, findGuideRecording(ch, first, emptyList(), listOf(row))?.server)
+                    assertNull(findGuideRecording(ch, second, emptyList(), listOf(row)))
+                    assertNull(findGuideRecording(ch, third, emptyList(), listOf(row)))
+                }
+            }
+        }
+        val short = first.copy(endEpochSec = nowSec + 300L)
+        val next = second.copy(startEpochSec = nowSec + 300L, endEpochSec = nowSec + 600L)
+        val ambiguous = server.copy(endEpochSec = next.endEpochSec)
+        assertNull(findGuideRecording(ch, short, emptyList(), listOf(ambiguous)))
+        assertNull(findGuideRecording(ch, next, emptyList(), listOf(ambiguous)))
+    }
+
+    @Test
+    fun liveDispatcharrBookingClampedToNowStillOffersRecordingControls() {
+        val ch = channel()
+        val live = program("Evening game", nowSec - 2_400L, nowSec + 1_200L)
+        val server = DispatcharrServerRecording(
+            id = 9L, channelId = 7, channelName = ch.title, sourceId = ch.sourceId,
+            title = live.title, startEpochSec = nowSec - 10, endEpochSec = live.endEpochSec,
+            status = DispatcharrRecordingStatus.RECORDING,
+        )
+        for (row in listOf(server, server.copy(endEpochSec = live.endEpochSec + 1_800L))) {
+            val plan = resolveGuideProgramActionPlan(ch, live, nowSec, emptyList(), dispatcharrRecordings = listOf(row))
+            assertEquals(row, plan.recordingMatch?.server)
+            assertTrue(plan.actions.none { it.kind == GuideProgramActionKind.RECORD_PROGRAM })
+            assertNull(findGuideRecording(ch, live.copy(title = "Other"), emptyList(), listOf(row)))
+        }
+        assertNull(findGuideRecording(ch, live, emptyList(), listOf(server.copy(status = DispatcharrRecordingStatus.SCHEDULED))))
+    }
+
+    @Test
     fun emptyFutureAndPastWindowsNeverDisplayLiveBroadcast() {
         val ch = channel()
         val futureCells = buildTimelineCells(

@@ -517,11 +517,16 @@ internal class LocalDvrDelegate(
     private suspend fun deleteRecordingProgressAllProfiles(recordingId: String) {
         val itemKey = PlaybackProgressEntity.buildKey("recording", recordingId)
         val deletedRows = ctx.db.runInWriteTransaction {
+            // Cancellation or a list-only removal can retain the playable part of a recording.
+            // Keep its progress (and avoid syncing a deletion) in the same database snapshot.
+            if (ctx.db.recordingDao().find(recordingId)?.status == Recording.PARTIAL) {
+                return@runInWriteTransaction null
+            }
             val dao = ctx.db.playbackProgressDao()
             val existing = dao.getAllAcrossProfiles().filter { it.itemKey == itemKey }
             dao.deleteByKeyAllProfiles(itemKey)
             existing
-        }
+        } ?: return
         val activeProfileId = ctx.ui.value.activeProfile.id
         var recordedActive = false
         for (row in deletedRows) {

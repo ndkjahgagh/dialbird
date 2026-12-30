@@ -144,6 +144,7 @@ class MultiViewController(
     private val autoFillGen = VmAtomicLong(0L)
     @Volatile private var cachedSportsEligibility: Pair<Long, Set<String>>? = null
     private val tileHydrateJobs = HashMap<Int, Job>()
+    private val pickerJobs = HashMap<Int, Job>()
     private val flippedUrlsByTile = HashMap<Int, String>()
     private val tileDnsCursors = HashMap<Int, TileDnsCursor>()
     private val tileUsedFormatHintChannel = HashMap<Int, String>()
@@ -371,6 +372,7 @@ class MultiViewController(
         multiViewHydrateGen.incrementAndGet()
         tileHydrateJobs.values.forEach { it.cancel() }
         tileHydrateJobs.clear()
+        pickerJobs.clear()
     }
 
     fun cancelHydrate() {
@@ -408,6 +410,7 @@ class MultiViewController(
         jobs: HashMap<Int, Job>,
         tileIndex: Int,
         channel: ChannelEntity,
+        fromPicker: Boolean = false,
         onResult: (allowed: Boolean) -> Unit,
     ) {
         jobs.remove(tileIndex)?.cancel()
@@ -426,6 +429,7 @@ class MultiViewController(
             }
         }
         jobs[tileIndex] = job
+        if (fromPicker) pickerJobs[tileIndex] = job
         job.start()
     }
 
@@ -1630,7 +1634,7 @@ class MultiViewController(
         if (newChannel.streamRef.isEmpty()) {
             val expectedGen = multiViewHydrateGen.get()
             tileHydrateJobs.remove(tileIndex)?.cancel()
-            tileHydrateJobs[tileIndex] = scope.launch {
+            val lookup = scope.launch(start = CoroutineStart.LAZY) {
                 val hydrated = com.dialbird.app.data.config.runSuspendCatching {
                     withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
                 }.getOrNull() ?: run {
@@ -1647,6 +1651,9 @@ class MultiViewController(
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
                 addOrSwapTile(tileIndex, hydrated, onAccepted)
             }
+            tileHydrateJobs[tileIndex] = lookup
+            if (onAccepted != null) pickerJobs[tileIndex] = lookup
+            lookup.start()
             return
         }
         val budget = state.multiViewBudget
@@ -1665,23 +1672,20 @@ class MultiViewController(
             toasts.showToast(strings.str(VmStringKey.SPORTS_MULTIVIEW_FULL))
             return
         }
-        val requested = curTiles + newChannel
-        if (curTiles.isNotEmpty()) {
-            val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
-            val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
-            val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
-                requestedChannels = requested,
-                allEnabledChannels = state.allEnabledChannels,
-                peerAllowed = peerAllowedPredicate(state, allows),
-                sourcesById = sourcesById,
-                maxTiles = maxTiles,
-                accountBySource = budget.accountBySource,
-            )
-            if (assigned.size <= curTiles.size) {
-                toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
-                return
-            }
+        // Adding a tile has the same account constraints as replacing one, including
+        // recorder leases acquired before the corresponding database update arrives.
+        val resolved = tileSwapCandidates(state, curTiles.size, listOf(newChannel), allowSubstitution = true)
+            .firstOrNull()
+        if (resolved == null) {
+            toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
+            return
         }
+        if (resolved.streamRef.isEmpty()) {
+            // A fallback can itself be a lightweight row. Keep its lookup cancellable by the picker.
+            addOrSwapTile(tileIndex, resolved, onAccepted)
+            return
+        }
+        val requested = curTiles + resolved
         fun accepted() {
             if (ui.value.multiView.tileChannels.size > curTiles.size) {
                 if (onAccepted != null) focusMultiViewTile(curTiles.size)
@@ -1710,7 +1714,7 @@ class MultiViewController(
         tileHydrateJobs.remove(tileIndex)?.cancel()
         if (newChannel.streamRef.isEmpty()) {
             val expectedGen = multiViewHydrateGen.get()
-            tileHydrateJobs[tileIndex] = scope.launch {
+            val lookup = scope.launch(start = CoroutineStart.LAZY) {
                 val hydrated = try {
                     withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
                 } catch (c: kotlinx.coroutines.CancellationException) {
@@ -1731,6 +1735,9 @@ class MultiViewController(
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
                 swapTile(tileIndex, hydrated, null, onAccepted)
             }
+            tileHydrateJobs[tileIndex] = lookup
+            if (onAccepted != null) pickerJobs[tileIndex] = lookup
+            lookup.start()
             return
         }
         val cur = state.multiView.tileChannels
@@ -1745,8 +1752,12 @@ class MultiViewController(
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
             return
         }
+        if (resolvedChannel.streamRef.isEmpty()) {
+            swapTile(tileIndex, resolvedChannel, null, onAccepted)
+            return
+        }
         if (state.effectiveParentRules.restricted && resolvedChannel.channelId != clearedChannelId) {
-            launchBroadcastCheck(tileHydrateJobs, tileIndex, resolvedChannel) { allowed ->
+            launchBroadcastCheck(tileHydrateJobs, tileIndex, resolvedChannel, fromPicker = onAccepted != null) { allowed ->
                 if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId, onAccepted)
                 else if (canPlayTiles(ui.value)) toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
             }
@@ -1787,7 +1798,7 @@ class MultiViewController(
         // Cross-check live StreamCapacity.device leases per account (catches recordings/catch-up transfers whose
         // lease is already active before Room emits status == ACTIVE) via read-only accountUsage so external leases
         // hitting global DEVICE_LIMIT never poison per-account availability for 1-for-1 tile swaps.
-        val currentSlot = playerPool.getSlot(tileIndex)
+        val currentSlot = if (tileIndex in cur.indices) playerPool.getSlot(tileIndex) else null
         val currentTileOwnsLease = currentSlot != null && StreamCapacity.device.owns(currentSlot.capacityOwner)
         val currentTileAccount = if (currentTileOwnsLease) accountFor(cur[tileIndex].sourceId) else null
         val checkedAccounts = HashSet<String>()
@@ -2028,7 +2039,9 @@ class MultiViewController(
     }
 
     fun cancelTilePick(slotIndex: Int) {
-        tileHydrateJobs.remove(slotIndex)?.cancel()
+        val pending = pickerJobs.remove(slotIndex) ?: return
+        if (tileHydrateJobs[slotIndex] === pending) tileHydrateJobs.remove(slotIndex)
+        pending.cancel()
     }
 
     private fun failMultiViewTileUnavailable(

@@ -44,6 +44,7 @@ internal suspend fun findSavedVodItem(
     while (true) {
         currentCoroutineContext().ensureActive()
         val result = loadPage(page)
+        currentCoroutineContext().ensureActive()
         result.items.firstOrNull {
             it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
         }?.let { return it }

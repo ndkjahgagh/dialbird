@@ -69,7 +69,8 @@ class AuditDesktopPlayer {
         mpv.deliver(LibMpvNative.MPV_EVENT_FILE_LOADED)
     }
     @Test fun slotReplacedDuringTeardown() = runBlocking {
-        engine.acquireSlot(0).open(req, cfg)
+        val original = engine.acquireSlot(0)
+        original.open(req, cfg)
         block = true
         val old = launch(Dispatchers.IO) { engine.releaseSlot(0) }
         try {
@@ -79,9 +80,61 @@ class AuditDesktopPlayer {
             check(engine.slots.value[0]?.channelId == "two")
         } finally { releaseDestroy.countDown() }
         old.join()
+        val statuses = CopyOnWriteArrayList<SlotPlaybackStatus>()
+        engine.addListener(object : PlaybackEngineListener {
+            override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
+                statuses += status
+            }
+        })
+        original.stop()
+        assertFalse("A retired handle reported its replacement idle", SlotPlaybackStatus.IDLE in statuses)
         assertTrue(engine.hasSlot(0))
         assertEquals("two", engine.slots.value[0]?.channelId)
     }
+
+    @Test fun globalReleaseDoesNotResetTheNewOwnersDisplayOrPlaybackProxy() = runBlocking {
+        engine.acquireSlot(0).open(req, cfg)
+        block = true
+        val old = launch(Dispatchers.IO) { engine.releaseAll() }
+        val replacementProxy = try {
+            check(enteringDestroy.await(5, TimeUnit.SECONDS))
+            startHdr()
+            engine.sharedOrOwnedPlaybackProxy()
+        } finally {
+            releaseDestroy.countDown()
+        }
+        old.join()
+        check(controller.awaitPendingAsyncForTest())
+        assertTrue("An old releaseAll restored the replacement's HDR", backend.hdr)
+        assertSame(replacementProxy, engine.sharedOrOwnedPlaybackProxy())
+    }
+
+    @Test fun reopenRestoresTheSelectedLanguageWhenSidecarsHaveIdenticalLabels() = checkSidecars(false)
+    @Test fun reopenMatchesTheFileWhenSidecarsHaveTheSameLabelAndLanguage() = checkSidecars(true)
+
+    private fun checkSidecars(matchFile: Boolean) = runBlocking {
+        fun sidecar(lang: String, default: Boolean): ExternalSubtitleConfig {
+            val file = File(paths.recordingsDir, "track-$default.srt").apply { writeText("1") }
+            return ExternalSubtitleConfig(file.absolutePath, "application/x-subrip", lang, "Subtitles", default)
+        }
+        val slot = engine.acquireSlot(0)
+        val wanted = sidecar("es", false)
+        slot.open(req, cfg.copy(externalSubtitles = listOf(sidecar(if (matchFile) "es" else "en", true), wanted)))
+        loadEvents()
+        untilDone { commands.count { it.first() == "sub-add" } == 2 }
+        mpv.strings["track-list"] = """[{"type":"sub","id":7,"title":"Subtitles","lang":"spa","external":true,"selected":true}]"""
+        if (matchFile) mpv.strings["track-list/0/external-filename"] = wanted.url
+        slot.selectTrack(TrackType.TEXT, "7")
+        untilDone { engine.slots.value[0]?.subtitleTracks?.singleOrNull()?.isSelected == true }
+        commands.clear()
+        engine.detachNativeWindow(0)
+        untilDone { mpv.loads.size == 2 }
+        loadEvents()
+        untilDone { commands.count { it.first() == "sub-add" } == 2 }
+        val selected = commands.filter { it.first() == "sub-add" && it[2] == "select" }
+        assertEquals(listOf(wanted.url), selected.map { it[1] })
+    }
+
     @Test fun reopenRespectsSubtitlesOff() = runBlocking {
         val srt = File(paths.recordingsDir, "test.srt").apply { writeText("1") }
         val ext = ExternalSubtitleConfig(srt.absolutePath, "application/x-subrip", isDefault = true)
@@ -146,5 +199,19 @@ class AuditDesktopPlayer {
         check(controller.awaitPendingAsyncForTest())
         check(engine.slots.value[0]?.audioTracks?.single()?.isSelected == true)
         assertFalse("HDR remained enabled on an audio-only channel", backend.hdr)
+    }
+
+    @Test fun videoMetadataArrivingBeforeTheVideoTrackDoesNotSuppressHdr() = runBlocking {
+        engine.acquireSlot(0).open(req, cfg)
+        mpv.strings["track-list"] = """[{"type":"audio","selected":true,"id":1}]"""
+        loadEvents()
+        mpv.strings["video-params/gamma"] = "pq"
+        mpv.deliver(LibMpvNative.MPV_EVENT_VIDEO_RECONFIG)
+        check(controller.awaitPendingAsyncForTest())
+        assertFalse(backend.hdr)
+        mpv.strings["track-list"] = """[{"type":"video","selected":true,"id":1}]"""
+        mpv.deliverIntProperty("track-list/count", 1)
+        check(controller.awaitPendingAsyncForTest())
+        assertTrue("A suppressed HDR observation was cached as delivered", backend.hdr)
     }
 }

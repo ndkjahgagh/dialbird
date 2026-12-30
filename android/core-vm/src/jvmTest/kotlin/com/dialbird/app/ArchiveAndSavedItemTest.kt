@@ -6,6 +6,8 @@ import com.dialbird.app.vm.findSavedVodItem
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategoryPageResult
 import com.dialbird.app.vod.VodKind
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -41,6 +43,20 @@ class ArchiveAndSavedItemTest {
         assertEquals("day", select(end + 86_400L))
         assertEquals("week", select(end + 86_401L))
         assertNull(select(end + 7 * 86_400L + 1))
+    }
+
+    @Test fun cancelledPageLookupCannotPublishAStaleMatch() = runBlocking {
+        var published: VodCatalogItem? = null
+        val lookup = launch {
+            published = findSavedVodItem("portal", "2", VodKind.MOVIE) {
+                // A cached response may return normally despite cancellation during the lookup.
+                cancel()
+                val item = VodCatalogItem("2", "portal", VodKind.MOVIE, "Film", "*", "")
+                VodCategoryPageResult(listOf(item), hasMore = false)
+            }
+        }
+        lookup.join()
+        assertNull(published)
     }
 
     @Test fun savedStalkerSearchFollowsPagesAndStopsOnRepeats() = runBlocking {

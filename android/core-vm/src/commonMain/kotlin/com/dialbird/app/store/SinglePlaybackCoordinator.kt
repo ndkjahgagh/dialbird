@@ -451,6 +451,8 @@ internal class SinglePlaybackCoordinator(
             ensureActive()
             if (openSlot0Gen.get() != gen) return@launchKeyed
             slot0AwaitingOpen = false
+            // Some backends become ready synchronously during open.
+            confirmLiveHandoffIfReady()
             nonLiveFinished = false
             soughtAfterEndMs = null
             leftLiveEdge = false
@@ -740,6 +742,7 @@ internal class SinglePlaybackCoordinator(
                     val gen = store.slotState0Internal()?.prepGen ?: -1L
                     restartStallWatchdog(gen)
                 } else if (status == SlotPlaybackStatus.READY) {
+                    confirmLiveHandoffIfReady()
                     store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
                     store.setPlayerEngineUnavailable(false)
                     maybeRestoreSavedVodTracksAndRefresh(0)
@@ -1790,9 +1793,10 @@ internal class SinglePlaybackCoordinator(
         originTeamKey: String? = null,
         startOver: Boolean = false,
         overrideStartPositionMs: Long = PlaybackConstants.TIME_UNSET,
+        handoff: com.dialbird.app.data.config.LiveHandoffBookmark? = null,
     ) {
         fun open(rated: EpgProgramEntity) =
-            openCheckedCatchupProgram(channel, rated, gameId, originTeamKey, startOver, overrideStartPositionMs)
+            openCheckedCatchupProgram(channel, rated, gameId, originTeamKey, startOver, overrideStartPositionMs, handoff)
         val rules = store.uiStateHolder.value.effectiveParentRules
         // Placeholder and resumed programmes have no rating of their own. Look it up while unlocked too, so
         // that a later relock can judge what is playing.
@@ -1810,6 +1814,7 @@ internal class SinglePlaybackCoordinator(
         originTeamKey: String?,
         startOver: Boolean,
         overrideStartPositionMs: Long,
+        handoff: com.dialbird.app.data.config.LiveHandoffBookmark?,
     ) {
         if (store.uiStateHolder.value.sources.none { it.enabled && it.id == channel.sourceId }) {
             return store.showToast(store.str(VmStringKey.ERR_SOURCE_DISABLED))
@@ -1857,7 +1862,9 @@ internal class SinglePlaybackCoordinator(
             manualStartEpochSec = if (syntheticAvailable && program.endEpochSec <= program.startEpochSec) program.providerStartEpochSec() else 0L,
             manualDurationMinutes = if (syntheticAvailable && program.endEpochSec <= program.startEpochSec) 60 else 0,
         )
+        pendingCastHandoff = handoff?.let { catchupTarget to it }
         if (tryRouteToCast(catchupTarget, resumePosMs)) return
+        pendingCastHandoff = null
 
         val displayTitle = store.catalogProjection.resolveDisplayChannelTitle(channel, store.uiStateHolder.value)
         beginLocalTargetTransition(
@@ -1895,6 +1902,7 @@ internal class SinglePlaybackCoordinator(
                 ),
             )
         }
+        pendingLiveHandoff = handoff?.let { singlePlayerTargetSeq to it }
         if (nextCatchup == null && !catchupTarget.isManualArchive && program.endEpochSec < nowCatchupEpochSec) {
             val targetSeq = singlePlayerTargetSeq
             store.jobs.launchKeyed(store.parentScope, "nextCatchupWindow", store.mainImmediate) {
@@ -3420,9 +3428,36 @@ internal class SinglePlaybackCoordinator(
                 title = bookmark.programTitle,
             ).withDisplayOffsetSeconds(displayOffsetSec)
         if (!canOfferCatchup(ch, prog, store.storePlatform.currentTimeMs() / 1000L)) return false
-        openCatchupProgram(ch, prog, startOver = false, overrideStartPositionMs = bookmark.resumePositionMs)
-        liveHandoffStore.clear(st.activeProfile.id)
+        openCatchupProgram(ch, prog, overrideStartPositionMs = bookmark.resumePositionMs, handoff = bookmark)
         return true
+    }
+
+    // Rating, channel hydration and archive resolution can all reject an otherwise eligible bookmark.
+    private var pendingLiveHandoff: Pair<Long, com.dialbird.app.data.config.LiveHandoffBookmark>? = null
+
+    private var pendingCastHandoff: Pair<ActivePlaybackTarget.CatchupProgram, com.dialbird.app.data.config.LiveHandoffBookmark>? = null
+
+    fun confirmCastHandoff(request: ActivePlaybackTarget.CatchupProgram) {
+        val (pending, bookmark) = pendingCastHandoff ?: return
+        if (request !== pending) return
+        pendingCastHandoff = null
+        consumeLiveHandoff(bookmark)
+    }
+
+    private fun confirmLiveHandoffIfReady() {
+        val (sequence, bookmark) = pendingLiveHandoff ?: return
+        if (sequence != singlePlayerTargetSeq || slot0AwaitingOpen) return
+        val slot = store.slotState0Internal() ?: return
+        if (slot.status != SlotPlaybackStatus.READY || slot.isLive || slot.channelId != bookmark.channelId) return
+        pendingLiveHandoff = null
+        consumeLiveHandoff(bookmark)
+    }
+
+    private fun consumeLiveHandoff(bookmark: com.dialbird.app.data.config.LiveHandoffBookmark) {
+        if (store.uiStateHolder.value.activeProfile.id != bookmark.profileId) return
+        if (liveHandoffStore.loadFresh(bookmark.profileId, store.storePlatform.currentTimeMs() / 1000L) == bookmark) {
+            liveHandoffStore.clear(bookmark.profileId)
+        }
     }
 
     fun dismissLiveHandoff() {

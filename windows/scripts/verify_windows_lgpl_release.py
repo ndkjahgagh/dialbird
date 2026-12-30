@@ -756,9 +756,18 @@ def verify_materials(
     return offer
 
 
-def verify_package_paths(inputs, outputs):
+def verify_package_paths(inputs, outputs, staging=()):
     """Compare names and file identity, including junctions, short names and hard links."""
     checked = list(inputs)
+    for reserved in staging:
+        # A caller's sole source archive can otherwise disappear when a previous
+        # app image or MSIX layout is cleaned, before publication even starts.
+        root = str(reserved.resolve()).casefold()
+        for path in (*checked, *outputs):
+            resolved = path.resolve()
+            if (any(str(p).casefold() == root for p in (resolved, *resolved.parents))
+                    or (reserved.exists() and path.exists() and reserved.samefile(path))):
+                raise ValueError(f"Package path {path} overlaps staging at {reserved}. Use distinct paths.")
     for output in outputs:
         canonical = str(output.resolve()).casefold()
         for path in checked:
@@ -774,6 +783,8 @@ def build_parser():
                         help="Check a package destination for conflicts before staging")
     parser.add_argument("--package-input", action="append", type=Path, default=[],
                         help="Input file that package destinations must preserve")
+    parser.add_argument("--package-staging", action="append", type=Path, default=[],
+                        help="File or directory replaced during package staging")
     parser.add_argument("--verify-local", action="store_true", help="Run Windows LGPL inventory/notices/DLL preflight")
     parser.add_argument(
         "--verify-materials",
@@ -800,7 +811,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.package_output:
         try:
-            verify_package_paths(args.package_input, args.package_output)
+            verify_package_paths(args.package_input, args.package_output, args.package_staging)
         except (OSError, RuntimeError, ValueError) as error:
             parser.exit(1, f"Unsafe Windows packaging paths: {error}\n")
         if not args.verify_local and args.verify_materials is None:

@@ -1627,7 +1627,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let generation = openGeneration
         let activeBackend = backend
         let lifecycle = mpvLifecycle
-        if activeBackend == .avPlayer, pendingAvStartPositionMs?.generation == generation {
+        if activeBackend != .mpv, pendingAvStartPositionMs?.generation == generation {
             // Readiness consumes this once and restores the latest play/pause intent.
             // Zero is a valid replacement when the viewer scrubs to the beginning.
             pendingAvStartPositionMs = (generation, max(0, positionMs))

@@ -14,10 +14,11 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let engine = ApplePlaybackEngine()
         defer { engine.releaseSlot(slotId: 0) }
         let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
-        slot.backend = .avPlayer
+        slot.backend = .none // The playback proxy is still registering.
         slot.pendingAvStartPositionMs = (slot.openGeneration, 92_000)
         slot.seekTo(positionMs: 107_000)
         XCTAssertEqual(slot.pendingAvStartPositionMs?.positionMs, 107_000)
+        slot.backend = .avPlayer
         slot.seekTo(positionMs: 0)
         XCTAssertEqual(slot.pendingAvStartPositionMs?.generation, slot.openGeneration)
         XCTAssertEqual(slot.pendingAvStartPositionMs?.positionMs, 0)
@@ -1898,6 +1899,18 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(last.duration, 170_000)
     }
 
+    func testDiscardedSourceSaveCannotResetTheNextEditor() {
+        var submission = SourceEditorSave.saving
+        submission.discardDraft()
+        submission.discardDraft()
+        XCTAssertEqual(submission, .detached)
+        XCTAssertFalse(submission.finish())
+        XCTAssertEqual(submission, .idle)
+        submission = .saving
+        XCTAssertTrue(submission.finish())
+        XCTAssertEqual(submission, .idle)
+    }
+
     func testDispatcharrEditorKeepsXcAndApiIndependent() {
         let fixture = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: "", epgUrl: "", xtreamBaseUrl: "", xtreamBackupBaseUrl: "",
@@ -1917,6 +1930,13 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(login.apiPassword, "api-fixture")
         XCTAssertEqual(login.token, "token-fixture")
         XCTAssertFalse(DispatcharrLogin().hasCredentials)
+        var discovered = DispatcharrLogin(fixture)
+        discovered.changeServer(from: fixture.dispatcharrUrl, to: "https://tv.invalid/output/m3u/main/")
+        XCTAssertTrue(discovered.hasCredentials)
+        discovered.changeServer(from: fixture.dispatcharrUrl, to: "https://other.invalid")
+        XCTAssertFalse(discovered.hasCredentials)
+        XCTAssertEqual(discovered.apiPassword, "")
+        XCTAssertEqual(discovered.xcPassword, "")
     }
 
     func testPortalIdentityIsKeptByTheSourceEditor() {

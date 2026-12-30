@@ -532,6 +532,9 @@ class PeriodicSyncWorker(
                         startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
                         effectiveGuideIds = autoDvrEffectiveGuideIds,
                     )
+                    // The evaluator isolates individual booking failures. Do not checkpoint
+                    // a partial pass. The next attempt excludes rows already committed.
+                    check(evalResult.failedCount == 0) { "Auto-DVR submission failed" }
                     if (evalResult.scheduledCount > 0) autoDvrScheduled = true
                 }
             }
