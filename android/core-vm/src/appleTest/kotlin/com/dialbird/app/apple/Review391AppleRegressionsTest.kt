@@ -6,6 +6,9 @@ import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.player.PlaybackEnginePreference
+import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.vm.ReminderController
@@ -42,6 +45,36 @@ import platform.Foundation.NSTemporaryDirectory
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class Review391AppleRegressionsTest {
+
+    @Test
+    fun dolbyVisionRequiresBothTheCurrentDisplayAndAnEligibleDecoderOnPhoneAndTv() {
+        for (isTv in listOf(false, true)) {
+            var display = true
+            var config: PlayerEngineConfig? = null
+            val host = AppleStorePlatformHost(
+                prefs = AppleUserDefaultsPreferencesStore(),
+                isTvDeviceFlag = isTv,
+                appVersion = "test",
+                supportsPip = false,
+                dolbyVisionAvailable = { appleDolbyVisionAvailable(config) { display } },
+            )
+            fun supported() = host.deviceCapabilities().supportsDolbyVisionDisplay
+
+            assertFalse(supported())
+            val hardware = PlayerEngineConfig()
+            config = hardware
+            assertTrue(supported())
+            display = false
+            assertFalse(supported())
+            display = true
+            config = hardware.copy(playbackEnginePreference = PlaybackEnginePreference.COMPATIBILITY)
+            assertFalse(supported())
+            config = hardware.copy(videoDecoderMode = VideoDecoderMode.SOFTWARE)
+            assertFalse(supported())
+            config = hardware.copy(playbackEnginePreference = PlaybackEnginePreference.PRIMARY)
+            assertTrue(supported())
+        }
+    }
 
     @OptIn(ExperimentalForeignApi::class)
     @Test

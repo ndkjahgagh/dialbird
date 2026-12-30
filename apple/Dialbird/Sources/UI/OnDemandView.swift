@@ -690,7 +690,7 @@ struct OnDemandView: View {
                                 vodPosterCard(
                                     title: item.name,
                                     subtitle: jellyfinPosterSubtitle(item),
-                                    imageUrl: jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl, hideSpoilers: st.hideUnstartedEpisodeSpoilers),
+                                    imageUrl: Self.jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl, hideSpoilers: st.hideUnstartedEpisodeSpoilers),
                                     ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
                             }
@@ -732,7 +732,7 @@ struct OnDemandView: View {
         return out
     }
 
-    private func jellyfinPosterUrl(for item: JellyfinItem, serverUrl: String, hideSpoilers: Bool) -> String {
+    static func jellyfinPosterUrl(for item: JellyfinItem, serverUrl: String, hideSpoilers: Bool) -> String {
         guard let image = item.posterImage(hideSpoilers: hideSpoilers) else { return "" }
         return JellyfinClient.Companion.shared.buildItemImageUrl(
             serverUrl: serverUrl,
@@ -1036,7 +1036,7 @@ struct OnDemandView: View {
                         Button {
                             _ = model.store.toggleJellyfinWatchlist(
                                 item: item,
-                                posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl, hideSpoilers: true)
+                                posterUrl: Self.jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl, hideSpoilers: true)
                             )
                         } label: {
                             Label(

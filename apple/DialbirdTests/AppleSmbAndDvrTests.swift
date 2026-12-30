@@ -839,6 +839,10 @@ final class AppleSmbAndDvrTests: XCTestCase {
             return url
         }
         let firstLoopUrl = try registeredPartZero()
+        var stalePairing = record
+        stalePairing.bearerToken = "previous"
+        XCTAssertNil(client.playbackLoopbackUrl(recordingId: "rec-42", expectedServer: stalePairing))
+        XCTAssertTrue(client.isRegisteredLoopbackUrl(firstLoopUrl))
 
         var replayLocked = false
         let bridge = AppleDvrBridge(

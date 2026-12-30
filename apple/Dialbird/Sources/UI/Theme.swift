@@ -536,7 +536,7 @@ private final class ApplePlexArtworkImageRevision {
 /// strictly to the active Plex server origin without embedding tokens in image URLs, and purges cached
 /// images/epochs on Home user switch or lock.
 final class ApplePlexArtworkAuthStore: @unchecked Sendable {
-    static let shared = ApplePlexArtworkAuthStore()
+    static let shared = ApplePlexArtworkAuthStore(diskLogoCacheDir: defaultDiskLogoCacheDir)
     private let lock = NSLock()
     private var allowedOrigin: String = ""
     private var token: String = ""
@@ -553,8 +553,9 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         c.totalCostLimit = 32 * 1024 * 1024
         return c
     }()
-    private let diskQueue = DispatchQueue(label: "com.dialbird.artwork.diskcache", qos: .utility)
-    private let diskLogoCacheDir: URL = {
+    private let diskQueue: DispatchQueue
+    private let diskLogoCacheDir: URL
+    private static let defaultDiskLogoCacheDir: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base
@@ -565,11 +566,21 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
     // scan, so the estimate can trigger early but cannot skip a full cache.
     private var diskFileEstimate = 0
     private var diskByteEstimate: Int64 = 0
-    private static let maxDiskLogoCacheBytes: Int64 = 64 * 1024 * 1024
-    private static let maxDiskLogoCacheFiles: Int = 2_000
+    private let maxDiskLogoCacheBytes: Int64
+    private let maxDiskLogoCacheFiles: Int
     private static let maxSingleLogoDiskBytes: Int = 2 * 1024 * 1024
 
-    private init() {
+    /// Each directory has one owner. The initial scan and writes share its serial queue.
+    init(
+        diskLogoCacheDir: URL,
+        maxDiskLogoCacheBytes: Int64 = 64 * 1024 * 1024,
+        maxDiskLogoCacheFiles: Int = 2_000,
+        diskQueue: DispatchQueue = DispatchQueue(label: "com.dialbird.artwork.diskcache", qos: .utility)
+    ) {
+        self.diskLogoCacheDir = diskLogoCacheDir
+        self.maxDiskLogoCacheBytes = maxDiskLogoCacheBytes
+        self.maxDiskLogoCacheFiles = maxDiskLogoCacheFiles
+        self.diskQueue = diskQueue
         diskQueue.async { [weak self] in
             guard let self else { return }
             self.pruneDiskLogoCacheLocked(dir: self.diskLogoCacheDir)
@@ -695,7 +706,7 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             guard let self, (try? data.write(to: fileURL, options: .atomic)) != nil else { return }
             self.diskFileEstimate += 1
             self.diskByteEstimate += Int64(data.count)
-            if self.diskFileEstimate > Self.maxDiskLogoCacheFiles || self.diskByteEstimate > Self.maxDiskLogoCacheBytes {
+            if self.diskFileEstimate > self.maxDiskLogoCacheFiles || self.diskByteEstimate > self.maxDiskLogoCacheBytes {
                 self.pruneDiskLogoCacheLocked(dir: dir)
             }
         }
@@ -722,10 +733,10 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             diskByteEstimate = totalBytes
             diskFileEstimate = remainingCount
         }
-        guard totalBytes > Self.maxDiskLogoCacheBytes || items.count > Self.maxDiskLogoCacheFiles else { return }
+        guard totalBytes > maxDiskLogoCacheBytes || items.count > maxDiskLogoCacheFiles else { return }
         items.sort { $0.mtime < $1.mtime }
         for entry in items {
-            if totalBytes <= (Self.maxDiskLogoCacheBytes * 3) / 4 && remainingCount <= (Self.maxDiskLogoCacheFiles * 3) / 4 {
+            if totalBytes <= (maxDiskLogoCacheBytes * 3) / 4 && remainingCount <= (maxDiskLogoCacheFiles * 3) / 4 {
                 break
             }
             if (try? fm.removeItem(at: entry.url)) != nil {

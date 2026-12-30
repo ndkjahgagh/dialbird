@@ -2,6 +2,10 @@ import SwiftUI
 import DialbirdCore
 
 struct ProfilePickerSheet: View {
+    static func canEditKidsMode(editingProfileId: String?) -> Bool {
+        editingProfileId != UserProfileEntity.companion.DEFAULT_ID
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -396,7 +400,7 @@ struct ProfilePickerSheet: View {
                         }
                     }
 
-                    let isDefaultAdmin = editingProfileId == UserProfileEntity.companion.DEFAULT_ID
+                    let isDefaultAdmin = !Self.canEditKidsMode(editingProfileId: editingProfileId)
                     Toggle(model.loc("profile_kids_mode_toggle"), isOn: $isKidsProfile)
                         .disabled(isDefaultAdmin)
                     if isDefaultAdmin {

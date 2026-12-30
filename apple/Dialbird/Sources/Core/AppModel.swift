@@ -19,6 +19,12 @@ private final class AppleProcessMemoryProvider: NSObject, AppleMemoryInfoProvide
     }
 }
 
+enum AppleVideoOutput {
+    static func supportsDolbyVision(modes: AVPlayer.HDRMode) -> Bool {
+        modes.contains(.dolbyVision)
+    }
+}
+
 /// Shared App Group Top Shelf snapshot model consumed by `DialbirdTopShelf`.
 struct TopShelfChannelEntry: Codable, Equatable, Sendable {
     var channelId: String
@@ -48,6 +54,39 @@ struct TopShelfSnapshot: Codable, Equatable, Sendable {
 enum AppleChannelGroupingChoice: Equatable, Sendable {
     case merge(primaryId: String, peerId: String)
     case split(primaryId: String, peerId: String)
+}
+
+/// Both the selected profile and the full pairing (including any re-pair at
+/// the same address) own the result. The pairing callback can lag the client.
+struct CompanionLibrary {
+    struct Owner: Equatable {
+        let server: CompanionServerRecord
+        let profileId: String
+    }
+
+    struct Snapshot {
+        var status: CompanionStatusResponse?
+        var recordings: [CompanionRecordingItem] = []
+    }
+
+    private var selected: Owner?
+    private var contents = Snapshot()
+
+    mutating func select(_ owner: Owner?) {
+        guard owner != selected else { return }
+        selected = owner
+        contents = Snapshot()
+    }
+
+    func snapshot(for current: Owner?) -> Snapshot? {
+        current != nil && current == selected ? contents : nil
+    }
+
+    mutating func publish(_ request: Owner, current: Owner?, update: (inout Snapshot) -> Void) -> Bool {
+        guard request == selected, request == current else { return false }
+        update(&contents)
+        return true
+    }
 }
 
 @MainActor
@@ -109,22 +148,19 @@ final class AppModel {
     private(set) var offlineStorageCapGb: Int = 0
     /// The guide's chosen time window, kept while the player replaces the guide. Nil follows the current time.
     var guideWindowStartSec: Int64?
-    private var cachedCompanionStatus: CompanionStatusResponse?
-    private var cachedCompanionServer: CompanionServerRecord?
-    private var cachedCompanionProfile: String?
+    private var companionLibrary = CompanionLibrary()
+    private(set) var companionPairingRevision: Int = 0
 
-    private var companionCacheIsCurrent: Bool {
+    private var currentCompanionOwner: CompanionLibrary.Owner? {
         _ = companionPairingRevision
-        return cachedCompanionServer != nil && cachedCompanionServer == companionClient.currentServer &&
-            cachedCompanionProfile == _latestUiState.activeProfile.id
+        guard let server = companionClient.currentServer else { return nil }
+        return CompanionLibrary.Owner(server: server, profileId: _latestUiState.activeProfile.id)
     }
 
     var companionStatus: CompanionStatusResponse? {
-        companionCacheIsCurrent ? cachedCompanionStatus : nil
+        companionLibrary.snapshot(for: currentCompanionOwner)?.status
     }
-    private(set) var companionPairingRevision: Int = 0
-    /// Raw `/api/dvr/recordings` reply. Never render this directly: use `companionRecordings`.
-    private var companionRecordingsRaw: [CompanionRecordingItem] = []
+
     private var lastCompanionProfileId: String?
     private var isAppBackgrounded: Bool = false
     private var lastNetworkPathSignature: String?
@@ -163,8 +199,9 @@ final class AppModel {
     /// parental/profile policy as local recordings (`DialbirdStore.canAccessRecording`, which fails
     /// closed for unknown channels while restricted), and hidden entirely while replays are locked.
     var companionRecordings: [CompanionRecordingItem] {
-        guard companionCacheIsCurrent, !isCompanionReplayLocked else { return [] }
-        return companionRecordingsRaw.filter { canAccessCompanionRecording($0) }
+        guard let snapshot = companionLibrary.snapshot(for: currentCompanionOwner),
+              !isCompanionReplayLocked else { return [] }
+        return snapshot.recordings.filter { canAccessCompanionRecording($0) }
     }
 
     var isCompanionReplayLocked: Bool {
@@ -326,7 +363,7 @@ final class AppModel {
             dolbyVisionAvailable: {
                 // Query on each negotiation so a route change never reuses the prior
                 // display. Generic HDR eligibility alone cannot identify Dolby Vision.
-                return KotlinBoolean(bool: AVPlayer.availableHDRModes.contains(.dolbyVision))
+                return KotlinBoolean(bool: AppleVideoOutput.supportsDolbyVision(modes: AVPlayer.availableHDRModes))
             },
             onLocalPlaybackActive: { active in
                 let on = active.boolValue
@@ -708,34 +745,29 @@ final class AppModel {
     func refreshCompanionStatus() {
         companionRefreshTask?.cancel()
         companionRefreshTask = nil
-        let requestedProfileId = _latestUiState.activeProfile.id
-        let current = companionClient.currentServer
-        if cachedCompanionServer != current || cachedCompanionProfile != requestedProfileId {
-            cachedCompanionServer = current
-            cachedCompanionProfile = requestedProfileId
-            cachedCompanionStatus = nil
-            companionRecordingsRaw = []
-        }
-        guard let server = current else {
+        let current = currentCompanionOwner
+        companionLibrary.select(current)
+        guard let request = current else {
             AppleDvrBridge.pruneOrphanedReceipts(retainingIds: Set(_latestUiState.recordings.map(\.id)))
             return
         }
         companionRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let status = try? await self.companionClient.fetchStatus()
-            guard !Task.isCancelled, self.companionClient.currentServer == server,
-                  self._latestUiState.activeProfile.id == requestedProfileId else { return }
-            self.cachedCompanionStatus = status
-            let recs = try? await self.companionClient.fetchRecordings(server: server)
-            guard !Task.isCancelled, self.companionClient.currentServer == server else { return }
-            if let recs, self._latestUiState.activeProfile.id == requestedProfileId {
-                self.companionRecordingsRaw = recs
-                // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
-                let mapped: [Recording] = recs.map(Self.toRecording(from:))
-                try? await self.container.reconcileCompanionRecordings(items: mapped)
-                let activeIds = Set(recs.map(\.id)).union(self._latestUiState.recordings.map(\.id))
-                AppleDvrBridge.pruneOrphanedReceipts(retainingIds: activeIds)
-            }
+            guard !Task.isCancelled, self.companionLibrary.publish(
+                request, current: self.currentCompanionOwner, update: { $0.status = status }
+            ) else { return }
+            guard let recs = try? await self.companionClient.fetchRecordings(server: request.server),
+                  !Task.isCancelled, self.companionLibrary.publish(
+                      request, current: self.currentCompanionOwner, update: { $0.recordings = recs }
+                  ) else { return }
+
+            // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
+            let mapped: [Recording] = recs.map(Self.toRecording(from:))
+            try? await self.container.reconcileCompanionRecordings(items: mapped)
+            guard !Task.isCancelled, self.currentCompanionOwner == request else { return }
+            let activeIds = Set(recs.map(\.id)).union(self._latestUiState.recordings.map(\.id))
+            AppleDvrBridge.pruneOrphanedReceipts(retainingIds: activeIds)
         }
     }
 
@@ -1420,7 +1452,6 @@ final class AppModel {
                 if profileChanged {
                     // Never carry one profile's companion recordings into another profile.
                     self.lastCompanionProfileId = state.activeProfile.id
-                    self.companionRecordingsRaw = []
                     self.guideWindowStartSec = nil
                 }
                 if profileChanged ||

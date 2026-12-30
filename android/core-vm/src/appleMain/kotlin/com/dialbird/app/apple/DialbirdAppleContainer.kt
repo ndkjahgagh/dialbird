@@ -55,6 +55,7 @@ import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.PlaybackEnginePreference
+import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.SavedSubtitleMode
 import com.dialbird.app.player.SavedTrackDescriptor
 import com.dialbird.app.player.VerifiedStreamStats
@@ -1028,6 +1029,10 @@ class AppleLanPlatform(
             ?: throw CloneClientException(CloneClientErrorCode.NETWORK_ERROR, message = "TV clone unavailable")
 }
 
+internal fun appleDolbyVisionAvailable(config: PlayerEngineConfig?, displaySupportsDolbyVision: () -> Boolean): Boolean =
+    config != null && config.playbackEnginePreference != PlaybackEnginePreference.COMPATIBILITY &&
+        config.videoDecoderMode != VideoDecoderMode.SOFTWARE && displaySupportsDolbyVision()
+
 class AppleStorePlatformHost(
     private val prefs: PreferencesStore,
     private val isTvDeviceFlag: Boolean,
@@ -1751,9 +1756,7 @@ class DialbirdAppleContainer(
         keychain = keychainStore,
         sportsBundleJsonLoader = sportsBundleJsonLoader,
         dolbyVisionAvailable = {
-            val config = storeRef.get()?.currentEngineConfig()
-            config != null && config.playbackEnginePreference != PlaybackEnginePreference.COMPATIBILITY &&
-                config.videoDecoderMode != VideoDecoderMode.SOFTWARE && dolbyVisionAvailable()
+            appleDolbyVisionAvailable(storeRef.get()?.currentEngineConfig(), dolbyVisionAvailable)
         },
         storageDirPath = dbPath.substringBeforeLast('/', "").ifBlank { null },
     )

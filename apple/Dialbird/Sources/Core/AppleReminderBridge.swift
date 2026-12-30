@@ -66,7 +66,7 @@ final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sen
         "dialbird_rem_\(reminderId)"
     }
 
-    private func buildContent(for reminder: ReminderEntity) -> UNMutableNotificationContent {
+    func buildContent(for reminder: ReminderEntity) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         let title = reminder.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = reminder.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,14 +179,23 @@ extension AppleReminderBridge: UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse) async {
-        let info = response.notification.request.content.userInfo
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let reminderId = info["reminderId"] as? String,
-              let channelId = info["channelId"] as? String else { return }
-        let gameId = info["gameId"] as? String ?? ""
+        guard let tap = Self.reminderTap(
+            action: response.actionIdentifier, info: response.notification.request.content.userInfo
+        ) else { return }
         await MainActor.run {
-            container?.store.handleReminderDeepLink(reminderId: reminderId, channelId: channelId, gameId: gameId)
+            container?.store.handleReminderDeepLink(
+                reminderId: tap.reminderId, channelId: tap.channelId, gameId: tap.gameId
+            )
         }
+    }
+
+    static func reminderTap(
+        action: String, info: [AnyHashable: Any]
+    ) -> (reminderId: String, channelId: String, gameId: String)? {
+        guard action == UNNotificationDefaultActionIdentifier,
+              let reminderId = info["reminderId"] as? String,
+              let channelId = info["channelId"] as? String else { return nil }
+        return (reminderId, channelId, info["gameId"] as? String ?? "")
     }
 }
 #endif

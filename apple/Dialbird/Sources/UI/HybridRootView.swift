@@ -2,6 +2,22 @@ import SwiftUI
 import UIKit
 import DialbirdCore
 
+struct RailAvatar: View {
+    let name: String
+    let color: String
+
+    var body: some View {
+        Circle()
+            .fill(DialbirdTheme.color(hex: color))
+            .frame(width: 24, height: 24)
+            .overlay(
+                Text(String(name.prefix(1)).uppercased())
+                    .font(DialbirdTheme.font(11, weight: .bold))
+                    .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: color) ? Color.black : Color.white)
+            )
+    }
+}
+
 struct AppleNavItem: Equatable {
     let section: NavSection
     let titleKey: String
@@ -487,14 +503,7 @@ struct HybridRootView: View {
                 model.openProfilePicker()
             } label: {
                 HStack(spacing: 8) {
-                    Circle()
-                        .fill(DialbirdTheme.color(hex: st.activeProfile.avatarColor))
-                        .frame(width: 24, height: 24)
-                        .overlay(
-                            Text(String(st.activeProfile.name.prefix(1)).uppercased())
-                                .font(DialbirdTheme.font(11, weight: .bold))
-                                .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: st.activeProfile.avatarColor) ? Color.black : Color.white)
-                        )
+                    RailAvatar(name: st.activeProfile.name, color: st.activeProfile.avatarColor)
                     if !railCollapsed {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(st.activeProfile.name)
