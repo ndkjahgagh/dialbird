@@ -2,6 +2,10 @@ package com.dialbird.app.ui
 
 import android.view.KeyEvent
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -19,6 +23,7 @@ import org.junit.Test
 class LanSetupRemoteDeviceTest {
     @get:Rule val compose = createComposeRule()
 
+    @OptIn(ExperimentalComposeUiApi::class)
     @Test
     fun remoteCanReadCompleteFingerprintBeforeStoppingServer() {
         val code = List(32) { "A7" }.joinToString(":")
@@ -32,6 +37,9 @@ class LanSetupRemoteDeviceTest {
         )
         var dismissed = false
         compose.setTvContent {
+            // TV layout alone does not switch a touchscreen emulator into D-pad mode.
+            val input = LocalInputModeManager.current
+            LaunchedEffect(input) { input.requestInputMode(InputMode.Keyboard) }
             CompositionLocalProvider(LocalIsTvDevice provides true) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     ProvidePlatformBackHost { LanSetupModal(setup) { dismissed = true } }
@@ -42,9 +50,15 @@ class LanSetupRemoteDeviceTest {
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(key)
             compose.waitForIdle()
         }
-        val done = compose.onNodeWithText("Done / Stop Setup Server")
+        val doneMatcher = hasText("Done / Stop Setup Server") and hasAnyAncestor(isDialog())
+        val done = compose.onNode(doneMatcher)
         val fingerprint = compose.onNodeWithText(code, substring = true, useUnmergedTree = true)
         val scroll = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+        // The scaffold waits for the dialog window and requests focus on a frame.
+        // An idle host alone does not mean Android has focused its new window.
+        compose.waitUntil(2_000L) {
+            compose.onAllNodes(doneMatcher and isFocused()).fetchSemanticsNodes().isNotEmpty()
+        }
         done.assertIsFocused()
         fingerprint.assertIsNotDisplayed()
         press(KeyEvent.KEYCODE_DPAD_UP)
