@@ -84,6 +84,7 @@ class PlexVersionPickerTest {
     private fun ComposeUiTest.showDetail(
         store: DialbirdStore,
         item: PlexMediaItem,
+        onSubtitles: (Long?, Boolean) -> Unit = { _, _ -> },
         onPlay: (PlexMediaItem, Long?) -> Unit = { _, _ -> },
     ) {
         store.uiStateAccess.update { it.copy(enabledModules = it.enabledModules.copy(plex = true)) }
@@ -105,7 +106,10 @@ class PlexVersionPickerTest {
                             imageLoader = loader,
                             retryGeneration = 0,
                             onLoadChildren = {},
-                            onPlay = { target, _, _, _, _, audioId, _, _ -> onPlay(target, audioId) },
+                            onPlay = { target, _, _, _, _, audioId, subId, auto ->
+                                onSubtitles(subId, auto)
+                                onPlay(target, audioId)
+                            },
                             onDownload = { _, _ -> },
                             onToggleSmartRule = { _, _ -> },
                             onDismiss = {},
@@ -115,6 +119,67 @@ class PlexVersionPickerTest {
             }
         }
         waitForIdle()
+    }
+
+    @Test
+    fun subtitleChoiceMatchesPlaybackAndResetsOnVersionChange() = withTestDialbirdStore(channels = emptyList()) { store, _ ->
+        val saved = runBlocking { getString(Res.string.plex_subtitles_use_saved) }
+        val auto = runBlocking { getString(Res.string.common_auto) }
+        val off = runBlocking { getString(Res.string.plex_subtitles_off) }
+        val track = "English captions"
+        val subtitles = PlexMediaStream(id = 301L, streamType = 3, codec = "srt", displayTitle = track)
+        fun withTrack(version: PlexMediaVersion) = version.copy(
+            parts = version.parts.map { it.copy(streams = listOf(subtitles)) },
+        )
+        runComposeUiTest {
+            val plays = mutableListOf<Pair<Long?, Boolean>>()
+            showDetail(store, movie(withTrack(ultraHd), withTrack(fullHd)), onSubtitles = { id, reset ->
+                plays += id to reset
+            })
+            fun verifyPlay(choice: String, expectedId: Long?, reset: Boolean) {
+                for (label in listOf(saved, auto, off, track)) {
+                    if (label == choice) onNodeWithText(label).assertIsSelected()
+                    else onNodeWithText(label).assertIsNotSelected()
+                }
+                onNodeWithText(play).performClick()
+                waitForIdle()
+                assertEquals(listOf(expectedId to reset), plays)
+                plays.clear()
+            }
+            verifyPlay(saved, null, false)
+            onNodeWithText(auto).performClick()
+            verifyPlay(auto, null, true)
+            onNodeWithText(off).performClick()
+            verifyPlay(off, PLEX_SUBTITLES_OFF, false)
+            onNodeWithText(track).performClick()
+            verifyPlay(track, subtitles.id, false)
+            onNodeWithText(auto).performClick()
+            onNodeWithText(saved).performClick()
+            verifyPlay(saved, null, false)
+            onNodeWithText(auto).performClick()
+            onNodeWithText("1080p · 10 Mbps").performClick()
+            verifyPlay(saved, null, false)
+        }
+    }
+
+    @Test
+    fun versionBadgesSeparateDvdFromBlurayAndDeduplicateCodecAliases() {
+        fun version(id: Long, vararg codecs: String) = PlexMediaVersion(
+            id = id,
+            parts = listOf(PlexMediaPart(
+                id = id, key = "/library/parts/$id/file.mkv",
+                streams = codecs.mapIndexed { index, codec ->
+                    PlexMediaStream(id = id * 10 + index, streamType = 3, codec = codec)
+                },
+            )),
+        )
+        val choices = plexVersionChoices(movie(
+            version(1L, "dvd_subtitle", "VobSub"),
+            version(2L, "HDMV_PGS_SUBTITLE", "pgs"),
+            version(3L, "vobsub", "PGS", "dvd_subtitle"),
+            version(4L, "srt"),
+        ))
+        assertEquals(listOf("VobSub", "PGS", "VobSub · PGS", ""), choices.map { it.details })
     }
 
     @Test

@@ -792,7 +792,7 @@ private fun SpotlightReminderPill(
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun TeamScheduleDialog(
+internal fun TeamScheduleDialog(
     team: MyTeamCard,
     unhealthyIds: Set<String>,
     reminders: List<ReminderEntity>,

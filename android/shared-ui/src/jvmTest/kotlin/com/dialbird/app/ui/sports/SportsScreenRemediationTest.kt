@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performKeyInput
@@ -41,6 +43,7 @@ import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
@@ -369,6 +372,51 @@ class SportsScreenRemediationTest {
             onNode(hasScrollAction()).performScrollToNode(text)
             onNode(isFocusable() and hasAnyDescendant(text), useUnmergedTree = true).assertExists()
         }
+    }
+
+    @Test
+    fun lockingAnOpenTeamScheduleRemovesReplayWithoutTuningTheCurrentFeed() = runComposeUiTest {
+        val now = 1_800_000_000L
+        val feed = GameFeedOption("live", "src", "Sports", carriageConfidence = "confirmed_xmltv", rankTier = 1)
+        val finished = GameEventItem(
+            gameId = "finished", startTs = now - 7_200L, isCompleted = true, feeds = listOf(feed),
+            matchedReplay = SportsReplayEntity("vod", "src", "Replays", "Match", "https://example.invalid/vod"),
+            catchupChannelId = "archive",
+            catchupProgram = EpgProgramEntity(
+                sourceId = "src", tvgIdLower = "archive", title = "Match",
+                startEpochSec = now - 7_200L, endEpochSec = now - 3_600L,
+            ),
+        )
+        val live = GameEventItem(gameId = "current", startTs = now, isLive = true, feeds = listOf(feed))
+        val team = MyTeamCard("team", "Alpha", "Alpha", "ALP", liveGame = live, recentResults = listOf(finished))
+        val locked = mutableStateOf(false)
+        val actions = mutableListOf<String>()
+        setContent {
+            ProvideAppResourceLocale(Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalMinuteClockEpoch provides now * 1000L) {
+                        TeamScheduleDialog(
+                            team, emptySet(), emptyList(), TimeZone.getTimeZone("UTC"), use24Hour = true,
+                            replaysLocked = locked.value,
+                            onSelectGame = { game, _ -> actions += "tune:" + game.gameId },
+                            onOpenReplay = { game -> actions += "replay:" + game.gameId },
+                            onChooseBroadcast = { error("Unexpected broadcast picker") },
+                            onToggleReminder = { _, _, _ -> error("Unexpected reminder") },
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+        onNodeWithText("Watch replay").performClick()
+        runOnIdle { locked.value = true }
+        onNodeWithText("Watch replay").assertDoesNotExist()
+        onNodeWithText("Open channel").assertDoesNotExist()
+        onNodeWithText("No broadcast available").assertExists()
+        onNodeWithText("Watch live").performClick()
+        runOnIdle { locked.value = false }
+        onNodeWithText("Watch replay").performClick()
+        runOnIdle { assertEquals(listOf("replay:finished", "tune:current", "replay:finished"), actions) }
     }
 
     @Test
