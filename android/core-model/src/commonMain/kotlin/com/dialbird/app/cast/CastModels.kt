@@ -36,6 +36,10 @@ data class CastSessionUiState(
 
     val isConnectingOrConnected: Boolean
         get() = connectionState != CastConnectionState.DISCONNECTED
+
+    /** True only when the active Cast session has seekable non-live media (U03). */
+    val allowsCastSeeking: Boolean
+        get() = isConnected && hasActiveMedia && !isLive && canSeek
 }
 
 data class CastPlaybackProgress(

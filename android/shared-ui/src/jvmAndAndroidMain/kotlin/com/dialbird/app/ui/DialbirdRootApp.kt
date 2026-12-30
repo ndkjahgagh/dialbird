@@ -636,6 +636,11 @@ private fun SectionContentHost(
             isPhoneCompact = isPhoneCompact,
             contentEntryFocusRequester = onDemandEntryRequester,
         )
+        NavSection.LOCAL_LIBRARY -> SettingsScreen(
+            state = state,
+            viewModel = viewModel,
+            isPhoneCompact = isPhoneCompact,
+        )
         NavSection.SETTINGS -> SettingsScreen(
             state = state,
             viewModel = viewModel,

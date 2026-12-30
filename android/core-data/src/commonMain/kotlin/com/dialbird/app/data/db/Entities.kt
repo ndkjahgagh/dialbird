@@ -140,6 +140,8 @@ data class ChannelEntity(
     @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
     /** Provider-declared adult flag (e.g. Xtream `is_adult=1`), enforced by Parental Controls (Room v15). */
     @ColumnInfo(defaultValue = "0") val isAdult: Boolean = false,
+    /** Explicit provider declaration that catch-up/archive is disabled on this channel (T02, Room v23). */
+    @ColumnInfo(defaultValue = "0") val catchupDisabled: Boolean = false,
 )
 
 /**
@@ -187,6 +189,7 @@ data class ChannelStagingEntity(
     @ColumnInfo(defaultValue = "0") val catchupCorrectionMinutes: Int = 0,
     @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
     @ColumnInfo(defaultValue = "0") val isAdult: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val catchupDisabled: Boolean = false,
 )
 
 fun ChannelEntity.toStaging(stagingSourceId: String): ChannelStagingEntity = ChannelStagingEntity(
@@ -223,6 +226,7 @@ fun ChannelEntity.toStaging(stagingSourceId: String): ChannelStagingEntity = Cha
     catchupCorrectionMinutes = catchupCorrectionMinutes,
     streamHeadersRef = streamHeadersRef,
     isAdult = isAdult,
+    catchupDisabled = catchupDisabled,
 )
 
 @Fts4(contentEntity = ChannelEntity::class)
@@ -584,7 +588,10 @@ data class MyTeamEntity(
 @Entity(
     tableName = "playback_progress",
     primaryKeys = ["profileId", "itemKey"],
-    indices = [Index(value = ["profileId", "updatedAtEpochMs"])],
+    indices = [
+        Index(value = ["profileId", "updatedAtEpochMs"]),
+        Index(value = ["itemKey"]),
+    ],
 )
 data class PlaybackProgressEntity(
     val itemKey: String, // "$itemType:$itemId"
@@ -715,7 +722,10 @@ data class AutoDvrRuleEntity(
 @Entity(
     tableName = "plex_offline_progress_outbox",
     primaryKeys = ["profileId", "plexUserUuid", "serverMachineId", "ratingKey"],
-    indices = [Index(value = ["syncedAtEpochMs", "updatedAtEpochMs"])],
+    indices = [
+        Index(value = ["syncedAtEpochMs", "updatedAtEpochMs"]),
+        Index(value = ["serverMachineId", "syncState", "updatedAtEpochMs"]),
+    ],
 )
 data class PlexOfflineProgressOutboxEntity(
     val profileId: String = UserProfileEntity.DEFAULT_ID,
@@ -729,6 +739,219 @@ data class PlexOfflineProgressOutboxEntity(
     val syncedAtEpochMs: Long? = null,
     @ColumnInfo(defaultValue = "0") val retryCount: Int = 0,
     @ColumnInfo(defaultValue = "''") val lastError: String = "",
+    @ColumnInfo(defaultValue = "'PENDING'") val syncState: String = SYNC_STATE_PENDING,
+    @ColumnInfo(defaultValue = "''") val failedOperation: String = "",
+    @ColumnInfo(defaultValue = "0") val lastHttpStatus: Int = 0,
+    @ColumnInfo(defaultValue = "0") val timelineSyncedAtEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "'PROGRESS'") val actionType: String = ACTION_PROGRESS,
+    @ColumnInfo(defaultValue = "0") val baselineKnown: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val baselineWatched: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val baselinePositionMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val baselineLastPlayedMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val lastConfirmedPositionMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val lastConfirmedEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val conflictRemoteWatched: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val conflictRemotePositionMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val conflictRemoteLastPlayedMs: Long = 0L,
+    @ColumnInfo(defaultValue = "''") val mediaSourceId: String = "",
+    @ColumnInfo(defaultValue = "''") val providerServerId: String = "",
+) {
+    companion object {
+        const val SYNC_STATE_PENDING = "PENDING"
+        const val SYNC_STATE_TIMELINE_SENT = "TIMELINE_SENT"
+        const val SYNC_STATE_SYNCED = "SYNCED"
+        const val SYNC_STATE_BLOCKED = "BLOCKED"
+        const val SYNC_STATE_CONFLICT = "CONFLICT"
+        const val SYNC_STATE_ABANDONED = "ABANDONED"
+
+        const val ACTION_PROGRESS = "PROGRESS"
+        const val ACTION_EXPLICIT_RESTART = "EXPLICIT_RESTART"
+        const val ACTION_MARK_WATCHED = "MARK_WATCHED"
+        const val ACTION_RESET = "RESET"
+
+        const val OP_FETCH_METADATA = "FETCH_METADATA"
+        const val OP_REPORT_PROGRESS = "REPORT_PROGRESS"
+        const val OP_MARK_WATCHED = "MARK_WATCHED"
+    }
+}
+
+/** Durable crash-recovery checkpoint bridging Room commit and PreferencesStore apply during household sync (S02). */
+@Entity(tableName = "sync_apply_checkpoint")
+data class SyncApplyCheckpointEntity(
+    @PrimaryKey val id: String,
+    val operationId: String,
+    val phase: String,
+    val snapshotTimestampMs: Long,
+    val payloadJson: String,
+    val updatedAtEpochMs: Long,
+) {
+    companion object {
+        const val PHASE_ROOM_COMMITTED = "ROOM_COMMITTED"
+    }
+}
+
+/** Persisted pending Dispatcharr recording intent for timeout/restart idempotent reconciliation (D01). */
+@Entity(
+    tableName = "dispatcharr_pending_bookings",
+    indices = [Index(value = ["sourceId", "status", "submittedAtEpochMs"])],
+)
+data class DispatcharrPendingBookingEntity(
+    @PrimaryKey val requestId: String,
+    val sourceId: String,
+    val channelId: Int,
+    val programTitle: String,
+    val rawStartEpochSec: Long,
+    val rawEndEpochSec: Long,
+    val paddedStartEpochSec: Long,
+    val paddedEndEpochSec: Long,
+    val submittedAtEpochMs: Long,
+    val status: String,
+    val matchedRecordingId: Int? = null,
+    @ColumnInfo(defaultValue = "''") val lastError: String = "",
+) {
+    companion object {
+        const val STATUS_SUBMITTING = "SUBMITTING"
+        const val STATUS_CHECKING = "CHECKING"
+        const val STATUS_AMBIGUOUS = "AMBIGUOUS"
+        const val STATUS_MATCHED = "MATCHED"
+        const val STATUS_REFUSED = "REFUSED"
+    }
+}
+
+/** User-granted read-only local media folder or single-file root (G01). */
+@Entity(tableName = "local_media_roots")
+data class LocalMediaRootEntity(
+    @PrimaryKey val rootId: String,
+    val deviceId: String,
+    val platformAccessRef: String,
+    val displayName: String,
+    val scope: String, // "DIRECTORY" | "SINGLE_FILE"
+    val permissionStatus: String, // "GRANTED" | "DISCONNECTED" | "REVOKED"
+    @ColumnInfo(defaultValue = "''") val volumeId: String = "",
+    @ColumnInfo(defaultValue = "0") val lastCompleteScanEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val lastScanCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val lastSkippedCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val createdAtEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+) {
+    companion object {
+        const val SCOPE_DIRECTORY = "DIRECTORY"
+        const val SCOPE_SINGLE_FILE = "SINGLE_FILE"
+
+        const val STATUS_GRANTED = "GRANTED"
+        const val STATUS_DISCONNECTED = "DISCONNECTED"
+        const val STATUS_REVOKED = "REVOKED"
+    }
+}
+
+/** Indexed local video or external subtitle asset under a [LocalMediaRootEntity] (G01). */
+@Entity(
+    tableName = "local_media_assets",
+    indices = [
+        Index(value = ["rootId"]),
+        Index(value = ["contentFingerprint"]),
+    ],
+)
+data class LocalMediaAssetEntity(
+    @PrimaryKey val assetId: String,
+    val rootId: String,
+    @ColumnInfo(defaultValue = "''") val providerFileId: String = "",
+    val relativePath: String,
+    val fileName: String,
+    @ColumnInfo(defaultValue = "''") val mimeType: String = "",
+    @ColumnInfo(defaultValue = "0") val sizeBytes: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val modifiedEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "''") val contentFingerprint: String = "",
+    @ColumnInfo(defaultValue = "'AVAILABLE'") val availabilityStatus: String = AVAILABILITY_AVAILABLE,
+    @ColumnInfo(defaultValue = "'VIDEO'") val mediaKind: String = KIND_VIDEO,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+) {
+    companion object {
+        const val AVAILABILITY_AVAILABLE = "AVAILABLE"
+        const val AVAILABILITY_DISCONNECTED = "DISCONNECTED"
+        const val AVAILABILITY_MISSING = "MISSING"
+        const val AVAILABILITY_AMBIGUOUS = "AMBIGUOUS"
+
+        const val KIND_VIDEO = "VIDEO"
+        const val KIND_SUBTITLE = "SUBTITLE"
+    }
+}
+
+/** Logical playable local edition (single file or verified multipart stack) under a [LocalMediaRootEntity] (G01). */
+@Entity(
+    tableName = "local_media_editions",
+    indices = [Index(value = ["rootId"])],
+)
+data class LocalMediaEditionEntity(
+    @PrimaryKey val editionId: String,
+    val rootId: String,
+    @ColumnInfo(defaultValue = "''") val workGroupKey: String = "",
+    val title: String,
+    @ColumnInfo(defaultValue = "''") val cutLabel: String = "",
+    val year: Int? = null,
+    @ColumnInfo(defaultValue = "0") val durationMs: Long = 0L,
+    @ColumnInfo(defaultValue = "'[]'") val orderedPartAssetIdsJson: String = "[]",
+    @ColumnInfo(defaultValue = "'EXACT'") val matchConfidence: String = CONFIDENCE_EXACT,
+    @ColumnInfo(defaultValue = "'AVAILABLE'") val availabilityStatus: String = LocalMediaAssetEntity.AVAILABILITY_AVAILABLE,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+) {
+    companion object {
+        const val CONFIDENCE_EXACT = "EXACT"
+        const val CONFIDENCE_MULTIPART = "MULTIPART"
+        const val CONFIDENCE_AMBIGUOUS = "AMBIGUOUS"
+    }
+}
+
+/** Discovered external or embedded track metadata attached to a [LocalMediaEditionEntity] (G01). */
+@Entity(
+    tableName = "local_media_tracks",
+    indices = [Index(value = ["editionId"])],
+)
+data class LocalMediaTrackEntity(
+    @PrimaryKey val trackId: String,
+    val editionId: String,
+    @ColumnInfo(defaultValue = "''") val sourceAssetId: String = "",
+    val kind: String, // "SUBTITLE" | "AUDIO"
+    @ColumnInfo(defaultValue = "''") val language: String = "",
+    @ColumnInfo(defaultValue = "''") val role: String = "",
+    @ColumnInfo(defaultValue = "''") val label: String = "",
+    @ColumnInfo(defaultValue = "0") val isForced: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isSdh: Boolean = false,
+    @ColumnInfo(defaultValue = "1") val isExternal: Boolean = true,
+    @ColumnInfo(defaultValue = "'OK'") val parseStatus: String = "OK",
+    @ColumnInfo(defaultValue = "0") val isAmbiguous: Boolean = false,
+) {
+    companion object {
+        const val KIND_SUBTITLE = "SUBTITLE"
+        const val KIND_AUDIO = "AUDIO"
+    }
+}
+
+/** Profile-scoped local confirmed playback progress for a [LocalMediaEditionEntity] (G01). Never queued to remote outboxes. */
+@Entity(
+    tableName = "local_media_progress",
+    primaryKeys = ["profileId", "editionId"],
+)
+data class LocalMediaProgressEntity(
+    val profileId: String,
+    val editionId: String,
+    @ColumnInfo(defaultValue = "''") val partAssetId: String = "",
+    @ColumnInfo(defaultValue = "0") val confirmedPartPositionMs: Long = 0L,
+    val knownTitlePositionMs: Long? = null,
+    @ColumnInfo(defaultValue = "0") val durationMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val completed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val localRevision: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+)
+
+/** Reversible user override for grouping or separating copies of a work across sources (G02). */
+@Entity(tableName = "work_copy_grouping_overrides")
+data class WorkCopyGroupingOverrideEntity(
+    @PrimaryKey val copyKey: String,
+    @ColumnInfo(defaultValue = "''") val overrideGroupId: String = "",
+    @ColumnInfo(defaultValue = "0") val separated: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val preferredRank: Int = 0,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
 )
 
 @Entity(

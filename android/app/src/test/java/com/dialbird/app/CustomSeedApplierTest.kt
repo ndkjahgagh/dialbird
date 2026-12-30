@@ -24,7 +24,11 @@ import com.dialbird.app.data.db.PlaybackProgressDao
 import com.dialbird.app.data.db.PlaylistSourceDao
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleDao
+import com.dialbird.app.data.db.DispatcharrPendingBookingDao
+import com.dialbird.app.data.db.LocalMediaDao
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxDao
+import com.dialbird.app.data.db.SyncApplyCheckpointDao
+import com.dialbird.app.data.db.WorkCopyGroupingDao
 import com.dialbird.app.data.db.RecentChannelDao
 import com.dialbird.app.data.db.ReminderDao
 import com.dialbird.app.data.db.SourceType
@@ -377,6 +381,10 @@ class CustomSeedApplierTest {
         override fun vodMetadataCacheDao(): VodMetadataCacheDao = unexpected()
         override fun plexOfflineProgressOutboxDao(): PlexOfflineProgressOutboxDao = unexpected()
         override fun plexDownloadRuleDao(): PlexDownloadRuleDao = unexpected()
+        override fun syncApplyCheckpointDao(): SyncApplyCheckpointDao = unexpected()
+        override fun dispatcharrPendingBookingDao(): DispatcharrPendingBookingDao = unexpected()
+        override fun localMediaDao(): LocalMediaDao = unexpected()
+        override fun workCopyGroupingDao(): WorkCopyGroupingDao = unexpected()
     }
 
     @Test

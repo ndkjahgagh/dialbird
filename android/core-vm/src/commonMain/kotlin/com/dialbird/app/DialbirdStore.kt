@@ -1763,7 +1763,7 @@ class DialbirdStore(
             showOnDemandTab: Boolean,
         ): NavSection {
             val allowed = when (requested) {
-                NavSection.HOME -> modules.iptvLive || modules.hasAnyVod
+                NavSection.HOME -> modules.hasAnyPrimaryModule
                 NavSection.TV_GUIDE,
                 NavSection.FAVORITES,
                 NavSection.ALL_CHANNELS,
@@ -1771,13 +1771,16 @@ class DialbirdStore(
                 NavSection.SPORTS -> modules.effectiveSports
                 NavSection.RECORDINGS -> modules.effectiveDvr
                 NavSection.VOD_LIBRARY -> showOnDemandTab && modules.hasAnyVod
+                NavSection.LOCAL_LIBRARY -> modules.localMedia
                 NavSection.SETTINGS -> true
             }
             if (allowed) return requested
             return when {
                 modules.isPlexOnly && showOnDemandTab -> NavSection.VOD_LIBRARY
+                modules.isLocalMediaOnly -> NavSection.LOCAL_LIBRARY
                 modules.iptvLive -> NavSection.HOME
                 showOnDemandTab && modules.hasAnyVod -> NavSection.VOD_LIBRARY
+                modules.localMedia -> NavSection.LOCAL_LIBRARY
                 modules.effectiveDvr -> NavSection.RECORDINGS
                 else -> NavSection.SETTINGS
             }

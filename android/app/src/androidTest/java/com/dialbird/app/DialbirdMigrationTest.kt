@@ -614,8 +614,8 @@ class DialbirdMigrationTest {
     }
 
     @Test
-    fun migrateAll_1To22_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
-        val dbName = "dialbird_migration_v1_to_v22_e2e.db"
+    fun migrateAll_1To23_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
+        val dbName = "dialbird_migration_v1_to_v23_e2e.db"
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.deleteDatabase(dbName)
         try {
@@ -652,7 +652,7 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                22,
+                23,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->
@@ -1298,6 +1298,72 @@ class DialbirdMigrationTest {
                 assertFalse(c.moveToNext())
             }
         }
+        }
+    }
+
+    @Test
+    fun migrate22To23_addsUnifiedV23TablesColumnsIndexesAndBackfillsOutboxAndValidators() {
+        val dbName = "dialbird_migration_v22_v23_test.db"
+        withTestDb(dbName) {
+            helper.createDatabase(dbName, 22).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO playlist_sources (
+                        id, name, sourceType, classificationMode, priority, maxConnections,
+                        includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                        enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                        lastSyncError, playlistEtag, playlistLastModified, epgEtag,
+                        epgLastModified, serverTimezone, lineupDigest, rawLineupDigest
+                    ) VALUES
+                        ('m3u22', 'M3U', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 0, 1, 0, 0, '', 0, 1, 0, 1, 0, '', 'etag-m', 'lm-m', 'ee', 'elm', '', 'ld-m', 'rld-m'),
+                        ('xt22', 'XT', 'XTREAM', 'CURATED_PASSTHROUGH', 1, 1, 0, 0, '', 0, 1, 0, 1, 0, '', 'etag-x', 'lm-x', 'ee', 'elm', '', 'ld-x', 'rld-x')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO plex_offline_progress_outbox (
+                        profileId, plexUserUuid, serverMachineId, ratingKey, positionMs, durationMs,
+                        markedWatched, updatedAtEpochMs, syncedAtEpochMs, retryCount, lastError
+                    ) VALUES
+                        ('default', 'u1', 'srv1', 'k_pending', 1000, 5000, 0, 100, NULL, 0, ''),
+                        ('default', 'u1', 'srv1', 'k_synced', 2000, 5000, 1, 101, 200, 0, ''),
+                        ('default', 'u1', 'srv1', 'k_abandoned', 3000, 5000, 0, 102, NULL, 10, 'abandoned')
+                    """.trimIndent(),
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                23,
+                true,
+                DialbirdDatabase.MIGRATION_22_23,
+            ).use { dbV23 ->
+                dbV23.query("SELECT ratingKey, syncState, actionType FROM plex_offline_progress_outbox ORDER BY ratingKey").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("k_abandoned", c.getString(0))
+                    assertEquals("ABANDONED", c.getString(1))
+                    assertEquals("PROGRESS", c.getString(2))
+                    assertTrue(c.moveToNext())
+                    assertEquals("k_pending", c.getString(0))
+                    assertEquals("PENDING", c.getString(1))
+                    assertTrue(c.moveToNext())
+                    assertEquals("k_synced", c.getString(0))
+                    assertEquals("SYNCED", c.getString(1))
+                    assertFalse(c.moveToNext())
+                }
+                dbV23.query("SELECT id, playlistEtag, lineupDigest, rawLineupDigest FROM playlist_sources ORDER BY id").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("m3u22", c.getString(0))
+                    assertEquals("", c.getString(1))
+                    assertEquals("", c.getString(2))
+                    assertEquals("", c.getString(3))
+                    assertTrue(c.moveToNext())
+                    assertEquals("xt22", c.getString(0))
+                    assertEquals("etag-x", c.getString(1))
+                    assertEquals("ld-x", c.getString(2))
+                    assertEquals("rld-x", c.getString(3))
+                }
+            }
         }
     }
 }

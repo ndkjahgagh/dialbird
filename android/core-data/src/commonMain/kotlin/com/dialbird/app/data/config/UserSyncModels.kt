@@ -35,6 +35,8 @@ data class SyncedFavorite(
     val sortOrder: Int = 0,
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 @Serializable
@@ -53,6 +55,8 @@ data class SyncedWatchProgress(
     val deleted: Boolean = false,
     /** Blank from devices that do not store it. */
     val contentRating: String = "",
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 @Serializable
@@ -74,6 +78,8 @@ data class SyncedChannelPref(
     val deleted: Boolean = false,
     // Older peers omit this field. An explicit empty list clears the additional slots.
     val backupChannelIds: List<String>? = null,
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 @Serializable
@@ -83,6 +89,8 @@ data class SyncedGroupPref(
     val sortOrder: Int = 0,
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 @Serializable
@@ -131,6 +139,8 @@ data class VodWatchlistItem(
     val deleted: Boolean = false,
     /** Null means this legacy entry has no verified provider classification. */
     val isAdult: Boolean? = null,
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 /** Generic Apple names and typed Compose names refer to the same library item. */
@@ -165,6 +175,8 @@ data class FollowedProgrammeRule(
     val createdAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
+    /** First confirmed remote publication timestamp for tombstones (S05); omitted on wire when 0. */
+    val deletionPublishedAtEpochMs: Long = 0L,
 )
 
 @Serializable
@@ -228,6 +240,14 @@ data class UserSyncTombstoneState(
     val groupPrefTombstones: Map<String, Long> = emptyMap(),
     /** Epoch ms of the most recent successful remote upload; entries newer than this are protected from pruning while sync is configured (M22). */
     val lastSuccessfulUploadEpochMs: Long = 0L,
+    /** Confirmed first-publication epoch ms for local tombstones, protecting offline deletes from expiring before upload (S05). */
+    val favoriteDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val progressDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val profileDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val channelPrefDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val groupPrefDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val watchlistDeletionPublishedAt: Map<String, Long> = emptyMap(),
+    val followedDeletionPublishedAt: Map<String, Long> = emptyMap(),
 )
 
 @Serializable

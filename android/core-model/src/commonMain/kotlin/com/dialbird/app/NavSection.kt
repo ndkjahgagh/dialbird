@@ -9,6 +9,7 @@ enum class NavSection {
     MULTI_VIEW,
     RECORDINGS,
     VOD_LIBRARY,
+    LOCAL_LIBRARY,
     SETTINGS,
 }
 

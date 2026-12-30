@@ -53,8 +53,16 @@ expect open class DialbirdDatabaseCompanionBase()
         VodMetadataCacheEntity::class,
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
+        SyncApplyCheckpointEntity::class,
+        DispatcharrPendingBookingEntity::class,
+        LocalMediaRootEntity::class,
+        LocalMediaAssetEntity::class,
+        LocalMediaEditionEntity::class,
+        LocalMediaTrackEntity::class,
+        LocalMediaProgressEntity::class,
+        WorkCopyGroupingOverrideEntity::class,
     ],
-    version = 22,
+    version = 23,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -79,6 +87,10 @@ abstract class DialbirdDatabase : RoomDatabase() {
     abstract fun vodMetadataCacheDao(): VodMetadataCacheDao
     abstract fun plexOfflineProgressOutboxDao(): PlexOfflineProgressOutboxDao
     abstract fun plexDownloadRuleDao(): PlexDownloadRuleDao
+    abstract fun syncApplyCheckpointDao(): SyncApplyCheckpointDao
+    abstract fun dispatcharrPendingBookingDao(): DispatcharrPendingBookingDao
+    abstract fun localMediaDao(): LocalMediaDao
+    abstract fun workCopyGroupingDao(): WorkCopyGroupingDao
 
     data class IntegrityCheckResult(
         val ok: Boolean,
@@ -492,6 +504,152 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(connection: SQLiteConnection) {
+                // S02: Crash-recoverable checkpoint bridging Room commit and PreferencesStore apply.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sync_apply_checkpoint` (" +
+                        "`id` TEXT NOT NULL, `operationId` TEXT NOT NULL, `phase` TEXT NOT NULL, " +
+                        "`snapshotTimestampMs` INTEGER NOT NULL, `payloadJson` TEXT NOT NULL, " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+                )
+
+                // S03 / S04 / P03: Structured outbox sync state, conflict snapshot, baseline & media/server identity.
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `syncState` TEXT NOT NULL DEFAULT 'PENDING'")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `failedOperation` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `lastHttpStatus` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `timelineSyncedAtEpochMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `actionType` TEXT NOT NULL DEFAULT 'PROGRESS'")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `baselineKnown` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `baselineWatched` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `baselinePositionMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `baselineLastPlayedMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `lastConfirmedPositionMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `lastConfirmedEpochMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `conflictRemoteWatched` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `conflictRemotePositionMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `conflictRemoteLastPlayedMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `mediaSourceId` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `providerServerId` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_plex_offline_progress_outbox_serverMachineId_syncState_updatedAtEpochMs` " +
+                        "ON `plex_offline_progress_outbox` (`serverMachineId`, `syncState`, `updatedAtEpochMs`)",
+                )
+                connection.execSQL(
+                    "UPDATE `plex_offline_progress_outbox` SET `syncState` = 'SYNCED' WHERE `syncedAtEpochMs` IS NOT NULL",
+                )
+                connection.execSQL(
+                    "UPDATE `plex_offline_progress_outbox` SET `syncState` = 'ABANDONED' " +
+                        "WHERE `syncedAtEpochMs` IS NULL AND `lastError` = 'abandoned'",
+                )
+
+                // T02: Persist explicit catchupDisabled flag on channels & staging, clearing M3U/Dispatcharr validators once to backfill.
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `catchupDisabled` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `channels_staging` ADD COLUMN `catchupDisabled` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL(
+                    "UPDATE `playlist_sources` SET `playlistEtag` = '', `playlistLastModified` = '', " +
+                        "`lineupDigest` = '', `rawLineupDigest` = '' " +
+                        "WHERE `sourceType` IN ('M3U_PLAYLIST', 'DISPATCHARR')",
+                )
+
+                // D01: Persisted pending Dispatcharr recording intent table.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `dispatcharr_pending_bookings` (" +
+                        "`requestId` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `channelId` INTEGER NOT NULL, " +
+                        "`programTitle` TEXT NOT NULL, `rawStartEpochSec` INTEGER NOT NULL, " +
+                        "`rawEndEpochSec` INTEGER NOT NULL, `paddedStartEpochSec` INTEGER NOT NULL, " +
+                        "`paddedEndEpochSec` INTEGER NOT NULL, `submittedAtEpochMs` INTEGER NOT NULL, " +
+                        "`status` TEXT NOT NULL, `matchedRecordingId` INTEGER, " +
+                        "`lastError` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`requestId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_dispatcharr_pending_bookings_sourceId_status_submittedAtEpochMs` " +
+                        "ON `dispatcharr_pending_bookings` (`sourceId`, `status`, `submittedAtEpochMs`)",
+                )
+
+                // D03 / Section 9 Perf: itemKey index for batched cross-profile progress cleanup.
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_playback_progress_itemKey` " +
+                        "ON `playback_progress` (`itemKey`)",
+                )
+
+                // D07: Auto-DVR retiming override flag & stable programme UID on recordings.
+                connection.execSQL("ALTER TABLE `recordings` ADD COLUMN `userOverridden` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `recordings` ADD COLUMN `programUid` TEXT NOT NULL DEFAULT ''")
+
+                // G01: Local media library root, asset, edition, track, and profile-scoped progress tables.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_media_roots` (" +
+                        "`rootId` TEXT NOT NULL, `deviceId` TEXT NOT NULL, `platformAccessRef` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, `scope` TEXT NOT NULL, `permissionStatus` TEXT NOT NULL, " +
+                        "`volumeId` TEXT NOT NULL DEFAULT '', `lastCompleteScanEpochMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`lastScanCount` INTEGER NOT NULL DEFAULT 0, `lastSkippedCount` INTEGER NOT NULL DEFAULT 0, " +
+                        "`createdAtEpochMs` INTEGER NOT NULL DEFAULT 0, `updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`rootId`))",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_media_assets` (" +
+                        "`assetId` TEXT NOT NULL, `rootId` TEXT NOT NULL, " +
+                        "`providerFileId` TEXT NOT NULL DEFAULT '', `relativePath` TEXT NOT NULL, " +
+                        "`fileName` TEXT NOT NULL, `mimeType` TEXT NOT NULL DEFAULT '', " +
+                        "`sizeBytes` INTEGER NOT NULL DEFAULT 0, `modifiedEpochMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`contentFingerprint` TEXT NOT NULL DEFAULT '', " +
+                        "`availabilityStatus` TEXT NOT NULL DEFAULT 'AVAILABLE', " +
+                        "`mediaKind` TEXT NOT NULL DEFAULT 'VIDEO', " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`assetId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_media_assets_rootId` ON `local_media_assets` (`rootId`)",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_media_assets_contentFingerprint` ON `local_media_assets` (`contentFingerprint`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_media_editions` (" +
+                        "`editionId` TEXT NOT NULL, `rootId` TEXT NOT NULL, " +
+                        "`workGroupKey` TEXT NOT NULL DEFAULT '', `title` TEXT NOT NULL, " +
+                        "`cutLabel` TEXT NOT NULL DEFAULT '', `year` INTEGER, " +
+                        "`durationMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`orderedPartAssetIdsJson` TEXT NOT NULL DEFAULT '[]', " +
+                        "`matchConfidence` TEXT NOT NULL DEFAULT 'EXACT', " +
+                        "`availabilityStatus` TEXT NOT NULL DEFAULT 'AVAILABLE', " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`editionId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_media_editions_rootId` ON `local_media_editions` (`rootId`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_media_tracks` (" +
+                        "`trackId` TEXT NOT NULL, `editionId` TEXT NOT NULL, " +
+                        "`sourceAssetId` TEXT NOT NULL DEFAULT '', `kind` TEXT NOT NULL, " +
+                        "`language` TEXT NOT NULL DEFAULT '', `role` TEXT NOT NULL DEFAULT '', " +
+                        "`label` TEXT NOT NULL DEFAULT '', `isForced` INTEGER NOT NULL DEFAULT 0, " +
+                        "`isSdh` INTEGER NOT NULL DEFAULT 0, `isExternal` INTEGER NOT NULL DEFAULT 1, " +
+                        "`parseStatus` TEXT NOT NULL DEFAULT 'OK', `isAmbiguous` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`trackId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_media_tracks_editionId` ON `local_media_tracks` (`editionId`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_media_progress` (" +
+                        "`profileId` TEXT NOT NULL, `editionId` TEXT NOT NULL, " +
+                        "`partAssetId` TEXT NOT NULL DEFAULT '', `confirmedPartPositionMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`knownTitlePositionMs` INTEGER, `durationMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`completed` INTEGER NOT NULL DEFAULT 0, `localRevision` INTEGER NOT NULL DEFAULT 0, " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`profileId`, `editionId`))",
+                )
+
+                // G02: Reversible user overrides for cross-source copy grouping.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `work_copy_grouping_overrides` (" +
+                        "`copyKey` TEXT NOT NULL, `overrideGroupId` TEXT NOT NULL DEFAULT '', " +
+                        "`separated` INTEGER NOT NULL DEFAULT 0, `preferredRank` INTEGER NOT NULL DEFAULT 0, " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`copyKey`))",
+                )
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -514,6 +672,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_19_20,
             MIGRATION_20_21,
             MIGRATION_21_22,
+            MIGRATION_22_23,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

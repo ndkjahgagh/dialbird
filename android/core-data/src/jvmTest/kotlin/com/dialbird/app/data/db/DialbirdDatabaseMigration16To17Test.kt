@@ -80,7 +80,7 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("22"), texts(db, "PRAGMA user_version"))
+        assertEquals(listOf("23"), texts(db, "PRAGMA user_version"))
         val indexes = channelIndexes(db)
         assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId"), indexes)
         assertFalse("index_channels_sourceId" in indexes)
@@ -180,7 +180,7 @@ class DialbirdDatabaseMigration16To17Test {
             }
             val db = DialbirdDatabase.buildJvmDatabase(dbFile)
             try {
-                assertEquals(listOf("22"), texts(db, "PRAGMA user_version"))
+                assertEquals(listOf("23"), texts(db, "PRAGMA user_version"))
                 val indexes = channelIndexes(db)
                 assertFalse("index_channels_sourceId" in indexes)
                 assertEquals(keptIndexes + setOf("index_channels_sourceId_channelId"), indexes)

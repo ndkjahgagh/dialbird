@@ -430,6 +430,7 @@ fun NavSection.titleRes(): StringResource = when (this) {
     NavSection.MULTI_VIEW -> Res.string.nav_multi_view
     NavSection.RECORDINGS -> Res.string.nav_recordings
     NavSection.VOD_LIBRARY -> Res.string.nav_on_demand
+    NavSection.LOCAL_LIBRARY -> Res.string.nav_on_demand
     NavSection.SETTINGS -> Res.string.nav_settings
 }
 

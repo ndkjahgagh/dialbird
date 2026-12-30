@@ -93,7 +93,7 @@ class CoreModelCommonTest {
 
     @Test
     fun pureEnumsAndPoliciesWorkInCommonMain() {
-        assertEquals(9, NavSection.entries.size)
+        assertEquals(10, NavSection.entries.size)
         assertEquals(3, SportsSubTab.entries.size)
         assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref(null, isTvDefault = true))
         assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref("invalid", isTvDefault = false))

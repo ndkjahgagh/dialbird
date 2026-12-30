@@ -416,3 +416,82 @@ data class DeviceCapabilitySnapshot(
         return out.toList()
     }
 }
+
+/**
+ * Backend-reported media seekable range in milliseconds (T04).
+ */
+data class SeekableRangeMs(
+    val startMs: Long,
+    val endMs: Long,
+) {
+    val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+    val isValid: Boolean get() = startMs >= 0L && endMs > startMs
+}
+
+/**
+ * Enum-only route classification across all playback sources (G03).
+ */
+@Serializable
+enum class PlaybackRouteTier {
+    OFFLINE,
+    LOCAL_FILE,
+    LAN_SMB,
+    LAN_HTTP,
+    TAILSCALE,
+    WAN,
+    RELAY,
+    PROXY_LOOPBACK,
+    DOH_ROUTED,
+}
+
+/**
+ * Enum-only recovery decision actions captured in bounded local diagnostics (G03).
+ */
+@Serializable
+enum class PlaybackRecoveryAction {
+    FORMAT_FLIP,
+    BACKUP_DNS,
+    PEER_FAILOVER,
+    SW_DECODER_FALLBACK,
+    TRANSCODE_FALLBACK,
+    TUNER_RELEASE_WAIT,
+    STALL_RECONNECT,
+    CONNECTIVITY_WAIT,
+    MANUAL_RETRY,
+}
+
+/**
+ * Immutable, privacy-safe summary of the active playback route and confirmed-vs-requested state (G03).
+ * Never store URLs, credentials, file paths, media titles, or household identifiers in these fields.
+ */
+data class PlaybackRouteSummary(
+    val sessionId: String = "",
+    val selectionRevision: Long = 0L,
+    val providerKind: String = "",
+    val routeTier: PlaybackRouteTier = PlaybackRouteTier.WAN,
+    val requestedMethod: String = "",
+    val confirmedMethod: String = "",
+    val requestedVideoCodec: String = "",
+    val confirmedVideoCodec: String = "",
+    val confirmedAudioCodec: String = "",
+    val activeTrackSummary: String = "",
+    val conversionReason: String = "",
+    val confirmedPositionMs: Long? = null,
+    val pendingSeekPositionMs: Long? = null,
+    val lastAckProgressMs: Long? = null,
+    val pendingOutboxState: String = "",
+    val tunerWaitActive: Boolean = false,
+    val unavailableSubtitleNote: String = "",
+)
+
+/**
+ * Bounded recovery timeline event for playback diagnostics (G03).
+ */
+data class PlaybackRecoveryEvent(
+    val sessionId: String,
+    val selectionRevision: Long,
+    val action: PlaybackRecoveryAction,
+    val detailCode: String = "",
+    val timestampMs: Long = 0L,
+    val repeatCount: Int = 1,
+)

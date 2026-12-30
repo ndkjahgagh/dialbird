@@ -32,13 +32,21 @@ class DialbirdDatabaseJvmTest {
                 }
             }
             assertEquals("wal", journalMode)
-            assertEquals(22, userVersion)
+            assertEquals(23, userVersion)
             assertTrue("channels" in tables)
             assertTrue("channels_fts" in tables)
             assertTrue("epg_programs" in tables)
             assertTrue("epg_programs_fts" in tables)
             assertTrue("recordings" in tables)
             assertTrue("auto_dvr_rules" in tables)
+            assertTrue("sync_apply_checkpoint" in tables)
+            assertTrue("dispatcharr_pending_bookings" in tables)
+            assertTrue("local_media_roots" in tables)
+            assertTrue("local_media_assets" in tables)
+            assertTrue("local_media_editions" in tables)
+            assertTrue("local_media_tracks" in tables)
+            assertTrue("local_media_progress" in tables)
+            assertTrue("work_copy_grouping_overrides" in tables)
 
             val source = PlaylistSourceEntity(
                 id = "src-1",

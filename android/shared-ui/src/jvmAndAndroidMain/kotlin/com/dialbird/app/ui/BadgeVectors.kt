@@ -327,6 +327,24 @@ fun DialbirdSectionIcon(
                             )
                             cachedPath?.let { drawPath(it, color = tint) }
                         }
+                        NavSection.LOCAL_LIBRARY -> {
+                            val cr = CornerRadius(w * 0.10f, w * 0.10f)
+                            if (active) drawRoundRect(duotoneFill, Offset(w * 0.12f, h * 0.28f), Size(w * 0.76f, h * 0.54f), cr)
+                            drawRoundRect(
+                                color = tint,
+                                topLeft = Offset(w * 0.12f, h * 0.28f),
+                                size = Size(w * 0.76f, h * 0.54f),
+                                cornerRadius = cr,
+                                style = stroke,
+                            )
+                            drawLine(
+                                color = tint,
+                                start = Offset(w * 0.14f, h * 0.28f),
+                                end = Offset(w * 0.44f, h * 0.18f),
+                                strokeWidth = stroke.width,
+                                cap = StrokeCap.Round,
+                            )
+                        }
                         NavSection.SETTINGS -> {
                             val center = Offset(w * 0.50f, h * 0.50f)
                             if (active) drawCircle(duotoneFill, radius = w * 0.20f, center = center)

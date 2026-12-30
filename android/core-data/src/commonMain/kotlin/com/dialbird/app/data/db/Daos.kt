@@ -243,7 +243,7 @@ private const val CHANNEL_COLUMNS =
         "channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
         "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
         "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-        "catchupCorrectionMinutes, streamHeadersRef, isAdult"
+        "catchupCorrectionMinutes, streamHeadersRef, isAdult, catchupDisabled"
 
 @Dao
 interface ChannelDao {
@@ -350,7 +350,7 @@ interface ChannelDao {
         "c.hasCatchup, c.catchupType, c.catchupDays, c.catchupSource, " +
         "c.streamUserAgent, c.streamReferer, CASE WHEN c.paddedBlob = ' ' || c.normBlob || ' ' THEN '' ELSE c.normBlob END AS normBlob, c.paddedBlob, " +
         "c.sortOrder, c.drmScheme, c.drmLicenseRef, c.tvgShiftMinutes, " +
-        "c.catchupCorrectionMinutes, c.streamHeadersRef, c.isAdult " +
+        "c.catchupCorrectionMinutes, c.streamHeadersRef, c.isAdult, c.catchupDisabled " +
         "FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
         "WHERE s.enabled = 1 AND c.rowid > :after ORDER BY c.rowid LIMIT :limit"
     )
@@ -610,6 +610,13 @@ data class GuideStamp(val rowCount: Int, val lastId: Long)
 data class StagedFeedBounds(val feedKey: Long, val minStart: Long, val maxEnd: Long)
 
 data class GuideSlot(val id: Long, val feedKey: Long, val startEpochSec: Long, val endEpochSec: Long)
+
+/** Minimal projection for pre-commit EPG breadth & station-hour coverage checks (T01). */
+data class EpgProgramCoverageRow(
+    val tvgIdLower: String,
+    val startEpochSec: Long,
+    val endEpochSec: Long,
+)
 
 /** Live rows of one feed that its new body repeats: one bit for each row ID, and the time they span. */
 class UnchangedRows {
@@ -1034,6 +1041,87 @@ interface EpgProgramDao {
 
     @Query("SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :sourceId")
     suspend fun countStagingForSource(sourceId: String): Int
+
+    /** T01 pre-commit coverage queries for live and staged EPG feeds. */
+    @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId AND feedKey = :feedKey")
+    suspend fun countLiveProgramsForFeed(sourceId: String, feedKey: Long): Int
+
+    @Query(
+        "SELECT COUNT(DISTINCT tvgIdLower) FROM epg_programs " +
+            "WHERE sourceId = :sourceId AND feedKey = :feedKey AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun countDistinctLiveChannelsForFeed(
+        sourceId: String,
+        feedKey: Long,
+        windowStartSec: Long = 0L,
+        windowEndSec: Long = Long.MAX_VALUE,
+    ): Int
+
+    @Query(
+        "SELECT COUNT(DISTINCT tvgIdLower) FROM epg_programs " +
+            "WHERE sourceId = :sourceId AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun countDistinctLiveChannelsForSource(
+        sourceId: String,
+        windowStartSec: Long = 0L,
+        windowEndSec: Long = Long.MAX_VALUE,
+    ): Int
+
+    @Query("SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND feedKey = :feedKey")
+    suspend fun countStagedProgramsForFeed(stagingSourceId: String, feedKey: Long): Int
+
+    @Query(
+        "SELECT COUNT(DISTINCT tvgIdLower) FROM epg_programs_staging " +
+            "WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun countDistinctStagedChannelsForFeed(
+        stagingSourceId: String,
+        feedKey: Long,
+        windowStartSec: Long = 0L,
+        windowEndSec: Long = Long.MAX_VALUE,
+    ): Int
+
+    @Query(
+        "SELECT tvgIdLower, startEpochSec, endEpochSec FROM epg_programs " +
+            "WHERE sourceId = :sourceId AND feedKey = :feedKey AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun listLiveWindowForFeed(
+        sourceId: String,
+        feedKey: Long,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramCoverageRow>
+
+    @Query(
+        "SELECT tvgIdLower, startEpochSec, endEpochSec FROM epg_programs " +
+            "WHERE sourceId = :sourceId AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun listLiveWindowForSource(
+        sourceId: String,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramCoverageRow>
+
+    @Query(
+        "SELECT tvgIdLower, startEpochSec, endEpochSec FROM epg_programs_staging " +
+            "WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun listStagedWindowForFeed(
+        stagingSourceId: String,
+        feedKey: Long,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramCoverageRow>
+
+    @Query(
+        "SELECT tvgIdLower, startEpochSec, endEpochSec FROM epg_programs_staging " +
+            "WHERE sourceId = :stagingSourceId AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec"
+    )
+    suspend fun listStagedWindowForSource(
+        stagingSourceId: String,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramCoverageRow>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(programs: List<EpgProgramEntity>)
@@ -1547,6 +1635,13 @@ interface ReminderDao {
     @Query("UPDATE reminders SET fired = 1 WHERE reminderId = :reminderId")
     suspend fun markFired(reminderId: String)
 
+    /** Guarded reminder acknowledgement: only fires when trigger time matches the notification's scheduled event (D06). */
+    @Query(
+        "UPDATE reminders SET fired = 1 " +
+            "WHERE reminderId = :reminderId AND triggerEpochSec = :expectedTriggerEpochSec AND fired = 0"
+    )
+    suspend fun markFiredIfTriggerMatches(reminderId: String, expectedTriggerEpochSec: Long): Int
+
     @Query("DELETE FROM reminders WHERE reminderId = :reminderId")
     suspend fun deleteById(reminderId: String)
 
@@ -1617,6 +1712,34 @@ interface PlaybackProgressDao {
 
     @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemKey = :itemKey LIMIT 1")
     suspend fun getByKey(itemKey: String, profileId: String = UserProfileEntity.DEFAULT_ID): PlaybackProgressEntity?
+
+    /** Indexed cross-profile lookup for one item key (D03 / Section 9 perf). */
+    @Query("SELECT * FROM playback_progress WHERE itemKey = :itemKey ORDER BY updatedAtEpochMs DESC")
+    suspend fun getByKeyAllProfiles(itemKey: String): List<PlaybackProgressEntity>
+
+    /** Indexed batched cross-profile lookup chunked safely by callers or [getByKeysAllProfiles] (D03 / Section 9 perf). */
+    @Query("SELECT * FROM playback_progress WHERE itemKey IN (:itemKeys) ORDER BY updatedAtEpochMs DESC")
+    suspend fun getByKeysAllProfilesBatch(itemKeys: List<String>): List<PlaybackProgressEntity>
+
+    @Transaction
+    suspend fun getByKeysAllProfiles(itemKeys: List<String>): List<PlaybackProgressEntity> {
+        if (itemKeys.isEmpty()) return emptyList()
+        val distinct = itemKeys.distinct()
+        if (distinct.size <= 450) return getByKeysAllProfilesBatch(distinct)
+        return distinct.chunked(450).flatMap { getByKeysAllProfilesBatch(it) }
+    }
+
+    /** Batched cross-profile deletion for confirmed removed recordings/items (D03 / Section 9 perf). */
+    @Query("DELETE FROM playback_progress WHERE itemKey IN (:itemKeys)")
+    suspend fun deleteByKeysAllProfilesBatch(itemKeys: List<String>): Int
+
+    @Transaction
+    suspend fun deleteByKeysAllProfiles(itemKeys: List<String>): Int {
+        if (itemKeys.isEmpty()) return 0
+        val distinct = itemKeys.distinct()
+        if (distinct.size <= 450) return deleteByKeysAllProfilesBatch(distinct)
+        return distinct.chunked(450).sumOf { deleteByKeysAllProfilesBatch(it) }
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: PlaybackProgressEntity)
@@ -1854,12 +1977,17 @@ interface VodMetadataCacheDao {
 
 @Dao
 interface PlexOfflineProgressOutboxDao {
-    @Query("SELECT * FROM plex_offline_progress_outbox WHERE syncedAtEpochMs IS NULL AND lastError != 'abandoned' ORDER BY updatedAtEpochMs ASC LIMIT :limit")
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE syncedAtEpochMs IS NULL AND lastError != 'abandoned' AND syncState IN ('PENDING', 'TIMELINE_SENT') " +
+            "ORDER BY updatedAtEpochMs ASC LIMIT :limit"
+    )
     suspend fun getPending(limit: Int = 200): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
         "SELECT plexUserUuid FROM plex_offline_progress_outbox " +
             "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
+            "AND syncState IN ('PENDING', 'TIMELINE_SENT') " +
             "GROUP BY plexUserUuid ORDER BY MIN(updatedAtEpochMs), plexUserUuid"
     )
     suspend fun getPendingOwners(serverMachineId: String): List<String>
@@ -1867,9 +1995,11 @@ interface PlexOfflineProgressOutboxDao {
     // Limit distinct targets, keeping revisions across profiles together for reconciliation.
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "AND lastError != 'abandoned' AND syncState IN ('PENDING', 'TIMELINE_SENT') " +
             "AND ratingKey IN (SELECT ratingKey FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "AND lastError != 'abandoned' AND syncState IN ('PENDING', 'TIMELINE_SENT') " +
             "AND TRIM(ratingKey) != '' GROUP BY ratingKey ORDER BY MIN(updatedAtEpochMs), ratingKey LIMIT :limit) " +
             "ORDER BY updatedAtEpochMs, ratingKey, profileId"
     )
@@ -1880,9 +2010,77 @@ interface PlexOfflineProgressOutboxDao {
     ): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL " +
+            "AND syncState IN ('PENDING', 'TIMELINE_SENT') " +
+            "ORDER BY updatedAtEpochMs ASC LIMIT :limit"
+    )
+    suspend fun listPendingForServer(
+        serverMachineId: String,
+        limit: Int = 200,
+    ): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL " +
+            "AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT') " +
+            "ORDER BY updatedAtEpochMs ASC"
+    )
+    suspend fun listActionableForServer(serverMachineId: String): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE syncedAtEpochMs IS NULL AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT') " +
+            "ORDER BY updatedAtEpochMs DESC"
+    )
+    suspend fun listAllActionable(): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE syncedAtEpochMs IS NULL AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT') " +
+            "ORDER BY updatedAtEpochMs DESC"
+    )
+    fun observeAllActionable(): Flow<List<PlexOfflineProgressOutboxEntity>>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE syncedAtEpochMs IS NULL AND syncState = 'CONFLICT' ORDER BY updatedAtEpochMs DESC"
+    )
+    suspend fun listConflicts(): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND syncState = 'CONFLICT' " +
+            "ORDER BY updatedAtEpochMs DESC"
+    )
+    suspend fun listConflictsForServer(serverMachineId: String): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND syncState = 'BLOCKED' " +
+            "ORDER BY updatedAtEpochMs DESC"
+    )
+    suspend fun listBlockedForServer(serverMachineId: String): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT COUNT(*) FROM plex_offline_progress_outbox " +
+            "WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND (:homeUserId = '' OR plexUserUuid = '' OR plexUserUuid = :homeUserId) " +
+            "AND syncedAtEpochMs IS NULL AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT')"
+    )
+    suspend fun countUnresolvedForItem(
+        serverMachineId: String,
+        homeUserId: String,
+        profileId: String,
+        ratingKey: String,
+    ): Int
+
+    @Query(
         "SELECT EXISTS(SELECT 1 FROM plex_offline_progress_outbox " +
             "WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
-            "AND (:plexUserUuid = '' OR plexUserUuid = '' OR plexUserUuid = :plexUserUuid) AND syncedAtEpochMs IS NULL AND lastError != 'abandoned')"
+            "AND (:plexUserUuid = '' OR plexUserUuid = '' OR plexUserUuid = :plexUserUuid) " +
+            "AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
+            "AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT'))"
     )
     suspend fun hasPendingForDownload(
         profileId: String,
@@ -1903,7 +2101,72 @@ interface PlexOfflineProgressOutboxDao {
     ): PlexOfflineProgressOutboxEntity?
 
     @Query(
-        "UPDATE plex_offline_progress_outbox SET lastError = 'abandoned' WHERE profileId = :profileId " +
+        "DELETE FROM plex_offline_progress_outbox " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey"
+    )
+    suspend fun deleteByKey(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+    ): Int
+
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :homeUserId " +
+            "AND syncedAtEpochMs IS NULL AND syncState IN ('PENDING', 'TIMELINE_SENT', 'BLOCKED', 'CONFLICT') " +
+            "ORDER BY updatedAtEpochMs ASC"
+    )
+    suspend fun listPendingByServerAndUser(
+        serverMachineId: String,
+        homeUserId: String,
+    ): List<PlexOfflineProgressOutboxEntity>
+
+    /**
+     * Collision-safe scope migration (P03) moving unresolved outbox rows for a verified server+user
+     * from a legacy URL-derived scope to a canonical server-ID scope.
+     */
+    @Transaction
+    suspend fun migrateServerScope(
+        oldServerMachineId: String,
+        newServerMachineId: String,
+        providerServerId: String,
+        homeUserId: String,
+    ): Int {
+        if (oldServerMachineId.isBlank() || newServerMachineId.isBlank() || oldServerMachineId == newServerMachineId) {
+            return 0
+        }
+        val rows = listPendingByServerAndUser(oldServerMachineId, homeUserId)
+        if (rows.isEmpty()) return 0
+        var migrated = 0
+        for (row in rows) {
+            val target = getByKey(
+                profileId = row.profileId,
+                plexUserUuid = row.plexUserUuid,
+                serverMachineId = newServerMachineId,
+                ratingKey = row.ratingKey,
+            )
+            if (target == null || target.syncedAtEpochMs != null || row.updatedAtEpochMs > target.updatedAtEpochMs) {
+                upsert(
+                    row.copy(
+                        serverMachineId = newServerMachineId,
+                        providerServerId = providerServerId.ifBlank { row.providerServerId },
+                    ),
+                )
+                migrated++
+            }
+            deleteByKey(
+                profileId = row.profileId,
+                plexUserUuid = row.plexUserUuid,
+                serverMachineId = row.serverMachineId,
+                ratingKey = row.ratingKey,
+            )
+        }
+        return migrated
+    }
+
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET lastError = 'abandoned', syncState = 'ABANDONED' WHERE profileId = :profileId " +
             "AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
             "AND updatedAtEpochMs = :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
     )
@@ -1925,7 +2188,8 @@ interface PlexOfflineProgressOutboxDao {
 
     /** Newer progress reached the server, so positions up to that revision are obsolete. Watched marks still have to be sent. */
     @Query(
-        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, syncState = 'SYNCED', " +
+            "failedOperation = '', lastHttpStatus = 0, lastError = '' " +
             "WHERE plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
             "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL AND markedWatched = 0"
     )
@@ -1939,10 +2203,11 @@ interface PlexOfflineProgressOutboxDao {
 
     /** B5 / PC-5: Retire active waiting outbox rows (clearing stale watched flags) superseded by an explicit watched/unwatched toggle. */
     @Query(
-        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, markedWatched = 0, lastError = '' " +
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, syncState = 'SYNCED', " +
+            "markedWatched = 0, failedOperation = '', lastHttpStatus = 0, lastError = '' " +
             "WHERE (plexUserUuid = :plexUserUuid OR (:includeLegacyBlankOwner = 1 AND plexUserUuid = '')) " +
             "AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
-            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL AND lastError != 'abandoned'"
+            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' AND syncState != 'ABANDONED'"
     )
     suspend fun retireAllForItem(
         plexUserUuid: String,
@@ -1973,7 +2238,7 @@ interface PlexOfflineProgressOutboxDao {
         }
         // A later position can start a rewatch. Only combine events from the same revision.
         val keepWatched = entity.markedWatched || (existing != null && existing.updatedAtEpochMs == entity.updatedAtEpochMs &&
-            existing.syncedAtEpochMs == null && existing.lastError != "abandoned" && existing.markedWatched)
+            existing.syncedAtEpochMs == null && existing.lastError != "abandoned" && existing.syncState != PlexOfflineProgressOutboxEntity.SYNC_STATE_ABANDONED && existing.markedWatched)
         val isStrictlyNewer = existing != null && entity.updatedAtEpochMs > existing.updatedAtEpochMs
         val keepRetries = if (existing != null && existing.syncedAtEpochMs == null && !isStrictlyNewer) existing.retryCount else 0
         upsert(
@@ -1986,7 +2251,8 @@ interface PlexOfflineProgressOutboxDao {
     }
 
     @Query(
-        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, syncState = 'SYNCED', " +
+            "failedOperation = '', lastHttpStatus = 0, lastError = '' " +
             "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
             "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs"
     )
@@ -1997,6 +2263,129 @@ interface PlexOfflineProgressOutboxDao {
         ratingKey: String,
         expectedUpdatedAtEpochMs: Long,
         syncedAtEpochMs: Long,
+    ): Int
+
+    /** Commits step 1 of a 2-step progress+scrobble replay so a subsequent scrobble failure retries only watched marking (S03). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncState = 'TIMELINE_SENT', timelineSyncedAtEpochMs = :timelineSyncedAtEpochMs, " +
+            "failedOperation = '', lastHttpStatus = 0, lastError = '' " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun markTimelineSyncedIfRevisionMatches(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        expectedUpdatedAtEpochMs: Long,
+        timelineSyncedAtEpochMs: Long,
+    ): Int
+
+    /** Records a retryable operation failure without falsely retiring the row (S03). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET " +
+            "retryCount = retryCount + CASE WHEN :incrementRetry = 1 THEN 1 ELSE 0 END, " +
+            "failedOperation = :failedOperation, lastHttpStatus = :lastHttpStatus, lastError = :lastError " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun markRetryableFailureIfRevisionMatches(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        expectedUpdatedAtEpochMs: Long,
+        failedOperation: String,
+        lastHttpStatus: Int,
+        lastError: String,
+        incrementRetry: Boolean = true,
+    ): Int
+
+    /** Moves an exhausted/rejected write into BLOCKED state so it remains visible and retryable rather than silently synced (S03). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncState = 'BLOCKED', " +
+            "failedOperation = :failedOperation, lastHttpStatus = :lastHttpStatus, lastError = :lastError " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun markBlockedIfRevisionMatches(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        expectedUpdatedAtEpochMs: Long,
+        failedOperation: String,
+        lastHttpStatus: Int,
+        lastError: String,
+    ): Int
+
+    /** Persists an ambiguous or diverged remote conflict for explicit user choice (S04). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncState = 'CONFLICT', " +
+            "conflictRemoteWatched = :remoteWatched, conflictRemotePositionMs = :remotePositionMs, " +
+            "conflictRemoteLastPlayedMs = :remoteLastPlayedMs, lastError = :errorMsg " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun markConflictIfRevisionMatches(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        expectedUpdatedAtEpochMs: Long,
+        remoteWatched: Boolean,
+        remotePositionMs: Long,
+        remoteLastPlayedMs: Long,
+        errorMsg: String,
+    ): Int
+
+    /** Resolves a CONFLICT row in favor of the local position by re-baselining against the observed server snapshot (S04). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncState = 'PENDING', retryCount = 0, " +
+            "failedOperation = '', lastHttpStatus = 0, lastError = '', updatedAtEpochMs = :nowMs, " +
+            "baselineKnown = 1, baselineWatched = conflictRemoteWatched, " +
+            "baselinePositionMs = conflictRemotePositionMs, baselineLastPlayedMs = conflictRemoteLastPlayedMs, " +
+            "conflictRemoteWatched = 0, conflictRemotePositionMs = 0, conflictRemoteLastPlayedMs = 0 " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND syncState = 'CONFLICT' AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun resolveConflictUseLocal(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        nowMs: Long,
+    ): Int
+
+    /** Resolves a CONFLICT row in favor of the server state (S04). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncState = 'SYNCED', syncedAtEpochMs = :syncedAtMs, " +
+            "markedWatched = 0, failedOperation = '', lastHttpStatus = 0, lastError = 'resolved_server' " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND syncState = 'CONFLICT' AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun resolveConflictUseServer(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        syncedAtMs: Long,
+    ): Int
+
+    /** Re-queues a BLOCKED row for an explicit manual retry (S03). */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET " +
+            "syncState = CASE WHEN timelineSyncedAtEpochMs > 0 THEN 'TIMELINE_SENT' ELSE 'PENDING' END, " +
+            "retryCount = 0, failedOperation = '', lastHttpStatus = 0, lastError = '', updatedAtEpochMs = :nowMs " +
+            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND syncState = 'BLOCKED' AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun retryBlockedRow(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        nowMs: Long,
     ): Int
 
     @Query(
@@ -2018,6 +2407,203 @@ interface PlexOfflineProgressOutboxDao {
 
     @Query("DELETE FROM plex_offline_progress_outbox WHERE profileId = :profileId")
     suspend fun deleteForProfile(profileId: String)
+}
+
+@Dao
+interface SyncApplyCheckpointDao {
+    @Query("SELECT * FROM sync_apply_checkpoint WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): SyncApplyCheckpointEntity?
+
+    @Query("SELECT * FROM sync_apply_checkpoint ORDER BY updatedAtEpochMs ASC")
+    suspend fun getAll(): List<SyncApplyCheckpointEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SyncApplyCheckpointEntity)
+
+    @Query("DELETE FROM sync_apply_checkpoint WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM sync_apply_checkpoint")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface DispatcharrPendingBookingDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: DispatcharrPendingBookingEntity)
+
+    @Query("SELECT * FROM dispatcharr_pending_bookings WHERE requestId = :requestId LIMIT 1")
+    suspend fun getByRequestId(requestId: String): DispatcharrPendingBookingEntity?
+
+    @Query(
+        "SELECT * FROM dispatcharr_pending_bookings " +
+            "WHERE status IN ('SUBMITTING', 'CHECKING', 'AMBIGUOUS') ORDER BY submittedAtEpochMs ASC"
+    )
+    suspend fun getAllPending(): List<DispatcharrPendingBookingEntity>
+
+    @Query(
+        "SELECT * FROM dispatcharr_pending_bookings " +
+            "WHERE status IN ('SUBMITTING', 'CHECKING', 'AMBIGUOUS') ORDER BY submittedAtEpochMs ASC"
+    )
+    fun observePending(): Flow<List<DispatcharrPendingBookingEntity>>
+
+    @Query("SELECT * FROM dispatcharr_pending_bookings WHERE sourceId = :sourceId ORDER BY submittedAtEpochMs DESC")
+    suspend fun getForSource(sourceId: String): List<DispatcharrPendingBookingEntity>
+
+    @Query(
+        "UPDATE dispatcharr_pending_bookings SET status = :status, matchedRecordingId = :matchedRecordingId, " +
+            "lastError = :lastError WHERE requestId = :requestId"
+    )
+    suspend fun updateStatus(
+        requestId: String,
+        status: String,
+        matchedRecordingId: Int? = null,
+        lastError: String = "",
+    ): Int
+
+    @Query("DELETE FROM dispatcharr_pending_bookings WHERE requestId = :requestId")
+    suspend fun deleteByRequestId(requestId: String)
+
+    @Query("DELETE FROM dispatcharr_pending_bookings WHERE submittedAtEpochMs < :cutoffEpochMs")
+    suspend fun deleteOlderThan(cutoffEpochMs: Long): Int
+}
+
+@Dao
+interface LocalMediaDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRoot(root: LocalMediaRootEntity)
+
+    @Query("SELECT * FROM local_media_roots ORDER BY displayName ASC, createdAtEpochMs ASC")
+    suspend fun getAllRoots(): List<LocalMediaRootEntity>
+
+    @Query("SELECT * FROM local_media_roots ORDER BY displayName ASC, createdAtEpochMs ASC")
+    fun observeAllRoots(): Flow<List<LocalMediaRootEntity>>
+
+    @Query("SELECT * FROM local_media_roots WHERE rootId = :rootId LIMIT 1")
+    suspend fun getRootById(rootId: String): LocalMediaRootEntity?
+
+    @Query(
+        "UPDATE local_media_roots SET permissionStatus = :permissionStatus, updatedAtEpochMs = :updatedAtEpochMs " +
+            "WHERE rootId = :rootId"
+    )
+    suspend fun updateRootPermissionStatus(
+        rootId: String,
+        permissionStatus: String,
+        updatedAtEpochMs: Long,
+    ): Int
+
+    @Query("DELETE FROM local_media_roots WHERE rootId = :rootId")
+    suspend fun deleteRootById(rootId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAssets(assets: List<LocalMediaAssetEntity>)
+
+    @Query("SELECT * FROM local_media_assets WHERE rootId = :rootId ORDER BY relativePath ASC")
+    suspend fun getAssetsForRoot(rootId: String): List<LocalMediaAssetEntity>
+
+    @Query("SELECT * FROM local_media_assets WHERE assetId = :assetId LIMIT 1")
+    suspend fun getAssetById(assetId: String): LocalMediaAssetEntity?
+
+    @Query(
+        "UPDATE local_media_assets SET availabilityStatus = :availabilityStatus, updatedAtEpochMs = :updatedAtEpochMs " +
+            "WHERE rootId = :rootId"
+    )
+    suspend fun updateAssetAvailabilityForRoot(
+        rootId: String,
+        availabilityStatus: String,
+        updatedAtEpochMs: Long,
+    ): Int
+
+    @Query("DELETE FROM local_media_assets WHERE assetId IN (:assetIds)")
+    suspend fun deleteAssetsByIdsBatch(assetIds: List<String>)
+
+    @Transaction
+    suspend fun deleteAssetsByIds(assetIds: List<String>) {
+        if (assetIds.isEmpty()) return
+        assetIds.distinct().chunked(450).forEach { deleteAssetsByIdsBatch(it) }
+    }
+
+    @Query("DELETE FROM local_media_assets WHERE rootId = :rootId")
+    suspend fun deleteAssetsForRoot(rootId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEditions(editions: List<LocalMediaEditionEntity>)
+
+    @Query("SELECT * FROM local_media_editions ORDER BY title ASC, cutLabel ASC")
+    suspend fun getAllEditions(): List<LocalMediaEditionEntity>
+
+    @Query("SELECT * FROM local_media_editions ORDER BY title ASC, cutLabel ASC")
+    fun observeAllEditions(): Flow<List<LocalMediaEditionEntity>>
+
+    @Query("SELECT * FROM local_media_editions WHERE rootId = :rootId ORDER BY title ASC, cutLabel ASC")
+    suspend fun getEditionsForRoot(rootId: String): List<LocalMediaEditionEntity>
+
+    @Query("SELECT * FROM local_media_editions WHERE editionId = :editionId LIMIT 1")
+    suspend fun getEditionById(editionId: String): LocalMediaEditionEntity?
+
+    @Query(
+        "UPDATE local_media_editions SET availabilityStatus = :availabilityStatus, updatedAtEpochMs = :updatedAtEpochMs " +
+            "WHERE rootId = :rootId"
+    )
+    suspend fun updateEditionAvailabilityForRoot(
+        rootId: String,
+        availabilityStatus: String,
+        updatedAtEpochMs: Long,
+    ): Int
+
+    @Query("DELETE FROM local_media_editions WHERE rootId = :rootId")
+    suspend fun deleteEditionsForRoot(rootId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTracks(tracks: List<LocalMediaTrackEntity>)
+
+    @Query("SELECT * FROM local_media_tracks WHERE editionId = :editionId ORDER BY kind ASC, language ASC, label ASC")
+    suspend fun getTracksForEdition(editionId: String): List<LocalMediaTrackEntity>
+
+    @Query("DELETE FROM local_media_tracks WHERE editionId = :editionId")
+    suspend fun deleteTracksForEdition(editionId: String)
+
+    @Query("DELETE FROM local_media_tracks WHERE editionId IN (SELECT editionId FROM local_media_editions WHERE rootId = :rootId)")
+    suspend fun deleteTracksForRoot(rootId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProgress(progress: LocalMediaProgressEntity)
+
+    @Query("SELECT * FROM local_media_progress WHERE profileId = :profileId AND editionId = :editionId LIMIT 1")
+    suspend fun getProgress(profileId: String, editionId: String): LocalMediaProgressEntity?
+
+    @Query("SELECT * FROM local_media_progress WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC")
+    suspend fun getAllProgressForProfile(profileId: String): List<LocalMediaProgressEntity>
+
+    @Query("SELECT * FROM local_media_progress WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC")
+    fun observeProgressForProfile(profileId: String): Flow<List<LocalMediaProgressEntity>>
+
+    @Query("DELETE FROM local_media_progress WHERE editionId = :editionId")
+    suspend fun deleteProgressForEdition(editionId: String)
+
+    @Query("DELETE FROM local_media_progress WHERE profileId = :profileId")
+    suspend fun deleteProgressForProfile(profileId: String)
+}
+
+@Dao
+interface WorkCopyGroupingDao {
+    @Query("SELECT * FROM work_copy_grouping_overrides ORDER BY updatedAtEpochMs DESC")
+    suspend fun getAll(): List<WorkCopyGroupingOverrideEntity>
+
+    @Query("SELECT * FROM work_copy_grouping_overrides ORDER BY updatedAtEpochMs DESC")
+    fun observeAll(): Flow<List<WorkCopyGroupingOverrideEntity>>
+
+    @Query("SELECT * FROM work_copy_grouping_overrides WHERE copyKey = :copyKey LIMIT 1")
+    suspend fun getByCopyKey(copyKey: String): WorkCopyGroupingOverrideEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: WorkCopyGroupingOverrideEntity)
+
+    @Query("DELETE FROM work_copy_grouping_overrides WHERE copyKey = :copyKey")
+    suspend fun deleteByCopyKey(copyKey: String)
+
+    @Query("DELETE FROM work_copy_grouping_overrides")
+    suspend fun deleteAll()
 }
 
 @Dao

@@ -86,6 +86,8 @@ data class DispatcharrServerRecording(
     val sourceName: String = "",
     /** Local account identity at publication, never supplied by the server. */
     val accountScope: String = "",
+    /** Optional client-generated booking correlation ID persisted in custom_properties (D01). */
+    val clientRequestId: String = "",
 ) {
     override fun toString(): String =
         "DispatcharrServerRecording(id=$id, channelId=$channelId, status=$status, sourceId=$sourceId, hasFileUrl=${fileUrl.isNotBlank()})"

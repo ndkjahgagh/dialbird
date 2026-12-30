@@ -8,6 +8,7 @@ import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
@@ -15,6 +16,11 @@ import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 data class ExternalSubtitleConfig(
     val url: String,
@@ -133,6 +139,8 @@ interface PlaybackEngineListener {
     fun onTracksChanged(slotId: Int) = Unit
     fun onCuesChanged(slotId: Int, cues: List<TextCue>) = Unit
     fun onSeekableChanged(slotId: Int, isSeekable: Boolean) = Unit
+    /** Fired once the playback backend confirms a requested seek has reached [confirmedPositionMs] (P06). */
+    fun onSeekCompleted(slotId: Int, confirmedPositionMs: Long) = Unit
     fun onExternalPlaybackCommand(slotId: Int, wantPlay: Boolean) = Unit
     fun onExternalStopCommand(slotId: Int) = Unit
     fun onStreamEnded(slotId: Int) = Unit
@@ -252,6 +260,12 @@ interface PlayerSlotHandle {
         if (playWhenReady) play() else pause()
     }
     fun currentPositionMs(): Long? = null
+    /** Confirmed presentation position (never speculative pre-seek target) used for persistence & remote reporting (P06). */
+    fun confirmedPositionMs(): Long? = currentPositionMs()
+    /** In-flight seek target awaiting backend confirmation, or null when no seek is pending (P06). */
+    fun pendingSeekPositionMs(): Long? = null
+    /** Backend-reported currently seekable media range, or null if unavailable (T04). */
+    fun seekableRangeMs(): SeekableRangeMs? = null
     fun durationMs(): Long? = null
     fun bufferedPositionMs(): Long = 0L
     fun currentLiveOffsetMs(): Long? = null
@@ -291,5 +305,68 @@ object LibMpvLiveEdgeMath {
             return null
         }
         return (cacheEndSec - 1.0).coerceAtLeast(0.0)
+    }
+
+    /**
+     * Parses libmpv's `demuxer-cache-state` JSON into the active `(startSec, endSec)` seekable range (T04).
+     *
+     * Prefers `"seekable-ranges"` containing [currentTimeSec] (or the closest/latest valid range on live
+     * discontinuities), falling back to `(cache-end - cache-duration, cache-end)` when ranges are omitted.
+     */
+    fun parseSeekableRangeSec(
+        cacheStateJson: String?,
+        currentTimeSec: Double?,
+    ): Pair<Double, Double>? {
+        val raw = cacheStateJson?.trim()
+        if (raw.isNullOrEmpty()) return null
+        val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+
+        val rangesElement = root["seekable-ranges"] as? JsonArray
+        if (rangesElement != null && rangesElement.isNotEmpty()) {
+            val validRanges = ArrayList<Pair<Double, Double>>(rangesElement.size)
+            for (elem in rangesElement) {
+                val obj = elem as? JsonObject ?: continue
+                val start = obj["start"]?.jsonPrimitive?.doubleOrNull ?: continue
+                val end = obj["end"]?.jsonPrimitive?.doubleOrNull ?: continue
+                if (start.isFinite() && end.isFinite() && start >= 0.0 && end > start) {
+                    validRanges.add(start to end)
+                }
+            }
+            if (validRanges.isNotEmpty()) {
+                if (currentTimeSec != null && currentTimeSec.isFinite()) {
+                    val containing = validRanges.lastOrNull { (s, e) -> currentTimeSec >= s && currentTimeSec <= e }
+                    if (containing != null) return containing
+                    val nearby = validRanges.minByOrNull { (s, e) ->
+                        when {
+                            currentTimeSec < s -> s - currentTimeSec
+                            currentTimeSec > e -> currentTimeSec - e
+                            else -> 0.0
+                        }
+                    }
+                    if (nearby != null) {
+                        val dist = when {
+                            currentTimeSec < nearby.first -> nearby.first - currentTimeSec
+                            currentTimeSec > nearby.second -> currentTimeSec - nearby.second
+                            else -> 0.0
+                        }
+                        if (dist <= 2.0) return nearby
+                    }
+                }
+                return validRanges.maxByOrNull { it.second }
+            }
+        }
+
+        val cacheEnd = root["cache-end"]?.jsonPrimitive?.doubleOrNull
+        if (cacheEnd != null && cacheEnd.isFinite() && cacheEnd > 0.0) {
+            val cacheDuration = root["cache-duration"]?.jsonPrimitive?.doubleOrNull
+            if (cacheDuration != null && cacheDuration.isFinite() && cacheDuration > 0.0) {
+                val start = (cacheEnd - cacheDuration).coerceAtLeast(0.0)
+                if (cacheEnd > start) return start to cacheEnd
+            }
+            if (currentTimeSec != null && currentTimeSec.isFinite() && currentTimeSec >= 0.0 && cacheEnd > currentTimeSec) {
+                return currentTimeSec to cacheEnd
+            }
+        }
+        return null
     }
 }

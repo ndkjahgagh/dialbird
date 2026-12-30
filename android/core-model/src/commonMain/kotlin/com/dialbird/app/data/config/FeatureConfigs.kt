@@ -205,14 +205,17 @@ data class EnabledAppModules(
     val plex: Boolean = false,
     val jellyfin: Boolean = false,
     val pinPlexRail: Boolean = false,
+    val localMedia: Boolean = false,
 ) {
     val effectiveSports: Boolean get() = iptvLive && sportsHub
     val effectiveDvr: Boolean get() = iptvLive && dvrRecordings
     val hasAnyVod: Boolean get() = plex || jellyfin || iptvVod
-    val isPlexOnly: Boolean get() = plex && !iptvLive && !iptvVod && !jellyfin
+    val hasAnyPrimaryModule: Boolean get() = iptvLive || hasAnyVod || localMedia
+    val isPlexOnly: Boolean get() = plex && !iptvLive && !iptvVod && !jellyfin && !localMedia
+    val isLocalMediaOnly: Boolean get() = localMedia && !iptvLive && !hasAnyVod
 
     fun ensureValidSelection(): EnabledAppModules =
-        if (!iptvLive && !hasAnyVod) copy(iptvLive = true) else this
+        if (!hasAnyPrimaryModule) copy(iptvLive = true) else this
 }
 
 @Serializable

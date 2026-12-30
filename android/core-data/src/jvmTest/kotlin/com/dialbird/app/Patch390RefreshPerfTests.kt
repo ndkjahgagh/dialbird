@@ -104,7 +104,8 @@ class Patch390RefreshPerfTests {
                         "includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, lastSyncEpochSec, " +
                         "lastSyncChannelCount, lastSyncEpgCount, lastSyncError, playlistEtag, playlistLastModified, epgEtag, " +
                         "epgLastModified, serverTimezone, lineupDigest) VALUES " +
-                        "('src1', 'Main', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2, 0, 0, '', 0, 1, 1000, 1, 1, '', '', '', '', '', 'UTC', '1:abc')",
+                        "('src1', 'Main', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2, 0, 0, '', 0, 1, 1000, 1, 1, '', '', '', '', '', 'UTC', '1:abc'), " +
+                        "('srcXt', 'Xtream', 'XTREAM', 'CURATED_PASSTHROUGH', 2, 2, 0, 0, '', 0, 1, 1000, 1, 1, '', '', '', '', '', 'UTC', '2:xt')",
                 )
                 conn.execSQL(
                     "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
@@ -114,7 +115,7 @@ class Patch390RefreshPerfTests {
             }
             val db = DialbirdDatabase.buildJvmDatabase(dbFile)
             try {
-                assertEquals(listOf("22"), queryTexts(db, "PRAGMA user_version"))
+                assertEquals(listOf("23"), queryTexts(db, "PRAGMA user_version"))
                 val epgIndexes = queryTexts(
                     db,
                     "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'epg_programs' AND sql IS NOT NULL",
@@ -125,7 +126,10 @@ class Patch390RefreshPerfTests {
 
                 val migratedSource = assertNotNull(db.playlistSourceDao().getById("src1"))
                 assertEquals("", migratedSource.rawLineupDigest)
-                assertEquals("1:abc", migratedSource.lineupDigest)
+                // MIGRATION_22_23 clears M3U/Dispatcharr lineup validators once so existing playlists backfill catchupDisabled (T02).
+                assertEquals("", migratedSource.lineupDigest)
+                val migratedXtream = assertNotNull(db.playlistSourceDao().getById("srcXt"))
+                assertEquals("2:xt", migratedXtream.lineupDigest)
 
                 val progs = db.epgProgramDao().getSlimProgramsForTvgsInWindow(listOf("espn.us"), 0L, 10_000L)
                 assertEquals(1, progs.size)

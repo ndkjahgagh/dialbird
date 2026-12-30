@@ -108,13 +108,15 @@ object PlaybackRecoveryPolicy {
 
 /**
  * Builds a concise technical summary safe for copying to clipboard: includes decoder, error code,
- * codecs, resolution, bitrate, and dropped frames while strictly omitting URLs, IPs, hosts, and credentials.
+ * codecs, resolution, bitrate, dropped frames, route summary, and recovery timeline while strictly
+ * omitting URLs, IPs, hosts, local paths, titles, household IDs, and credentials (G03).
  */
 object PlaybackDiagnosticsClipboardFormatter {
     private val sensitiveHeaderLinesRe = Regex(
-        """(?:"(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))"\s*:\s*"(?:\\.|[^"\\\r\n])*")|""" +
-            """(?:'(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))'\s*:\s*'(?:\\.|[^'\\\r\n])*')|""" +
-            """(?:(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+)""",
+        """(?:"(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token|plex-token|emby-token|mediabrowser-token))"\s*:\s*"(?:\\.|[^"\\\r\n])*")|""" +
+            """(?:'(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token|plex-token|emby-token|mediabrowser-token))'\s*:\s*'(?:\\.|[^'\\\r\n])*')|""" +
+            """(?:(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token|plex-token|emby-token|mediabrowser-token))\s*(?::|=)\s*[^\r\n]+)|""" +
+            """(?:\bMediaBrowser\b[^\r\n]*\bToken\s*=\s*"?[^"\s,\r\n]+"?)""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
     )
 
@@ -124,7 +126,7 @@ object PlaybackDiagnosticsClipboardFormatter {
         """[a-z][a-z0-9+.-]*://\S+|""" +
             """\\\\[^\s\\]+\\[^\s]+|""" +
             """\b(?:bearer|basic)\s+\S+|""" +
-            """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|secret|cookie|mac|exportheadervalue)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
+            """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|x-plex-token|sig(?:nature)?|secret|cookie|mac|exportheadervalue|household[_-]?id|machine[_-]?identifier|server[_-]?machine[_-]?id|plex[_-]?user[_-]?uuid|client[_-]?identifier|media[_-]?title)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
             """\b(?:[0-9a-f]{2}(?::|-)){5}[0-9a-f]{2}\b|""" +
             """\[[0-9:a-f]+\](?::\d{1,5})?(?:/\S*)?|""" +
             """(?<![A-Za-z0-9:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:)*[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*(?:[0-9a-f]{1,4}|(?:\d{1,3}\.){3}\d{1,3})?)(?:/\d{1,3})?(?![A-Za-z0-9:])|""" +
@@ -136,7 +138,8 @@ object PlaybackDiagnosticsClipboardFormatter {
             """(?<![A-Za-z0-9.-])(?!(?:c2|omx|vnd|java|javax|kotlin|kotlinx|android|androidx|okio|dalvik|ffmpeg|libmpv)\.|google\.[a-z0-9-]+\.decoder\b|com\.(?:dialbird|google\.android)\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b|""" +
             """\b(?:resolve\s+host|connect\s+to|hostname)\s*[:=]?\s*["']?[\w.-]+["']?|""" +
             """/(?:live|movie|series|timeshift)/[^/\s]+/[^/\s]+(?:/[^\s]*)?|""" +
-            """(?:[a-z]:[\\/]Users[\\/]|/(?:home|Users)/)[^/\\\r\n]+(?:[/\\][^\r\n]*)?""",
+            """(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n"']+|""" +
+            """(?:^|(?<=[\s"'(\[=:]))/(?:home|Users|mnt|media|Volumes|storage|sdcard|data|var|tmp|opt|srv|etc|proc|run)/[^\s"'\r\n]+""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -161,6 +164,101 @@ object PlaybackDiagnosticsClipboardFormatter {
 
     private val lineBreakRe = Regex("""[\r\n]+""")
 
+    private fun sanitizeLineToken(raw: String): String =
+        raw.replace(lineBreakRe, " ").trim()
+
+    private fun routeTierLabel(tier: PlaybackRouteTier): String = when (tier) {
+        PlaybackRouteTier.OFFLINE -> "offline download"
+        PlaybackRouteTier.LOCAL_FILE -> "local file"
+        PlaybackRouteTier.LAN_SMB -> "local network (SMB)"
+        PlaybackRouteTier.LAN_HTTP -> "local network"
+        PlaybackRouteTier.TAILSCALE -> "Tailscale"
+        PlaybackRouteTier.WAN -> "remote connection"
+        PlaybackRouteTier.RELAY -> "relay"
+        PlaybackRouteTier.PROXY_LOOPBACK -> "local proxy"
+        PlaybackRouteTier.DOH_ROUTED -> "DoH route"
+    }
+
+    private fun isConversionRequested(method: String): Boolean {
+        val lower = method.lowercase()
+        return "transcode" in lower || "convert" in lower
+    }
+
+    /**
+     * Builds a concise, confirmed-facts-only viewer explanation from [routeSummary] (G03).
+     * Never claims conversion succeeded until [PlaybackRouteSummary.confirmedMethod] confirms it.
+     */
+    fun formatViewerExplanation(routeSummary: PlaybackRouteSummary): String {
+        val parts = ArrayList<String>(6)
+        val provider = sanitizeLineToken(routeSummary.providerKind).ifBlank { "Media" }
+        parts += "$provider via ${routeTierLabel(routeSummary.routeTier)}."
+
+        val confirmedMethod = sanitizeLineToken(routeSummary.confirmedMethod)
+        val requestedMethod = sanitizeLineToken(routeSummary.requestedMethod)
+        val confirmedVideo = sanitizeLineToken(routeSummary.confirmedVideoCodec)
+        val confirmedAudio = sanitizeLineToken(routeSummary.confirmedAudioCodec)
+        val reason = sanitizeLineToken(routeSummary.conversionReason)
+
+        when {
+            confirmedMethod.equals("DIRECT_PLAY", ignoreCase = true) ||
+                confirmedMethod.equals("COPY", ignoreCase = true) ||
+                confirmedMethod.equals("DIRECT_STREAM", ignoreCase = true) -> {
+                parts += "Video unchanged."
+            }
+            confirmedMethod.isNotBlank() && isConversionRequested(confirmedMethod) -> {
+                val codecNote = if (confirmedVideo.isNotBlank()) " ($confirmedVideo)" else ""
+                val reasonNote = if (reason.isNotBlank()) " ($reason)" else ""
+                parts += "Video converted$codecNote$reasonNote."
+            }
+            confirmedMethod.isBlank() && isConversionRequested(requestedMethod) -> {
+                parts += "Conversion requested."
+            }
+        }
+
+        if (confirmedAudio.isNotBlank()) {
+            if (reason.contains("audio", ignoreCase = true)) {
+                parts += "Audio converted ($confirmedAudio)."
+            } else {
+                parts += "Audio: $confirmedAudio."
+            }
+        }
+        if (routeSummary.tunerWaitActive) {
+            parts += "Waiting for previous tuner to release."
+        }
+        if (routeSummary.pendingSeekPositionMs != null &&
+            routeSummary.pendingSeekPositionMs != routeSummary.confirmedPositionMs
+        ) {
+            parts += "Seek awaiting confirmation."
+        }
+        val subNote = sanitizeLineToken(routeSummary.unavailableSubtitleNote)
+        if (subNote.isNotBlank()) {
+            parts += if (subNote.endsWith(".")) subNote else "$subNote."
+        }
+        return scrubEndpointsAndCredentials(parts.joinToString(" "))
+    }
+
+    private fun collapseRecoveryEvents(events: List<PlaybackRecoveryEvent>): List<PlaybackRecoveryEvent> {
+        if (events.isEmpty()) return emptyList()
+        val collapsed = ArrayList<PlaybackRecoveryEvent>(events.size)
+        for (ev in events) {
+            val prev = collapsed.lastOrNull()
+            if (prev != null &&
+                prev.sessionId == ev.sessionId &&
+                prev.selectionRevision == ev.selectionRevision &&
+                prev.action == ev.action &&
+                prev.detailCode == ev.detailCode
+            ) {
+                collapsed[collapsed.lastIndex] = prev.copy(
+                    repeatCount = prev.repeatCount + ev.repeatCount.coerceAtLeast(1),
+                    timestampMs = maxOf(prev.timestampMs, ev.timestampMs),
+                )
+            } else {
+                collapsed.add(ev.copy(repeatCount = ev.repeatCount.coerceAtLeast(1)))
+            }
+        }
+        return collapsed.takeLast(16)
+    }
+
     fun formatRedactedSummary(
         appVersion: String,
         category: PlaybackFailureCategory,
@@ -173,6 +271,8 @@ object PlaybackDiagnosticsClipboardFormatter {
         loudnessMode: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         redactor: (String) -> String = { it },
+        routeSummary: PlaybackRouteSummary? = null,
+        recoveryEvents: List<PlaybackRecoveryEvent> = emptyList(),
     ): String {
         val stamp = formatUtcStamp(nowMs)
         val resText = if (diag != null && diag.videoWidth > 0 && diag.videoHeight > 0) {
@@ -205,6 +305,52 @@ object PlaybackDiagnosticsClipboardFormatter {
             appendLine("DroppedFrames: ${diag?.droppedFrames ?: 0}")
             appendLine("AudioCodec: ${diag?.audioMime?.ifBlank { "unknown" } ?: "unknown"} (ch=${diag?.audioChannels ?: 0}, ${diag?.audioSampleRateHz ?: 0}Hz)")
             appendLine("AudioMode: $audioOutputMode | Loudness: $loudnessMode")
+            if (routeSummary != null) {
+                val sid = sanitizeLineToken(routeSummary.sessionId).ifBlank { "-" }
+                val provider = sanitizeLineToken(routeSummary.providerKind).ifBlank { "unknown" }
+                val reqMethod = sanitizeLineToken(routeSummary.requestedMethod).ifBlank { "unspecified" }
+                val confMethod = sanitizeLineToken(routeSummary.confirmedMethod)
+                val effectiveConfMethod = when {
+                    confMethod.isNotBlank() -> confMethod
+                    isConversionRequested(reqMethod) -> "conversion requested (unconfirmed)"
+                    else -> "unconfirmed"
+                }
+                val reqVideo = sanitizeLineToken(routeSummary.requestedVideoCodec).ifBlank { "-" }
+                val confVideo = sanitizeLineToken(routeSummary.confirmedVideoCodec).ifBlank { "unknown" }
+                val confAudio = sanitizeLineToken(routeSummary.confirmedAudioCodec).ifBlank { "unknown" }
+                appendLine("Session: $sid (rev=${routeSummary.selectionRevision})")
+                appendLine("Provider: $provider | Route: ${routeSummary.routeTier.name}")
+                appendLine("PlanRequested: $reqMethod (video=$reqVideo)")
+                appendLine("PlanConfirmed: $effectiveConfMethod (video=$confVideo, audio=$confAudio)")
+                val trackSummary = sanitizeLineToken(routeSummary.activeTrackSummary)
+                if (trackSummary.isNotBlank()) appendLine("ActiveTracks: $trackSummary")
+                val convReason = sanitizeLineToken(routeSummary.conversionReason)
+                if (convReason.isNotBlank()) appendLine("ConversionReason: $convReason")
+                if (routeSummary.confirmedPositionMs != null) {
+                    appendLine("ConfirmedPositionMs: ${routeSummary.confirmedPositionMs}")
+                }
+                if (routeSummary.pendingSeekPositionMs != null) {
+                    appendLine("PendingSeekPositionMs: ${routeSummary.pendingSeekPositionMs} (unconfirmed)")
+                }
+                if (routeSummary.lastAckProgressMs != null) {
+                    appendLine("LastAckProgressMs: ${routeSummary.lastAckProgressMs}")
+                }
+                val outboxState = sanitizeLineToken(routeSummary.pendingOutboxState)
+                if (outboxState.isNotBlank()) appendLine("OutboxState: $outboxState")
+                if (routeSummary.tunerWaitActive) appendLine("TunerWait: ACTIVE")
+                val subNote = sanitizeLineToken(routeSummary.unavailableSubtitleNote)
+                if (subNote.isNotBlank()) appendLine("SubtitleNote: $subNote")
+            }
+            val collapsed = collapseRecoveryEvents(recoveryEvents)
+            if (collapsed.isNotEmpty()) {
+                appendLine("RecoveryTimeline:")
+                for (ev in collapsed) {
+                    val detail = sanitizeLineToken(ev.detailCode).takeIf { it.isNotEmpty() }?.let { "($it)" }.orEmpty()
+                    val repeat = if (ev.repeatCount > 1) " x${ev.repeatCount}" else ""
+                    val ts = if (ev.timestampMs > 0L) " @ ${formatUtcStamp(ev.timestampMs)}" else ""
+                    appendLine("  - [rev=${ev.selectionRevision}] ${ev.action.name}$detail$repeat$ts")
+                }
+            }
         }.trimEnd()
         return scrubEndpointsAndCredentials(redactor(raw))
     }

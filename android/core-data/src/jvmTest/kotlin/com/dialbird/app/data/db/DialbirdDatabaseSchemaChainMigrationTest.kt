@@ -11,15 +11,15 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * Full Room migration-chain verification (`TC-09`): seeds every exported schema (`1.json`..`21.json`)
+ * Full Room migration-chain verification (`TC-09`): seeds every exported schema (`1.json`..`22.json`)
  * and opens it through [DialbirdDatabase.buildJvmDatabase] so Room executes the complete migration
- * chain to v22 alongside full schema & identity-hash validation.
+ * chain to v23 alongside full schema & identity-hash validation.
  */
 class DialbirdDatabaseSchemaChainMigrationTest {
 
     @Test
-    fun allExportedSchemasFromV1ToV21MigrateCleanlyToCurrentVersion() = runBlocking {
-        for (startVersion in 1..21) {
+    fun allExportedSchemasFromV1ToV22MigrateCleanlyToCurrentVersion() = runBlocking {
+        for (startVersion in 1..22) {
             val dir = Files.createTempDirectory("dialbird-mig-chain-v$startVersion-").toFile()
             val dbFile = dir.resolve("dialbird.db")
             try {
@@ -32,10 +32,10 @@ class DialbirdDatabaseSchemaChainMigrationTest {
                             if (stmt.step()) userVersion = stmt.getInt(0)
                         }
                     }
-                    assertEquals(22, userVersion, "Schema v$startVersion must migrate to v22")
+                    assertEquals(23, userVersion, "Schema v$startVersion must migrate to v23")
                     assertTrue(
                         DialbirdDatabase.runIntegrityQuickCheck(db).ok,
-                        "Integrity check failed after migrating v$startVersion -> v22",
+                        "Integrity check failed after migrating v$startVersion -> v23",
                     )
                 } finally {
                     db.close()

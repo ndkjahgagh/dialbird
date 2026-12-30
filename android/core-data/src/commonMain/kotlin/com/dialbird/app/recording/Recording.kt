@@ -74,6 +74,10 @@ data class Recording(
     @ColumnInfo(defaultValue = "''") val contentRating: String = "",
     /** Null for manual, imported or legacy bookings whose owner cannot be proved. */
     val autoRuleId: String? = null,
+    /** True when the user manually edited a scheduled booking so Auto-DVR retiming does not overwrite it (D07). */
+    @ColumnInfo(defaultValue = "0") val userOverridden: Boolean = false,
+    /** Stable guide/programme identifier used by Auto-DVR retiming reconciliation (D07). */
+    @ColumnInfo(defaultValue = "''") val programUid: String = "",
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"
@@ -189,6 +193,22 @@ interface RecordingDao {
 
     @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
+
+    /** Auto-DVR guide-shift retiming update: only updates rule-owned scheduled recordings without user override (D07). */
+    @Query(
+        "UPDATE recordings SET startMs=:startTimeMs, endMs=:endTimeMs, title=:title, programUid=:programUid " +
+            "WHERE id=:id AND status='Scheduled' AND userOverridden=0"
+    )
+    suspend fun updateScheduledWindow(
+        id: String,
+        startTimeMs: Long,
+        endTimeMs: Long,
+        title: String,
+        programUid: String,
+    ): Int
+
+    @Query("UPDATE recordings SET userOverridden=:overridden WHERE id=:id")
+    suspend fun markUserOverridden(id: String, overridden: Boolean = true): Int
 
     @Query("UPDATE recordings SET title=:title WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledTitle(id: String, title: String): Int
