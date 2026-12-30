@@ -459,11 +459,16 @@ private fun GuideContent(
             Box(Modifier.matchParentSize().background(CinemaGlassDarkPalette.overlayScrim))
         }
         val contentPalette = if (hasFullscreenLiveVideo) CinemaGlassDarkPalette else ambientPalette
+        val heldGuideNotices = remember(state.guideHealthBySource, state.sources, state.extraEpgSources) {
+            resolveHeldGuideNotices(state)
+        }
+        val showGuideHealthBanner = state.guideHealth.shouldShowBanner || heldGuideNotices.isNotEmpty()
         val isSpotlightVisible = state.tvGuideGridMode && !compactGuide && !isPhoneCompact
-        val hasFocusableHealthBanner = !shortWindow && state.guideHealth.shouldShowBanner &&
+        val hasFocusableHealthBanner = !shortWindow && showGuideHealthBanner &&
             state.guideHealth.status != GuideHealthStatus.IMPORTING_GUIDE &&
             (!state.isSyncing || state.guideHealth.hasPlaylistSyncError ||
-                state.guideHealth.status == GuideHealthStatus.NO_GUIDE_CONFIGURED)
+                state.guideHealth.status == GuideHealthStatus.NO_GUIDE_CONFIGURED ||
+                heldGuideNotices.isNotEmpty())
         val verticalFocusBands = remember(hasFocusableHealthBanner, isSpotlightVisible) {
             resolveGuideVerticalFocusBands(
                 hasFocusableHealthBanner = hasFocusableHealthBanner,
@@ -546,6 +551,13 @@ private fun GuideContent(
                             viewModel.syncEpgOnlyNow()
                         },
                         onOpenSettings = { viewModel.selectSection(NavSection.SETTINGS) },
+                        heldGuideNotices = heldGuideNotices,
+                        onAcceptHeldGuideFeed = if (!state.isMutationRestricted) {
+                            { sourceId ->
+                                if (hasFocusableHealthBanner && state.isTvDevice) focusGuideBand(GuideFocusBand.FILTER_BAR)
+                                jumpScope.launch { viewModel.acceptHeldGuideFeed(sourceId) }
+                            }
+                        } else null,
                     )
                 }
                 if (showHealth) {
@@ -557,7 +569,7 @@ private fun GuideContent(
                     ) {
                         Box(Modifier.verticalScroll(rememberScrollState())) { healthBanner() }
                     }
-                } else if (!shortWindow && state.guideHealth.shouldShowBanner) {
+                } else if (!shortWindow && showGuideHealthBanner) {
                     Spacer(modifier = Modifier.height(8.dp))
                     healthBanner()
                 }

@@ -335,6 +335,13 @@ internal fun ModulesStep(
             accentColor = DialbirdGold,
             onClick = { onUpdateModules(modules.copy(iptvVod = !modules.iptvVod)) },
         )
+        SelectableChoiceTile(
+            title = stringResource(Res.string.onboarding_modules_local_media_title),
+            subtitle = stringResource(Res.string.onboarding_modules_local_media_subtitle),
+            selected = modules.localMedia,
+            accentColor = DialbirdLiveGreen,
+            onClick = { onUpdateModules(modules.copy(localMedia = !modules.localMedia)) },
+        )
         if (compact) prompt()
     }
 }

@@ -89,22 +89,86 @@ enum AppleStreamSecurity {
         return true
     }
 
+    private final class LocalMediaGrantStore: @unchecked Sendable {
+        let lock = NSLock()
+        var roots: [String: URL] = [:]
+        var files: [String: URL] = [:]
+    }
+
+    private static let localMediaGrants = LocalMediaGrantStore()
+
+    /// G01: Registers a user-granted security-scoped directory root for strictly read-only local playback.
+    /// Remote playlists and servers MUST NEVER call this API.
+    static func registerGrantedLocalMediaRoot(id: String, url: URL) {
+        guard url.isFileURL, !containsLineBreakOrNull(url.absoluteString) else { return }
+        localMediaGrants.lock.lock()
+        localMediaGrants.roots[id] = url
+        localMediaGrants.lock.unlock()
+    }
+
+    static func unregisterGrantedLocalMediaRoot(id: String) {
+        localMediaGrants.lock.lock()
+        localMediaGrants.roots.removeValue(forKey: id)
+        localMediaGrants.lock.unlock()
+    }
+
+    /// G01: Registers a single user-picked local file URL (exact file match only — never grants sibling access).
+    static func registerGrantedLocalMediaFile(id: String, url: URL) {
+        guard url.isFileURL, !containsLineBreakOrNull(url.absoluteString) else { return }
+        localMediaGrants.lock.lock()
+        localMediaGrants.files[id] = url
+        localMediaGrants.lock.unlock()
+    }
+
+    static func unregisterGrantedLocalMediaFile(id: String) {
+        localMediaGrants.lock.lock()
+        localMediaGrants.files.removeValue(forKey: id)
+        localMediaGrants.lock.unlock()
+    }
+
+    static func clearGrantedLocalMediaForTesting() {
+        localMediaGrants.lock.lock()
+        localMediaGrants.roots.removeAll()
+        localMediaGrants.files.removeAll()
+        localMediaGrants.lock.unlock()
+    }
+
     /// Validates that a `file://` URL stays strictly inside Dialbird's allowed local media containers
-    /// (offline downloads, recordings, caches, or temp demo clips), preventing symlink/path traversal.
+    /// (offline downloads, recordings, caches, temp demo clips, or user-granted local media roots/files),
+    /// preventing symlink/path traversal and unauthorized sibling file access (G01).
     static func isAllowedLocalMediaFileURL(_ url: URL, allowedRoots: [URL]? = nil) -> Bool {
         let raw = url.absoluteString
         guard url.isFileURL,
-              !raw.contains("\r"),
-              !raw.contains("\n"),
-              !raw.contains("\0") else {
+              !containsLineBreakOrNull(raw) else {
             return false
         }
         let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-        let roots = allowedRoots ?? defaultLocalMediaRoots()
-        for root in roots {
+        if let explicitRoots = allowedRoots {
+            for root in explicitRoots {
+                let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+                let prefix = rootPath.hasSuffix("/") ? rootPath : "\(rootPath)/"
+                if resolvedPath.hasPrefix(prefix) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        localMediaGrants.lock.lock()
+        let grantedRoots = Array(localMediaGrants.roots.values)
+        let grantedFiles = Array(localMediaGrants.files.values)
+        localMediaGrants.lock.unlock()
+
+        for root in defaultLocalMediaRoots() + grantedRoots {
             let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
             let prefix = rootPath.hasSuffix("/") ? rootPath : "\(rootPath)/"
             if resolvedPath.hasPrefix(prefix) {
+                return true
+            }
+        }
+        for fileUrl in grantedFiles {
+            let allowedFilePath = fileUrl.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolvedPath == allowedFilePath {
                 return true
             }
         }

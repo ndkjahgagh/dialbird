@@ -37,6 +37,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.CastUiDelegate
+import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.TabularTextStyle
@@ -44,7 +45,9 @@ import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_seconds_short
 import com.dialbird.shared.ui.generated.resources.player_buffering_stream
 import com.dialbird.shared.ui.generated.resources.player_channel_entry_banner
+import com.dialbird.shared.ui.generated.resources.player_stats_copied_toast
 import com.dialbird.shared.ui.generated.resources.player_unlock_controls
+import com.dialbird.shared.ui.generated.resources.player_waiting_previous_tuner
 import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
@@ -209,11 +212,22 @@ internal fun BoxScope.PlayerVideoOverlaysHost(
         // Stats for Nerds translucent HUD (isolated leaf so 1s polling never recomposes PlayerScreen)
         if (!uiState.touchLocked && state.showStatsForNerds && !hasModalOpen) {
             val reserveBars = showTransport && !uiState.isTabletopMode
+            val platformUi = LocalDialbirdPlatformUi.current
+            val copiedToast = stringResource(Res.string.player_stats_copied_toast)
             PlayerStatsOverlayHost(
                 diagnosticsState = diagnosticsState,
                 sp = sp,
                 pgsHdrBrightnessPercent = state.pgsHdrBrightnessPercent,
                 useLibassForAss = state.useLibassForAss,
+                playbackDiagnosticsFlow = viewModel.playbackDiagnosticsFlow,
+                onCopyRedactedDetails = {
+                    val redacted = viewModel.buildRedactedPlaybackDetailsText()
+                    if (platformUi.copyToClipboard("Dialbird playback diagnostics", redacted, sensitive = false)) {
+                        viewModel.showToast(copiedToast)
+                    } else {
+                        platformUi.copyPlaybackDetails(viewModel)
+                    }
+                },
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .alpha(if (uiState.dimIdleOverlays) 0.40f else 1f)
@@ -260,7 +274,27 @@ internal fun BoxScope.PlayerVideoOverlaysHost(
                 showBufferingPill = false
             }
         }
-        if (showBufferingPill && sp.isBuffering && !sp.isPaused) {
+        // T03: Subtle indicator while waiting for the previous Jellyfin live tuner session to release.
+        if (state.waitingForPreviousTuner && !isCasting) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(PlayerHudCardShape)
+                    .background(CinemaGlassDarkPalette.overlayScrim)
+                    .border(1.dp, PlayerAccent.copy(alpha = 0.6f), PlayerHudCardShape)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PlayerBufferingArc(tint = PlayerAccent)
+                Text(
+                    text = stringResource(Res.string.player_waiting_previous_tuner),
+                    color = PlayerAccent,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        } else if (showBufferingPill && sp.isBuffering && !sp.isPaused) {
             Row(
                 modifier = Modifier
                     .align(Alignment.Center)

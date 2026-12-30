@@ -26,11 +26,15 @@ enum AppleOnboardingStepKind: Equatable, Hashable {
 
 enum AppleOnboardingPlanner {
     static func hasPrimaryModule(_ modules: EnabledAppModules) -> Bool {
-        modules.plex || modules.jellyfin || modules.iptvLive || modules.iptvVod
+        modules.plex || modules.jellyfin || modules.iptvLive || modules.iptvVod || modules.localMedia
     }
 
     static func resolveSteps(modules: EnabledAppModules) -> [AppleOnboardingStepKind] {
         var steps: [AppleOnboardingStepKind] = [.welcomeLanguage, .modules]
+        if modules.isLocalMediaOnly {
+            steps.append(.ready)
+            return steps
+        }
         if modules.plex {
             steps.append(.plexSignIn)
         }
@@ -64,7 +68,8 @@ struct OnboardingView: View {
         iptvVod: false,
         plex: false,
         jellyfin: false,
-        pinPlexRail: false
+        pinPlexRail: false,
+        localMedia: false
     )
     @State private var moduleValidationError = ""
 
@@ -348,6 +353,16 @@ struct OnboardingView: View {
                 icon: "film.stack.fill"
             ) {
                 draftModules = draftModules.updating(iptvVod: !draftModules.iptvVod)
+                moduleValidationError = ""
+            }
+
+            moduleChoiceCard(
+                title: model.loc("onboarding_modules_local_media_title"),
+                subtitle: model.loc("onboarding_modules_local_media_subtitle"),
+                selected: draftModules.localMedia,
+                icon: "folder.fill"
+            ) {
+                draftModules = draftModules.updating(localMedia: !draftModules.localMedia)
                 moduleValidationError = ""
             }
 

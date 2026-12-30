@@ -1,0 +1,420 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dialbird.app/schemas/release-verification-scorecard-1.0.0.json",
+  "title": "Dialbird Release Verification Scorecard",
+  "description": "Machine-checkable per-release verification scorecard separating build, simulated, physical playback, failure recovery, and unavailable environment evidence across all 7 target environments and 5 Section 10 release demonstrations (G04).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "release",
+    "environments",
+    "releaseDemonstrations",
+    "automatedSuites"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "appVersion",
+        "versionCode",
+        "commitSha",
+        "generatedAtUtc",
+        "mediaFixtureManifestSha256"
+      ],
+      "properties": {
+        "appVersion": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+$",
+          "description": "Release version from android/gradle.properties dialbirdVersionName."
+        },
+        "versionCode": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonic build code from android/gradle.properties dialbirdVersionCode."
+        },
+        "commitSha": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{7,40}$",
+          "description": "Git commit SHA verified by this scorecard."
+        },
+        "generatedAtUtc": {
+          "type": "string",
+          "format": "date-time",
+          "description": "UTC ISO-8601 timestamp when the scorecard was generated."
+        },
+        "mediaFixtureVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version tag of the synthetic media pack from generate_verification_media.py."
+        },
+        "mediaFixtureManifestSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 manifest digest emitted by android/scripts/generate_verification_media.py."
+        }
+      }
+    },
+    "environments": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "items": {
+        "$ref": "#/$defs/environmentReport"
+      },
+      "description": "Per-environment verification entries covering the 7 Section 11 hardware/server target environments."
+    },
+    "releaseDemonstrations": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5,
+      "items": {
+        "$ref": "#/$defs/releaseDemonstration"
+      },
+      "description": "Execution records for the 5 Section 10 end-to-end release demonstrations."
+    },
+    "automatedSuites": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "modules"
+      ],
+      "properties": {
+        "androidWorkflowRunUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "GitHub Actions run URL for android.yml."
+        },
+        "appleWorkflowRunUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "GitHub Actions run URL for apple-ci.yml."
+        },
+        "additionalWorkflowRunUrls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "modules": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/automatedModuleResult"
+          },
+          "description": "Automated suite counts keyed by Gradle module or Apple/Android target name (e.g., core-model, core-player-api, core-data, core-vm, shared-ui, dvr-agent, app-desktop, app, androidTest, apple-iphone, apple-ipad, apple-tvos)."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "evidenceLevel": {
+      "type": "string",
+      "enum": [
+        "build",
+        "simulated",
+        "physical_playback",
+        "failure_recovery",
+        "unavailable_env"
+      ],
+      "description": "Distinct verification evidence level; simulated/build results must never be upgraded to physical_playback or failure_recovery."
+    },
+    "environmentId": {
+      "type": "string",
+      "enum": [
+        "android_tv",
+        "android_mobile",
+        "apple_ios_ipados",
+        "apple_tvos",
+        "windows_dvr_nas",
+        "macos_linux_desktop",
+        "controlled_plex_jellyfin"
+      ]
+    },
+    "demonstrationId": {
+      "type": "string",
+      "enum": [
+        "household_recovery",
+        "movie_with_three_copies",
+        "busy_evening_live_tv",
+        "unattended_sport_recording",
+        "tv_and_mobile_controls"
+      ]
+    },
+    "disabledIntegration": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "integration",
+            "reason"
+          ],
+          "properties": {
+            "integration": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "performanceMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "regime": {
+          "type": "string",
+          "enum": [
+            "cold_start",
+            "warm_retune",
+            "transcoding",
+            "recovery",
+            "soak",
+            "scale_benchmark"
+          ]
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "commandToFirstFrameMsP50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "commandToFirstFrameMsP95": {
+          "type": "number",
+          "minimum": 0
+        },
+        "firstAudibleSampleMsP50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "firstAudibleSampleMsP95": {
+          "type": "number",
+          "minimum": 0
+        },
+        "avSyncErrorMs": {
+          "type": "number"
+        },
+        "stallsPerHour": {
+          "type": "number",
+          "minimum": 0
+        },
+        "releaseToNextOpenMsP50": {
+          "type": "number",
+          "minimum": 0
+        },
+        "releaseToNextOpenMsP95": {
+          "type": "number",
+          "minimum": 0
+        },
+        "idleActiveLeases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "idleDecoderSlots": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "idleTasksCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rssMemoryMb": {
+          "type": "number",
+          "minimum": 0
+        },
+        "queryCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "refreshDurationMs": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "environmentCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "findingIds",
+        "scenario",
+        "evidenceLevel",
+        "passed",
+        "notes"
+      ],
+      "properties": {
+        "findingIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[SPTDU]\\d{2}|G0[1-4]|PERF-\\d{2})$"
+          }
+        },
+        "scenario": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidenceLevel": {
+          "$ref": "#/$defs/evidenceLevel"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/$defs/performanceMetrics"
+        }
+      }
+    },
+    "environmentReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "environmentId",
+        "deviceModel",
+        "osVersion",
+        "playerBackend",
+        "displayChain",
+        "audioReceiverChain",
+        "status",
+        "disabledIntegrations",
+        "checks",
+        "limitations"
+      ],
+      "properties": {
+        "environmentId": {
+          "$ref": "#/$defs/environmentId"
+        },
+        "deviceModel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "osVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "playerBackend": {
+          "type": "string",
+          "minLength": 1
+        },
+        "displayChain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "audioReceiverChain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/evidenceLevel"
+        },
+        "disabledIntegrations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/disabledIntegration"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/environmentCheck"
+          }
+        },
+        "limitations": {
+          "type": "string"
+        }
+      }
+    },
+    "releaseDemonstration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "demonstrationId",
+        "passed",
+        "evidenceLevel",
+        "recordedBy"
+      ],
+      "properties": {
+        "demonstrationId": {
+          "$ref": "#/$defs/demonstrationId"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "evidenceLevel": {
+          "$ref": "#/$defs/evidenceLevel"
+        },
+        "recordedBy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recordedAtUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "automatedModuleResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "failed",
+        "skipped",
+        "evidenceLevel"
+      ],
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidenceLevel": {
+          "$ref": "#/$defs/evidenceLevel"
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

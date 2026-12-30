@@ -105,6 +105,7 @@ final class AppModel {
     let playbackEngine: ApplePlaybackEngine
     let vodDownloadManager: AppleVodDownloadManager
     let userSyncBridge: AppleUserSyncBridge
+    let localMediaPlatform: AppleLocalMediaPlatform
     let container: DialbirdAppleContainer
     private(set) var dvrBridge: AppleDvrBridge?
 
@@ -122,6 +123,8 @@ final class AppModel {
     private(set) var plexSlice: ApplePlexSlice
     private(set) var jellyfinSlice: AppleJellyfinSlice
     private(set) var settingsSlice: AppleSettingsSlice
+    private(set) var localMediaSlice: AppleLocalMediaSlice
+    private(set) var playbackDiagnosticsSlice: ApplePlaybackDiagnosticsSlice
     private(set) var profilePickerRevision: UInt64 = 0
     private(set) var multiViewRevision: UInt64 = 0
     private(set) var onboardingRevision: UInt64 = 0
@@ -237,7 +240,9 @@ final class AppModel {
             originDevice: nil,
             smbTargetId: nil,
             contentRating: item.contentRating ?? "",
-            autoRuleId: nil
+            autoRuleId: nil,
+            userOverridden: false,
+            programUid: ""
         )
     }
 
@@ -246,6 +251,7 @@ final class AppModel {
     @ObservationIgnored nonisolated(unsafe) private var syncStatusTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var subtitleCuesTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var providerHealthTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var playbackDiagnosticsTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var upNextTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var companionRefreshTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var toastDismissWork: Task<Void, Never>?
@@ -295,6 +301,9 @@ final class AppModel {
         self.vodDownloadManager = downloadManager
         let syncBridge = AppleUserSyncBridge()
         self.userSyncBridge = syncBridge
+        let localMedia = AppleLocalMediaPlatform()
+        localMedia.bookmarkManager.restorePersistedSecurityGrants()
+        self.localMediaPlatform = localMedia
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.9.1"
         #if os(tvOS)
@@ -376,6 +385,7 @@ final class AppModel {
             reminderDelegate: AppleReminderBridge.shared
         )
         weakContainerRef = builtContainer
+        builtContainer.setLocalMediaPlatform(platform: localMedia)
         self.container = builtContainer
         companion.setMutationRestrictedProvider { [weak weakContainerRef] in
             // Fail closed if the container is gone.
@@ -431,6 +441,8 @@ final class AppModel {
         self.plexSlice = ApplePlexSlice(state: initialState)
         self.jellyfinSlice = AppleJellyfinSlice(state: initialState)
         self.settingsSlice = AppleSettingsSlice(state: initialState)
+        self.localMediaSlice = AppleLocalMediaSlice(state: initialState)
+        self.playbackDiagnosticsSlice = ApplePlaybackDiagnosticsSlice(state: builtContainer.playbackDiagnosticsState.value)
         self.toastState = builtContainer.toastState.value
         self.syncStatusText = builtContainer.syncStatusText.value
         self.providerHealthBySource = builtContainer.providerHealth.value
@@ -446,10 +458,10 @@ final class AppModel {
         engine.onPipAvailabilityChanged = { [weak self] in
             Task { @MainActor [weak self] in self?.pipRevision &+= 1 }
         }
-        engine.onSlot0PipEnded = { [weak self] in
+        engine.onSlot0PipEnded = { [weak self] generation in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppBackgrounded else { return }
-                self.container.onPictureInPictureStoppedWhileBackgrounded()
+                self.container.onPictureInPictureStoppedWhileBackgrounded(generation: KotlinLong(value: Int64(bitPattern: generation)))
             }
         }
         companion.setOnPairingChanged { [weak self] in
@@ -512,6 +524,7 @@ final class AppModel {
         syncStatusTask?.cancel()
         subtitleCuesTask?.cancel()
         providerHealthTask?.cancel()
+        playbackDiagnosticsTask?.cancel()
         upNextTask?.cancel()
         companionRefreshTask?.cancel()
         toastDismissWork?.cancel()
@@ -771,13 +784,200 @@ final class AppModel {
         }
     }
 
+    func buildRedactedPlaybackDetailsText() -> String {
+        container.buildRedactedPlaybackDetailsText()
+    }
+
     func copyRedactedDiagnosticsToClipboard() {
         #if !os(tvOS)
-        let text = store.buildRedactedPlaybackDetailsText()
+        let text = buildRedactedPlaybackDetailsText()
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
         store.showToast(msg: stringsBridge.string(forKey: "player_details_copied"), action: nil)
         #endif
+    }
+
+    // MARK: - Wave 2B Bridge Wrappers (P01, T01, T05, D01, D06, S01-S04, G01-G03)
+
+    func confirmPlayPlexOfflineAlternate() {
+        container.confirmPlayPlexOfflineAlternate()
+    }
+
+    func dismissPlexOfflineAlternatePrompt() {
+        container.dismissPlexOfflineAlternatePrompt()
+    }
+
+    @discardableResult
+    func downloadActiveIptvVodItem() -> Bool {
+        container.downloadActiveIptvVodItem()
+    }
+
+    func acceptHeldGuideFeed(sourceId: String, feedKey: String = "*") async {
+        try? await container.acceptHeldGuideFeed(sourceId: sourceId, feedKey: feedKey)
+    }
+
+    func handleReminderDeepLink(
+        reminderId: String,
+        channelId: String = "",
+        gameId: String = "",
+        expectedTriggerEpochSec: Int64? = nil
+    ) {
+        container.handleReminderDeepLink(
+            reminderId: reminderId,
+            channelId: channelId,
+            gameId: gameId,
+            expectedTriggerEpochSec: expectedTriggerEpochSec.map { KotlinLong(value: $0) }
+        )
+    }
+
+    func onPictureInPictureStoppedWhileBackgrounded(generation: Int64? = nil) {
+        container.onPictureInPictureStoppedWhileBackgrounded(
+            generation: generation.map { KotlinLong(value: $0) }
+        )
+    }
+
+    @discardableResult
+    func openUnifiedContinueWatchingCopy(_ copy: WorkCopyOption, startOver: Bool = false) -> Bool {
+        container.openUnifiedContinueWatchingCopy(copy: copy, startOver: startOver)
+    }
+
+    func groupWorkCopies(_ copyKeys: [String], targetGroupId: String) async {
+        try? await container.groupWorkCopies(copyKeys: copyKeys, targetGroupId: targetGroupId)
+    }
+
+    func ungroupWorkCopy(_ copyKey: String) async {
+        try? await container.ungroupWorkCopy(copyKey: copyKey)
+    }
+
+    func resetWorkCopyGroupingOverride(_ copyKey: String) async {
+        try? await container.resetWorkCopyGroupingOverride(copyKey: copyKey)
+    }
+
+    @discardableResult
+    func refreshUnifiedWorkCopyGroups() async -> [UnifiedWorkCopyGroup] {
+        (try? await container.refreshUnifiedWorkCopyGroups()) ?? []
+    }
+
+    @discardableResult
+    func repairPersonalizationStore(
+        watchlist: Bool,
+        followed: Bool,
+        keepRecoverableBase: Bool
+    ) -> PersonalizationHealthState {
+        container.repairPersonalizationStore(
+            watchlist: watchlist,
+            followed: followed,
+            keepRecoverableBase: keepRecoverableBase
+        )
+    }
+
+    @discardableResult
+    func refreshOutboxSyncStatus() async -> OutboxSyncStatus {
+        (try? await container.refreshOutboxSyncStatus()) ?? currentState.outboxSyncStatus
+    }
+
+    @discardableResult
+    func resolveOutboxConflictUseLocal(_ entry: PlexOfflineProgressOutboxEntity) async -> Bool {
+        do {
+            return dialbirdUnwrapBool(try await container.resolveOutboxConflictUseLocal(entry: entry))
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func resolveOutboxConflictUseServer(_ entry: PlexOfflineProgressOutboxEntity) async -> Bool {
+        do {
+            return dialbirdUnwrapBool(try await container.resolveOutboxConflictUseServer(entry: entry))
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func retryBlockedOutboxEntry(_ entry: PlexOfflineProgressOutboxEntity) async -> Bool {
+        do {
+            return dialbirdUnwrapBool(try await container.retryBlockedOutboxEntry(entry: entry))
+        } catch {
+            return false
+        }
+    }
+
+    func dismissPendingDispatcharrBooking(requestId: String) async {
+        try? await container.dismissPendingDispatcharrBooking(requestId: requestId)
+    }
+
+    @discardableResult
+    func retryPendingDispatcharrBooking(requestId: String) async -> String? {
+        try? await container.retryPendingDispatcharrBooking(requestId: requestId)
+    }
+
+    func reconcilePendingDispatcharrBookings(sourceId: String? = nil) async {
+        try? await container.reconcilePendingDispatcharrBookings(sourceId: sourceId)
+    }
+
+    // MARK: - Local Media Library (G01)
+
+    @discardableResult
+    func openLocalMediaSingleFile(url: URL) async -> Bool {
+        do {
+            let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: false)
+            let res = try await container.openLocalMediaSingleFile(
+                platformAccessRef: registered.platformAccessRef,
+                displayName: registered.displayName
+            )
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func addLocalMediaRoot(url: URL) async -> LocalMediaRootEntity? {
+        do {
+            let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: true)
+            return try await container.addLocalMediaRoot(
+                platformAccessRef: registered.platformAccessRef,
+                displayName: registered.displayName
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    func scanLocalMediaRoot(rootId: String) {
+        container.scanLocalMediaRoot(rootId: rootId)
+    }
+
+    func cancelLocalMediaScan() {
+        container.cancelLocalMediaScan()
+    }
+
+    @discardableResult
+    func reconnectLocalMediaRoot(rootId: String, url: URL) async -> Bool {
+        do {
+            let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: true)
+            let res = try await container.reconnectLocalMediaRoot(
+                rootId: rootId,
+                newPlatformAccessRef: registered.platformAccessRef,
+                newDisplayName: registered.displayName
+            )
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func forgetLocalMediaRoot(rootId: String, clearProgress: Bool = false) async {
+        let accessRef = currentState.localMedia.roots.first(where: { $0.rootId == rootId })?.platformAccessRef
+        try? await container.forgetLocalMediaRoot(rootId: rootId, clearProgress: clearProgress)
+        if let accessRef {
+            localMediaPlatform.bookmarkManager.forgetBookmark(ref: accessRef)
+        }
+    }
+
+    func playLocalMediaEdition(editionId: String, startOver: Bool = false) {
+        container.playLocalMediaEdition(editionId: editionId, startOver: startOver)
     }
 
     // MARK: - Profiles & Kids Mode
@@ -1047,10 +1247,10 @@ final class AppModel {
         partId: Int64,
         audioStreamId: Int64? = nil,
         subtitleStreamId: Int64? = nil,
-        allParts: Bool = true
+        allParts: Bool = false
     ) async -> Bool {
         do {
-            let res = try await store.plexController.persistSelectedPartStreams(
+            let res = try await container.persistSelectedPartStreams(
                 partId: partId,
                 audioStreamId: audioStreamId.map { KotlinLong(value: $0) },
                 subtitleStreamId: subtitleStreamId.map { KotlinLong(value: $0) },
@@ -1399,7 +1599,8 @@ final class AppModel {
             guard let flow = self?.container.uiState else { return }
             for await state in flow {
                 guard !Task.isCancelled, let self else { break }
-                let changes = AppleScreenChanges(previous: self._latestUiState, current: state)
+                let previousState = self._latestUiState
+                let changes = AppleScreenChanges(previous: previousState, current: state)
                 self._latestUiState = state
                 self.uiState = state
                 if changes.profilePicker { self.profilePickerRevision &+= 1 }
@@ -1407,7 +1608,11 @@ final class AppModel {
                 if changes.onboarding { self.onboardingRevision &+= 1 }
                 if changes.sports { self.sportsRevision &+= 1 }
                 if changes.homePlex { self.homePlexRevision &+= 1 }
-                if changes.recordings { self.recordingRevision &+= 1 }
+                if changes.recordings ||
+                    previousState.pendingDispatcharrBookings != state.pendingDispatcharrBookings ||
+                    previousState.autoDvrRuleExplanations != state.autoDvrRuleExplanations {
+                    self.recordingRevision &+= 1
+                }
                 if changes.sourceSettings { self.sourceSettingsRevision &+= 1 }
                 if state.appLanguageTag != self.appLanguageTag {
                     self.appLanguageTag = state.appLanguageTag
@@ -1433,6 +1638,8 @@ final class AppModel {
                 if nextJellyfin != self.jellyfinSlice { self.jellyfinSlice = nextJellyfin }
                 let nextSettings = AppleSettingsSlice(state: state)
                 if nextSettings != self.settingsSlice { self.settingsSlice = nextSettings }
+                let nextLocalMedia = AppleLocalMediaSlice(state: state)
+                if nextLocalMedia != self.localMediaSlice { self.localMediaSlice = nextLocalMedia }
                 let syncedOfflineCapGb = Int(state.offlineMaxStorageGb)
                 if self.offlineStorageCapGb != syncedOfflineCapGb {
                     self.offlineStorageCapGb = syncedOfflineCapGb
@@ -1550,6 +1757,16 @@ final class AppModel {
             for await healthMap in flow {
                 guard !Task.isCancelled, let self else { break }
                 self.providerHealthBySource = healthMap
+            }
+        }
+        playbackDiagnosticsTask = Task { @MainActor [weak self] in
+            guard let flow = self?.container.playbackDiagnosticsState else { return }
+            for await diagState in flow {
+                guard !Task.isCancelled, let self else { break }
+                let next = ApplePlaybackDiagnosticsSlice(state: diagState)
+                if next != self.playbackDiagnosticsSlice {
+                    self.playbackDiagnosticsSlice = next
+                }
             }
         }
     }

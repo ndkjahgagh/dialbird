@@ -164,7 +164,7 @@ final class AppleGuideSearchTests: XCTestCase {
             fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",
             streamUserAgent: "", streamReferer: "", normBlob: "", paddedBlob: " ", sortOrder: 0,
             drmScheme: "", drmLicenseRef: "",
-            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false
+            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false, catchupDisabled: false
         )
     }
 

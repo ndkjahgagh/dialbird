@@ -40,6 +40,9 @@ object DialbirdNavPolicy {
             if (canShowVodLibrary(state)) {
                 add(NavSection.VOD_LIBRARY)
             }
+            if (mods.localMedia) {
+                add(NavSection.LOCAL_LIBRARY)
+            }
             if (mods.effectiveDvr) {
                 add(NavSection.RECORDINGS)
             }
@@ -54,7 +57,7 @@ object DialbirdNavPolicy {
         val mods = state.enabledModules
         return buildList {
             addAll(tvSectionsFor(state).filterNot {
-                it == NavSection.SETTINGS || (it == NavSection.HOME && mods.isPlexOnly)
+                it == NavSection.SETTINGS || (it == NavSection.HOME && (mods.isPlexOnly || mods.isLocalMediaOnly))
             })
             if (mods.iptvLive) {
                 add(NavSection.FAVORITES)
@@ -97,6 +100,7 @@ object DialbirdNavPolicy {
         return if (state.isTvDevice) {
             when {
                 mods.isPlexOnly && NavSection.VOD_LIBRARY in tvSections -> NavSection.VOD_LIBRARY
+                mods.isLocalMediaOnly && NavSection.LOCAL_LIBRARY in tvSections -> NavSection.LOCAL_LIBRARY
                 NavSection.HOME in tvSections -> NavSection.HOME
                 else -> tvSections.firstOrNull() ?: NavSection.SETTINGS
             }

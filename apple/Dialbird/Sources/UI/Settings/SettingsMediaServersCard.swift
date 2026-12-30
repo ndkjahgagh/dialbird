@@ -328,6 +328,86 @@ extension SettingsView {
                     }
                 }
             }
+
+            // S01: Personalization store damage recovery
+            let pHealth = model.settingsSlice.personalizationHealth
+            if pHealth.hasDamage {
+                Divider().overlay(theme.cardDivider)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(model.loc("settings_personalization_health_title"))
+                        .font(DialbirdTheme.font(13, weight: .bold))
+                        .foregroundStyle(theme.warning)
+                    if !pHealth.message.isEmpty {
+                        Text(pHealth.message)
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(theme.textMuted)
+                    }
+                    HStack(spacing: 8) {
+                        Button(model.loc("settings_personalization_repair_keep_btn")) {
+                            _ = model.repairPersonalizationStore(
+                                watchlist: pHealth.watchlistDamaged,
+                                followed: pHealth.followedDamaged,
+                                keepRecoverableBase: true
+                            )
+                        }
+                        .buttonStyle(.dialbirdPrimary)
+                        .tint(theme.accent)
+                        Button(model.loc("settings_personalization_reset_btn"), role: .destructive) {
+                            _ = model.repairPersonalizationStore(
+                                watchlist: pHealth.watchlistDamaged,
+                                followed: pHealth.followedDamaged,
+                                keepRecoverableBase: false
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            // S03 / S04 / P03: Outbox conflict & blocked entry resolver
+            let outbox = model.settingsSlice.outboxSyncStatus
+            if outbox.hasUnresolved {
+                Divider().overlay(theme.cardDivider)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(model.loc("settings_outbox_unresolved_title", Int64(outbox.conflictCount), Int64(outbox.blockedCount)))
+                        .font(DialbirdTheme.font(13, weight: .bold))
+                        .foregroundStyle(theme.warning)
+                    ForEach(Array(outbox.conflicts.prefix(6).enumerated()), id: \.offset) { _, entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.loc(
+                                "settings_outbox_conflict_row",
+                                DialbirdTimeFormatter.formatDuration(ms: entry.positionMs),
+                                DialbirdTimeFormatter.formatDuration(ms: entry.conflictRemotePositionMs)
+                            ))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textPrimary)
+                            HStack(spacing: 8) {
+                                Button(model.loc("settings_outbox_use_local_btn")) {
+                                    Task { _ = await model.resolveOutboxConflictUseLocal(entry) }
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("settings_outbox_use_server_btn")) {
+                                    Task { _ = await model.resolveOutboxConflictUseServer(entry) }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    ForEach(Array(outbox.blocked.prefix(6).enumerated()), id: \.offset) { _, entry in
+                        HStack(spacing: 8) {
+                            Text(entry.lastError.isEmpty ? entry.syncState : entry.lastError)
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                                .lineLimit(2)
+                            Spacer()
+                            Button(model.loc("common_retry")) {
+                                Task { _ = await model.retryBlockedOutboxEntry(entry) }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
         }
         .disabled(st.isMutationRestricted)
     }

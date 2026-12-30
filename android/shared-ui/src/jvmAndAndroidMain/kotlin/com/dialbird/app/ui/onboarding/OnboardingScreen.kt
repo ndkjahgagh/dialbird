@@ -206,7 +206,7 @@ fun OnboardingScreen(
                         contentDescription = skipSetup.takeIf { compactModules },
                         modifier = if (compactModules) Modifier.widthIn(max = maxSkipWidth) else Modifier,
                     ) {
-                        if (draftModules.iptvLive || draftModules.hasAnyVod) {
+                        if (draftModules.hasAnyPrimaryModule) {
                             viewModel.setEnabledAppModules(draftModules)
                         }
                         viewModel.finishOnboarding()
@@ -254,7 +254,7 @@ fun OnboardingScreen(
                         validationErrorSeq = modulesValidationSeq,
                         onUpdateModules = { updated ->
                             draftModules = updated
-                            if (updated.iptvLive || updated.hasAnyVod) {
+                            if (updated.hasAnyPrimaryModule) {
                                 modulesValidationError = false
                             }
                         },
@@ -384,7 +384,7 @@ fun OnboardingScreen(
                     focusRequester = primaryFocus,
                 ) {
                     if (currentStepKind == OnboardingStepKind.MODULES) {
-                        if (!draftModules.iptvLive && !draftModules.hasAnyVod) {
+                        if (!draftModules.hasAnyPrimaryModule) {
                             modulesValidationError = true
                             modulesValidationSeq++
                             return@DialbirdActionPill

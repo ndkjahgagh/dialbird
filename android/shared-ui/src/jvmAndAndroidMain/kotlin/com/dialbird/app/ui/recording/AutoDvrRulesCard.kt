@@ -45,6 +45,7 @@ import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdTimePickerDialog
 import com.dialbird.app.ui.theme.*
+import com.dialbird.app.vm.dvr.AutoDvrRuleExplanation
 import com.dialbird.app.vm.dvr.RecurringSchedule
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -72,7 +73,11 @@ internal fun AutoDvrRulesCard(
     onEditRule: (AutoDvrRuleEntity) -> Unit = {},
     onToggleRule: (String, Boolean) -> Unit,
     onDeleteRule: (String) -> Unit,
+    ruleExplanations: List<AutoDvrRuleExplanation> = emptyList(),
 ) {
+    val explanationsByRuleId = remember(ruleExplanations) {
+        ruleExplanations.groupBy { it.ruleId }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -183,6 +188,48 @@ internal fun AutoDvrRulesCard(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            val ruleExps = explanationsByRuleId[rule.id].orEmpty()
+                            if (ruleExps.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    ruleExps.take(5).forEach { exp ->
+                                        val (expLabelRes, expTint) = when {
+                                            exp.kind.equals("RETIME", ignoreCase = true) ->
+                                                Res.string.recordings_auto_dvr_exp_retimed to DialbirdGold
+                                            exp.kind.equals("CONFLICT", ignoreCase = true) ||
+                                                exp.reason.equals("CAPACITY_CONFLICT", ignoreCase = true) ->
+                                                Res.string.recordings_auto_dvr_exp_conflict to DialbirdRose
+                                            exp.reason.equals("DISMISSED_BY_USER", ignoreCase = true) ->
+                                                Res.string.recordings_auto_dvr_exp_dismissed to DialbirdTextMuted
+                                            exp.reason.equals("PARENTAL_BLOCKED", ignoreCase = true) ->
+                                                Res.string.recordings_auto_dvr_exp_parental_blocked to DialbirdRose
+                                            exp.reason.equals("T01_GUIDE_HELD", ignoreCase = true) ->
+                                                Res.string.recordings_auto_dvr_exp_guide_held to DialbirdGold
+                                            else -> Res.string.recordings_auto_dvr_exp_skipped to DialbirdTextMuted
+                                        }
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            DialbirdMetadataTag(text = stringResource(expLabelRes), tint = expTint)
+                                            val expSummary = listOf(exp.title, exp.detail)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                            if (expSummary.isNotBlank()) {
+                                                Text(
+                                                    text = expSummary,
+                                                    color = DialbirdTextMuted,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         FlowRow(

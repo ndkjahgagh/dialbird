@@ -632,11 +632,15 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     private func guideHealthBanner(_ health: GuideHealthSummary) -> some View {
+        let heldIds = model.catalogSlice.heldGuideSourceIds
         HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(theme.warning)
             VStack(alignment: .leading, spacing: 2) {
                 let bannerText: String = {
+                    if health.hasHeldGuideFeed {
+                        return health.heldGuideSummary.isEmpty ? model.loc("err_guide_shrank") : health.heldGuideSummary
+                    }
                     if health.horizonFrozen {
                         let names = health.affectedSourceNames.isEmpty ? "-" : health.affectedSourceNames.joined(separator: ", ")
                         return model.loc("guide_health_frozen_body", names)
@@ -653,6 +657,17 @@ struct LiveGuideView: View {
                 }
             }
             Spacer()
+            if health.hasHeldGuideFeed && !heldIds.isEmpty && !model.shellSlice.isMutationRestricted {
+                Button(model.loc("guide_health_accept_reduced_btn")) {
+                    Task {
+                        for sourceId in heldIds {
+                            await model.acceptHeldGuideFeed(sourceId: sourceId)
+                        }
+                    }
+                }
+                .buttonStyle(.dialbirdPrimary)
+                .tint(theme.accent)
+            }
             Button(model.loc("guide_health_retry_btn")) {
                 model.store.syncEpgOnlyNow()
             }

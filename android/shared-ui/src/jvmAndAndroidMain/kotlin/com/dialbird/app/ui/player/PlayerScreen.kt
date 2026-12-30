@@ -329,7 +329,13 @@ fun PlayerScreen(
             val current = latest.singlePlayer
             return current.isSinglePlayerOpen && current.activeChannelId == sp.activeChannelId &&
                 current.activeEpisodeId == sp.activeEpisodeId && current.isLiveStream == sp.isLiveStream &&
-                canSeekInPlayer(current.isLiveStream, current.isSeekable, latest.liveTimeshiftSec)
+                canSeekInPlayer(
+                    isLiveStream = current.isLiveStream,
+                    isSeekable = current.isSeekable,
+                    liveTimeshiftSec = latest.liveTimeshiftSec,
+                    isCastConnected = latest.cast.isConnected,
+                    allowsCastSeeking = latest.cast.allowsCastSeeking,
+                )
         }
 
         fun flushCoalescedSeek() {
@@ -340,8 +346,10 @@ fun PlayerScreen(
                 sessionState.coalescedSeekTargetMs = null
                 return
             }
-            val wasLiveTimeshift = sessionState.seekCoalescer.isLiveTimeshift
-            if (wasLiveTimeshift) {
+            val commitRelative = sessionState.seekCoalescer.isRelativeOnly ||
+                sessionState.seekCoalescer.isLiveTimeshift ||
+                viewModel.uiState.value.cast.isConnected
+            if (commitRelative) {
                 val delta = sessionState.seekCoalescer.consumeCommitDelta()
                 sessionState.coalescedSeekTargetMs = null
                 if (delta != null) {
@@ -361,9 +369,11 @@ fun PlayerScreen(
         fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
             if (!stillSeekable()) return
             uiState.bumpOsdTimer()
-            val isLiveTimeshift = sp.isLiveStream
-            // The HUD poller sleeps while hidden. Refresh only the first key in each seek burst.
-            if (!isLiveTimeshift && !sessionState.seekCoalescer.isActive && viewModel.playbackEngine.hasSlot(0)) {
+            val castConnected = viewModel.uiState.value.cast.isConnected
+            val isLiveTimeshift = !castConnected && sp.isLiveStream
+            val isRelativeOnly = castConnected || isLiveTimeshift
+            // The HUD poller sleeps while hidden. Refresh only the first key in each local seek burst.
+            if (!isRelativeOnly && !sessionState.seekCoalescer.isActive && viewModel.playbackEngine.hasSlot(0)) {
                 val handle = viewModel.playbackEngine.acquireSlot(0)
                 progressState.positionMs = (handle.currentPositionMs()?.let(viewModel::playerTitlePosition) ?: progressState.positionMs).coerceAtLeast(0L)
                 progressState.durationMs = viewModel.playerTitleDuration(
@@ -371,12 +381,13 @@ fun PlayerScreen(
                 )
             }
             val previewTarget = sessionState.seekCoalescer.step(
-                currentPosMs = progressState.positionMs,
-                durationMs = progressState.durationMs,
+                currentPosMs = if (castConnected) 0L else progressState.positionMs,
+                durationMs = if (castConnected) 0L else progressState.durationMs,
                 deltaMs = deltaMs,
                 isLiveTimeshift = isLiveTimeshift,
+                isRelativeOnly = isRelativeOnly,
             )
-            sessionState.coalescedSeekTargetMs = if (isLiveTimeshift) {
+            sessionState.coalescedSeekTargetMs = if (isRelativeOnly) {
                 sessionState.seekCoalescer.accumulatedDeltaMs
             } else previewTarget
             sessionState.coalescedSeekJob?.cancel()
@@ -387,7 +398,15 @@ fun PlayerScreen(
             }
         }
 
-        DisposableEffect(playbackSessionKey, sp.isSeekable, state.liveTimeshiftSec) {
+        // U03: Cancel any in-flight coalesced seek burst immediately when Cast connection state changes.
+        LaunchedEffect(state.cast.isConnected) {
+            sessionState.coalescedSeekJob?.cancel()
+            sessionState.coalescedSeekJob = null
+            sessionState.seekCoalescer.cancel()
+            sessionState.coalescedSeekTargetMs = null
+        }
+
+        DisposableEffect(playbackSessionKey, sp.isSeekable, state.liveTimeshiftSec, state.cast.isConnected) {
             onDispose {
                 sessionState.coalescedSeekJob?.cancel()
                 sessionState.coalescedSeekJob = null

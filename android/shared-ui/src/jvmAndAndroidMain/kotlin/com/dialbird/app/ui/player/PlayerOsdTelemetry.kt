@@ -51,9 +51,12 @@ import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.player_radio_station_badge
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
@@ -272,7 +275,11 @@ internal fun PlayerStatsOverlayHost(
     pgsHdrBrightnessPercent: Int,
     useLibassForAss: Boolean,
     modifier: Modifier = Modifier,
+    playbackDiagnosticsFlow: StateFlow<PlaybackDiagnosticsUiState>? = null,
+    onCopyRedactedDetails: (() -> Unit)? = null,
 ) {
+    val emptyFlow = remember { MutableStateFlow(PlaybackDiagnosticsUiState()) }
+    val playbackDiagnostics by (playbackDiagnosticsFlow ?: emptyFlow).collectAsStateMultiplatform()
     StatsForNerdsOverlay(
         diag = diagnosticsState.lockDiag,
         sp = sp,
@@ -280,6 +287,8 @@ internal fun PlayerStatsOverlayHost(
         useLibassForAss = useLibassForAss,
         memorySample = diagnosticsState.memorySample,
         modifier = modifier,
+        playbackDiagnostics = playbackDiagnostics,
+        onCopyRedactedDetails = onCopyRedactedDetails,
     )
 }
 

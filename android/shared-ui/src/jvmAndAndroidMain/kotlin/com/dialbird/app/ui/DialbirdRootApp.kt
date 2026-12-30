@@ -98,6 +98,7 @@ fun DialbirdRootApp(
                 it == NavSection.HOME ||
                     it == NavSection.TV_GUIDE ||
                     it == NavSection.VOD_LIBRARY ||
+                    it == NavSection.LOCAL_LIBRARY ||
                     it == NavSection.RECORDINGS ||
                     it == NavSection.MULTI_VIEW ||
                     it == NavSection.SETTINGS
@@ -524,6 +525,17 @@ fun DialbirdRootApp(
             )
         }
 
+        // P01: Global offline alternate-version confirmation prompt (never silently swaps pinned Plex version).
+        if (!isBlockingOverlayActive) {
+            state.pendingPlexOfflineAlternatePrompt?.let { prompt ->
+                com.dialbird.app.ui.vod.PlexOfflineAlternateDialog(
+                    prompt = prompt,
+                    onConfirmPlayDownloaded = viewModel::confirmPlayPlexOfflineAlternate,
+                    onDismiss = viewModel::dismissPlexOfflineAlternatePrompt,
+                )
+            }
+        }
+
         // Hoist reminder Back interception to root so Back dismisses the banner even during PlayerScreen (UI-SH-P1-02).
         PlatformBackHandler(enabled = visibleReminderBanner != null) {
             viewModel.dismissReminderBanner()
@@ -636,7 +648,7 @@ private fun SectionContentHost(
             isPhoneCompact = isPhoneCompact,
             contentEntryFocusRequester = onDemandEntryRequester,
         )
-        NavSection.LOCAL_LIBRARY -> SettingsScreen(
+        NavSection.LOCAL_LIBRARY -> com.dialbird.app.ui.localmedia.LocalMediaLibraryScreen(
             state = state,
             viewModel = viewModel,
             isPhoneCompact = isPhoneCompact,

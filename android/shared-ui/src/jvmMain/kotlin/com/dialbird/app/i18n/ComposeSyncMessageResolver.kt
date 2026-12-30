@@ -28,8 +28,7 @@ fun SyncStringKey.toComposeResource(): StringResource? = when (this) {
     SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT -> Res.string.err_sync_playlist_catalog_limit
     SyncStringKey.ERR_PLAYLIST_PARTIAL -> Res.string.err_sync_playlist_partial
     SyncStringKey.ERR_PLAYLIST_SHRANK -> Res.string.err_sync_playlist_shrank
-    // Temporary Wave 1 mapping; Wave 3A adds dedicated 7-locale err_sync_guide_shrank
-    SyncStringKey.ERR_GUIDE_SHRANK -> Res.string.err_sync_playlist_shrank
+    SyncStringKey.ERR_GUIDE_SHRANK -> Res.string.err_sync_guide_shrank
     SyncStringKey.ERR_SELECT_DOC_AGAIN -> Res.string.err_sync_select_doc_again
     SyncStringKey.ERR_NO_LIVE_CHANNELS -> Res.string.err_sync_no_live_channels
     SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> Res.string.err_sync_empty_xmltv_response

@@ -317,6 +317,12 @@ val LocalIsVoiceSearchAvailable = staticCompositionLocalOf { false }
 
 val LocalLaunchDvrFolderPicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
 
+/** G01: Optional platform launcher for a read-only Local Media folder picker. */
+val LocalLaunchLocalMediaFolderPicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
+
+/** G01: Optional platform launcher for a read-only Local Media single-file picker. */
+val LocalLaunchLocalMediaFilePicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
+
 /** Opens the confirmed LAN DVR pairing reset. Null where the host does not serve paired companion devices. */
 val LocalRequestCompanionPairingReset = staticCompositionLocalOf<(() -> Unit)?> { null }
 

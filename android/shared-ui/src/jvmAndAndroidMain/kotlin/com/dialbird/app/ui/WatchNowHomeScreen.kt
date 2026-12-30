@@ -25,9 +25,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -495,13 +497,21 @@ fun WatchNowHomeScreen(
         }
     } else null
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val homeScope = rememberCoroutineScope()
+    var activeCopyChooserGroupKey by remember(owner) { mutableStateOf<String?>(null) }
+    val activeCopyChooserGroup = remember(activeCopyChooserGroupKey, state.unifiedWorkCopyGroups) {
+        activeCopyChooserGroupKey?.let { key ->
+            state.unifiedWorkCopyGroups.firstOrNull { it.workGroupKey == key }
+        }
+    }
     val newHome = if (reimagined) remember(
         owner, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress, localResume,
-        featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, viewModel, isRtl,
+        featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, state.unifiedWorkCopyGroups, viewModel, isRtl,
     ) {
         buildHomeFeed(
             viewModel, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress,
             localResume, featuredLive, availablePreview12, favorites, state.watchedThresholdPercent, isRtl,
+            workCopyGroups = state.unifiedWorkCopyGroups,
         )
     } else null
     val newHomeHasEntry = newHome != null && (
@@ -717,21 +727,42 @@ fun WatchNowHomeScreen(
                                 val episode = item.plexItem?.episodeCaption(isRtl = isRtl)
                                 val wide = episode != null || item.jellyfinItem?.type.equals("Episode", true)
                                 val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state)
-                                VodPosterCardBase(
-                                    title = episode?.title ?: item.title,
-                                    subtitle = episode?.subtitle ?: item.subtitle,
-                                    rating = "",
-                                    posterUrl = resolvedPosterUrl,
-                                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader else defaultImageLoader,
-                                    isJellyfinArtwork = item.source == ContinueWatchingSource.JELLYFIN,
-                                    landscape = wide,
-                                    cacheKey = resolvedCacheKey,
-                                    retryGeneration = 0,
-                                    progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
-                                    modifier = Modifier.width(if (wide) 224.dp else 148.dp)
-                                        .assignEntryFocusIfFirst("simple_ucw:${item.source}:${item.key}"),
-                                    onClick = { viewModel.openUnifiedContinueWatchingItem(item) },
-                                )
+                                val multiCopyGroup = remember(state.unifiedWorkCopyGroups, item) {
+                                    findMatchingWorkCopyGroup(
+                                        groups = state.unifiedWorkCopyGroups,
+                                        unifiedKey = item.key,
+                                        plexRatingKey = item.plexItem?.ratingKey,
+                                        jellyfinItemId = item.jellyfinItem?.id,
+                                        recordingId = item.recording?.id,
+                                    )?.takeIf { it.hasMultipleCopies }
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    VodPosterCardBase(
+                                        title = episode?.title ?: item.title,
+                                        subtitle = episode?.subtitle ?: item.subtitle,
+                                        rating = multiCopyGroup?.let {
+                                            stringResource(Res.string.work_copies_badge_count, it.copies.size)
+                                        }.orEmpty(),
+                                        posterUrl = resolvedPosterUrl,
+                                        imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader else defaultImageLoader,
+                                        isJellyfinArtwork = item.source == ContinueWatchingSource.JELLYFIN,
+                                        landscape = wide,
+                                        cacheKey = resolvedCacheKey,
+                                        retryGeneration = 0,
+                                        progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
+                                        modifier = Modifier.width(if (wide) 224.dp else 148.dp)
+                                            .assignEntryFocusIfFirst("simple_ucw:${item.source}:${item.key}"),
+                                        onClick = { viewModel.openUnifiedContinueWatchingItem(item) },
+                                    )
+                                    if (multiCopyGroup != null) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.work_copies_choose_btn),
+                                            accentTint = DialbirdGold,
+                                            maxLines = 1,
+                                            onClick = { activeCopyChooserGroupKey = multiCopyGroup.workGroupKey },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -825,6 +856,7 @@ fun WatchNowHomeScreen(
                 onEntryAttachedChanged = setEntryAttached,
                 resumeHandoffFocus = resumeHandoffFocus,
                 topRecordings = topRecordings,
+                onOpenCopyChooser = { group -> activeCopyChooserGroupKey = group.workGroupKey },
             )
             if (!newHomeHasEntry && firstFocusableKey == null) {
                 item("home_empty", contentType = "home_empty") {
@@ -1147,6 +1179,23 @@ fun WatchNowHomeScreen(
                 }
             }
         }
+    }
+
+    activeCopyChooserGroup?.let { group ->
+        WorkCopyChooserDialog(
+            group = group,
+            onPlayCopy = { copy, startOver ->
+                activeCopyChooserGroupKey = null
+                viewModel.openUnifiedContinueWatchingCopy(copy, startOver)
+            },
+            onUngroupCopy = { copyKey ->
+                homeScope.launch { viewModel.ungroupWorkCopy(copyKey) }
+            },
+            onResetGrouping = { copyKey ->
+                homeScope.launch { viewModel.resetWorkCopyGroupingOverride(copyKey) }
+            },
+            onDismiss = { activeCopyChooserGroupKey = null },
+        )
     }
 }
 

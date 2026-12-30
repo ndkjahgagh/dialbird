@@ -10,6 +10,7 @@ extension ApplePlayerSlotHandle {
     func setPipActiveFlag(_ active: Bool) {
         stateLock.lock()
         let wasActive = pipActiveFlag || pipStarting
+        let gen = openGeneration
         pipStarting = false
         pipActiveFlag = active
         stateLock.unlock()
@@ -18,7 +19,7 @@ extension ApplePlayerSlotHandle {
             let callback = engine?.onSlot0PipEnded
             if let callback {
                 DispatchQueue.main.async {
-                    callback()
+                    callback(gen)
                 }
             }
         }
@@ -340,6 +341,7 @@ extension ApplePlayerSlotHandle {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+            self.cancelAvSeek(generation: expectedGeneration, sequence: nil)
             self.engine?.notifyStreamEnded(slotId: self.slotId)
         }
         let newStallObserver = NotificationCenter.default.addObserver(
@@ -423,12 +425,19 @@ extension ApplePlayerSlotHandle {
             return
         }
         pendingAvStartPositionMs = nil
+        let seekSeq = seekTracker.beginSeek(generation: expectedGeneration, targetMs: pending.positionMs)
         stateLock.unlock()
         let target = CMTime(seconds: Double(pending.positionMs) / 1000.0, preferredTimescale: 1000)
         beginSeek(generation: expectedGeneration)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
             Self.runOnMainAsync {
                 guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                if finished, let player, self.currentAvPlayerRef() === player {
+                    let actualSec = CMTimeGetSeconds(player.currentTime())
+                    self.confirmAvSeek(generation: expectedGeneration, sequence: seekSeq, actualSec: actualSec)
+                } else {
+                    self.cancelAvSeek(generation: expectedGeneration, sequence: seekSeq)
+                }
                 self.applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
             }
         }
@@ -821,7 +830,9 @@ extension ApplePlayerSlotHandle {
                     selectedItemChannels = Int32(clamping: asbd.mChannelsPerFrame)
                 }
                 guard self.isCurrentGeneration(expectedGeneration) else { return }
+                var audioRoles: [String: String] = [:]
                 for (idx, opt) in audioGroup.options.enumerated() {
+                    let bcp47Lang = opt.extendedLanguageTag ?? opt.locale?.identifier ?? ""
                     let optLang = (opt.extendedLanguageTag ?? opt.locale?.language.languageCode?.identifier ?? "").lowercased()
                     let baseLang = optLang.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
                     let resolvedChannels: Int32
@@ -834,27 +845,37 @@ extension ApplePlayerSlotHandle {
                     } else {
                         resolvedChannels = 0
                     }
+                    let trackId = "av:audio:\(idx)"
+                    if opt.hasMediaCharacteristic(.describesVideoForAccessibility) {
+                        audioRoles[trackId] = "descriptive"
+                    }
                     audioOpts.append(
                         AppleModelBuilders.shared.makeMediaTrackOption(
                             groupIndex: 0,
                             trackIndex: Int32(idx),
                             label: opt.displayName,
-                            language: opt.locale?.identifier ?? "",
+                            language: bcp47Lang,
                             isSelected: opt == selected,
                             trackType: 1,
                             rawLabel: opt.displayName,
                             channelCount: resolvedChannels,
                             mimeType: "",
                             isDefault: opt == audioGroup.defaultOption,
-                            trackId: "av:audio:\(idx)"
+                            trackId: trackId
                         )
                     )
                 }
+                self.stateLock.lock()
+                if self.openGeneration == expectedGeneration {
+                    self.avAudioRoleByTrackId = audioRoles
+                }
+                self.stateLock.unlock()
             }
             if let textGroup = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
                 guard self.isCurrentGeneration(expectedGeneration) else { return }
                 let selected = item.currentMediaSelection.selectedMediaOption(in: textGroup)
                 for (idx, opt) in textGroup.options.enumerated() {
+                    let bcp47Lang = opt.extendedLanguageTag ?? opt.locale?.identifier ?? ""
                     let isForced = opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
                     let isHearingImpaired = opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
                         || opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility)
@@ -863,7 +884,7 @@ extension ApplePlayerSlotHandle {
                             groupIndex: 1,
                             trackIndex: Int32(idx),
                             label: opt.displayName,
-                            language: opt.locale?.identifier ?? "",
+                            language: bcp47Lang,
                             isSelected: opt == selected,
                             trackType: 3,
                             rawLabel: opt.displayName,

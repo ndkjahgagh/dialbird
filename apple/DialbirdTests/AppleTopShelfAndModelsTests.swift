@@ -175,7 +175,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         XCTAssertEqual(container.uiState.value.allowedCountries, Set(["UK"]))
 
         let slot = engine.acquireSlot(slotId: 0)
-        XCTAssertTrue(slot.ownsCapacityLease())
+        // T05: An idle slot with no active provider quota lease must report false.
+        XCTAssertFalse(slot.ownsCapacityLease())
         XCTAssertGreaterThanOrEqual(engine.recommendedMaxMultiViewSlots(), 2)
         container.store.setSavedRecordingOpen(open: true)
         XCTAssertFalse(container.displayPlaybackActive)
@@ -304,7 +305,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
             streamHeadersRef: "",
-            isAdult: false
+            isAdult: false,
+            catchupDisabled: false
         )
         let sportsChannel = ChannelEntity(
             channelId: "ch-sports",
@@ -339,7 +341,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
             streamHeadersRef: "",
-            isAdult: false
+            isAdult: false,
+            catchupDisabled: false
         )
 
         XCTAssertTrue(ProfileController.Companion.shared.allowsChannel(channel: kidsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))
@@ -356,7 +359,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             iptvVod: false,
             plex: true,
             jellyfin: false,
-            pinPlexRail: false
+            pinPlexRail: false,
+            localMedia: false
         )
         XCTAssertTrue(plexOnly.isPlexOnly)
         XCTAssertTrue(plexOnly.hasAnyVod)
@@ -376,7 +380,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             iptvVod: false,
             plex: false,
             jellyfin: false,
-            pinPlexRail: false
+            pinPlexRail: false,
+            localMedia: false
         )
         XCTAssertFalse(AppleOnboardingPlanner.hasPrimaryModule(satelliteOnly))
 
@@ -391,7 +396,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             iptvVod: true,
             plex: true,
             jellyfin: false,
-            pinPlexRail: true
+            pinPlexRail: true,
+            localMedia: false
         )
         let hybridNav = AppleNavPolicy.visibleSections(modules: hybrid, showOnDemandTab: true)
         XCTAssertTrue(hybridNav.contains(where: { $0.section == .tvGuide }))
@@ -528,7 +534,9 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
                 originDevice: originDevice,
                 smbTargetId: nil,
                 contentRating: "",
-                autoRuleId: nil
+                autoRuleId: nil,
+                userOverridden: false,
+                programUid: ""
             )
         }
 

@@ -36,7 +36,7 @@ enum AppleNavPolicy {
     static func keepShell(section: NavSection, playerOpen: Bool, profileBlocked: Bool) -> Bool {
         if !playerOpen { return true }
         guard !profileBlocked else { return false }
-        return section == .home || section == .sports || section == .vodLibrary
+        return section == .home || section == .sports || section == .vodLibrary || section == .localLibrary
     }
 
     static func visibleSections(for st: MainUiState) -> [AppleNavItem] {
@@ -53,7 +53,7 @@ enum AppleNavPolicy {
         isMultiViewSupported: Bool = true
     ) -> [AppleNavItem] {
         var list: [AppleNavItem] = []
-        if mods.iptvLive || mods.hasAnyVod {
+        if mods.iptvLive || mods.hasAnyVod || mods.localMedia {
             list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
         }
         if mods.iptvLive {
@@ -80,6 +80,9 @@ enum AppleNavPolicy {
                 )
             )
         }
+        if mods.localMedia {
+            list.append(AppleNavItem(section: .localLibrary, titleKey: "nav_local_library", icon: "folder.fill"))
+        }
         list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
         return list
     }
@@ -100,7 +103,7 @@ enum AppleNavPolicy {
         availableSlots: Int = 5
     ) -> AppleCompactNavLayout {
         var list: [AppleNavItem] = []
-        if mods.iptvLive || mods.hasAnyVod {
+        if mods.iptvLive || mods.hasAnyVod || mods.localMedia {
             list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
         }
         if mods.iptvLive {
@@ -124,6 +127,9 @@ enum AppleNavPolicy {
                     icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack.fill"
                 )
             )
+        }
+        if mods.localMedia {
+            list.append(AppleNavItem(section: .localLibrary, titleKey: "nav_local_library", icon: "folder.fill"))
         }
         list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
 
@@ -386,6 +392,38 @@ struct HybridRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             if st.themeMode == .scheduled { themeScheduleRevision &+= 1 }
+        }
+        .alert(
+            model.loc("plex_offline_alternate_title"),
+            isPresented: Binding(
+                get: { model.shellSlice.pendingPlexOfflineAlternatePrompt != nil },
+                set: { if !$0 { model.dismissPlexOfflineAlternatePrompt() } }
+            ),
+            presenting: model.shellSlice.pendingPlexOfflineAlternatePrompt
+        ) { _ in
+            Button(model.loc("plex_offline_alternate_play_btn")) {
+                model.confirmPlayPlexOfflineAlternate()
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {
+                model.dismissPlexOfflineAlternatePrompt()
+            }
+        } message: { prompt in
+            let durLabel = prompt.downloadedDurationMs > 0
+                ? DialbirdTimeFormatter.formatDuration(ms: prompt.downloadedDurationMs)
+                : "—"
+            let langsLabel = prompt.downloadedLanguages.isEmpty
+                ? "—"
+                : prompt.downloadedLanguages.joined(separator: ", ")
+            let resumeLabel = prompt.downloadedResumePositionMs > 0
+                ? DialbirdTimeFormatter.formatDuration(ms: prompt.downloadedResumePositionMs)
+                : model.loc("plex_offline_alternate_start_beginning")
+            Text(model.loc(
+                "plex_offline_alternate_body",
+                prompt.downloadedVersionLabel.isEmpty ? prompt.title : prompt.downloadedVersionLabel,
+                durLabel,
+                langsLabel,
+                resumeLabel
+            ))
         }
         .sheet(isPresented: Binding(
             get: { st.showProfilePicker },
@@ -687,10 +725,18 @@ struct HybridRootView: View {
             } else {
                 WatchNowHomeView()
             }
+        case .localLibrary:
+            if st.enabledModules.localMedia {
+                LocalLibraryView()
+            } else {
+                WatchNowHomeView()
+            }
         case .settings:
             SettingsView()
         default:
-            if st.enabledModules.isPlexOnly {
+            if st.enabledModules.isLocalMediaOnly {
+                LocalLibraryView()
+            } else if st.enabledModules.isPlexOnly {
                 OnDemandView()
             } else {
                 WatchNowHomeView()

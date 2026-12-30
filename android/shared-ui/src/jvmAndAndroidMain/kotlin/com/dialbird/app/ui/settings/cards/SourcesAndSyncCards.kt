@@ -673,6 +673,8 @@ private fun SourceEntryCard(
                     }
                     if (source.enabled && guideHealthEntry != null) {
                         val healthBadge = when {
+                            guideHealthEntry.hasHeldGuideFeed ->
+                                Res.string.guide_health_badge_held to DialbirdGold
                             guideHealthEntry.lastGuideError.isNotBlank() ->
                                 Res.string.guide_health_badge_stale to DialbirdRose
                             GuideHealthPolicy.isHorizonFrozen(guideHealthEntry) ->

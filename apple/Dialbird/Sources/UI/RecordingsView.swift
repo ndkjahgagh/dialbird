@@ -57,6 +57,14 @@ struct RecordingsView: View {
                     }
                 }
 
+                // D01: Pending / reconciling Dispatcharr bookings ("Checking recording")
+                if !st.pendingDispatcharrBookings.isEmpty {
+                    sectionTitle(model.loc("recordings_pending_checking_section"))
+                    ForEach(st.pendingDispatcharrBookings, id: \.requestId) { booking in
+                        pendingDispatcharrBookingRow(booking, state: st)
+                    }
+                }
+
                 // Dispatcharr Server Recordings
                 if !accessibleDispatcharr.isEmpty {
                     sectionTitle(model.loc("recordings_target_dispatcharr"))
@@ -150,6 +158,32 @@ struct RecordingsView: View {
                             .accessibilityLabel(model.loc("common_delete"))
                             .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                             .disabled(st.isMutationRestricted)
+                        }
+                    }
+                }
+
+                // D02 / D07: Auto-DVR rule explanations (skipped, retimed, or conflicted candidates)
+                if !st.autoDvrRuleExplanations.isEmpty {
+                    sectionTitle(model.loc("recordings_auto_dvr_explanations_title"))
+                    ForEach(Array(st.autoDvrRuleExplanations.prefix(12).enumerated()), id: \.offset) { _, exp in
+                        DialbirdSurfaceCard(padding: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(exp.title)
+                                        .font(DialbirdTheme.font(13, weight: .semibold))
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(exp.kind)
+                                        .font(DialbirdTheme.font(10, weight: .bold))
+                                        .foregroundStyle(theme.accentText)
+                                }
+                                Text(exp.detail.isEmpty ? exp.reason : "\(exp.reason) · \(exp.detail)")
+                                    .font(DialbirdTheme.font(11))
+                                    .foregroundStyle(theme.textMuted)
+                                    .lineLimit(2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -300,6 +334,68 @@ struct RecordingsView: View {
             SavedRecordingPlayerSheet(target: target) {
                 activeSavedPlayback = nil
             }
+        }
+    }
+
+    @ViewBuilder
+    private func pendingDispatcharrBookingRow(_ booking: DispatcharrPendingBookingEntity, state st: MainUiState) -> some View {
+        let statusLabel: String = {
+            switch booking.status {
+            case DispatcharrPendingBookingEntity.companion.STATUS_AMBIGUOUS:
+                return model.loc("recordings_pending_ambiguous_badge")
+            case DispatcharrPendingBookingEntity.companion.STATUS_REFUSED:
+                return model.loc("recordings_pending_refused_badge")
+            default:
+                return model.loc("recordings_pending_checking_badge")
+            }
+        }()
+        let canRetry = booking.status == DispatcharrPendingBookingEntity.companion.STATUS_REFUSED
+            || booking.status == DispatcharrPendingBookingEntity.companion.STATUS_AMBIGUOUS
+        DialbirdSurfaceCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(booking.programTitle)
+                        .font(DialbirdTheme.font(14, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(statusLabel)
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(theme.warning.opacity(0.2)))
+                        .foregroundStyle(theme.warning)
+                }
+                if !booking.lastError.isEmpty {
+                    Text(booking.lastError)
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 8) {
+                    Button(model.loc("recordings_pending_recheck_btn")) {
+                        Task { await model.reconcilePendingDispatcharrBookings(sourceId: booking.sourceId) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(st.isMutationRestricted)
+
+                    if canRetry {
+                        Button(model.loc("common_retry")) {
+                            Task { _ = await model.retryPendingDispatcharrBooking(requestId: booking.requestId) }
+                        }
+                        .buttonStyle(.dialbirdPrimary)
+                        .tint(theme.accent)
+                        .disabled(st.isMutationRestricted)
+                    }
+
+                    Button(model.loc("common_dismiss")) {
+                        Task { await model.dismissPendingDispatcharrBooking(requestId: booking.requestId) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(st.isMutationRestricted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

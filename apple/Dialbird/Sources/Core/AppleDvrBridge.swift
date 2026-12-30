@@ -262,7 +262,9 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             originDevice: localItem?.originDevice ?? originDevice,
             smbTargetId: localItem?.smbRelativePath == item.smbRelativePath ? localItem?.smbTargetId : nil,
             contentRating: nonBlank(localItem?.contentRating) ?? item.contentRating ?? "",
-            autoRuleId: localItem?.autoRuleId
+            autoRuleId: localItem?.autoRuleId,
+            userOverridden: localItem?.userOverridden ?? false,
+            programUid: localItem?.programUid ?? ""
         )
     }
 
@@ -399,6 +401,22 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         resolvePlaybackUris(item: item, knownPartCount: nil)
     }
 
+    /// D04: Distinguish transient NAS/Companion outages (HTTP 502/503/timeout -> preserve part 0 index)
+    /// from confirmed absence (HTTP 404 -> allow fallback to direct SMB when available).
+    static func shouldUseCompanionPart0(
+        part0Probe: CompanionPartProbeResult,
+        hasDirectSmb: Bool
+    ) -> Bool {
+        switch part0Probe {
+        case .available:
+            return true
+        case .transientUnavailable:
+            return true
+        case .notFound:
+            return !hasDirectSmb
+        }
+    }
+
     func resolvePlaybackUris(item: Recording, knownPartCount: Int?) -> [String] {
         var uris: [String] = []
         let smbUrl: String? = {
@@ -415,10 +433,14 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
            let server = pairedOwner(of: safeId) {
-            let companionHasPart0: Bool = {
-                guard smbUrl != nil else { return true }
-                return probeCompanionPart0Exists(recordingId: safeId, expectedServer: server) == true
+            let part0Probe: CompanionPartProbeResult = {
+                guard smbUrl != nil else { return .available }
+                return probeCompanionPart0Status(recordingId: safeId, expectedServer: server)
             }()
+            let companionHasPart0 = Self.shouldUseCompanionPart0(
+                part0Probe: part0Probe,
+                hasDirectSmb: smbUrl != nil
+            )
             if companionHasPart0,
                let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0, expectedServer: server) {
                 uris.append(firstLoop)
@@ -453,28 +475,27 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         return uris
     }
 
-    private func probeCompanionPart0Exists(
+    private func probeCompanionPart0Status(
         recordingId: String,
         expectedServer: CompanionServerRecord
-    ) -> Bool? {
-        let box = LockedBox<Bool>()
+    ) -> CompanionPartProbeResult {
+        let box = LockedBox<CompanionPartProbeResult>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let task = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
-            if let exists = await companion.probeRecordingPartExists(
+            let status = await companion.probeRecordingPartStatus(
                 id: recordingId,
                 partIndex: 0,
                 expectedServer: expectedServer
-            ) {
-                box.set(exists)
-            }
+            )
+            box.set(status)
         }
         if semaphore.wait(timeout: .now() + 2.0) == .timedOut {
             task.cancel()
-            return nil
+            return .transientUnavailable(httpStatus: nil)
         }
-        return box.get()
+        return box.get() ?? .transientUnavailable(httpStatus: nil)
     }
 
     static func fallbackAdditionalPartIndices(expectedExtraParts: Int) -> [Int] {

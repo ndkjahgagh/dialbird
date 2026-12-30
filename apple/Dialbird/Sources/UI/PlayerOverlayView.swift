@@ -259,8 +259,11 @@ struct PlayerOverlayView: View {
             errorRecoveryOverlay(sp, state: st, message: model.loc("player_stall_prompt"))
                 .environment(\.dialbirdTheme, dark)
                 .environment(\.colorScheme, .dark)
-        } else if sp.isBuffering {
-            ProgressView(model.loc("player_buffering_stream"))
+        } else if sp.isBuffering || model.playerSlice.waitingForPreviousTuner {
+            let statusText = model.playerSlice.waitingForPreviousTuner
+                ? model.loc("player_waiting_previous_tuner")
+                : model.loc("player_buffering_stream")
+            ProgressView(statusText)
                 .tint(dark.accent)
                 .foregroundStyle(dark.overlayText)
                 .padding(18)

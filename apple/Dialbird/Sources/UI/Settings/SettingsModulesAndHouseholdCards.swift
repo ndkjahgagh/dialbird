@@ -132,6 +132,12 @@ extension SettingsView {
                 set: { model.setEnabledAppModules(mods.updating(iptvVod: $0)) }
             ))
             .foregroundStyle(theme.textPrimary)
+
+            Toggle(model.loc("onboarding_modules_local_media_title"), isOn: Binding(
+                get: { mods.localMedia },
+                set: { model.setEnabledAppModules(mods.updating(localMedia: $0)) }
+            ))
+            .foregroundStyle(theme.textPrimary)
         }
         .disabled(st.isMutationRestricted)
     }

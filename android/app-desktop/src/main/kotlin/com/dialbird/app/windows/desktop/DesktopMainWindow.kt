@@ -57,6 +57,8 @@ import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.LocalDesktopPrimaryWindow
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
+import com.dialbird.app.ui.LocalLaunchLocalMediaFilePicker
+import com.dialbird.app.ui.LocalLaunchLocalMediaFolderPicker
 import com.dialbird.app.ui.LocalPlatformArtworkHost
 import com.dialbird.app.ui.LocalRequestCompanionPairingReset
 import com.dialbird.app.ui.LocalPlatformExtraOssComponents
@@ -1351,6 +1353,33 @@ internal fun ApplicationScope.DesktopApplicationHost(
             }
         }
 
+        val localMediaFolderPickerLauncher: ((String?) -> Unit) -> Unit = remember(window, uiBridge) {
+            { callback ->
+                ioScope.launch {
+                    val picked = withContext(Dispatchers.IO) {
+                        pickedLocalMediaFolderOrNull { uiBridge.pickLocalMediaFolder(window) }?.absolutePath
+                    }
+                    callback(picked)
+                }
+            }
+        }
+        val localMediaFilePickerLauncher: ((String?) -> Unit) -> Unit = remember(window, uiBridge, services) {
+            { callback ->
+                ioScope.launch {
+                    val picked = withContext(Dispatchers.IO) {
+                        val file = uiBridge.pickLocalMediaFile(window)
+                        if (file != null) {
+                            services.localMediaAccessRegistry.authorizeSingleFile(file)
+                            file.absolutePath
+                        } else {
+                            null
+                        }
+                    }
+                    callback(picked)
+                }
+            }
+        }
+
         val requestPairingReset: () -> Unit = remember { { showPairingReset = true } }
 
         CompositionLocalProvider(
@@ -1361,6 +1390,8 @@ internal fun ApplicationScope.DesktopApplicationHost(
             LocalPlatformSavedVideoSurface provides savedSurfaceRenderer,
             LocalSavedRecordingPlayerFactory provides services.savedPlayerFactory,
             LocalLaunchDvrFolderPicker provides folderPickerLauncher,
+            LocalLaunchLocalMediaFolderPicker provides localMediaFolderPickerLauncher,
+            LocalLaunchLocalMediaFilePicker provides localMediaFilePickerLauncher,
             LocalRequestCompanionPairingReset provides requestPairingReset,
             LocalToggleFullscreen provides fullscreenState::toggleFullscreen,
             LocalDesktopDirectorySearch provides directorySearch,

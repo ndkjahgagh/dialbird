@@ -174,8 +174,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
                 SyncedProfile(id: "kids", name: "Kids Old", avatarColor: "#F472B6", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 200, deleted: false, plexHomeUserUuid: nil, plexHomeBindingKnown: false),
             ],
             favorites: [
-                SyncedFavorite(profileId: "default", channelId: "ch-1", addedEpochSec: 10, sortOrder: 0, updatedAtEpochMs: 500, deleted: false),
-                SyncedFavorite(profileId: "default", channelId: "ch-deleted", addedEpochSec: 10, sortOrder: 1, updatedAtEpochMs: 900, deleted: true),
+                SyncedFavorite(profileId: "default", channelId: "ch-1", addedEpochSec: 10, sortOrder: 0, updatedAtEpochMs: 500, deleted: false, deletionPublishedAtEpochMs: 0),
+                SyncedFavorite(profileId: "default", channelId: "ch-deleted", addedEpochSec: 10, sortOrder: 1, updatedAtEpochMs: 900, deleted: true, deletionPublishedAtEpochMs: 0),
             ],
             watchProgress: [],
             channelPrefs: [],
@@ -199,8 +199,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
                 SyncedProfile(id: "kids", name: "Kids Updated", avatarColor: "#34D399", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 800, deleted: false, plexHomeUserUuid: nil, plexHomeBindingKnown: false),
             ],
             favorites: [
-                SyncedFavorite(profileId: "default", channelId: "ch-deleted", addedEpochSec: 10, sortOrder: 1, updatedAtEpochMs: 400, deleted: false),
-                SyncedFavorite(profileId: "kids", channelId: "ch-kids-1", addedEpochSec: 20, sortOrder: 0, updatedAtEpochMs: 950, deleted: false),
+                SyncedFavorite(profileId: "default", channelId: "ch-deleted", addedEpochSec: 10, sortOrder: 1, updatedAtEpochMs: 400, deleted: false, deletionPublishedAtEpochMs: 0),
+                SyncedFavorite(profileId: "kids", channelId: "ch-kids-1", addedEpochSec: 20, sortOrder: 0, updatedAtEpochMs: 950, deleted: false, deletionPublishedAtEpochMs: 0),
             ],
             watchProgress: [],
             channelPrefs: [],
@@ -342,7 +342,9 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             originDevice: "iPhone",
             smbTargetId: nil,
             contentRating: "TV-14",
-            autoRuleId: nil
+            autoRuleId: nil,
+            userOverridden: false,
+            programUid: ""
         )
         let trim = ScheduledWindowTrim(
             recordingId: "rec-prev",

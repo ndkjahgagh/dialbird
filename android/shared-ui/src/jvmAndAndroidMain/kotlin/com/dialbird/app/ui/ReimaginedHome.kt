@@ -60,6 +60,9 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaTokens
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalTopNavigation
@@ -72,6 +75,7 @@ import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterArtwork
 import com.dialbird.app.ui.vod.episodeCaption
 import com.dialbird.app.ui.vod.hasResumePosition
+import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
 
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
@@ -88,9 +92,28 @@ internal data class HomeTile(
     val jellyfin: JellyfinItem? = null,
     val channel: ChannelEntity? = null,
     val recording: Recording? = null,
+    val workCopyGroup: UnifiedWorkCopyGroup? = null,
     val details: (() -> Unit)? = null,
     val activate: () -> Unit,
 )
+
+internal fun findMatchingWorkCopyGroup(
+    groups: List<UnifiedWorkCopyGroup>,
+    unifiedKey: String? = null,
+    plexRatingKey: String? = null,
+    jellyfinItemId: String? = null,
+    recordingId: String? = null,
+): UnifiedWorkCopyGroup? {
+    if (groups.isEmpty()) return null
+    return groups.firstOrNull { group ->
+        group.copies.any { copy ->
+            (unifiedKey != null && copy.underlyingItem?.key == unifiedKey) ||
+                (plexRatingKey != null && copy.itemId == plexRatingKey) ||
+                (jellyfinItemId != null && copy.itemId == jellyfinItemId) ||
+                (recordingId != null && copy.itemId == recordingId)
+        }
+    }
+}
 
 /** Home recording cards only surface items that can open directly by ID without falling back to the full list. */
 internal fun isDirectlyOpenableHomeRecording(rec: Recording): Boolean =
@@ -121,9 +144,15 @@ internal fun buildHomeFeed(
     favorites: List<ChannelEntity>,
     watchedThreshold: Int,
     isRtl: Boolean = false,
+    workCopyGroups: List<UnifiedWorkCopyGroup> = emptyList(),
 ): HomeFeed {
     fun plexTile(media: PlexMediaItem, resume: Boolean): HomeTile {
         val episode = media.episodeCaption(isRtl = isRtl)
+        val matchedGroup = if (resume) {
+            findMatchingWorkCopyGroup(workCopyGroups, plexRatingKey = media.ratingKey)
+        } else {
+            null
+        }
         val detail: () -> Unit = {
             store.selectOnDemandSource("plex")
             store.selectSection(NavSection.VOD_LIBRARY)
@@ -133,7 +162,7 @@ internal fun buildHomeFeed(
             "plex:${media.ratingKey}", episode?.title ?: media.title,
             episode?.subtitle ?: listOfNotNull(media.year?.toString(), media.editionTitle.takeIf(String::isNotBlank)).joinToString(" · "),
             media.viewOffsetMs.takeIf { media.hasResumePosition(watchedThreshold) } ?: 0L,
-            media.durationMs, plex = media, details = detail,
+            media.durationMs, plex = media, workCopyGroup = matchedGroup, details = detail,
         ) { if (resume) store.openPlexPlayback(media) else detail() }
     }
 
@@ -141,11 +170,12 @@ internal fun buildHomeFeed(
         val episode = media.seasonNumber?.let { season ->
             media.episodeNumber?.let { LocaleFormatters.isolateLtr("S${season}E$it", isRtl) }
         }
+        val matchedGroup = findMatchingWorkCopyGroup(workCopyGroups, jellyfinItemId = media.id)
         return HomeTile(
             "jellyfin:${media.id}", media.seriesName.ifBlank { media.name },
             if (media.seriesName.isNotBlank()) listOfNotNull(episode, media.name).joinToString(" · ")
             else media.productionYear?.toString().orEmpty(),
-            media.resumePositionMs, media.durationMs, jellyfin = media,
+            media.resumePositionMs, media.durationMs, jellyfin = media, workCopyGroup = matchedGroup,
             details = {
                 store.selectOnDemandSource("jellyfin")
                 store.selectSection(NavSection.VOD_LIBRARY)
@@ -155,7 +185,13 @@ internal fun buildHomeFeed(
     }
 
     fun localTile(item: PlaybackProgressEntity) =
-        HomeTile(item.itemKey, item.title, position = item.positionMs, duration = item.durationMs) {
+        HomeTile(
+            item.itemKey,
+            item.title,
+            position = item.positionMs,
+            duration = item.durationMs,
+            workCopyGroup = findMatchingWorkCopyGroup(workCopyGroups, unifiedKey = item.itemKey),
+        ) {
             store.openContinueWatchingItem(item)
         }
 
@@ -174,13 +210,48 @@ internal fun buildHomeFeed(
         addAll(plex)
         for (item in unified) {
             if (item.plexItem?.availableForHomeResume() == false) continue
-            val tile = item.plexItem?.let { plexTile(it, true) } ?: item.jellyfinItem?.let(::jellyfinTile)
-            add(tile ?: HomeTile(item.key, item.title, item.subtitle, item.positionMs, item.durationMs) {
-                store.openUnifiedContinueWatchingItem(item)
-            })
+            val matchedGroup = findMatchingWorkCopyGroup(
+                workCopyGroups,
+                unifiedKey = item.key,
+                plexRatingKey = item.plexItem?.ratingKey,
+                jellyfinItemId = item.jellyfinItem?.id,
+                recordingId = item.recording?.id,
+            )
+            val tile = item.plexItem?.let { plexTile(it, true) }
+                ?: item.jellyfinItem?.let(::jellyfinTile)
+                ?: HomeTile(
+                    item.key,
+                    item.title,
+                    item.subtitle,
+                    item.positionMs,
+                    item.durationMs,
+                    recording = item.recording,
+                    workCopyGroup = matchedGroup,
+                ) {
+                    store.openUnifiedContinueWatchingItem(item)
+                }
+            add(if (tile.workCopyGroup == null && matchedGroup != null) tile.copy(workCopyGroup = matchedGroup) else tile)
         }
         addAll(jf)
         if (unified.isEmpty()) addAll(progress.map(::localTile))
+        val representedGroupKeys = mapNotNullTo(HashSet()) { it.workCopyGroup?.workGroupKey }
+        for (group in workCopyGroups) {
+            if (group.workGroupKey !in representedGroupKeys) {
+                val primary = group.primaryCopy
+                add(
+                    HomeTile(
+                        key = "work:${group.workGroupKey}",
+                        title = group.title,
+                        subtitle = group.editionLabel,
+                        position = primary.resumePositionMs,
+                        duration = primary.durationMs,
+                        workCopyGroup = group,
+                    ) {
+                        store.openUnifiedContinueWatchingCopy(primary, startOver = false)
+                    },
+                )
+            }
+        }
     }.distinctBy { it.key }
     return HomeFeed(hero, continuing, channels.map(::channelTile), recent, favorites.map(::channelTile))
 }
@@ -211,6 +282,7 @@ internal fun LazyListScope.reimaginedHomeItems(
     onEntryAttachedChanged: (Any, Boolean) -> Unit,
     resumeHandoffFocus: FocusRequester? = null,
     topRecordings: List<Recording>? = null,
+    onOpenCopyChooser: ((UnifiedWorkCopyGroup) -> Unit)? = null,
 ) {
     val recordings = if (state.enabledModules.effectiveDvr) {
         val sourceRecordings = topRecordings ?: state.recordings
@@ -237,6 +309,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                 secondaryModifier = focusFor("hero_secondary"),
                 storeGuide = { store.selectSection(NavSection.TV_GUIDE) },
                 upFocusTarget = upTarget,
+                onOpenCopyChooser = onOpenCopyChooser,
             )
         }
     }
@@ -303,6 +376,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                                         if (index == 0 && state.isTvDevice) start = FocusRequester.Cancel
                                         if (index == cards.lastIndex) end = FocusRequester.Cancel
                                     },
+                                onOpenCopyChooser = onOpenCopyChooser,
                             )
                         }
                     }
@@ -468,6 +542,7 @@ private fun HomeFeature(
     secondaryModifier: Modifier,
     storeGuide: () -> Unit,
     upFocusTarget: FocusRequester? = null,
+    onOpenCopyChooser: ((UnifiedWorkCopyGroup) -> Unit)? = null,
 ) {
     val palette = LocalDialbirdColors.current
     val program = tile.program(state, now)
@@ -595,6 +670,15 @@ private fun HomeFeature(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 HomeButton(primary, true, modifier, tile.activate)
+                val multiCopyGroup = tile.workCopyGroup?.takeIf { it.hasMultipleCopies }
+                if (multiCopyGroup != null && onOpenCopyChooser != null) {
+                    val secondaryUp = upFocusTarget ?: nav
+                    HomeButton(
+                        "${stringResource(Res.string.work_copies_choose_btn)} (${stringResource(Res.string.work_copies_badge_count, multiCopyGroup.copies.size)})",
+                        false,
+                        Modifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
+                    ) { onOpenCopyChooser(multiCopyGroup) }
+                }
                 if (details != null || live) {
                     val secondaryUp = upFocusTarget ?: nav
                     HomeButton(
@@ -763,6 +847,7 @@ private fun HomeMediaCard(
     jfLoader: ImageLoader?,
     width: Dp,
     modifier: Modifier,
+    onOpenCopyChooser: ((UnifiedWorkCopyGroup) -> Unit)? = null,
 ) {
     val palette = LocalDialbirdColors.current
     var focused by remember { mutableStateOf(false) }
@@ -813,6 +898,22 @@ private fun HomeMediaCard(
                 modifier = Modifier.matchParentSize(),
                 protectBottomEdge = hasProgress && tile.channel != null,
             )
+            val multiCopyGroup = tile.workCopyGroup?.takeIf { it.hasMultipleCopies }
+            if (multiCopyGroup != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 0.92f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.work_copies_badge_count, multiCopyGroup.copies.size),
+                        tint = DialbirdGold,
+                    )
+                }
+            }
             // H02 / H04: Fixed dark track + overlay teal in both modes (10.43:1+ on dark art plate),
             // LTR direction matching VOD progress bars, and minutes-left shown once in the subtitle instead of over the logo.
             if (hasProgress) {
@@ -835,5 +936,15 @@ private fun HomeMediaCard(
             now = now,
             color = palette.textMuted,
         )
+        val chooserGroup = tile.workCopyGroup?.takeIf { it.hasMultipleCopies }
+        if (chooserGroup != null && onOpenCopyChooser != null) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.work_copies_choose_btn),
+                accentTint = DialbirdGold,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                onClick = { onOpenCopyChooser(chooserGroup) },
+            )
+        }
     }
 }

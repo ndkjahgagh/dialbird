@@ -77,6 +77,7 @@ final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sen
             "reminderId": reminder.reminderId,
             "channelId": reminder.channelId,
             "gameId": reminder.gameId,
+            "triggerEpochSec": reminder.triggerEpochSec,
         ]
         return content
     }
@@ -107,6 +108,10 @@ final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sen
                 default: return
                 }
                 guard isCurrent(id, token) else { return }
+                if !immediate {
+                    // D06: Remove any stale delivered notification before scheduling/rescheduling a future reminder.
+                    center.removeDeliveredNotifications(withIdentifiers: [id])
+                }
                 let delay = immediate ? 1.0 : max(1.0, triggerTime - Date().timeIntervalSince1970)
                 let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
                 try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
@@ -183,19 +188,28 @@ extension AppleReminderBridge: UNUserNotificationCenterDelegate {
             action: response.actionIdentifier, info: response.notification.request.content.userInfo
         ) else { return }
         await MainActor.run {
-            container?.store.handleReminderDeepLink(
-                reminderId: tap.reminderId, channelId: tap.channelId, gameId: tap.gameId
+            container?.handleReminderDeepLink(
+                reminderId: tap.reminderId,
+                channelId: tap.channelId,
+                gameId: tap.gameId,
+                expectedTriggerEpochSec: tap.triggerEpochSec.map { KotlinLong(value: $0) }
             )
         }
     }
 
     static func reminderTap(
         action: String, info: [AnyHashable: Any]
-    ) -> (reminderId: String, channelId: String, gameId: String)? {
+    ) -> (reminderId: String, channelId: String, gameId: String, triggerEpochSec: Int64?)? {
         guard action == UNNotificationDefaultActionIdentifier,
               let reminderId = info["reminderId"] as? String,
               let channelId = info["channelId"] as? String else { return nil }
-        return (reminderId, channelId, info["gameId"] as? String ?? "")
+        let triggerEpochSec: Int64? = {
+            if let v = info["triggerEpochSec"] as? Int64 { return v }
+            if let n = info["triggerEpochSec"] as? NSNumber { return n.int64Value }
+            if let v = info["triggerEpochSec"] as? Int { return Int64(v) }
+            return nil
+        }()
+        return (reminderId, channelId, info["gameId"] as? String ?? "", triggerEpochSec)
     }
 }
 #endif

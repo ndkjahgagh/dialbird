@@ -55,6 +55,8 @@ import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.LocalCastChannel
 import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
+import com.dialbird.app.ui.LocalLaunchLocalMediaFilePicker
+import com.dialbird.app.ui.LocalLaunchLocalMediaFolderPicker
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.LocalShowCastPicker
 import com.dialbird.app.i18n.DialbirdLocales
@@ -560,6 +562,8 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 LocalLaunchVoiceSearch provides voiceSearchInvoker,
                 LocalIsVoiceSearchAvailable provides isVoiceSearchAvailableState.value,
                 LocalLaunchDvrFolderPicker provides dvrFolderInvoker,
+                LocalLaunchLocalMediaFolderPicker provides { cb -> launchLocalMediaFolderPicker(cb) },
+                LocalLaunchLocalMediaFilePicker provides { cb -> launchLocalMediaFilePicker(cb) },
                 LocalShowCastPicker provides showCastPickerCb,
                 LocalCastChannel provides castChannelCb,
                 LocalIsTvDevice provides effectiveIsTvDevice,

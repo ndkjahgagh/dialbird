@@ -25,6 +25,7 @@ struct WatchNowHomeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dialbirdExpandedRailShowsStatus) private var railShowsPassiveStatus
+    @State private var copyChooserGroupKey: String?
 
     var body: some View {
         TimelineView(.everyMinute) { tick in
@@ -313,6 +314,18 @@ struct WatchNowHomeView: View {
         }
         .onAppear {
             _ = model.store.refreshUnifiedContinueWatching()
+            Task { _ = await model.refreshUnifiedWorkCopyGroups() }
+        }
+        .sheet(isPresented: Binding(
+            get: { copyChooserGroupKey != nil },
+            set: { if !$0 { copyChooserGroupKey = nil } }
+        )) {
+            if let key = copyChooserGroupKey,
+               let group = model.catalogSlice.unifiedWorkCopyGroups.first(where: { $0.workGroupKey == key }) {
+                WorkCopyChooserSheet(group: group) {
+                    copyChooserGroupKey = nil
+                }
+            }
         }
         .task(id: "\(showSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
             model.syncTopShelfSports(games: liveGames)
@@ -540,6 +553,11 @@ struct WatchNowHomeView: View {
                         )
                     }.buttonStyle(.dialbirdPillFocus)
                 }
+                if mods.localMedia {
+                    Button { model.store.selectSection(section: .localLibrary) } label: {
+                        DialbirdPill(title: model.loc("nav_local_library"), icon: "folder.fill")
+                    }.buttonStyle(.dialbirdPillFocus)
+                }
             }
         }
     }
@@ -654,12 +672,23 @@ struct WatchNowHomeView: View {
     @ViewBuilder
     private func unifiedContinueWatchingCard(_ item: UnifiedContinueWatchingItem) -> some View {
         let pct = min(1.0, max(0.0, Double(item.completionPercent) / 100.0))
+        let copyGroup = model.catalogSlice.unifiedWorkCopyGroups.first { group in
+            group.copies.contains { $0.underlyingItem?.key == item.key || $0.itemId == item.itemId }
+        }
         DialbirdSurfaceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(continueWatchingSourceLabel(item.source))
                         .font(DialbirdTheme.font(10, weight: .bold))
                         .foregroundStyle(theme.accentText)
+                    if let copyGroup, copyGroup.hasMultipleCopies {
+                        Text(model.loc("work_copy_count_badge", Int64(copyGroup.copies.count)))
+                            .font(DialbirdTheme.font(10, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(theme.pillIdle))
+                            .foregroundStyle(theme.textPrimary)
+                    }
                     Spacer()
                     Text("\(item.completionPercent)%")
                         .font(DialbirdTheme.font(10, weight: .semibold))
@@ -678,9 +707,9 @@ struct WatchNowHomeView: View {
                 ProgressView(value: pct)
                     .tint(theme.accent)
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { continueWatchingActions(item) }
+                    HStack(spacing: 8) { continueWatchingActions(item, copyGroup: copyGroup) }
                         .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 8) { continueWatchingActions(item) }
+                    VStack(alignment: .leading, spacing: 8) { continueWatchingActions(item, copyGroup: copyGroup) }
                 }
             }
             .frame(width: 248, alignment: .leading)
@@ -688,7 +717,7 @@ struct WatchNowHomeView: View {
     }
 
     @ViewBuilder
-    private func continueWatchingActions(_ item: UnifiedContinueWatchingItem) -> some View {
+    private func continueWatchingActions(_ item: UnifiedContinueWatchingItem, copyGroup: UnifiedWorkCopyGroup?) -> some View {
         Button(model.loc("common_resume")) {
             model.store.openUnifiedContinueWatchingItem(item: item, startOver: false)
         }
@@ -699,6 +728,12 @@ struct WatchNowHomeView: View {
             model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)
         }
         .buttonStyle(.bordered)
+        if let copyGroup, copyGroup.hasMultipleCopies {
+            Button(model.loc("work_copy_choose_btn")) {
+                copyChooserGroupKey = copyGroup.workGroupKey
+            }
+            .buttonStyle(.bordered)
+        }
     }
 
     private func continueWatchingSourceLabel(_ source: ContinueWatchingSource) -> String {
@@ -736,6 +771,130 @@ struct WatchNowHomeView: View {
             Text(title)
                 .font(DialbirdTheme.font(18, weight: .bold))
                 .foregroundStyle(theme.textPrimary)
+        }
+    }
+}
+
+/// Cross-provider Work Copy Chooser sheet surfacing each copy's source, edition, availability,
+/// conversion/exclusion explanation, Play/Resume actions, and reversible Ungroup override (G02).
+struct WorkCopyChooserSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let group: UnifiedWorkCopyGroup
+    let onDismiss: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !group.highestExcludedReason.isEmpty {
+                    Section {
+                        Text(group.highestExcludedReason)
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(theme.warning)
+                    }
+                }
+                Section(group.editionLabel.isEmpty ? group.title : "\(group.title) · \(group.editionLabel)") {
+                    ForEach(group.copies, id: \.copyKey) { copy in
+                        workCopyRow(copy)
+                    }
+                }
+            }
+            .navigationTitle(model.loc("work_copy_chooser_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { onDismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workCopyRow(_ copy: WorkCopyOption) -> some View {
+        let canPlay = copy.available == .available || copy.available == .offlineOnly
+        let hasResume = copy.resumePositionMs > 10_000
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(workCopySourceLabel(copy.sourceKind))
+                    .font(DialbirdTheme.font(11, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(theme.pillIdle))
+                    .foregroundStyle(theme.accentText)
+                if !copy.editionLabel.isEmpty {
+                    Text(copy.editionLabel)
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(copy.available.name)
+                    .font(DialbirdTheme.font(10, weight: .bold))
+                    .foregroundStyle(canPlay ? theme.liveGreen : theme.warning)
+            }
+
+            let metaParts: [String] = [
+                copy.durationMs > 0 ? DialbirdTimeFormatter.formatDuration(ms: copy.durationMs) : nil,
+                hasResume ? model.loc("work_copy_resume_at", DialbirdTimeFormatter.formatDuration(ms: copy.resumePositionMs)) : nil,
+            ].compactMap { $0 }
+            if !metaParts.isEmpty {
+                Text(metaParts.joined(separator: " · "))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+            }
+
+            if !copy.conversionSummary.isEmpty {
+                Text(copy.conversionSummary)
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+            }
+            if !copy.exclusionReason.isEmpty {
+                Text(copy.exclusionReason)
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.warning)
+            }
+
+            HStack(spacing: 8) {
+                if canPlay {
+                    Button(hasResume ? model.loc("common_resume") : model.loc("common_play")) {
+                        onDismiss()
+                        _ = model.openUnifiedContinueWatchingCopy(copy, startOver: false)
+                    }
+                    .buttonStyle(.dialbirdPrimary)
+                    .tint(theme.accent)
+
+                    if hasResume {
+                        Button(model.loc("player_start_over")) {
+                            onDismiss()
+                            _ = model.openUnifiedContinueWatchingCopy(copy, startOver: true)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                if group.copies.count > 1 && !model.shellSlice.isMutationRestricted {
+                    Button(model.loc("work_copy_ungroup_btn")) {
+                        Task {
+                            await model.ungroupWorkCopy(copy.copyKey)
+                            _ = await model.refreshUnifiedWorkCopyGroups()
+                            onDismiss()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func workCopySourceLabel(_ kind: WorkCopySourceKind) -> String {
+        switch kind {
+        case .plex: return "PLEX"
+        case .jellyfin: return "JELLYFIN"
+        case .localFile: return "LOCAL"
+        case .offlineDownload: return "OFFLINE"
+        case .savedRecording: return "DVR"
+        case .iptvVod: return "VOD"
+        default: return kind.name
         }
     }
 }

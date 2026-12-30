@@ -430,7 +430,7 @@ fun NavSection.titleRes(): StringResource = when (this) {
     NavSection.MULTI_VIEW -> Res.string.nav_multi_view
     NavSection.RECORDINGS -> Res.string.nav_recordings
     NavSection.VOD_LIBRARY -> Res.string.nav_on_demand
-    NavSection.LOCAL_LIBRARY -> Res.string.nav_on_demand
+    NavSection.LOCAL_LIBRARY -> Res.string.nav_local_library
     NavSection.SETTINGS -> Res.string.nav_settings
 }
 
@@ -438,6 +438,7 @@ fun NavSection.shortTitleRes(): StringResource = when (this) {
     NavSection.TV_GUIDE -> Res.string.nav_guide_short
     NavSection.ALL_CHANNELS -> Res.string.nav_channels_short
     NavSection.VOD_LIBRARY -> Res.string.nav_on_demand_short
+    NavSection.LOCAL_LIBRARY -> Res.string.nav_local_library_short
     else -> titleRes()
 }
 

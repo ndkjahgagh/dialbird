@@ -683,6 +683,49 @@ internal fun BoxScope.TvGuideKeypadOverlay(
     }
 }
 
+internal data class HeldGuideSourceNotice(
+    val sourceId: String,
+    val sourceName: String,
+    val heldSummary: String,
+    val lastSuccessEpochSec: Long,
+)
+
+/** T01: Collects enabled playlist and extra-EPG sources that currently have a held reduced guide feed. */
+internal fun resolveHeldGuideNotices(state: MainUiState): List<HeldGuideSourceNotice> {
+    if (state.guideHealthBySource.isEmpty()) return emptyList()
+    val disabledIds = buildSet {
+        state.sources.filterNot { it.enabled }.forEach { add(it.id) }
+        state.extraEpgSources.filterNot { it.enabled }.forEach { ex ->
+            add(ex.id)
+            com.dialbird.app.data.ingest.GuideHealthStore.extraEpgKey(ex.id)?.let(::add)
+        }
+    }
+    val namesById = buildMap {
+        state.sources.forEach { put(it.id, it.name) }
+        state.extraEpgSources.forEach { ex ->
+            put(ex.id, ex.name)
+            com.dialbird.app.data.ingest.GuideHealthStore.extraEpgKey(ex.id)?.let { put(it, ex.name) }
+        }
+    }
+    return state.guideHealthBySource.values
+        .asSequence()
+        .filter { it.hasHeldGuideFeed && it.sourceId !in disabledIds }
+        .map { entry ->
+            val canonicalId = if (entry.sourceId.startsWith(com.dialbird.app.data.ingest.GuideHealthStore.EXTRA_EPG_KEY_PREFIX)) {
+                entry.sourceId.removePrefix(com.dialbird.app.data.ingest.GuideHealthStore.EXTRA_EPG_KEY_PREFIX)
+            } else {
+                entry.sourceId
+            }
+            HeldGuideSourceNotice(
+                sourceId = canonicalId,
+                sourceName = entry.sourceName.ifBlank { namesById[entry.sourceId].orEmpty().ifBlank { canonicalId } },
+                heldSummary = entry.heldGuideSummary,
+                lastSuccessEpochSec = entry.lastGuideSuccessEpochSec,
+            )
+        }
+        .toList()
+}
+
 @Composable
 internal fun guideHealthTitle(status: GuideHealthStatus): String = stringResource(
     when (status) {
@@ -708,33 +751,46 @@ internal fun GuideHealthBanner(
     onSyncAll: () -> Unit,
     onRetryGuide: () -> Unit,
     onOpenSettings: () -> Unit,
+    heldGuideNotices: List<HeldGuideSourceNotice> = emptyList(),
+    onAcceptHeldGuideFeed: ((String) -> Unit)? = null,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
-    val borderColor = when (health.status) {
-        GuideHealthStatus.GUIDE_STALE -> DialbirdRose.copy(alpha = 0.7f)
-        GuideHealthStatus.NO_CHANNELS_MATCHED,
-        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText.copy(alpha = 0.7f)
+    val hasHeldFeed = health.hasHeldGuideFeed || heldGuideNotices.isNotEmpty()
+    val heldSummaryText = heldGuideNotices.firstOrNull()?.heldSummary?.takeIf { it.isNotBlank() }
+        ?: health.heldGuideSummary.trim()
+    val borderColor = when {
+        hasHeldFeed && !health.hasPlaylistSyncError -> DialbirdGold.copy(alpha = 0.78f)
+        health.status == GuideHealthStatus.GUIDE_STALE -> DialbirdRose.copy(alpha = 0.7f)
+        health.status == GuideHealthStatus.NO_CHANNELS_MATCHED ||
+            health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText.copy(alpha = 0.7f)
         else -> DialbirdBorderSubtle
     }
-    val titleColor = when (health.status) {
-        GuideHealthStatus.GUIDE_STALE -> DialbirdRose
-        GuideHealthStatus.NO_CHANNELS_MATCHED,
-        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText
+    val titleColor = when {
+        hasHeldFeed && !health.hasPlaylistSyncError -> DialbirdGold
+        health.status == GuideHealthStatus.GUIDE_STALE -> DialbirdRose
+        health.status == GuideHealthStatus.NO_CHANNELS_MATCHED ||
+            health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText
         else -> DialbirdAccentText
     }
     val sourcesText = health.affectedSourceNames.joinToString(", ").ifBlank { "-" }
-    val titleText = guideHealthTitle(health.status)
+    val titleText = if (hasHeldFeed && !health.hasPlaylistSyncError) {
+        stringResource(Res.string.guide_health_held_title)
+    } else {
+        guideHealthTitle(health.status)
+    }
     val displayErrorText = when {
         health.sourceErrorLines.isNotEmpty() -> health.sourceErrorLines.joinToString("\n")
         health.errorSummary.isNotBlank() -> health.errorSummary
         else -> ""
     }
-    val bodyText = when (health.status) {
-        GuideHealthStatus.IMPORTING_GUIDE ->
+    val bodyText = when {
+        hasHeldFeed && !health.hasPlaylistSyncError ->
+            stringResource(Res.string.guide_health_held_body, heldSummaryText)
+        health.status == GuideHealthStatus.IMPORTING_GUIDE ->
             stringResource(Res.string.guide_health_importing_body)
-        GuideHealthStatus.NO_GUIDE_CONFIGURED ->
+        health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED ->
             stringResource(Res.string.guide_health_none_body)
-        GuideHealthStatus.GUIDE_STALE ->
+        health.status == GuideHealthStatus.GUIDE_STALE ->
             when {
                 health.horizonFrozen -> stringResource(Res.string.guide_health_frozen_body, sourcesText)
                 health.hasPlaylistSyncError && displayErrorText.isNotEmpty() -> displayErrorText
@@ -743,9 +799,9 @@ internal fun GuideHealthBanner(
                 displayErrorText.isNotEmpty() -> stringResource(Res.string.guide_health_stale_body, displayErrorText)
                 else -> stringResource(Res.string.guide_health_stale_body_generic)
             }
-        GuideHealthStatus.NO_CHANNELS_MATCHED ->
+        health.status == GuideHealthStatus.NO_CHANNELS_MATCHED ->
             stringResource(Res.string.guide_health_unmatched_body, sourcesText)
-        GuideHealthStatus.HEALTHY -> ""
+        else -> ""
     }
     val neverLabel = stringResource(Res.string.guide_health_never)
     val zoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
@@ -759,9 +815,12 @@ internal fun GuideHealthBanner(
     } else {
         neverLabel
     }
-    val guideTimeLabel = if (health.latestGuideSyncEpochSec > 0L) {
+    val effectiveGuideSuccessSec = health.latestGuideSyncEpochSec.takeIf { it > 0L }
+        ?: heldGuideNotices.maxOfOrNull { it.lastSuccessEpochSec }?.takeIf { it > 0L }
+        ?: 0L
+    val guideTimeLabel = if (effectiveGuideSuccessSec > 0L) {
         LocaleFormatters.formatDateTimeWithZone(
-            health.latestGuideSyncEpochSec * 1000L,
+            effectiveGuideSuccessSec * 1000L,
             zoneId,
             use24HourTime,
             activeLocale,
@@ -786,11 +845,20 @@ internal fun GuideHealthBanner(
                         text = bodyText,
                         color = if (health.hasPlaylistSyncError) DialbirdRose else DialbirdTextMuted,
                         fontSize = 12.sp,
-                        maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 2,
+                        maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (health.latestPlaylistSyncEpochSec > 0L || health.latestGuideSyncEpochSec > 0L) {
+                if (hasHeldFeed && health.hasPlaylistSyncError && heldSummaryText.isNotEmpty()) {
+                    Text(
+                        text = stringResource(Res.string.guide_health_held_body, heldSummaryText),
+                        color = DialbirdGold,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (health.latestPlaylistSyncEpochSec > 0L || effectiveGuideSuccessSec > 0L) {
                     Text(
                         text = stringResource(Res.string.guide_health_times, playlistTimeLabel, guideTimeLabel),
                         color = DialbirdTextSubtle,
@@ -803,8 +871,8 @@ internal fun GuideHealthBanner(
         val actions: @Composable () -> Unit = {
             val syncFocus = primaryActionFocusRequester ?: remember { FocusRequester() }
             val settingsFocus = remember { FocusRequester() }
-            val wrapped = remember(health.status, health.hasPlaylistSyncError) { mutableStateOf(false) }
-            val settingsFocused = remember(health.status, health.hasPlaylistSyncError) { mutableStateOf(false) }
+            val wrapped = remember(health.status, health.hasPlaylistSyncError, hasHeldFeed) { mutableStateOf(false) }
+            val settingsFocused = remember(health.status, health.hasPlaylistSyncError, hasHeldFeed) { mutableStateOf(false) }
             FlowRow(
                 modifier = Modifier
                     .focusGroup()
@@ -823,6 +891,33 @@ internal fun GuideHealthBanner(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (hasHeldFeed && onAcceptHeldGuideFeed != null) {
+                    val acceptTargets = heldGuideNotices.ifEmpty {
+                        listOf(
+                            HeldGuideSourceNotice(
+                                sourceId = health.affectedSourceNames.firstOrNull().orEmpty(),
+                                sourceName = health.affectedSourceNames.firstOrNull().orEmpty(),
+                                heldSummary = heldSummaryText,
+                                lastSuccessEpochSec = effectiveGuideSuccessSec,
+                            ),
+                        )
+                    }
+                    acceptTargets.forEachIndexed { idx, notice ->
+                        val acceptLabel = if (acceptTargets.size > 1 && notice.sourceName.isNotBlank()) {
+                            "${stringResource(Res.string.guide_health_accept_reduced_btn)} · ${notice.sourceName}"
+                        } else {
+                            stringResource(Res.string.guide_health_accept_reduced_btn)
+                        }
+                        DialbirdActionPill(
+                            label = acceptLabel,
+                            selected = idx == 0 && !health.hasPlaylistSyncError,
+                            accentTint = DialbirdGold,
+                            enabled = !isSyncing,
+                            focusRequester = if (idx == 0 && !health.hasPlaylistSyncError) syncFocus else null,
+                            onClick = { onAcceptHeldGuideFeed(notice.sourceId) },
+                        )
+                    }
+                }
                 if (health.status == GuideHealthStatus.NO_GUIDE_CONFIGURED) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.guide_health_settings_btn),
@@ -850,10 +945,10 @@ internal fun GuideHealthBanner(
                     } else {
                         DialbirdActionPill(
                             label = stringResource(Res.string.guide_health_retry_btn),
-                            selected = true,
+                            selected = !hasHeldFeed,
                             accentTint = DialbirdGold,
                             enabled = !isSyncing,
-                            focusRequester = primaryActionFocusRequester,
+                            focusRequester = if (!hasHeldFeed) primaryActionFocusRequester else null,
                             onClick = onRetryGuide,
                         )
                     }

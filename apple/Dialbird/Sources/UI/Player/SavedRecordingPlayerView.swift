@@ -53,20 +53,83 @@ struct SavedRecordingTarget: Identifiable {
     }
 }
 
+/// Pure post-EOF replay and rewind target resolution for saved recordings (U06).
+enum SavedRecordingReplayHelper {
+    struct TargetPosition: Equatable {
+        let partIndex: Int
+        let partPositionMs: Int64
+    }
+
+    static func resolvePostEofTarget(
+        currentPartIndex: Int,
+        requestedPartMs: Int64,
+        partCount: Int,
+        knownDurations: [Int: Int64]
+    ) -> TargetPosition {
+        guard partCount > 0 else { return TargetPosition(partIndex: 0, partPositionMs: 0) }
+        let clampedPart = max(0, min(partCount - 1, currentPartIndex))
+        if requestedPartMs >= 0 {
+            if let dur = knownDurations[clampedPart], dur > 0 {
+                return TargetPosition(partIndex: clampedPart, partPositionMs: min(requestedPartMs, max(0, dur - 1_000)))
+            }
+            return TargetPosition(partIndex: clampedPart, partPositionMs: requestedPartMs)
+        }
+        var remainingBack = -requestedPartMs
+        var idx = clampedPart - 1
+        while idx >= 0 {
+            if let dur = knownDurations[idx], dur > 0 {
+                if remainingBack <= dur {
+                    return TargetPosition(partIndex: idx, partPositionMs: max(0, dur - remainingBack))
+                }
+                remainingBack -= dur
+            } else {
+                return TargetPosition(partIndex: idx, partPositionMs: 0)
+            }
+            idx -= 1
+        }
+        return TargetPosition(partIndex: 0, partPositionMs: 0)
+    }
+}
+
 /// Unified DVR recording player reusing shared `PlayerTimelineScrubber`, `PlayerStatsOverlayView`,
 /// `AirPlayRoutePickerRepresentable`, audio/subtitle track sheet, aspect-mode toggle, and auto-hiding
-/// overlay chrome (`A-MOD-2` #3, `A-BUG-5`).
+/// overlay chrome (`A-MOD-2` #3, `A-BUG-5`, `U02`, `U05`, `U06`).
 struct SavedRecordingPlayerSheet: View {
-    enum PlayerFocusTarget: Hashable {
+    enum PlayerFocusTarget: Hashable, CaseIterable {
         case back
         case playPause
+        case seekBack
+        case seekForward
+        case prevPart
+        case nextPart
+        case aspect
+        case tracks
+        case stats
+        case restart
+        case endedBack
         case videoSurface
         case skipCommercial
         case retry
 
-        static func target(controls: Bool, tracks: Bool, failed: Bool, commercial: Bool) -> Self? {
+        var isChromeControl: Bool {
+            switch self {
+            case .back, .playPause, .seekBack, .seekForward, .prevPart, .nextPart, .aspect, .tracks, .stats:
+                return true
+            case .restart, .endedBack, .videoSurface, .skipCommercial, .retry:
+                return false
+            }
+        }
+
+        static func target(
+            controls: Bool,
+            tracks: Bool,
+            failed: Bool,
+            commercial: Bool,
+            ended: Bool = false
+        ) -> Self? {
             guard !tracks else { return nil }
             if failed { return .retry }
+            if ended { return .restart }
             if commercial { return .skipCommercial }
             return controls ? .playPause : .videoSurface
         }
@@ -103,12 +166,20 @@ struct SavedRecordingPlayerSheet: View {
     private final class ResumeClock { var lastPartPositionMs: Int64 = 0 }
     @State private var resumeClock = ResumeClock()
     @State private var didPersistEnded = false
+    @State private var openedSlotPrepGen: Int64 = 0
+    @State private var lastPersistedPipRevision: Int32 = 0
     #if os(tvOS)
     @FocusState private var focusedArea: PlayerFocusTarget?
+    @State private var lastChromeFocus: PlayerFocusTarget = .playPause
 
     private var preferredFocus: PlayerFocusTarget? {
-        PlayerFocusTarget.target(controls: showControls, tracks: showTracksSheet,
-                                 failed: phase == .failed, commercial: activeAdPromptMarker != nil)
+        PlayerFocusTarget.target(
+            controls: showControls,
+            tracks: showTracksSheet,
+            failed: phase == .failed,
+            commercial: activeAdPromptMarker != nil,
+            ended: phase == .ended
+        )
     }
     #endif
 
@@ -183,7 +254,7 @@ struct SavedRecordingPlayerSheet: View {
                 #endif
 
             #if os(tvOS)
-            if !showControls && phase != .failed {
+            if !showControls && phase != .failed && phase != .ended {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
                     scheduleOsdAutoHide()
@@ -213,7 +284,7 @@ struct SavedRecordingPlayerSheet: View {
                 PlayerCaptionLayer(cues: recordingCues, state: st, showControls: showControls)
             }
 
-            if showControls || phase == .failed {
+            if showControls || phase == .failed || phase == .ended {
                 VStack(spacing: 0) {
                     // Top bar
                     ViewThatFits(in: .horizontal) {
@@ -333,10 +404,29 @@ struct SavedRecordingPlayerSheet: View {
             guard let target = preferredFocus else { return }
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             guard !Task.isCancelled, preferredFocus == target, !hasClosed else { return }
-            focusedArea = target
+            if target == .playPause && lastChromeFocus.isChromeControl && showControls && phase != .failed && phase != .ended {
+                focusedArea = lastChromeFocus
+            } else {
+                focusedArea = target
+            }
+        }
+        .onChange(of: focusedArea) { _, newFocus in
+            // U05: Remember chrome focus and reset OSD inactivity timer on every focus move.
+            if let newFocus, newFocus.isChromeControl {
+                lastChromeFocus = newFocus
+            }
+            if showControls && !showTracksSheet && phase != .failed && phase != .ended {
+                scheduleOsdAutoHide()
+            }
         }
         #endif
         .overlay(alignment: .bottom) { toastOverlay }
+        .onChange(of: model.playerSlice.backgroundPipEndedRevision) { _, rev in
+            // U02: Persist saved-recording progress once when PiP ends while backgrounded.
+            guard !hasClosed, !didPersistEnded, rev != lastPersistedPipRevision else { return }
+            lastPersistedPipRevision = rev
+            persistCurrentProgress(ended: phase == .ended)
+        }
         .onChange(of: showControls) { _, visible in
             guard visible, !isScrubbing, !hasClosed, model.playbackEngine.hasSlot(slotId: 0) else { return }
             let slot = model.playbackEngine.acquireSlot(slotId: 0)
@@ -360,8 +450,13 @@ struct SavedRecordingPlayerSheet: View {
                     isPaused = !slotState.playWhenReady
                     scheduleOsdAutoHide()
                 }
+                // U06: Guard against delayed EOF events emitted by a prior open generation.
+                let isStaleSlotEnded = (slotState?.status == .ended)
+                    && openedSlotPrepGen > 0
+                    && slotState?.prepGen != openedSlotPrepGen
+                let effectiveStatus: SlotPlaybackStatus? = isStaleSlotEnded ? .buffering : slotState?.status
                 let current = SavedRecordingPlaybackPhase.resolve(
-                    status: slotState?.status,
+                    status: effectiveStatus,
                     isBuffering: slotState?.isBuffering ?? false,
                     isOpening: isOpening,
                     openFailed: openFailed
@@ -381,9 +476,18 @@ struct SavedRecordingPlayerSheet: View {
                     switchPart(to: next)
                     break
                 }
-                if current == .ended && !didPersistEnded && target.dispatcharrSession != nil {
-                    didPersistEnded = true
-                    persistCurrentProgress(ended: true)
+                if current == .ended {
+                    activeAdPromptMarker = nil
+                    if !showControls { showControls = true }
+                    osdAutoHideTask?.cancel()
+                    osdAutoHideTask = nil
+                    if !didPersistEnded {
+                        didPersistEnded = true
+                        isPaused = true
+                        persistCurrentProgress(ended: true)
+                        model.playbackEngine.acquireSlot(slotId: 0).pause()
+                    }
+                    continue
                 }
                 if current == .failed {
                     activeAdPromptMarker = nil
@@ -427,13 +531,28 @@ struct SavedRecordingPlayerSheet: View {
             if !allowed { closePlayback() }
         }
         .onChange(of: showTracksSheet) { _, open in
-            if !open { scheduleOsdAutoHide() }
+            if open {
+                // U05: Pause OSD auto-hide while the tracks sheet is presented.
+                osdAutoHideTask?.cancel()
+                osdAutoHideTask = nil
+            } else {
+                #if os(tvOS)
+                let restoreTarget = lastChromeFocus.isChromeControl ? lastChromeFocus : .playPause
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !hasClosed, !showTracksSheet, phase != .failed, phase != .ended else { return }
+                    focusedArea = restoreTarget
+                }
+                #endif
+                scheduleOsdAutoHide()
+            }
         }
         .onAppear {
             guard isPlaybackAuthorized else {
                 closePlayback()
                 return
             }
+            lastPersistedPipRevision = model.playerSlice.backgroundPipEndedRevision
             model.store.setSavedRecordingOpen(open: true)
             let initialPartIndex: Int
             if target.dispatcharrSession != nil {
@@ -464,7 +583,7 @@ struct SavedRecordingPlayerSheet: View {
             togglePlayPause()
         }
         .onExitCommand {
-            if showControls && phase != .failed {
+            if showControls && phase != .failed && phase != .ended {
                 withAnimation { showControls = false }
             } else {
                 closePlayback()
@@ -550,7 +669,9 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: "-15s", icon: "gobackward.15")
         }
         .buttonStyle(.dialbirdPillFocus)
-        #if os(iOS)
+        #if os(tvOS)
+        .focused($focusedArea, equals: .seekBack)
+        #elseif os(iOS)
         .keyboardShortcut(.leftArrow, modifiers: [])
         #endif
 
@@ -561,7 +682,9 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: "+\(jumpSec)s", icon: jumpSec == 30 ? "goforward.30" : "goforward")
         }
         .buttonStyle(.dialbirdPillFocus)
-        #if os(iOS)
+        #if os(tvOS)
+        .focused($focusedArea, equals: .seekForward)
+        #elseif os(iOS)
         .keyboardShortcut(.rightArrow, modifiers: [])
         #endif
 
@@ -573,6 +696,9 @@ struct SavedRecordingPlayerSheet: View {
                     DialbirdPill(title: model.loc("common_back"), icon: "backward.end")
                 }
                 .buttonStyle(.dialbirdPillFocus)
+                #if os(tvOS)
+                .focused($focusedArea, equals: .prevPart)
+                #endif
             }
             if currentPartIndex + 1 < target.urls.count {
                 Button {
@@ -581,6 +707,9 @@ struct SavedRecordingPlayerSheet: View {
                     DialbirdPill(title: model.loc("common_continue"), icon: "forward.end")
                 }
                 .buttonStyle(.dialbirdPillFocus)
+                #if os(tvOS)
+                .focused($focusedArea, equals: .nextPart)
+                #endif
             }
         }
 
@@ -605,6 +734,9 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: model.loc("player_aspect_pill", label), icon: "aspectratio")
         }
         .buttonStyle(.dialbirdPillFocus)
+        #if os(tvOS)
+        .focused($focusedArea, equals: .aspect)
+        #endif
 
         Button {
             showTracksSheet = true
@@ -612,6 +744,9 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: model.loc("player_audio_tracks"), icon: "captions.bubble")
         }
         .buttonStyle(.dialbirdPillFocus)
+        #if os(tvOS)
+        .focused($focusedArea, equals: .tracks)
+        #endif
 
         Button {
             scheduleOsdAutoHide()
@@ -620,6 +755,9 @@ struct SavedRecordingPlayerSheet: View {
             DialbirdPill(title: model.loc("player_stats_for_nerds"), isSelected: st.showStatsForNerds, icon: "chart.bar")
         }
         .buttonStyle(.dialbirdPillFocus)
+        #if os(tvOS)
+        .focused($focusedArea, equals: .stats)
+        #endif
     }
 
     @ViewBuilder
@@ -685,7 +823,51 @@ struct SavedRecordingPlayerSheet: View {
         } else if phase == .failed {
             playbackErrorCard
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if phase == .ended {
+            endedOverlayCard
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private var endedOverlayCard: some View {
+        let dark = theme.darkOverlayTheme
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(model.loc("recordings_playback_ended_title"))
+                .font(DialbirdTheme.font(16, weight: .bold))
+                .foregroundStyle(dark.overlayText)
+            Text(target.title)
+                .font(DialbirdTheme.font(13))
+                .foregroundStyle(dark.overlayTextMuted)
+                .lineLimit(2)
+            HStack(spacing: 10) {
+                Button {
+                    restartFromBeginning()
+                } label: {
+                    Label(model.loc("common_restart"), systemImage: "arrow.counterclockwise")
+                        .foregroundStyle(dark.onAccent)
+                }
+                .buttonStyle(.dialbirdPrimary)
+                .tint(dark.accent)
+                #if os(tvOS)
+                .focused($focusedArea, equals: .restart)
+                #endif
+
+                Button(model.loc("common_back")) {
+                    closePlayback()
+                }
+                .buttonStyle(.bordered)
+                .foregroundStyle(dark.overlayText)
+                #if os(tvOS)
+                .focused($focusedArea, equals: .endedBack)
+                #endif
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: 520)
+        .background(RoundedRectangle(cornerRadius: 16).fill(dark.overlayCard))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(dark.overlayBorder, lineWidth: 1))
+        .environment(\.dialbirdTheme, dark)
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder
@@ -740,19 +922,44 @@ struct SavedRecordingPlayerSheet: View {
     private func scheduleOsdAutoHide() {
         osdAutoHideTask?.cancel()
         osdAutoHideTask = nil
-        guard showControls, !isPaused, !isScrubbing, !showTracksSheet, phase != .failed else { return }
+        guard showControls, !isPaused, !isScrubbing, !showTracksSheet, phase != .failed, phase != .ended else { return }
         osdAutoHideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled, showControls, !isPaused, !isScrubbing, !showTracksSheet, phase != .failed else { return }
+            guard !Task.isCancelled, showControls, !isPaused, !isScrubbing, !showTracksSheet, phase != .failed, phase != .ended else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 showControls = false
             }
         }
     }
 
+    private func restartFromBeginning() {
+        currentPartIndex = 0
+        isPaused = false
+        activeAdPromptMarker = nil
+        handledAdMarkerStarts.removeAll()
+        didPersistEnded = false
+        // U06: Perform a fresh open of part 0 at 0ms rather than calling play() on an unloaded slot.
+        openPart(index: 0, useSavedStartPos: false, resumeAtMs: 0)
+        scheduleOsdAutoHide()
+    }
+
     private func commitScrub() {
         let targetMs = Int64(scrubPosMs)
         isScrubbing = false
+        if phase == .ended {
+            let resolved = SavedRecordingReplayHelper.resolvePostEofTarget(
+                currentPartIndex: currentPartIndex,
+                requestedPartMs: targetMs,
+                partCount: target.urls.count,
+                knownDurations: knownDurations
+            )
+            currentPartIndex = resolved.partIndex
+            isPaused = false
+            didPersistEnded = false
+            openPart(index: resolved.partIndex, useSavedStartPos: false, resumeAtMs: resolved.partPositionMs)
+            scheduleOsdAutoHide()
+            return
+        }
         currentPosMs = targetMs
         model.playbackEngine.acquireSlot(slotId: 0).seekTo(positionMs: targetMs)
         scheduleOsdAutoHide()
@@ -826,6 +1033,9 @@ struct SavedRecordingPlayerSheet: View {
             let handle = model.playbackEngine.acquireSlot(slotId: 0)
             do {
                 try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
+                if expectedGen == openPartGeneration {
+                    openedSlotPrepGen = model.playbackEngine.slotState(slotId: 0)?.prepGen ?? 0
+                }
             } catch {
                 guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed else { return }
                 openFailed = true
@@ -857,6 +1067,11 @@ struct SavedRecordingPlayerSheet: View {
 
     private func togglePlayPause() {
         guard phase != .failed else { return }
+        if phase == .ended {
+            // U06: Replaying from terminal EOF must reopen part 0 cleanly from 0ms.
+            restartFromBeginning()
+            return
+        }
         let slot = model.playbackEngine.acquireSlot(slotId: 0)
         let shouldResume = model.playbackEngine.slotState(slotId: 0).map { !$0.playWhenReady } ?? isPaused
         if shouldResume {
@@ -870,6 +1085,22 @@ struct SavedRecordingPlayerSheet: View {
     }
 
     private func seekRelative(deltaMs: Int64) {
+        if phase == .ended {
+            guard deltaMs < 0 else { return }
+            let baseMs = max(currentPosMs, max(totalDurMs, resumeClock.lastPartPositionMs))
+            let resolved = SavedRecordingReplayHelper.resolvePostEofTarget(
+                currentPartIndex: currentPartIndex,
+                requestedPartMs: baseMs + deltaMs,
+                partCount: target.urls.count,
+                knownDurations: knownDurations
+            )
+            currentPartIndex = resolved.partIndex
+            isPaused = false
+            didPersistEnded = false
+            openPart(index: resolved.partIndex, useSavedStartPos: false, resumeAtMs: resolved.partPositionMs)
+            scheduleOsdAutoHide()
+            return
+        }
         let slot = model.playbackEngine.acquireSlot(slotId: 0)
         let cur = slot.currentPositionMs()?.int64Value ?? currentPosMs
         let targetMs = max(0, cur + deltaMs)
@@ -881,8 +1112,9 @@ struct SavedRecordingPlayerSheet: View {
 
     private func persistCurrentProgress(ended: Bool = false) {
         let handle = model.playbackEngine.acquireSlot(slotId: 0)
-        let pos = handle.currentPositionMs()?.int64Value ?? 0
-        let dur = handle.durationMs()?.int64Value ?? 0
+        let confirmedPos = handle.confirmedPositionMs()?.int64Value ?? resumeClock.lastPartPositionMs
+        let dur = max(handle.durationMs()?.int64Value ?? 0, totalDurMs)
+        let pos = ended && dur > 0 ? max(confirmedPos, dur) : confirmedPos
         guard pos > 0 || dur > 0 else { return }
         if dur > 0 { knownDurations[currentPartIndex] = dur }
         if let session = target.dispatcharrSession {
@@ -946,7 +1178,9 @@ struct SavedRecordingPlayerSheet: View {
         openPartTask?.cancel()
         openPartTask = nil
         openPartGeneration &+= 1
-        persistCurrentProgress(ended: phase == .ended)
+        if !didPersistEnded {
+            persistCurrentProgress(ended: phase == .ended)
+        }
         model.playbackEngine.releaseSlot(slotId: 0)
         model.store.setSavedRecordingOpen(open: false)
         onClose()

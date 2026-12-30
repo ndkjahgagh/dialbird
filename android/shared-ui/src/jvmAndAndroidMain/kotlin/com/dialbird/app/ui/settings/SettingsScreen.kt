@@ -503,6 +503,12 @@ fun SettingsScreen(
                 }
             }
 
+            // S01 / S03 / S04 / P03: Refresh personalization health and offline outbox status when Settings is active.
+            LaunchedEffect(state.activeProfile.id, state.plex.serverMachineId) {
+                viewModel.refreshPersonalizationHealth()
+                viewModel.refreshOutboxSyncStatus()
+            }
+
             val tabs = androidx.compose.foundation.lazy.rememberLazyListState()
             LaunchedEffect(activeAnchorTarget, categoryAnchors, returnToFamily, familyLabel) {
                 val index = categoryAnchors.indexOfFirst { it.second == activeAnchorTarget }
@@ -731,6 +737,24 @@ fun SettingsScreen(
                             onConfirmProfileSync = viewModel::confirmPendingParentalRelaxationSync,
                             onDismissProfileSync = viewModel::dismissPendingParentalRelaxationSync,
                             onClearSync = { jumpScope.launch { viewModel.settings.clearUserSyncConfigOnIo() } },
+                            personalizationHealth = state.personalizationHealth,
+                            outboxSyncStatus = state.outboxSyncStatus,
+                            onRepairPersonalization = { watchlist, followed, keepRecoverableBase ->
+                                viewModel.repairPersonalizationStore(
+                                    watchlist = watchlist,
+                                    followed = followed,
+                                    keepRecoverableBase = keepRecoverableBase,
+                                )
+                            },
+                            onResolveOutboxUseLocal = { entry ->
+                                jumpScope.launch { viewModel.resolveOutboxConflictUseLocal(entry) }
+                            },
+                            onResolveOutboxUseServer = { entry ->
+                                jumpScope.launch { viewModel.resolveOutboxConflictUseServer(entry) }
+                            },
+                            onRetryBlockedOutbox = { entry ->
+                                jumpScope.launch { viewModel.retryBlockedOutboxEntry(entry) }
+                            },
                         )
                     }
                     item(key = SettingsCardId.HELP_PRIVACY.gridKey) {

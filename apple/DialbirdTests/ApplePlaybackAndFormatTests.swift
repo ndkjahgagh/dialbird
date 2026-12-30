@@ -474,7 +474,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
             streamHeadersRef: "",
-            isAdult: false
+            isAdult: false,
+            catchupDisabled: false
         )
 
         let resolved = StreamUrlResolver.shared.resolveManualArchivePlayback(
@@ -1199,7 +1200,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
             streamHeadersRef: "",
-            isAdult: false
+            isAdult: false,
+            catchupDisabled: false
         )
         let pref = ChannelPrefEntity(
             channelId: ch.channelId,

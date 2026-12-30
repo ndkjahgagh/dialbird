@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
@@ -21,11 +22,17 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackRecoveryEvent
+import com.dialbird.app.player.PlaybackRouteSummary
+import com.dialbird.app.player.PlaybackRouteTier
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
@@ -38,9 +45,14 @@ internal fun StatsForNerdsOverlay(
     useLibassForAss: Boolean,
     memorySample: ProcessMemorySample?,
     modifier: Modifier = Modifier,
+    playbackDiagnostics: PlaybackDiagnosticsUiState = PlaybackDiagnosticsUiState(),
+    onCopyRedactedDetails: (() -> Unit)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
     val snap = diag
+    val routeSummary = playbackDiagnostics.routeSummary
+    val viewerExplanation = playbackDiagnostics.viewerExplanation.trim()
+    val recoveryEvents = playbackDiagnostics.recoveryEvents
     val engineName = sp.activeEngineBackend.ifBlank { "—" }
     val memoryLabel = memorySample?.let { sample ->
         val pssMb = sample.pssMb
@@ -53,13 +65,13 @@ internal fun StatsForNerdsOverlay(
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Column(
             modifier = modifier
-                .widthIn(max = 360.dp)
+                .widthIn(max = 390.dp)
                 .clip(PlayerClockPillShape)
-                .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.9f))
+                .background(CinemaGlassDarkPalette.overlayCard.copy(alpha = 0.92f))
                 .verticalScroll(rememberScrollState())
                 .border(1.dp, PlayerBorderSubtle, PlayerClockPillShape)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Text(
                 text = stringResource(Res.string.player_stats_header),
@@ -68,6 +80,28 @@ internal fun StatsForNerdsOverlay(
                 fontSize = if (isTv) 12.sp else 11.sp,
                 fontWeight = FontWeight.Bold,
             )
+            if (viewerExplanation.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(PlayerScrubBadgeShape)
+                        .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 0.85f))
+                        .border(1.dp, PlayerAccent.copy(alpha = 0.45f), PlayerScrubBadgeShape)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = viewerExplanation,
+                        color = PlayerWhite,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (routeSummary != null) {
+                RouteDiagnosticsLines(route = routeSummary)
+            }
             if (snap == null) {
                 Text(stringResource(Res.string.player_stats_sampling), color = PlayerTextMuted, style = TabularTextStyle, fontSize = 11.sp)
             } else {
@@ -87,7 +121,7 @@ internal fun StatsForNerdsOverlay(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (sp.isPlexPlayback) {
+                if (routeSummary == null && sp.isPlexPlayback) {
                     val methodLabel = formatPlexPlayMethodLabel(sp.activePlexPlayMethod, sp.isOfflinePlayback)
                     val routeLabel = formatPlexRouteTierLabel(sp.activePlexRouteTier)
                     Text(
@@ -190,8 +224,158 @@ internal fun StatsForNerdsOverlay(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (recoveryEvents.isNotEmpty()) {
+                RecoveryTimelineSection(events = recoveryEvents)
+            }
+            if (onCopyRedactedDetails != null) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.player_stats_copy_redacted),
+                    accentTint = PlayerAccent,
+                    maxLines = 1,
+                    modifier = Modifier.padding(top = 4.dp),
+                    onClick = onCopyRedactedDetails,
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
+    val provider = route.providerKind.ifBlank { "Media" }
+    val routeLabel = formatPlaybackRouteTierLabel(route.routeTier)
+    Text(
+        text = stringResource(Res.string.player_stats_route_line, provider, routeLabel),
+        color = PlayerLiveGreen,
+        style = TabularTextStyle,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    val reqMethod = route.requestedMethod.trim()
+    val confMethod = route.confirmedMethod.trim()
+    if (reqMethod.isNotEmpty() || confMethod.isNotEmpty()) {
+        val reqDesc = buildString {
+            append(if (reqMethod.isNotEmpty()) formatPlexPlayMethodLabel(reqMethod, route.routeTier == PlaybackRouteTier.OFFLINE) else "—")
+            if (route.requestedVideoCodec.isNotBlank()) append(" (${route.requestedVideoCodec})")
+        }
+        val isConversionReq = reqMethod.contains("transcode", ignoreCase = true) ||
+            reqMethod.contains("convert", ignoreCase = true)
+        val confDesc = when {
+            confMethod.isNotEmpty() -> buildString {
+                append(formatPlexPlayMethodLabel(confMethod, route.routeTier == PlaybackRouteTier.OFFLINE))
+                if (route.confirmedVideoCodec.isNotBlank()) append(" (${route.confirmedVideoCodec})")
+            }
+            isConversionReq -> stringResource(Res.string.player_stats_conversion_requested)
+            else -> stringResource(Res.string.player_stats_unknown_output)
+        }
+        Text(
+            text = stringResource(Res.string.player_stats_plan_line, reqDesc, confDesc),
+            color = PlayerWhite,
+            style = TabularTextStyle,
+            fontSize = 11.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    val confirmedPos = route.confirmedPositionMs
+    val pendingPos = route.pendingSeekPositionMs
+    if (confirmedPos != null && pendingPos != null && pendingPos != confirmedPos) {
+        Text(
+            text = stringResource(
+                Res.string.player_stats_seek_confirmed_pending,
+                LocaleFormatters.formatDuration(confirmedPos, isRtl = false),
+                LocaleFormatters.formatDuration(pendingPos, isRtl = false),
+            ),
+            color = PlayerAccent,
+            style = TabularTextStyle,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    } else if (confirmedPos != null) {
+        Text(
+            text = stringResource(
+                Res.string.player_stats_seek_confirmed,
+                LocaleFormatters.formatDuration(confirmedPos, isRtl = false),
+            ),
+            color = PlayerTextMuted,
+            style = TabularTextStyle,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (route.tunerWaitActive) {
+        Text(
+            text = stringResource(Res.string.player_waiting_previous_tuner),
+            color = PlayerAccent,
+            style = TabularTextStyle,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (route.activeTrackSummary.isNotBlank()) {
+        Text(
+            text = route.activeTrackSummary,
+            color = PlayerTextMuted,
+            style = TabularTextStyle,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (route.unavailableSubtitleNote.isNotBlank()) {
+        Text(
+            text = route.unavailableSubtitleNote,
+            color = PlayerAccent,
+            style = TabularTextStyle,
+            fontSize = 10.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun RecoveryTimelineSection(events: List<PlaybackRecoveryEvent>) {
+    val visible = events.takeLast(6)
+    Text(
+        text = stringResource(Res.string.player_stats_recovery_header),
+        color = PlayerAccent,
+        style = TabularTextStyle,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 3.dp),
+    )
+    visible.forEach { ev ->
+        val detail = ev.detailCode.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+        val repeat = if (ev.repeatCount > 1) " ×${ev.repeatCount}" else ""
+        Text(
+            text = "• ${ev.action.name}$detail$repeat",
+            color = PlayerTextSubtle,
+            style = TabularTextStyle,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun formatPlaybackRouteTierLabel(tier: PlaybackRouteTier): String = when (tier) {
+    PlaybackRouteTier.OFFLINE -> stringResource(Res.string.plex_route_offline)
+    PlaybackRouteTier.LOCAL_FILE -> stringResource(Res.string.player_route_local_file)
+    PlaybackRouteTier.LAN_SMB -> stringResource(Res.string.plex_route_lan_smb)
+    PlaybackRouteTier.LAN_HTTP -> stringResource(Res.string.plex_route_lan)
+    PlaybackRouteTier.TAILSCALE -> stringResource(Res.string.plex_route_tailscale)
+    PlaybackRouteTier.WAN -> stringResource(Res.string.plex_route_wan)
+    PlaybackRouteTier.RELAY -> stringResource(Res.string.plex_route_relay)
+    PlaybackRouteTier.PROXY_LOOPBACK -> stringResource(Res.string.player_route_proxy_loopback)
+    PlaybackRouteTier.DOH_ROUTED -> stringResource(Res.string.player_route_doh)
 }
 
 @Composable

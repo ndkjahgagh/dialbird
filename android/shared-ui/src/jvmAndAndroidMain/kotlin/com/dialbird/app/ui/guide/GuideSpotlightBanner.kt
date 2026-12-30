@@ -199,6 +199,7 @@ internal fun isProgramSyntheticCatchupEligible(
     nowSec: Long,
     catchupCapableSourceIds: Set<String>,
 ): Boolean {
+    if (channel.catchupDisabled) return false
     val capable = channel.hasCatchup ||
         channel.catchupDays > 0 ||
         channel.catchupSource.isNotBlank() ||
@@ -220,6 +221,7 @@ internal fun resolveGuideProgramReplayEligibility(
     allowCatchup: Boolean,
     isSyntheticCatchupEligible: Boolean,
 ): GuideProgramReplayEligibility {
+    if (channel.catchupDisabled) return GuideProgramReplayEligibility.NONE
     val directAvailable = StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
     val isPast = program.endEpochSec <= nowSec
     if (!allowCatchup) {

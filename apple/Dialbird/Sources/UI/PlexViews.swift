@@ -1203,6 +1203,41 @@ struct PlexOfflineDownloadRowCard: View {
     }
 }
 
+/// P05: Keeps untouched Plex detail stream controls `nil` so saved preferences are preserved until explicit override.
+enum PlexDetailStreamSelectionPolicy {
+    static func effectiveHighlightedAudioId(
+        explicitAudioId: Int64?,
+        audioStreams: [PlexMediaStream]
+    ) -> Int64? {
+        if let explicitAudioId { return explicitAudioId }
+        return audioStreams.first(where: { $0.selected })?.id ?? audioStreams.first?.id
+    }
+
+    static func isAudioHighlighted(
+        streamId: Int64,
+        explicitAudioId: Int64?,
+        audioStreams: [PlexMediaStream]
+    ) -> Bool {
+        effectiveHighlightedAudioId(explicitAudioId: explicitAudioId, audioStreams: audioStreams) == streamId
+    }
+
+    static func isUseSavedSubtitlesHighlighted(
+        explicitSubId: Int64?,
+        automaticSubtitleTarget: String?,
+        targetRatingKey: String
+    ) -> Bool {
+        explicitSubId == nil && automaticSubtitleTarget != targetRatingKey
+    }
+
+    static func isAutoSubtitlesHighlighted(
+        explicitSubId: Int64?,
+        automaticSubtitleTarget: String?,
+        targetRatingKey: String
+    ) -> Bool {
+        explicitSubId == nil && automaticSubtitleTarget == targetRatingKey
+    }
+}
+
 struct PlexDetailSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -1780,18 +1815,17 @@ struct PlexDetailSheet: View {
                     LazyHStack(spacing: 6) {
                         ForEach(audioStreams, id: \.id) { stream in
                             Button {
+                                // P05: Record local override only; do not mutate server streams before playback.
                                 selectedAudioId = stream.id
-                                if let partId = target.primaryPart?.id {
-                                    Task {
-                                        _ = await model.persistSelectedPartStreams(
-                                            partId: partId,
-                                            audioStreamId: stream.id,
-                                            subtitleStreamId: selectedSubId
-                                        )
-                                    }
-                                }
                             } label: {
-                                DialbirdPill(title: PlexBadgeHelper.streamLabel(stream), isSelected: selectedAudioId == stream.id)
+                                DialbirdPill(
+                                    title: PlexBadgeHelper.streamLabel(stream),
+                                    isSelected: PlexDetailStreamSelectionPolicy.isAudioHighlighted(
+                                        streamId: stream.id,
+                                        explicitAudioId: selectedAudioId,
+                                        audioStreams: audioStreams
+                                    )
+                                )
                             }
                             .buttonStyle(.dialbirdPillFocus)
                         }
@@ -1811,24 +1845,37 @@ struct PlexDetailSheet: View {
                     HStack(spacing: 6) {
                         Button {
                             selectedSubId = nil
+                            automaticSubtitleTarget = nil
+                        } label: {
+                            DialbirdPill(
+                                title: model.loc("plex_subtitles_use_saved"),
+                                isSelected: PlexDetailStreamSelectionPolicy.isUseSavedSubtitlesHighlighted(
+                                    explicitSubId: selectedSubId,
+                                    automaticSubtitleTarget: automaticSubtitleTarget,
+                                    targetRatingKey: target.ratingKey
+                                )
+                            )
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+
+                        Button {
+                            selectedSubId = nil
                             automaticSubtitleTarget = target.ratingKey
                         } label: {
-                            DialbirdPill(title: model.loc("common_auto"), isSelected: selectedSubId == nil)
+                            DialbirdPill(
+                                title: model.loc("common_auto"),
+                                isSelected: PlexDetailStreamSelectionPolicy.isAutoSubtitlesHighlighted(
+                                    explicitSubId: selectedSubId,
+                                    automaticSubtitleTarget: automaticSubtitleTarget,
+                                    targetRatingKey: target.ratingKey
+                                )
+                            )
                         }
                         .buttonStyle(.dialbirdPillFocus)
 
                         Button {
                             selectedSubId = 0
                             automaticSubtitleTarget = nil
-                            if let partId = target.primaryPart?.id {
-                                Task {
-                                    _ = await model.persistSelectedPartStreams(
-                                        partId: partId,
-                                        audioStreamId: selectedAudioId,
-                                        subtitleStreamId: 0
-                                    )
-                                }
-                            }
                         } label: {
                             DialbirdPill(title: model.loc("plex_subtitles_off"), isSelected: selectedSubId == 0)
                         }
@@ -1852,17 +1899,9 @@ struct PlexDetailSheet: View {
             (stream.hearingImpaired && !baseLabel.localizedCaseInsensitiveContains("SDH")) ? "SDH" : nil,
         ].compactMap { $0 }.joined(separator: " · ")
         return Button {
+            // P05: Record explicit override only; do not mutate server streams before playback starts.
             selectedSubId = stream.id
             automaticSubtitleTarget = nil
-            if let partId = target.primaryPart?.id {
-                Task {
-                    _ = await model.persistSelectedPartStreams(
-                        partId: partId,
-                        audioStreamId: selectedAudioId,
-                        subtitleStreamId: stream.id
-                    )
-                }
-            }
         } label: {
             DialbirdPill(title: decoratedLabel, isSelected: selectedSubId == stream.id)
         }
@@ -1997,13 +2036,12 @@ struct PlexDetailSheet: View {
 
     private func syncStreamSelection(target: PlexMediaItem?) {
         let key = streamSelectionKey(target)
-        guard let target, key != initializedTargetKey else { return }
+        guard key != initializedTargetKey else { return }
         initializedTargetKey = key
+        // P05: Always leave selection overrides untouched (`nil`) when opening or switching version
+        // so pressing Play/Resume/Start Over preserves saved server/local track preferences.
+        selectedAudioId = nil
+        selectedSubId = nil
         automaticSubtitleTarget = nil
-        let streams = target.primaryPart?.streams ?? []
-        let audio = streams.filter { $0.isAudio }
-        let subs = streams.filter { $0.isSubtitle }
-        selectedAudioId = audio.first(where: { $0.selected })?.id ?? audio.first?.id
-        selectedSubId = subs.first(where: { $0.selected })?.id
     }
 }

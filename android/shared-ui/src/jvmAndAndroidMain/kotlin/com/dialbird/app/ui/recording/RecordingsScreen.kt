@@ -1,14 +1,21 @@
 package com.dialbird.app.ui.recording
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import com.dialbird.app.data.db.DispatcharrPendingBookingEntity
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -475,8 +482,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 )
             }
         }
+        val pendingDispatcharr = if (replaysLocked) emptyList() else state.pendingDispatcharrBookings
         if (accessibleReady && serverRecordingsReady && hiddenIds != null &&
-            allowed.isEmpty() && serverRecordings.isEmpty() && trashed.isEmpty()
+            allowed.isEmpty() && serverRecordings.isEmpty() && pendingDispatcharr.isEmpty() && trashed.isEmpty()
         ) {
             item(key = "rec_empty", contentType = "rec_empty") {
                 val canGuide = state.enabledModules.iptvLive && state.visibleChannels.isNotEmpty()
@@ -517,6 +525,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     },
                     onToggleRule = { id, enabled -> viewModel.toggleAutoDvrRule(id, enabled) },
                     onDeleteRule = onDeleteRuleStable,
+                    ruleExplanations = state.autoDvrRuleExplanations,
                 )
             }
             val activeFollowedProgrammes = state.followedProgrammes.filterNot { it.deleted }
@@ -552,6 +561,104 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     actionLabel = stringResource(Res.string.recordings_open_android_settings),
                     onAction = { openAlarmSettings() },
                 )
+            }
+        }
+        if (pendingDispatcharr.isNotEmpty()) {
+            item(key = "dsp_pending_hdr", contentType = "dsp_pending_hdr") {
+                Text(
+                    text = stringResource(Res.string.recordings_dispatcharr_checking_section_title),
+                    color = DialbirdGold,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            items(pendingDispatcharr, key = { "dsp_pend_${it.requestId}" }, contentType = { "dsp_pending_card" }) { booking ->
+                val statusLabelRes = when (booking.status) {
+                    DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> Res.string.recordings_dispatcharr_status_ambiguous
+                    DispatcharrPendingBookingEntity.STATUS_REFUSED -> Res.string.recordings_dispatcharr_status_refused
+                    else -> Res.string.recordings_dispatcharr_status_checking
+                }
+                val statusTint = when (booking.status) {
+                    DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> DialbirdGold
+                    DispatcharrPendingBookingEntity.STATUS_REFUSED -> DialbirdRose
+                    else -> DialbirdAccentText
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RecordingCardShape)
+                        .background(DialbirdCardSurface)
+                        .border(1.dp, statusTint.copy(alpha = 0.6f), RecordingCardShape)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = booking.programTitle,
+                            color = DialbirdWhite,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        DialbirdMetadataTag(text = stringResource(statusLabelRes), tint = statusTint)
+                    }
+                    if (booking.rawStartEpochSec > 0L) {
+                        Text(
+                            text = readableDateTimeLabel(booking.rawStartEpochSec * 1000L, zone, state.use24HourTime, activeLocale),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (booking.lastError.isNotBlank()) {
+                        Text(
+                            text = booking.lastError,
+                            color = DialbirdRose,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!mutationRestricted) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.recordings_dispatcharr_recheck_btn),
+                                selected = true,
+                                accentTint = DialbirdGold,
+                                onClick = {
+                                    trashScope.launch {
+                                        viewModel.reconcilePendingDispatcharrBookings(booking.sourceId)
+                                    }
+                                },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_retry),
+                                accentTint = DialbirdAccentText,
+                                onClick = {
+                                    trashScope.launch {
+                                        viewModel.retryPendingDispatcharrBooking(booking.requestId)
+                                    }
+                                },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_dismiss),
+                                accentTint = DialbirdRose,
+                                onClick = {
+                                    trashScope.launch {
+                                        viewModel.dismissPendingDispatcharrBooking(booking.requestId)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
         if (serverRecordings.isNotEmpty()) {

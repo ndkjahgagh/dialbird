@@ -165,8 +165,9 @@ internal fun PlayerJumpToLivePill(
 }
 
 /**
- * Phase 2 (`M199`): Coalesces rapid D-pad timeline key-repeats and held FF/RW media keys into a single
- * previewed target position, committing one seek on KeyUp or idle timeout instead of 20 seeks/sec.
+ * Phase 2 (`M199`) + `U03`: Coalesces rapid D-pad timeline key-repeats and held FF/RW media keys into a single
+ * previewed target position (or signed relative delta when live-timeshifting or casting), committing one seek
+ * on KeyUp or idle timeout instead of 20 seeks/sec.
  */
 internal class CoalescedSeekController {
     var pendingTargetMs: Long? = null
@@ -174,6 +175,8 @@ internal class CoalescedSeekController {
     var accumulatedDeltaMs: Long = 0L
         private set
     var isLiveTimeshift: Boolean = false
+        private set
+    var isRelativeOnly: Boolean = false
         private set
 
     val isActive: Boolean
@@ -184,9 +187,16 @@ internal class CoalescedSeekController {
         durationMs: Long,
         deltaMs: Long,
         isLiveTimeshift: Boolean = false,
+        isRelativeOnly: Boolean = isLiveTimeshift,
     ): Long {
         this.isLiveTimeshift = isLiveTimeshift
+        this.isRelativeOnly = isRelativeOnly
         accumulatedDeltaMs += deltaMs
+        if (isRelativeOnly && !isLiveTimeshift) {
+            // U03: While casting, never compute an absolute target from a stale local player clock.
+            pendingTargetMs = null
+            return accumulatedDeltaMs
+        }
         val base = pendingTargetMs ?: currentPosMs.coerceAtLeast(0L)
         val rawNext = base + deltaMs
         val clamped = if (!isLiveTimeshift && durationMs > 0L) {
@@ -202,6 +212,7 @@ internal class CoalescedSeekController {
         val target = pendingTargetMs
         pendingTargetMs = null
         accumulatedDeltaMs = 0L
+        isRelativeOnly = false
         return target
     }
 
@@ -209,6 +220,7 @@ internal class CoalescedSeekController {
         val delta = accumulatedDeltaMs
         pendingTargetMs = null
         accumulatedDeltaMs = 0L
+        isRelativeOnly = false
         return delta.takeIf { it != 0L }
     }
 
@@ -216,6 +228,7 @@ internal class CoalescedSeekController {
         pendingTargetMs = null
         accumulatedDeltaMs = 0L
         isLiveTimeshift = false
+        isRelativeOnly = false
     }
 }
 
@@ -225,8 +238,17 @@ internal fun shouldPollForSkipSegments(
     hasSegments: Boolean,
 ): Boolean = skipMode != JellyfinSkipSegmentMode.OFF && supportsSkipSegments && hasSegments
 
-internal fun canSeekInPlayer(isLiveStream: Boolean, isSeekable: Boolean, liveTimeshiftSec: Int): Boolean =
+internal fun canSeekInPlayer(
+    isLiveStream: Boolean,
+    isSeekable: Boolean,
+    liveTimeshiftSec: Int,
+    isCastConnected: Boolean = false,
+    allowsCastSeeking: Boolean = false,
+): Boolean = if (isCastConnected) {
+    allowsCastSeeking
+} else {
     isSeekable && (!isLiveStream || liveTimeshiftSec > 0)
+}
 
 internal fun previewBehindLiveMs(behindMs: Long, windowMs: Long, deltaMs: Long): Long =
     (behindMs - deltaMs).coerceIn(0L, windowMs)
@@ -256,12 +278,21 @@ internal fun PlayerTimelineSection(
     coalescedSeekTargetMs: Long? = null,
     onCoalescedSeekStep: ((deltaMs: Long, isRepeat: Boolean) -> Unit)? = null,
     onCoalescedSeekFlush: (() -> Unit)? = null,
+    isCastConnected: Boolean = false,
+    allowsCastSeeking: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
     val durationMs = progressState.durationMs
-    val canSeek = canSeekInPlayer(isLiveStream, isSeekable, liveTimeshiftSec)
-    val canScrubVod = canSeek && !isLiveStream && durationMs > 0L
-    val canScrubLiveTimeshift = canSeek && isLiveStream
+    val canSeek = canSeekInPlayer(
+        isLiveStream = isLiveStream,
+        isSeekable = isSeekable,
+        liveTimeshiftSec = liveTimeshiftSec,
+        isCastConnected = isCastConnected,
+        allowsCastSeeking = allowsCastSeeking,
+    )
+    // U03: While Cast is connected, local player position is stale; use relative seek controls instead of local absolute scrubbing.
+    val canScrubVod = canSeek && !isCastConnected && !isLiveStream && durationMs > 0L
+    val canScrubLiveTimeshift = canSeek && !isCastConnected && isLiveStream
     if (canScrubVod) {
         val positionMs = progressState.positionMs
         val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)

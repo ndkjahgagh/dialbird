@@ -725,7 +725,7 @@ final class AppleUiStateTests: XCTestCase {
     func testEntityUpdatingHelpersPreserveUntouchedFields() {
         let modules = EnabledAppModules(
             iptvLive: true, sportsHub: false, dvrRecordings: true, iptvVod: false,
-            plex: true, jellyfin: false, pinPlexRail: true
+            plex: true, jellyfin: false, pinPlexRail: true, localMedia: false
         )
         let toggled = modules.updating(jellyfin: true, pinPlexRail: false)
         XCTAssertTrue(toggled.iptvLive)

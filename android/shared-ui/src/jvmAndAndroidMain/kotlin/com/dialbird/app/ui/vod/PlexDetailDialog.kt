@@ -84,6 +84,7 @@ import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vm.OfflineDownloadPolicy
+import com.dialbird.app.vm.plex.PlexOfflineAlternatePrompt
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
@@ -1011,4 +1012,120 @@ private fun formatPlexStreamLabel(stream: PlexMediaStream, fallbackTrackLabel: S
     val lang = stream.language.ifBlank { stream.languageCode.uppercase(Locale.ROOT) }.ifBlank { fallbackTrackLabel }
     val codec = stream.codec.uppercase(Locale.ROOT)
     return listOfNotNull(lang, codec.takeIf { it.isNotBlank() }).joinToString(" · ")
+}
+
+/**
+ * P01: Explicit confirmation dialog when the viewer's pinned Plex edition/version is offline and
+ * only a different (or legacy untagged) downloaded copy exists locally.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlexOfflineAlternateDialog(
+    prompt: PlexOfflineAlternatePrompt,
+    onConfirmPlayDownloaded: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val confirmFocus = remember { FocusRequester() }
+    val bodyHeadline = if (prompt.requestedVersionLabel.isNotBlank()) {
+        stringResource(Res.string.plex_offline_alternate_body_named, prompt.requestedVersionLabel)
+    } else {
+        stringResource(Res.string.plex_offline_alternate_body)
+    }
+    AdaptiveDialogScaffold(
+        title = stringResource(Res.string.plex_offline_alternate_title),
+        onDismissRequest = onDismiss,
+        maxWidth = 540.dp,
+        initialFocusRequester = confirmFocus,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = bodyHeadline,
+                color = DialbirdWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(DialbirdShapeCard)
+                    .padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val titleWithVersion = listOf(prompt.title, prompt.downloadedVersionLabel)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+                if (titleWithVersion.isNotBlank()) {
+                    Text(
+                        text = titleWithVersion,
+                        color = DialbirdAccentText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (prompt.downloadedDurationMs > 0L) {
+                    Text(
+                        text = stringResource(
+                            Res.string.plex_offline_alternate_duration,
+                            LocaleFormatters.formatDuration(prompt.downloadedDurationMs, isRtl),
+                        ),
+                        color = DialbirdTextMuted,
+                        style = TabularTextStyle,
+                        fontSize = 13.sp,
+                    )
+                }
+                if (prompt.downloadedLanguages.isNotEmpty()) {
+                    Text(
+                        text = stringResource(
+                            Res.string.plex_offline_alternate_languages,
+                            prompt.downloadedLanguages.joinToString(", "),
+                        ),
+                        color = DialbirdTextMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+                if (prompt.downloadedResumePositionMs > 0L) {
+                    Text(
+                        text = stringResource(
+                            Res.string.plex_offline_alternate_resume,
+                            LocaleFormatters.formatDuration(prompt.downloadedResumePositionMs, isRtl),
+                        ),
+                        color = DialbirdLiveGreen,
+                        style = TabularTextStyle,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+            if (prompt.isLegacyAmbiguousCopy) {
+                Text(
+                    text = stringResource(Res.string.plex_offline_alternate_legacy_warning),
+                    color = DialbirdGold,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_cancel),
+                    onClick = onDismiss,
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.plex_offline_alternate_confirm),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                    focusRequester = confirmFocus,
+                    onClick = onConfirmPlayDownloaded,
+                )
+            }
+        }
+    }
 }

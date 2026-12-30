@@ -90,10 +90,12 @@ internal fun executePlayerRemoteAction(
         }
         RemoteKeyAction.RECENTS -> if (sp.isLiveStream) uiState.showRecentStrip = true
         RemoteKeyAction.AUDIO_CAPTIONS, RemoteKeyAction.AUDIO_TRACK -> {
+            if (state.cast.isConnected) return
             viewModel.refreshTrackOptions(0)
             uiState.trackPickerMode = TrackPickerMode.AUDIO
         }
         RemoteKeyAction.SUBTITLE_TRACK -> {
+            if (state.cast.isConnected) return
             viewModel.refreshTrackOptions(0)
             uiState.trackPickerMode = TrackPickerMode.CAPTIONS
         }
@@ -345,16 +347,30 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                 return@onPreviewKeyEvent true
             }
             ev.isMediaFastForwardKey() -> {
-                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
+                if (canSeekInPlayer(
+                        isLiveStream = sp.isLiveStream,
+                        isSeekable = sp.isSeekable,
+                        liveTimeshiftSec = state.liveTimeshiftSec,
+                        isCastConnected = state.cast.isConnected,
+                        allowsCastSeeking = state.cast.allowsCastSeeking,
+                    )
+                ) {
                     onStepCoalescedSeek(15_000L, repeatCount > 0)
                     uiState.showOsd = true
                     return@onPreviewKeyEvent true
                 }
             }
             ev.isMediaRewindKey() -> {
-                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
+                if (canSeekInPlayer(
+                        isLiveStream = sp.isLiveStream,
+                        isSeekable = sp.isSeekable,
+                        liveTimeshiftSec = state.liveTimeshiftSec,
+                        isCastConnected = state.cast.isConnected,
+                        allowsCastSeeking = state.cast.allowsCastSeeking,
+                    )
+                ) {
                     onStepCoalescedSeek(-15_000L, repeatCount > 0)
-                } else {
+                } else if (!state.cast.isConnected || state.cast.isLive) {
                     viewModel.showToast(liveRewindUnavailable)
                 }
                 uiState.showOsd = true
@@ -371,6 +387,10 @@ internal fun Modifier.playerPreviewKeyEventHandler(
                 return@onPreviewKeyEvent true
             }
             ev.isCaptionsKey() -> {
+                // U03: Guard local subtitle picker while casting so receiver state never desyncs.
+                if (state.cast.isConnected || isCasting) {
+                    return@onPreviewKeyEvent true
+                }
                 viewModel.refreshTrackOptions(0)
                 uiState.trackPickerMode = TrackPickerMode.CAPTIONS
                 return@onPreviewKeyEvent true
@@ -607,7 +627,13 @@ internal fun Modifier.playerGestureSurface(
             )
             return@pointerInput
         }
-        val canDoubleTapSeek = canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)
+        val canDoubleTapSeek = canSeekInPlayer(
+            isLiveStream = sp.isLiveStream,
+            isSeekable = sp.isSeekable,
+            liveTimeshiftSec = state.liveTimeshiftSec,
+            isCastConnected = state.cast.isConnected,
+            allowsCastSeeking = state.cast.allowsCastSeeking,
+        )
         if (hasModalOpen) {
             // Wait for a potential second tap before dismissing. Neither tap may reach the media.
             fun dismissStrip() {

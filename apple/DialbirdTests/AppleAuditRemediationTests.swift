@@ -424,7 +424,8 @@ final class AppleAuditRemediationTests: XCTestCase {
             iptvVod: true,
             plex: true,
             jellyfin: true,
-            pinPlexRail: true
+            pinPlexRail: true,
+            localMedia: false
         )
         let fullLayout = AppleNavPolicy.compactNavLayout(
             modules: allEnabled,
@@ -452,7 +453,8 @@ final class AppleAuditRemediationTests: XCTestCase {
             iptvVod: false,
             plex: true,
             jellyfin: false,
-            pinPlexRail: false
+            pinPlexRail: false,
+            localMedia: false
         )
         let smallLayout = AppleNavPolicy.compactNavLayout(
             modules: plexOnly,
@@ -585,7 +587,7 @@ final class AppleAuditRemediationTests: XCTestCase {
             fpsTier: 1, heightPx: 1080, hasCatchup: hasCatchup, catchupType: hasCatchup ? "default" : "",
             catchupDays: catchupDays, catchupSource: "", streamUserAgent: "", streamReferer: "", normBlob: "",
             paddedBlob: " ", sortOrder: 0, drmScheme: "", drmLicenseRef: "",
-            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false
+            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false, catchupDisabled: false
         )
     }
 

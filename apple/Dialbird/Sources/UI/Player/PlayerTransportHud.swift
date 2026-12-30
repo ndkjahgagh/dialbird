@@ -185,6 +185,8 @@ struct PlayerStatsOverlayView: View {
             if let sp, !sp.activeEngineBackend.isEmpty { return sp.activeEngineBackend }
             return model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? ""
         }()
+        let diagSlice = model.playbackDiagnosticsSlice
+        let route = diagSlice.routeSummary
 
         VStack(alignment: .leading, spacing: 4) {
             Text(model.loc("player_stats_header"))
@@ -194,8 +196,31 @@ struct PlayerStatsOverlayView: View {
                     .font(DialbirdTheme.font(11, weight: .semibold))
                     .foregroundStyle(theme.darkOverlayTheme.accentText)
             }
+            if !diagSlice.viewerExplanation.isEmpty {
+                Text(diagSlice.viewerExplanation)
+                    .font(DialbirdTheme.font(11, weight: .semibold))
+                    .foregroundStyle(theme.darkOverlayTheme.liveGreen)
+            }
             Text("\(snap.videoWidth)x\(snap.videoHeight) @ \(String(format: "%.1f", snap.frameRate))fps · \(snap.decoderMode) · \(friendlyHdr)\(imaxTag)")
                 .font(DialbirdTheme.font(11))
+            if let route, (!route.providerKind.isEmpty || !route.confirmedMethod.isEmpty || !route.requestedMethod.isEmpty) {
+                let methodSummary = route.confirmedMethod.isEmpty ? route.requestedMethod : route.confirmedMethod
+                let routeLine = [
+                    route.providerKind.isEmpty ? nil : route.providerKind,
+                    route.routeTier.name,
+                    methodSummary.isEmpty ? nil : methodSummary,
+                ].compactMap { $0 }.joined(separator: " · ")
+                if !routeLine.isEmpty {
+                    Text(routeLine)
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.darkOverlayTheme.accentText)
+                }
+            }
+            if let route, !route.conversionReason.isEmpty {
+                Text(route.conversionReason)
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.overlayTextMuted)
+            }
             if let sp, sp.isPlexPlayback {
                 let routePart = sp.activePlexRouteTier.isEmpty ? "Plex" : sp.activePlexRouteTier
                 let methodPart = sp.activePlexPlayMethod.isEmpty ? "Direct" : sp.activePlexPlayMethod
@@ -213,6 +238,14 @@ struct PlayerStatsOverlayView: View {
             }
             Text("Audio: \(audioBadge) \(snap.audioSampleRateHz)Hz · Buffer: \(snap.bufferedDurationMs)ms · Drop: \(snap.droppedFrames)")
                 .font(DialbirdTheme.font(11))
+            if !diagSlice.recoveryEvents.isEmpty {
+                let recent = diagSlice.recoveryEvents.suffix(3).map { ev in
+                    ev.repeatCount > 1 ? "\(ev.action.name)×\(ev.repeatCount)" : ev.action.name
+                }.joined(separator: ", ")
+                Text("\(model.loc("player_diag_recovery_events")): \(recent)")
+                    .font(DialbirdTheme.font(10))
+                    .foregroundStyle(theme.overlayTextMuted)
+            }
         }
         .padding(10)
         .foregroundStyle(theme.overlayText)
@@ -604,11 +637,27 @@ extension PlayerOverlayView {
                 .font(DialbirdTheme.font(13))
                 .foregroundStyle(dark.overlayTextMuted)
                 .lineLimit(1)
+            let explanation = model.playbackDiagnosticsSlice.viewerExplanation
+            if !explanation.isEmpty {
+                Text(explanation)
+                    .font(DialbirdTheme.font(11, weight: .semibold))
+                    .foregroundStyle(dark.accentText)
+                    .lineLimit(1)
+            }
         }
     }
 
     @ViewBuilder
     func topBarTrailing(_ sp: ActivePlaybackState, state st: MainUiState, dark: DialbirdTheme) -> some View {
+        if model.playerSlice.waitingForPreviousTuner {
+            Text(model.loc("player_waiting_previous_tuner"))
+                .font(DialbirdTheme.font(11, weight: .bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(dark.warning.opacity(0.24)))
+                .overlay(Capsule().strokeBorder(dark.warning.opacity(0.75), lineWidth: 1))
+                .foregroundStyle(dark.overlayText)
+        }
         if st.showStatsForNerds {
             let engineBadge = sp.activeEngineBackend.isEmpty
                 ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
@@ -720,9 +769,18 @@ extension PlayerOverlayView {
             isMutationRestricted: st.isMutationRestricted
         )
 
+        let resolvedMessage: String = {
+            if message == "err_provider_conn_limit" {
+                return model.loc("err_provider_conn_limit")
+            }
+            if message == "err_recording_handoff" {
+                return model.loc("err_recording_handoff")
+            }
+            return message
+        }()
         let dark = theme.darkOverlayTheme
         VStack(alignment: .leading, spacing: 12) {
-            Text(message)
+            Text(resolvedMessage)
                 .font(DialbirdTheme.font(16, weight: .bold))
                 .foregroundStyle(dark.overlayText)
 

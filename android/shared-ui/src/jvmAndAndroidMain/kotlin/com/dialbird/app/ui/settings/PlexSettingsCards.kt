@@ -150,6 +150,12 @@ internal fun EnabledModulesSettingsCard(
             modifier = Modifier.settingTargetAnchor(SettingTarget.VodModule),
         )
         SettingToggleRow(
+            title = stringResource(Res.string.onboarding_modules_local_media_title),
+            subtitle = stringResource(Res.string.onboarding_modules_local_media_subtitle),
+            checked = mods.localMedia,
+            onCheckedChange = { checked -> viewModel.settings.setEnabledAppModules(mods.copy(localMedia = checked)) },
+        )
+        SettingToggleRow(
             title = stringResource(Res.string.settings_modules_pin_plex_title),
             subtitle = stringResource(Res.string.settings_modules_pin_plex_subtitle),
             checked = mods.pinPlexRail,

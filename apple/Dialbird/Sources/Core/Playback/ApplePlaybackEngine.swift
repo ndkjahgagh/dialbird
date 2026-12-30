@@ -82,8 +82,8 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     let audioSessionLock = NSLock()
     var audioSessionActive: Bool = false
     var audioSessionConfiguredForHdmi: Bool? = nil
-    /// H40: Invoked on main queue when slot 0 exits Picture-in-Picture (used to suspend playback if backgrounded).
-    var onSlot0PipEnded: (() -> Void)? = nil
+    /// H40 / U02: Invoked on main queue with the slot's open generation when slot 0 exits Picture-in-Picture.
+    var onSlot0PipEnded: ((UInt64) -> Void)? = nil
     var onPipAvailabilityChanged: (() -> Void)?
 
     var backgroundAudioOnly: Bool {
@@ -195,6 +195,30 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
             NotificationCenter.default.removeObserver(audioRouteChangeObserver)
         }
         teardownAllHandles(syncMain: false, clearKotlinState: false)
+    }
+
+    override func isSlotAudibleForCapacity(slotId: Int32) -> Bool {
+        if slotState(slotId: slotId)?.isMultiView == true {
+            return focusedAudioSlotId == slotId
+        }
+        if slotId == 0 { return true }
+        handlesLock.lock()
+        let handle = handles[slotId]
+        handlesLock.unlock()
+        guard let handle else { return false }
+        handle.stateLock.lock()
+        let audible = handle.currentVolume > 0
+        handle.stateLock.unlock()
+        return audible
+    }
+
+    override func stopForCapacityPreemption(slotId: Int32) {
+        handlesLock.lock()
+        let handle = handles[slotId]
+        handlesLock.unlock()
+        handle?.teardown(syncMain: false)
+        handle?.clearDisplayCriteriaAfrIfNeeded()
+        super.stopForCapacityPreemption(slotId: slotId)
     }
 
     override func releaseAll() {
@@ -659,6 +683,102 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     }
 }
 
+/// Generation- and sequence-scoped tracker separating backend-confirmed presentation position from
+/// in-flight seek targets so optimistic seeks never leak into persistence or remote progress (P06).
+struct AppleSeekPositionTracker: Equatable, Sendable {
+    struct PendingSeek: Equatable, Sendable {
+        let generation: UInt64
+        let sequence: UInt64
+        let targetMs: Int64
+    }
+
+    private(set) var generation: UInt64 = 0
+    private(set) var nextSequence: UInt64 = 0
+    private(set) var confirmedMs: Int64? = nil
+    private(set) var pendingSeek: PendingSeek? = nil
+
+    mutating func reset(generation newGeneration: UInt64) {
+        generation = newGeneration
+        confirmedMs = nil
+        pendingSeek = nil
+    }
+
+    @discardableResult
+    mutating func beginSeek(generation gen: UInt64, targetMs: Int64) -> UInt64? {
+        guard gen == generation else { return nil }
+        nextSequence &+= 1
+        if nextSequence == 0 { nextSequence = 1 }
+        pendingSeek = PendingSeek(generation: gen, sequence: nextSequence, targetMs: max(0, targetMs))
+        return nextSequence
+    }
+
+    @discardableResult
+    mutating func confirmSeek(generation gen: UInt64, sequence: UInt64?, confirmedPositionMs: Int64?) -> Int64? {
+        guard gen == generation else { return nil }
+        if let sequence, let active = pendingSeek, active.sequence != sequence {
+            return nil
+        }
+        let targetFallback = pendingSeek?.targetMs
+        pendingSeek = nil
+        if let confirmedPositionMs, confirmedPositionMs >= 0 {
+            confirmedMs = confirmedPositionMs
+            return confirmedPositionMs
+        }
+        if let targetFallback {
+            confirmedMs = targetFallback
+            return targetFallback
+        }
+        return confirmedMs
+    }
+
+    mutating func cancelSeek(generation gen: UInt64, sequence: UInt64? = nil) {
+        guard gen == generation else { return }
+        if let sequence, let active = pendingSeek, active.sequence != sequence {
+            return
+        }
+        pendingSeek = nil
+    }
+
+    mutating func observeConfirmedTime(_ ms: Int64, generation gen: UInt64) {
+        guard gen == generation, ms >= 0 else { return }
+        // Ignore pre-seek stale clock ticks while a seek is awaiting backend confirmation.
+        guard pendingSeek == nil else { return }
+        confirmedMs = ms
+    }
+
+    func confirmedPositionMs(for gen: UInt64) -> Int64? {
+        generation == gen ? confirmedMs : nil
+    }
+
+    func pendingSeekPositionMs(for gen: UInt64) -> Int64? {
+        guard generation == gen, let pending = pendingSeek, pending.generation == gen else { return nil }
+        return pending.targetMs
+    }
+
+    func effectivePositionMs(for gen: UInt64) -> Int64? {
+        pendingSeekPositionMs(for: gen) ?? confirmedPositionMs(for: gen)
+    }
+}
+
+/// Semantic track descriptor captured before AVPlayer -> libmpv handoff (U04).
+struct PendingMpvTrackDescriptor: Equatable, Sendable {
+    let languageTag: String
+    let role: String
+    let title: String
+    let channelCount: Int32
+    let isForced: Bool
+    let isSdh: Bool
+    let isExplicitOff: Bool
+}
+
+/// Generation-scoped track and pause state carried across AVPlayer -> libmpv handoff (U04).
+struct PendingMpvTrackHandoff: Equatable, Sendable {
+    let generation: UInt64
+    let audio: PendingMpvTrackDescriptor?
+    let subtitle: PendingMpvTrackDescriptor?
+    let wasPaused: Bool
+}
+
 /// Concrete [ApplePlayerSlotHandleBase] driving AVPlayer or Libmpv for a single playback slot.
 final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendable {
     enum Backend {
@@ -713,8 +833,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             cachedMpvDiagnostics = MpvCachedDiagnostics()
             cachedMpvLiveBehindMs = nil
             cachedMpvSeekableEndSec = nil
+            cachedMpvSeekableRangeSec = nil
             lastMpvDiagSampleUptime = 0
             pendingAvStartPositionMs = nil
+            seekTracker.reset(generation: openGeneration)
+            pendingTrackHandoff = nil
+            avAudioRoleByTrackId.removeAll()
+            mpvEndedGeneration = 0
         }
     }
     /// mpv unloads a file before it reports the end, so its last times stay readable until the next open.
@@ -722,8 +847,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     private var cachedMpvDiagnostics = MpvCachedDiagnostics()
     private var cachedMpvLiveBehindMs: Int64? = nil
     private var cachedMpvSeekableEndSec: Double? = nil
+    private var cachedMpvSeekableRangeSec: (start: Double, end: Double)? = nil
     var lastMpvDiagSampleUptime: TimeInterval = 0
     var pendingAvStartPositionMs: (generation: UInt64, positionMs: Int64)? = nil
+    var seekTracker = AppleSeekPositionTracker()
+    var pendingTrackHandoff: PendingMpvTrackHandoff? = nil
+    var avAudioRoleByTrackId: [String: String] = [:]
+    var mpvEndedGeneration: UInt64 = 0
     private var openAccount: String?
     private var stallTimer: DispatchSourceTimer?
     private var stallKey: String?
@@ -919,7 +1049,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     init(slotId: Int32, engine: ApplePlaybackEngine) {
         self.cachedSlotId = slotId
         self.engine = engine
-        super.init(slotId: slotId)
+        super.init(slotId: slotId, capacityEngine: engine)
     }
 
     deinit {
@@ -937,6 +1067,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     override func reportResolveFailure() {
+        releaseCapacityLease()
         engine?.emitSlotError(
             slotId: slotId,
             errorCode: .unavailable,
@@ -1186,6 +1317,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         guard !urlString.isEmpty,
               let url = URL(string: urlString),
               Self.isAllowedMediaURL(url) else {
+            releaseCapacityLease()
             let blockedByScheme = !urlString.isEmpty && URL(string: urlString) != nil
             engine?.emitSlotError(
                 slotId: slotId,
@@ -1530,10 +1662,19 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     override func play() {
+        let slotState = engine?.slotState(slotId: slotId)
         stateLock.lock()
         let activeBackend = backend
         let generation = openGeneration
         let lifecycle = mpvLifecycle
+        let isEndedOrUnloaded = (activeBackend == .none)
+            || (mpvEndedGeneration == generation && generation != 0)
+            || (slotState?.status == .ended)
+            || (slotState?.hasMediaItem == false)
+        if isEndedOrUnloaded {
+            stateLock.unlock()
+            return
+        }
         // M09: keep currentConfig.playWhenReady synchronized with play() as well as pause().
         if let cfg = currentConfig {
             currentConfig = cfg.withPlayWhenReady(playWhenReady: true)
@@ -1602,19 +1743,73 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if playWhenReady { play() } else { pause() }
     }
 
-    private func seekAvPlayer(to target: CMTime, generation: UInt64) {
+    func confirmAvSeek(generation: UInt64, sequence: UInt64?, actualSec: Double?) {
+        let actualMs: Int64? = actualSec.flatMap { ($0.isFinite && $0 >= 0) ? Int64($0 * 1000.0) : nil }
+        stateLock.lock()
+        let confirmed = seekTracker.confirmSeek(generation: generation, sequence: sequence, confirmedPositionMs: actualMs)
+        stateLock.unlock()
+        if let confirmed {
+            engine?.notifySeekCompleted(slotId: slotId, confirmedPositionMs: confirmed)
+        }
+    }
+
+    func cancelAvSeek(generation: UInt64, sequence: UInt64?) {
+        stateLock.lock()
+        seekTracker.cancelSeek(generation: generation, sequence: sequence)
+        stateLock.unlock()
+    }
+
+    func confirmMpvSeekIfPending(generation: UInt64, actualPosMs: Int64?) {
+        stateLock.lock()
+        guard openGeneration == generation, seekTracker.pendingSeekPositionMs(for: generation) != nil else {
+            stateLock.unlock()
+            return
+        }
+        let confirmed = seekTracker.confirmSeek(generation: generation, sequence: nil, confirmedPositionMs: actualPosMs)
+        if let confirmed {
+            lastMpvTimes["time-pos"] = confirmed
+        }
+        stateLock.unlock()
+        if let confirmed {
+            engine?.notifySeekCompleted(slotId: slotId, confirmedPositionMs: confirmed)
+        }
+    }
+
+    func markMpvEnded(generation: UInt64) {
+        stateLock.lock()
+        if openGeneration == generation {
+            mpvEndedGeneration = generation
+            seekTracker.cancelSeek(generation: generation, sequence: nil)
+        }
+        stateLock.unlock()
+    }
+
+    private func seekAvPlayer(to target: CMTime, targetMs: Int64, generation: UInt64) {
         Self.runOnMainAsync { [weak self] in
             guard let self, self.isCurrentGeneration(generation), let player = self.currentAvPlayerRef() else { return }
-            self.beginSeek(generation: generation)
+            let currentSec = CMTimeGetSeconds(player.currentTime())
+            self.stateLock.lock()
+            if self.openGeneration == generation {
+                if currentSec.isFinite && currentSec >= 0 {
+                    self.seekTracker.observeConfirmedTime(Int64(currentSec * 1000.0), generation: generation)
+                }
+                self.bufferPhase = .starting
+            }
+            let seekSeq = self.seekTracker.beginSeek(generation: generation, targetMs: targetMs)
+            self.stateLock.unlock()
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-                // A seek within loaded media can finish without a timeControlStatus change.
-                guard finished else { return }
                 Self.runOnMainAsync {
                     guard let self, let player, self.isCurrentGeneration(generation), self.currentAvPlayerRef() === player else { return }
-                    let playing = player.timeControlStatus == .playing
-                    self.updateNowPlayingInfo(isPlaying: playing)
-                    if playing {
-                        self.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+                    if finished {
+                        let actualSec = CMTimeGetSeconds(player.currentTime())
+                        self.confirmAvSeek(generation: generation, sequence: seekSeq, actualSec: actualSec)
+                        let playing = player.timeControlStatus == .playing
+                        self.updateNowPlayingInfo(isPlaying: playing)
+                        if playing {
+                            self.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+                        }
+                    } else {
+                        self.cancelAvSeek(generation: generation, sequence: seekSeq)
                     }
                 }
             }
@@ -1622,31 +1817,42 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     override func seekTo(positionMs: Int64) {
-        let sec = Double(max(0, positionMs)) / 1000.0
+        let clampedMs = max(0, positionMs)
+        let sec = Double(clampedMs) / 1000.0
+        let slotStatus = engine?.slotState(slotId: slotId)?.status
         stateLock.lock()
         let generation = openGeneration
         let activeBackend = backend
         let lifecycle = mpvLifecycle
+        let isLive = currentConfig?.isLive ?? false
+        let isEnded = (slotStatus == .ended) || (mpvEndedGeneration == generation && generation != 0)
+        if activeBackend == .none || isEnded {
+            stateLock.unlock()
+            return
+        }
         if activeBackend != .mpv, pendingAvStartPositionMs?.generation == generation {
             // Readiness consumes this once and restores the latest play/pause intent.
             // Zero is a valid replacement when the viewer scrubs to the beginning.
-            pendingAvStartPositionMs = (generation, max(0, positionMs))
+            pendingAvStartPositionMs = (generation, clampedMs)
             stateLock.unlock()
             return
+        }
+        if activeBackend == .mpv {
+            // P06: Record pending seek target without mutating confirmedPositionMs; wait for PLAYBACK_RESTART.
+            _ = seekTracker.beginSeek(generation: generation, targetMs: clampedMs)
         }
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
             let time = CMTime(seconds: sec, preferredTimescale: 1000)
-            seekAvPlayer(to: time, generation: generation)
+            seekAvPlayer(to: time, targetMs: clampedMs, generation: generation)
         case .mpv:
-            // A seek past the end finishes the file before a new time can be read.
-            rememberMpvTime("time-pos", max(0, positionMs), generation: generation)
             updateNowPlayingInfo(isPlaying: engine?.slotState(slotId: slotId)?.isPlaying == true)
             #if canImport(Libmpv) || canImport(MPVKit)
+            let seekMode = isLive ? "absolute" : "absolute+exact"
             updateMpv(lifecycle, generation: generation) { mpv in
                 let secStr = String(format: "%.3f", sec)
-                self.mpvCommand(mpv, args: ["seek", secStr, "absolute"])
+                self.mpvCommand(mpv, args: ["seek", secStr, seekMode])
             }
             #endif
         case .none:
@@ -1660,6 +1866,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     override func stop(clearItems: Bool) {
         _ = clearItems
+        releaseCapacityLease()
         teardown(syncMain: false)
         clearDisplayCriteriaAfrIfNeeded()
         engine?.deactivateAudioSessionIfNoActiveSlots()
@@ -1674,6 +1881,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     func teardown(syncMain: Bool = false) {
+        releaseCapacityLease()
         stateLock.lock()
         openGeneration &+= 1
         let closedAccount = openAccount
@@ -1715,13 +1923,74 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         applyEffectiveVolume()
     }
 
+    static func buildPendingMpvTrackHandoff(
+        generation: UInt64,
+        slotState: PlayerSlotState?,
+        selectedSubtitleOverride: String?,
+        audioRoleByTrackId: [String: String],
+        wasPaused: Bool
+    ) -> PendingMpvTrackHandoff {
+        let audioDescriptor: PendingMpvTrackDescriptor? = slotState?.audioTracks.first(where: { $0.isSelected }).map { track in
+            PendingMpvTrackDescriptor(
+                languageTag: track.language,
+                role: audioRoleByTrackId[track.trackId] ?? "",
+                title: track.rawLabel.isEmpty ? track.label : track.rawLabel,
+                channelCount: track.channelCount,
+                isForced: track.isForced,
+                isSdh: track.isHearingImpaired,
+                isExplicitOff: false
+            )
+        }
+        let subtitleDescriptor: PendingMpvTrackDescriptor?
+        if selectedSubtitleOverride == "no" {
+            subtitleDescriptor = PendingMpvTrackDescriptor(
+                languageTag: "",
+                role: "",
+                title: "",
+                channelCount: 0,
+                isForced: false,
+                isSdh: false,
+                isExplicitOff: true
+            )
+        } else if let selectedSub = slotState?.subtitleTracks.first(where: { $0.isSelected }) {
+            subtitleDescriptor = PendingMpvTrackDescriptor(
+                languageTag: selectedSub.language,
+                role: "",
+                title: selectedSub.rawLabel.isEmpty ? selectedSub.label : selectedSub.rawLabel,
+                channelCount: 0,
+                isForced: selectedSub.isForced,
+                isSdh: selectedSub.isHearingImpaired,
+                isExplicitOff: false
+            )
+        } else if let tracks = slotState?.subtitleTracks, !tracks.isEmpty {
+            subtitleDescriptor = PendingMpvTrackDescriptor(
+                languageTag: "",
+                role: "",
+                title: "",
+                channelCount: 0,
+                isForced: false,
+                isSdh: false,
+                isExplicitOff: true
+            )
+        } else {
+            subtitleDescriptor = nil
+        }
+        return PendingMpvTrackHandoff(
+            generation: generation,
+            audio: audioDescriptor,
+            subtitle: subtitleDescriptor,
+            wasPaused: wasPaused
+        )
+    }
+
     func handoffToMpvForAudioProcessing() {
         #if canImport(Libmpv) || canImport(MPVKit)
-        // Never tear down AVPlayer while Picture-in-Picture or AirPlay external playback is active.
+        // Never tear down AVPlayer while Picture-in-Picture or AirPlay external playback is active (U04).
         guard !isPictureInPictureActive(), currentAvPlayerRef()?.isExternalPlaybackActive != true else {
             return
         }
-        let snapshotPosMs = currentPositionMs()?.int64Value
+        let snapshotPosMs = confirmedPositionMs()?.int64Value ?? currentPositionMs()?.int64Value
+        let slotStateSnapshot = engine?.slotState(slotId: slotId)
         stateLock.lock()
         var mpvHandoff: (url: URL, headers: [String: String], config: SlotPlaybackConfig, gen: UInt64, resumeMs: Int64?)?
         if backend == .avPlayer,
@@ -1729,9 +1998,24 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
            !currentUrl.isEmpty,
            let url = URL(string: currentUrl),
            Self.isAllowedMediaURL(url) {
+            let roleSnapshot = avAudioRoleByTrackId
+            let subOverrideSnapshot = selectedSubtitleOverride
+            let wasPaused = (cfg.playWhenReady == false)
             openGeneration &+= 1
-            let resumeMs: Int64? = cfg.isLive ? nil : snapshotPosMs
-            mpvHandoff = (url: url, headers: currentHeaders, config: cfg, gen: openGeneration, resumeMs: resumeMs)
+            if openGeneration == 0 { openGeneration = 1 }
+            let nextGen = openGeneration
+            let handoffState = Self.buildPendingMpvTrackHandoff(
+                generation: nextGen,
+                slotState: slotStateSnapshot,
+                selectedSubtitleOverride: subOverrideSnapshot,
+                audioRoleByTrackId: roleSnapshot,
+                wasPaused: wasPaused
+            )
+            pendingTrackHandoff = handoffState
+            let updatedCfg = cfg.withPlayWhenReady(playWhenReady: !wasPaused)
+            currentConfig = updatedCfg
+            let resumeMs: Int64? = updatedCfg.isLive ? nil : snapshotPosMs
+            mpvHandoff = (url: url, headers: currentHeaders, config: updatedCfg, gen: nextGen, resumeMs: resumeMs)
         }
         stateLock.unlock()
         if let handoff = mpvHandoff {
@@ -1859,6 +2143,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let selection = trackId.flatMap { $0.isEmpty ? nil : $0 } ?? "no"
         if type == .audio { selectedAudioOverride = selection }
         if type == .text { selectedSubtitleOverride = selection }
+        // Manual user track choice supersedes any pending AVPlayer -> libmpv handoff.
+        pendingTrackHandoff = nil
         let activeBackend = backend
         let lifecycle = mpvLifecycle
         let generation = openGeneration
@@ -2025,21 +2311,110 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         )
     }
 
-    override func currentPositionMs() -> KotlinLong? {
+    override func confirmedPositionMs() -> KotlinLong? {
+        let slotStatus = engine?.slotState(slotId: slotId)?.status
         stateLock.lock()
         let activeBackend = backend
         let gen = openGeneration
         let playerRef = avPlayer
-        let lifecycle = mpvLifecycle
+        let hasPendingStart = (pendingAvStartPositionMs?.generation == gen)
+        let hasPendingSeek = (seekTracker.pendingSeekPositionMs(for: gen) != nil)
+        let trackerConfirmed = seekTracker.confirmedPositionMs(for: gen)
+        let isEnded = (slotStatus == .ended) || (mpvEndedGeneration == gen && gen != 0)
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
-            guard let player = playerRef else { return nil }
+            if hasPendingStart || hasPendingSeek || isEnded {
+                return trackerConfirmed.map { KotlinLong(value: $0) }
+            }
+            guard let player = playerRef else {
+                return trackerConfirmed.map { KotlinLong(value: $0) }
+            }
             let sec = CMTimeGetSeconds(player.currentTime())
-            guard sec.isFinite && sec >= 0 else { return nil }
-            return KotlinLong(value: Int64(sec * 1000.0))
+            guard sec.isFinite && sec >= 0 else {
+                return trackerConfirmed.map { KotlinLong(value: $0) }
+            }
+            let ms = Int64(sec * 1000.0)
+            stateLock.lock()
+            seekTracker.observeConfirmedTime(ms, generation: gen)
+            let updated = seekTracker.confirmedPositionMs(for: gen) ?? ms
+            stateLock.unlock()
+            return KotlinLong(value: updated)
         case .mpv:
-            return mpvTime("time-pos", lifecycle: lifecycle, generation: gen).map { KotlinLong(value: $0) }
+            return trackerConfirmed.map { KotlinLong(value: $0) }
+        case .none:
+            return nil
+        }
+    }
+
+    override func pendingSeekPositionMs() -> KotlinLong? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let gen = openGeneration
+        if let startPending = pendingAvStartPositionMs, startPending.generation == gen {
+            return KotlinLong(value: startPending.positionMs)
+        }
+        return seekTracker.pendingSeekPositionMs(for: gen).map { KotlinLong(value: $0) }
+    }
+
+    override func currentPositionMs() -> KotlinLong? {
+        if let pending = pendingSeekPositionMs() {
+            return pending
+        }
+        return confirmedPositionMs()
+    }
+
+    static func avSeekableRangeMs(currentTime: CMTime, seekableRanges: [NSValue]) -> SeekableRangeMs? {
+        var valid: [(start: Double, end: Double)] = []
+        valid.reserveCapacity(seekableRanges.count)
+        for value in seekableRanges {
+            let range = value.timeRangeValue
+            let start = CMTimeGetSeconds(range.start)
+            let dur = CMTimeGetSeconds(range.duration)
+            let end = start + dur
+            if start.isFinite && dur.isFinite && end.isFinite && start >= 0 && end > start {
+                valid.append((start, end))
+            }
+        }
+        guard !valid.isEmpty else { return nil }
+        let curSec = CMTimeGetSeconds(currentTime)
+        let chosen: (start: Double, end: Double)
+        if curSec.isFinite {
+            if let containing = valid.last(where: { curSec >= $0.start && curSec <= $0.end }) {
+                chosen = containing
+            } else if let nearby = valid.min(by: { a, b in
+                let da = curSec < a.start ? (a.start - curSec) : (curSec > a.end ? (curSec - a.end) : 0)
+                let db = curSec < b.start ? (b.start - curSec) : (curSec > b.end ? (curSec - b.end) : 0)
+                return da < db
+            }) {
+                let dist = curSec < nearby.start ? (nearby.start - curSec) : (curSec > nearby.end ? (curSec - nearby.end) : 0)
+                chosen = dist <= 2.0 ? nearby : (valid.max(by: { $0.end < $1.end }) ?? valid[valid.count - 1])
+            } else {
+                chosen = valid.max(by: { $0.end < $1.end }) ?? valid[valid.count - 1]
+            }
+        } else {
+            chosen = valid.max(by: { $0.end < $1.end }) ?? valid[valid.count - 1]
+        }
+        return SeekableRangeMs(startMs: Int64(chosen.start * 1000.0), endMs: Int64(chosen.end * 1000.0))
+    }
+
+    override func seekableRangeMs() -> SeekableRangeMs? {
+        stateLock.lock()
+        let activeBackend = backend
+        let playerRef = avPlayer
+        let mpvRange = cachedMpvSeekableRangeSec
+        stateLock.unlock()
+        switch activeBackend {
+        case .avPlayer:
+            guard let item = playerRef?.currentItem else { return nil }
+            return Self.avSeekableRangeMs(currentTime: item.currentTime(), seekableRanges: item.seekableTimeRanges)
+        case .mpv:
+            guard let mpvRange,
+                  mpvRange.start.isFinite, mpvRange.end.isFinite,
+                  mpvRange.start >= 0, mpvRange.end > mpvRange.start else {
+                return nil
+            }
+            return SeekableRangeMs(startMs: Int64(mpvRange.start * 1000.0), endMs: Int64(mpvRange.end * 1000.0))
         case .none:
             return nil
         }
@@ -2077,13 +2452,22 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     func rememberMpvTime(_ property: String, _ milliseconds: Int64, generation: UInt64) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if openGeneration == generation { lastMpvTimes[property] = milliseconds }
+        guard openGeneration == generation else { return }
+        if property == "time-pos" {
+            // P06: Ignore pre-seek time-pos samples while a seek awaits PLAYBACK_RESTART or after EOF.
+            guard mpvEndedGeneration != generation, seekTracker.pendingSeekPositionMs(for: generation) == nil else {
+                return
+            }
+            seekTracker.observeConfirmedTime(milliseconds, generation: generation)
+        }
+        lastMpvTimes[property] = milliseconds
     }
 
     func updateCachedMpvDiagnostics(
         _ snapshot: MpvCachedDiagnostics,
         liveBehindMs: Int64?,
         seekableEndSec: Double? = nil,
+        seekableRangeSec: (start: Double, end: Double)? = nil,
         generation: UInt64
     ) {
         stateLock.lock()
@@ -2093,6 +2477,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             cachedMpvLiveBehindMs = liveBehindMs
             if let seekableEndSec, seekableEndSec.isFinite, seekableEndSec > 0 {
                 cachedMpvSeekableEndSec = seekableEndSec
+            }
+            if let seekableRangeSec,
+               seekableRangeSec.start.isFinite, seekableRangeSec.end.isFinite,
+               seekableRangeSec.start >= 0, seekableRangeSec.end > seekableRangeSec.start {
+                cachedMpvSeekableRangeSec = seekableRangeSec
             }
         }
     }
@@ -2165,7 +2554,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         case .avPlayer:
             guard let item = playerRef?.currentItem else { return false }
             if let target = Self.liveEdgeTarget(range: item.seekableTimeRanges.last?.timeRangeValue) {
-                seekAvPlayer(to: target, generation: generation)
+                let targetMs = Int64(max(0.0, CMTimeGetSeconds(target)) * 1000.0)
+                seekAvPlayer(to: target, targetMs: targetMs, generation: generation)
                 return true
             }
             if let dur = durationMs()?.int64Value, dur > 0 {
@@ -2217,7 +2607,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func markAudioExtensionRetryAttempted() { engine?.markSlotAudioExtensionRetryAttempted(slotId: slotId) }
     override func markCodecRetryAttempted() { engine?.markSlotCodecRetryAttempted(slotId: slotId) }
     override func markJellyfinTranscodeFallbackAttempted() { engine?.markSlotJellyfinTranscodeFallbackAttempted(slotId: slotId) }
-    override func ownsCapacityLease() -> Bool { true }
+    // T05: Inherit real live ownsCapacityLease() from ApplePlayerSlotHandleBase (do NOT override to true).
 
 
     // MARK: - Backend Selection & Setup
@@ -2355,6 +2745,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let statusObsToInvalidate = statusObserver
         statusObserver = nil
         pendingAvStartPositionMs = nil
+        cachedMpvSeekableRangeSec = nil
+        cachedMpvSeekableEndSec = nil
+        cachedMpvLiveBehindMs = nil
+        seekTracker.cancelSeek(generation: openGeneration, sequence: nil)
         let presentationSizeObsToInvalidate = presentationSizeObserver
         presentationSizeObserver = nil
         let tracksObsToInvalidate = tracksObserver

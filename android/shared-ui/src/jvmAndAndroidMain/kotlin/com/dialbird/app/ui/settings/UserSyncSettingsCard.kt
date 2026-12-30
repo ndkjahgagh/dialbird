@@ -1,9 +1,13 @@
 package com.dialbird.app.ui.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -15,6 +19,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -25,15 +30,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dialbird.app.OutboxSyncStatus
+import com.dialbird.app.PersonalizationHealthState
 import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
@@ -42,12 +51,15 @@ import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
@@ -110,6 +122,12 @@ internal fun UserSyncSettingsCard(
     onClearSync: () -> Unit,
     scope: kotlinx.coroutines.CoroutineScope = rememberCoroutineScope(),
     drafts: UserSyncDrafts = rememberUserSyncDrafts(syncConfig),
+    personalizationHealth: PersonalizationHealthState = PersonalizationHealthState(),
+    outboxSyncStatus: OutboxSyncStatus = OutboxSyncStatus(),
+    onRepairPersonalization: ((watchlist: Boolean, followed: Boolean, keepRecoverableBase: Boolean) -> Unit)? = null,
+    onResolveOutboxUseLocal: ((PlexOfflineProgressOutboxEntity) -> Unit)? = null,
+    onResolveOutboxUseServer: ((PlexOfflineProgressOutboxEntity) -> Unit)? = null,
+    onRetryBlockedOutbox: ((PlexOfflineProgressOutboxEntity) -> Unit)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -121,6 +139,7 @@ internal fun UserSyncSettingsCard(
     var pendingBusyFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var isSaving by drafts.isSaving
     var confirmClearSync by remember { mutableStateOf(false) }
+    var confirmResetPersonalization by remember { mutableStateOf(false) }
     var selectedBackend by drafts.selectedBackend
     var webDavUrl by drafts.webDavUrl
     var webDavUser by drafts.webDavUser
@@ -161,6 +180,90 @@ internal fun UserSyncSettingsCard(
             color = DialbirdTextMuted,
             fontSize = 12.sp,
         )
+        if (personalizationHealth.hasDamage) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SettingsInsetShape)
+                    .background(DialbirdRose.copy(alpha = 0.12f))
+                    .border(1.dp, DialbirdRose.copy(alpha = 0.65f), SettingsInsetShape)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.settings_personalization_damaged_title),
+                    color = DialbirdRose,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                )
+                if (personalizationHealth.watchlistDamaged) {
+                    Text(
+                        text = stringResource(
+                            Res.string.settings_personalization_watchlist_damaged,
+                            personalizationHealth.watchlistRecoverableCount,
+                        ),
+                        color = DialbirdWhite,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (personalizationHealth.followedDamaged) {
+                    Text(
+                        text = stringResource(
+                            Res.string.settings_personalization_followed_damaged,
+                            personalizationHealth.followedRecoverableCount,
+                        ),
+                        color = DialbirdWhite,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (onRepairPersonalization != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.settings_personalization_keep_recoverable_btn),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            onClick = {
+                                onRepairPersonalization(
+                                    personalizationHealth.watchlistDamaged,
+                                    personalizationHealth.followedDamaged,
+                                    true,
+                                )
+                            },
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.settings_personalization_reset_list_btn),
+                            accentTint = DialbirdRose,
+                            onClick = { confirmResetPersonalization = true },
+                        )
+                    }
+                }
+            }
+        }
+        if (confirmResetPersonalization && onRepairPersonalization != null) {
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.settings_personalization_reset_list_btn),
+                body = stringResource(Res.string.settings_personalization_reset_confirm_body),
+                confirmLabel = stringResource(Res.string.settings_personalization_reset_list_btn),
+                cancelLabel = stringResource(Res.string.common_cancel),
+                destructive = true,
+                onConfirm = {
+                    confirmResetPersonalization = false
+                    onRepairPersonalization(
+                        personalizationHealth.watchlistDamaged,
+                        personalizationHealth.followedDamaged,
+                        false,
+                    )
+                },
+                onDismiss = { confirmResetPersonalization = false },
+            )
+        }
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.UserSync],
             modifier = Modifier.settingTargetAnchor(SettingTarget.UserSync),
@@ -509,6 +612,141 @@ internal fun UserSyncSettingsCard(
                 fontSize = 12.sp,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
+        }
+        if (outboxSyncStatus.hasUnresolved || outboxSyncStatus.pendingCount > 0) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SettingsInsetShape)
+                    .background(DialbirdObsidian)
+                    .border(
+                        1.dp,
+                        if (outboxSyncStatus.hasUnresolved) DialbirdGold.copy(alpha = 0.65f) else DialbirdBorderSubtle,
+                        SettingsInsetShape,
+                    )
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.settings_outbox_title),
+                    color = DialbirdAccentText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    text = stringResource(
+                        Res.string.settings_outbox_counts,
+                        outboxSyncStatus.pendingCount,
+                        outboxSyncStatus.conflictCount,
+                        outboxSyncStatus.blockedCount,
+                    ),
+                    color = DialbirdWhite,
+                    style = TabularTextStyle,
+                    fontSize = 12.sp,
+                )
+                val watchedLabel = stringResource(Res.string.vod_watched)
+                val unwatchedLabel = stringResource(Res.string.settings_outbox_unwatched)
+                outboxSyncStatus.conflicts.forEach { entry ->
+                    val localDesc = when {
+                        entry.markedWatched -> watchedLabel
+                        entry.positionMs > 0L -> LocaleFormatters.formatDuration(entry.positionMs, isRtl)
+                        else -> unwatchedLabel
+                    }
+                    val remoteDesc = when {
+                        entry.conflictRemoteWatched -> watchedLabel
+                        entry.conflictRemotePositionMs > 0L -> LocaleFormatters.formatDuration(entry.conflictRemotePositionMs, isRtl)
+                        else -> unwatchedLabel
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SettingsInsetShape)
+                            .background(DialbirdGold.copy(alpha = 0.10f))
+                            .border(1.dp, DialbirdGold.copy(alpha = 0.45f), SettingsInsetShape)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = entry.ratingKey,
+                            color = DialbirdWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(Res.string.settings_outbox_conflict_compare, localDesc, remoteDesc),
+                            color = DialbirdTextMuted,
+                            style = TabularTextStyle,
+                            fontSize = 12.sp,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (onResolveOutboxUseLocal != null) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.settings_outbox_use_local_btn),
+                                    selected = true,
+                                    accentTint = DialbirdGold,
+                                    onClick = { onResolveOutboxUseLocal(entry) },
+                                )
+                            }
+                            if (onResolveOutboxUseServer != null) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.settings_outbox_use_server_btn),
+                                    accentTint = DialbirdAccentText,
+                                    onClick = { onResolveOutboxUseServer(entry) },
+                                )
+                            }
+                        }
+                    }
+                }
+                outboxSyncStatus.blocked.forEach { entry ->
+                    val statusSuffix = if (entry.lastHttpStatus > 0) " (HTTP ${entry.lastHttpStatus})" else ""
+                    val opLabel = entry.failedOperation.ifBlank { entry.syncState }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SettingsInsetShape)
+                            .background(DialbirdRose.copy(alpha = 0.10f))
+                            .border(1.dp, DialbirdRose.copy(alpha = 0.45f), SettingsInsetShape)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = entry.ratingKey,
+                            color = DialbirdWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(Res.string.settings_outbox_blocked_detail, opLabel, statusSuffix),
+                            color = DialbirdRose,
+                            fontSize = 12.sp,
+                        )
+                        if (entry.lastError.isNotBlank()) {
+                            Text(
+                                text = entry.lastError,
+                                color = DialbirdTextMuted,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (onRetryBlockedOutbox != null) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_retry),
+                                accentTint = DialbirdGold,
+                                onClick = { onRetryBlockedOutbox(entry) },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

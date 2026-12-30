@@ -28,6 +28,9 @@ struct AppleShellSlice: Equatable {
     let activeScoreAlert: LiveScoreAlert?
     let simpleTvMode: Bool
     let isSyncing: Bool
+    let pendingPlexOfflineAlternatePrompt: PlexOfflineAlternatePrompt?
+    let backgroundPipEndedRevision: Int32
+    let waitingForPreviousTuner: Bool
 
     init(state st: MainUiState) {
         self.themeMode = st.themeMode
@@ -53,6 +56,9 @@ struct AppleShellSlice: Equatable {
         self.activeScoreAlert = st.activeScoreAlert
         self.simpleTvMode = st.simpleTvMode
         self.isSyncing = st.isSyncing
+        self.pendingPlexOfflineAlternatePrompt = st.pendingPlexOfflineAlternatePrompt
+        self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
+        self.waitingForPreviousTuner = st.waitingForPreviousTuner
     }
 }
 
@@ -107,6 +113,8 @@ struct AppleCatalogSlice: Equatable {
     let lastReturnedChannelId: String?
     let lastReturnedProgramStartSec: Int64?
     let downloadIds: Set<String>
+    let unifiedWorkCopyGroups: [UnifiedWorkCopyGroup]
+    let heldGuideSourceIds: [String]
 
     init(state st: MainUiState) {
         self.catalogRevision = st.catalogRevision
@@ -158,6 +166,11 @@ struct AppleCatalogSlice: Equatable {
         self.lastReturnedChannelId = st.lastReturnedChannelId
         self.lastReturnedProgramStartSec = st.lastReturnedProgramStartSec?.int64Value
         self.downloadIds = Set(st.vodDownloads.lazy.map(\.downloadId))
+        self.unifiedWorkCopyGroups = st.unifiedWorkCopyGroups
+        self.heldGuideSourceIds = st.guideHealthBySource
+            .filter { $0.value.hasHeldGuideFeed }
+            .map(\.key)
+            .sorted()
     }
 }
 
@@ -205,6 +218,8 @@ struct ApplePlayerSlice: Equatable {
     let iptvLiveEnabled: Bool
     let commercialSkipMode: CommercialSkipMode
     let commercialJumpSec: Int32
+    let backgroundPipEndedRevision: Int32
+    let waitingForPreviousTuner: Bool
 
     init(state st: MainUiState) {
         self.singlePlayer = st.singlePlayer
@@ -241,6 +256,8 @@ struct ApplePlayerSlice: Equatable {
         self.iptvLiveEnabled = st.enabledModules.iptvLive
         self.commercialSkipMode = st.commercialSkipMode
         self.commercialJumpSec = st.commercialJumpSec
+        self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
+        self.waitingForPreviousTuner = st.waitingForPreviousTuner
     }
 }
 
@@ -425,6 +442,11 @@ struct AppleSettingsSlice: Equatable {
     let parentalIdleRelockMinutes: Int32
     let biometricParentalEnabled: Bool
     let appLanguageTag: String
+    let personalizationHealth: PersonalizationHealthState
+    let outboxSyncStatus: OutboxSyncStatus
+    let heldGuideSourceIds: [String]
+    let pendingDispatcharrBookings: [DispatcharrPendingBookingEntity]
+    let autoDvrRuleExplanations: [AutoDvrRuleExplanation]
 
     init(state st: MainUiState) {
         self.activeProfile = st.activeProfile
@@ -525,6 +547,53 @@ struct AppleSettingsSlice: Equatable {
         self.parentalIdleRelockMinutes = st.parentalIdleRelockMinutes
         self.biometricParentalEnabled = st.biometricParentalEnabled
         self.appLanguageTag = st.appLanguageTag
+        self.personalizationHealth = st.personalizationHealth
+        self.outboxSyncStatus = st.outboxSyncStatus
+        self.heldGuideSourceIds = st.guideHealthBySource
+            .filter { $0.value.hasHeldGuideFeed }
+            .map(\.key)
+            .sorted()
+        self.pendingDispatcharrBookings = st.pendingDispatcharrBookings
+        self.autoDvrRuleExplanations = st.autoDvrRuleExplanations
+    }
+}
+
+struct AppleLocalMediaSlice: Equatable {
+    let localMedia: LocalMediaUiState
+    let activeProfileId: String
+    let isMutationRestricted: Bool
+    let useDeviceLocalTimezone: Bool
+    let manualTimezoneId: String
+    let use24HourTime: Bool
+
+    var roots: [LocalMediaRootEntity] { localMedia.roots }
+    var editions: [LocalMediaEditionWithDetails] { localMedia.editions }
+    var activeScan: LocalMediaScanProgress? { localMedia.activeScan }
+    var lastCompletedScan: LocalMediaScanProgress? { localMedia.lastCompletedScan }
+    var supportsFolderPicker: Bool { localMedia.supportsFolderPicker }
+    var supportsSingleFilePicker: Bool { localMedia.supportsSingleFilePicker }
+    var statusMessage: String? { localMedia.statusMessage }
+    var errorMessage: String? { localMedia.errorMessage }
+
+    init(state st: MainUiState) {
+        self.localMedia = st.localMedia
+        self.activeProfileId = st.activeProfile.id
+        self.isMutationRestricted = st.isMutationRestricted
+        self.useDeviceLocalTimezone = st.useDeviceLocalTimezone
+        self.manualTimezoneId = st.manualTimezoneId
+        self.use24HourTime = st.use24HourTime
+    }
+}
+
+struct ApplePlaybackDiagnosticsSlice: Equatable {
+    let routeSummary: PlaybackRouteSummary?
+    let viewerExplanation: String
+    let recoveryEvents: [PlaybackRecoveryEvent]
+
+    init(state: PlaybackDiagnosticsUiState = PlaybackDiagnosticsUiState(routeSummary: nil, viewerExplanation: "", recoveryEvents: [])) {
+        self.routeSummary = state.routeSummary
+        self.viewerExplanation = state.viewerExplanation
+        self.recoveryEvents = state.recoveryEvents
     }
 }
 
@@ -538,7 +607,8 @@ extension EnabledAppModules {
         iptvVod: Bool? = nil,
         plex: Bool? = nil,
         jellyfin: Bool? = nil,
-        pinPlexRail: Bool? = nil
+        pinPlexRail: Bool? = nil,
+        localMedia: Bool? = nil
     ) -> EnabledAppModules {
         EnabledAppModules(
             iptvLive: iptvLive ?? self.iptvLive,
@@ -547,7 +617,8 @@ extension EnabledAppModules {
             iptvVod: iptvVod ?? self.iptvVod,
             plex: plex ?? self.plex,
             jellyfin: jellyfin ?? self.jellyfin,
-            pinPlexRail: pinPlexRail ?? self.pinPlexRail
+            pinPlexRail: pinPlexRail ?? self.pinPlexRail,
+            localMedia: localMedia ?? self.localMedia
         )
     }
 }

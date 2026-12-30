@@ -215,12 +215,14 @@ extension PlayerOverlayView {
                 if sp.isIptvVodPlayback && !st.isMutationRestricted {
                     Section(model.loc("vod_offline_downloads_title")) {
                         Button(model.loc("vod_download_btn")) {
-                            _ = model.store.downloadActiveIptvVodItem()
+                            _ = model.downloadActiveIptvVodItem()
                             panel = nil
                         }
                         .buttonStyle(.bordered)
                     }
                 }
+
+                playbackDiagnosticsSection()
 
                 if sp.isPlexPlayback {
                     let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget
@@ -289,7 +291,8 @@ extension PlayerOverlayView {
                                     _ = await model.persistSelectedPartStreams(
                                         partId: part.id,
                                         audioStreamId: matched.id,
-                                        subtitleStreamId: nil
+                                        subtitleStreamId: nil,
+                                        allParts: false
                                     )
                                 }
                             }
@@ -313,7 +316,8 @@ extension PlayerOverlayView {
                                 _ = await model.persistSelectedPartStreams(
                                     partId: part.id,
                                     audioStreamId: nil,
-                                    subtitleStreamId: 0
+                                    subtitleStreamId: 0,
+                                    allParts: false
                                 )
                             }
                         }
@@ -341,7 +345,8 @@ extension PlayerOverlayView {
                                     _ = await model.persistSelectedPartStreams(
                                         partId: part.id,
                                         audioStreamId: nil,
-                                        subtitleStreamId: matched.id
+                                        subtitleStreamId: matched.id,
+                                        allParts: false
                                     )
                                 }
                             }
@@ -552,6 +557,69 @@ extension PlayerOverlayView {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(model.loc("common_done")) { model.dismissCatchupDiagnostics() }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func playbackDiagnosticsSection() -> some View {
+        let diag = model.playbackDiagnosticsSlice
+        let route = diag.routeSummary
+        let hasDetails = !diag.viewerExplanation.isEmpty
+            || route != nil
+            || !diag.recoveryEvents.isEmpty
+        if hasDetails {
+            Section(model.loc("player_diag_section_title")) {
+                if !diag.viewerExplanation.isEmpty {
+                    Text(diag.viewerExplanation)
+                        .font(DialbirdTheme.font(12, weight: .semibold))
+                }
+                if let route {
+                    diagnosticRow(model.loc("player_diag_route_tier"), value: route.routeTier.name)
+                    if !route.requestedMethod.isEmpty || !route.confirmedMethod.isEmpty {
+                        let methodText = route.requestedMethod.isEmpty
+                            ? route.confirmedMethod
+                            : (route.confirmedMethod.isEmpty || route.confirmedMethod == route.requestedMethod
+                                ? route.requestedMethod
+                                : "\(route.requestedMethod) → \(route.confirmedMethod)")
+                        diagnosticRow(model.loc("player_diag_method"), value: methodText)
+                    }
+                    if !route.confirmedVideoCodec.isEmpty || !route.confirmedAudioCodec.isEmpty {
+                        let codecs = [route.confirmedVideoCodec, route.confirmedAudioCodec]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · ")
+                        diagnosticRow(model.loc("player_diag_codecs"), value: codecs)
+                    }
+                    if !route.conversionReason.isEmpty {
+                        Text(route.conversionReason)
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !route.unavailableSubtitleNote.isEmpty {
+                        Text(route.unavailableSubtitleNote)
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !diag.recoveryEvents.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.loc("player_diag_recovery_events"))
+                            .font(DialbirdTheme.font(12, weight: .semibold))
+                        ForEach(Array(diag.recoveryEvents.suffix(5).enumerated()), id: \.offset) { _, ev in
+                            let countTag = ev.repeatCount > 1 ? " ×\(ev.repeatCount)" : ""
+                            let detailTag = ev.detailCode.isEmpty ? "" : " (\(ev.detailCode))"
+                            Text("• \(ev.action.name)\(countTag)\(detailTag)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                #if !os(tvOS)
+                Button(model.loc("player_copy_playback_details")) {
+                    model.copyRedactedDiagnosticsToClipboard()
+                }
+                .buttonStyle(.bordered)
+                #endif
             }
         }
     }

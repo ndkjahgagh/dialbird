@@ -33,6 +33,21 @@ struct CompanionWindowTrimPayload: Codable, Equatable, Sendable {
     var postPaddingMinutes: Int
 }
 
+/// D04: Structured companion segment entry returned by newer LAN DVR Companion servers.
+struct CompanionSegmentItem: Codable, Equatable, Sendable {
+    var index: Int
+    var kind: String
+    var available: Bool
+    var bytes: Int64? = nil
+}
+
+/// D04: Explicit probe outcome distinguishing HTTP 404 (confirmed absent) from HTTP 502/503 or transport errors.
+enum CompanionPartProbeResult: Equatable, Sendable {
+    case available
+    case notFound
+    case transientUnavailable(httpStatus: Int?)
+}
+
 struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var channelId: String
@@ -59,6 +74,9 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var adMarkersJson: String? = nil
     /// Guide rating of the recorded window (nil from older companions).
     var contentRating: String? = nil
+    /// D04: Authoritative segment list and manifest revision from Companion (nil from older companions).
+    var segments: [CompanionSegmentItem]? = nil
+    var manifestRevision: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -83,6 +101,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         case partCount
         case adMarkersJson
         case contentRating
+        case segments
+        case manifestRevision
     }
 
     init(
@@ -107,7 +127,9 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         failoverCount: Int? = nil,
         partCount: Int? = nil,
         adMarkersJson: String? = nil,
-        contentRating: String? = nil
+        contentRating: String? = nil,
+        segments: [CompanionSegmentItem]? = nil,
+        manifestRevision: Int64? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -131,6 +153,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         self.partCount = partCount
         self.adMarkersJson = adMarkersJson
         self.contentRating = contentRating
+        self.segments = segments
+        self.manifestRevision = manifestRevision
     }
 
     init(from decoder: Decoder) throws {
@@ -157,6 +181,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         partCount = try c.decodeIfPresent(Int.self, forKey: .partCount)
         adMarkersJson = try c.decodeIfPresent(String.self, forKey: .adMarkersJson)
         contentRating = try c.decodeIfPresent(String.self, forKey: .contentRating)
+        segments = try c.decodeIfPresent([CompanionSegmentItem].self, forKey: .segments)
+        manifestRevision = try c.decodeIfPresent(Int64.self, forKey: .manifestRevision)
     }
 }
 
@@ -680,17 +706,19 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)/cancel", method: "POST")
     }
 
-    /// Probes whether a specific Companion recording part index exists (`200`/`206` -> `true`, `404` -> `false`,
-    /// unreachable/network failure -> `nil`) using a short bounded `HEAD` request.
-    func probeRecordingPartExists(
+    /// D04: Probes a Companion recording part index distinguishing HTTP 404 (confirmed absent)
+    /// from HTTP 502/503 / transient NAS or network outages so part 0 is never silently dropped.
+    func probeRecordingPartStatus(
         id: String,
         partIndex: Int,
         expectedServer: CompanionServerRecord? = nil
-    ) async -> Bool? {
+    ) async -> CompanionPartProbeResult {
         guard partIndex >= 0,
               let server = currentServer,
               expectedServer == nil || expectedServer == server,
-              let encId = Self.encodedPathId(id) else { return nil }
+              let encId = Self.encodedPathId(id) else {
+            return .transientUnavailable(httpStatus: nil)
+        }
         do {
             _ = try await authorizedRequest(
                 server: server,
@@ -698,13 +726,30 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
                 method: "HEAD",
                 resourceTimeout: 2.0
             )
-            return true
+            return .available
         } catch {
             let ns = error as NSError
-            if ns.domain == "LanCompanion" && ns.code == 404 {
-                return false
+            if ns.domain == "LanCompanion" {
+                if ns.code == 404 {
+                    return .notFound
+                }
+                return .transientUnavailable(httpStatus: ns.code)
             }
-            return nil
+            return .transientUnavailable(httpStatus: nil)
+        }
+    }
+
+    /// Probes whether a specific Companion recording part index exists (`200`/`206` -> `true`, `404` -> `false`,
+    /// unreachable/network/502/503 failure -> `nil`) using a short bounded `HEAD` request.
+    func probeRecordingPartExists(
+        id: String,
+        partIndex: Int,
+        expectedServer: CompanionServerRecord? = nil
+    ) async -> Bool? {
+        switch await probeRecordingPartStatus(id: id, partIndex: partIndex, expectedServer: expectedServer) {
+        case .available: return true
+        case .notFound: return false
+        case .transientUnavailable: return nil
         }
     }
 

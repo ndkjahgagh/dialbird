@@ -320,11 +320,26 @@ internal fun PlayerBottomOsdBar(
             ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        val showTvFocusableTimeline by remember(state.isTvDevice, sp.isLiveStream, state.liveTimeshiftSec, sp.isSeekable, progressState) {
+        val showTvFocusableTimeline by remember(
+            state.isTvDevice,
+            state.cast.isConnected,
+            state.cast.allowsCastSeeking,
+            sp.isLiveStream,
+            state.liveTimeshiftSec,
+            sp.isSeekable,
+            progressState,
+        ) {
             derivedStateOf {
-                state.isTvDevice && (
-                    (!sp.isLiveStream && sp.isSeekable && progressState.durationMs > 0L) ||
-                        (sp.isLiveStream && state.liveTimeshiftSec > 0 && sp.isSeekable)
+                val canSeek = canSeekInPlayer(
+                    isLiveStream = sp.isLiveStream,
+                    isSeekable = sp.isSeekable,
+                    liveTimeshiftSec = state.liveTimeshiftSec,
+                    isCastConnected = state.cast.isConnected,
+                    allowsCastSeeking = state.cast.allowsCastSeeking,
+                )
+                state.isTvDevice && canSeek && !state.cast.isConnected && (
+                    (!sp.isLiveStream && progressState.durationMs > 0L) ||
+                        (sp.isLiveStream && state.liveTimeshiftSec > 0)
                     )
             }
         }
@@ -357,6 +372,8 @@ internal fun PlayerBottomOsdBar(
             coalescedSeekTargetMs = coalescedSeekTargetMs,
             onCoalescedSeekStep = onCoalescedSeekStep,
             onCoalescedSeekFlush = onCoalescedSeekFlush,
+            isCastConnected = state.cast.isConnected,
+            allowsCastSeeking = state.cast.allowsCastSeeking,
         )
 
         // Keep frequent transport actions together and reveal secondary controls on demand.
@@ -385,7 +402,14 @@ internal fun PlayerBottomOsdBar(
                     },
                 )
 
-                if (canSeekInPlayer(sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec)) {
+                if (canSeekInPlayer(
+                        isLiveStream = sp.isLiveStream,
+                        isSeekable = sp.isSeekable,
+                        liveTimeshiftSec = state.liveTimeshiftSec,
+                        isCastConnected = state.cast.isConnected,
+                        allowsCastSeeking = state.cast.allowsCastSeeking,
+                    )
+                ) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             DialbirdActionPill(label = seekMinus15Label) {
