@@ -26,6 +26,7 @@ import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.player.ExternalPlayerLauncher
 import com.dialbird.app.player.MediaPlaybackService
+import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.recording.RecordingStorage
 import com.dialbird.app.reminder.ReminderAlarmReceiver
@@ -143,8 +144,14 @@ internal class DeepLinkAndSearchRouter(
         set(value) { viewModelProvider().pendingExternalPlayerTarget = value }
     private var pendingVoiceSearchCallback: ((String) -> Unit)? = null
     private var pendingDvrFolderCallback: ((String?) -> Unit)? = null
+    private var pendingLocalMediaFolderCallback: ((String?) -> Unit)? = null
+    private var pendingLocalMediaFileCallback: ((String?) -> Unit)? = null
     private var voiceSearchPendingAcrossRestart: Boolean = false
     private var dvrPickerPendingAcrossRestart: Boolean = false
+    private var localMediaFolderPickerPendingAcrossRestart: Boolean = false
+    private var localMediaFilePickerPendingAcrossRestart: Boolean = false
+    internal var lastReminderDeepLinkTriggerEpochSec: Long? = null
+        private set
 
     private val externalPlayerActivityLauncher: ActivityResultLauncher<Intent> =
         activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -202,6 +209,35 @@ internal class DeepLinkAndSearchRouter(
             }
         }
 
+    // G01: Strictly read-only SAF pickers for Local Media (completely separate from writable DVR SAF).
+    private val localMediaFolderPickerLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = pendingLocalMediaFolderCallback
+            pendingLocalMediaFolderCallback = null
+            localMediaFolderPickerPendingAcrossRestart = false
+            val treeUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+            if (treeUri != null) {
+                val persisted = MpvStreamSecurity.takeReadOnlySafPermission(activity, treeUri)
+                callback?.invoke(if (persisted) treeUri.toString() else null)
+            } else {
+                callback?.invoke(null)
+            }
+        }
+
+    private val localMediaFilePickerLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = pendingLocalMediaFileCallback
+            pendingLocalMediaFileCallback = null
+            localMediaFilePickerPendingAcrossRestart = false
+            val fileUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+            if (fileUri != null) {
+                val persisted = MpvStreamSecurity.takeReadOnlySafPermission(activity, fileUri)
+                callback?.invoke(if (persisted) fileUri.toString() else null)
+            } else {
+                callback?.invoke(null)
+            }
+        }
+
     fun restoreInstanceState(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) return
         if (pendingExternalPlayerTarget == null) {
@@ -210,6 +246,10 @@ internal class DeepLinkAndSearchRouter(
         }
         voiceSearchPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_VOICE_SEARCH, false)
         dvrPickerPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_DVR_PICKER, false)
+        localMediaFolderPickerPendingAcrossRestart =
+            savedInstanceState.getBoolean(KEY_PENDING_LOCAL_MEDIA_FOLDER_PICKER, false)
+        localMediaFilePickerPendingAcrossRestart =
+            savedInstanceState.getBoolean(KEY_PENDING_LOCAL_MEDIA_FILE_PICKER, false)
     }
 
     fun saveInstanceState(outState: Bundle) {
@@ -218,6 +258,8 @@ internal class DeepLinkAndSearchRouter(
         }
         outState.putBoolean(KEY_PENDING_VOICE_SEARCH, voiceSearchPendingAcrossRestart)
         outState.putBoolean(KEY_PENDING_DVR_PICKER, dvrPickerPendingAcrossRestart)
+        outState.putBoolean(KEY_PENDING_LOCAL_MEDIA_FOLDER_PICKER, localMediaFolderPickerPendingAcrossRestart)
+        outState.putBoolean(KEY_PENDING_LOCAL_MEDIA_FILE_PICKER, localMediaFilePickerPendingAcrossRestart)
     }
 
     fun observeExternalPlayerLaunchEvents() {
@@ -322,6 +364,47 @@ internal class DeepLinkAndSearchRouter(
         }
     }
 
+    /** G01: Opens a strictly read-only SAF tree picker for Local Media folders (no write grant). */
+    fun launchLocalMediaFolderPicker(onResult: (String?) -> Unit = {}) {
+        val intent = buildReadOnlyLocalMediaTreeIntent()
+        pendingLocalMediaFolderCallback = onResult
+        localMediaFolderPickerPendingAcrossRestart = true
+        try {
+            localMediaFolderPickerLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingLocalMediaFolderCallback = null
+            localMediaFolderPickerPendingAcrossRestart = false
+            viewModelProvider().showToast(activity.getString(R.string.err_folder_picker_unavailable))
+            onResult(null)
+        }
+    }
+
+    /** G01: Opens a strictly read-only SAF single-file picker for Local Media files (no sibling or write grant). */
+    fun launchLocalMediaFilePicker(onResult: (String?) -> Unit = {}) {
+        val intent = buildReadOnlyLocalMediaFileIntent()
+        pendingLocalMediaFileCallback = onResult
+        localMediaFilePickerPendingAcrossRestart = true
+        try {
+            localMediaFilePickerLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingLocalMediaFileCallback = null
+            localMediaFilePickerPendingAcrossRestart = false
+            viewModelProvider().showToast(activity.getString(R.string.err_folder_picker_unavailable))
+            onResult(null)
+        }
+    }
+
+    internal fun dispatchReminderDeepLink(vm: MainViewModel, parsed: ParsedReminderDeepLink) {
+        lastReminderDeepLinkTriggerEpochSec = parsed.expectedTriggerEpochSec
+        // Wave 2B adds optional expectedTriggerEpochSec to DialbirdStore.handleReminderDeepLink;
+        // parsed.expectedTriggerEpochSec is captured here for 1-line wiring once Wave 2A lands.
+        vm.handleReminderDeepLink(
+            reminderId = parsed.reminderId,
+            channelId = parsed.channelId,
+            gameId = parsed.gameId,
+        )
+    }
+
     fun handleIncomingIntent(intent: Intent?, isNewIntent: Boolean) {
         if (intent == null) return
         val vm = viewModelProvider()
@@ -346,15 +429,9 @@ internal class DeepLinkAndSearchRouter(
                 ReminderAlarmReceiver.ACTION_WATCH_REMINDER -> {
                     val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
                     if (!ReminderAlarmReceiver.verifyInternalIntentToken(activity, tok)) return
-                    val reminderId = ReminderAlarmReceiver.extractReminderIdFromIntent(intent).orEmpty()
-                    val channelId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID).orEmpty()
-                    val gameId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID).orEmpty()
+                    val parsed = parseReminderDeepLinkIntent(intent) ?: return
                     cancelPendingSearch()
-                    vm.handleReminderDeepLink(
-                        reminderId = reminderId,
-                        channelId = channelId,
-                        gameId = gameId,
-                    )
+                    dispatchReminderDeepLink(vm, parsed)
                     return
                 }
                 MediaPlaybackService.ACTION_OPEN_PLAYER -> {
@@ -618,10 +695,88 @@ internal class DeepLinkAndSearchRouter(
         }
     }
 
+    internal data class ParsedReminderDeepLink(
+        val reminderId: String,
+        val channelId: String,
+        val gameId: String,
+        val expectedTriggerEpochSec: Long?,
+    )
+
     companion object {
         private const val KEY_EXTERNAL_HANDOFF = "dialbird_external_handoff"
         private const val KEY_PENDING_VOICE_SEARCH = "dialbird_pending_voice_search"
         private const val KEY_PENDING_DVR_PICKER = "dialbird_pending_dvr_picker"
+        private const val KEY_PENDING_LOCAL_MEDIA_FOLDER_PICKER = "dialbird_pending_local_media_folder_picker"
+        private const val KEY_PENDING_LOCAL_MEDIA_FILE_PICKER = "dialbird_pending_local_media_file_picker"
+
+        internal val LOCAL_MEDIA_MIME_TYPES: Array<String> = arrayOf(
+            "video/*",
+            "application/x-matroska",
+            "application/mp4",
+            "application/ogg",
+        )
+
+        internal const val LOCAL_MEDIA_TREE_INTENT_FLAGS: Int =
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+
+        internal const val LOCAL_MEDIA_FILE_INTENT_FLAGS: Int =
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+
+        internal fun parseReminderDeepLinkIntent(intent: Intent?): ParsedReminderDeepLink? {
+            if (intent == null) return null
+            val hasTrigger = intent.hasExtra(ReminderAlarmReceiver.EXTRA_REMINDER_TRIGGER_EPOCH_SEC)
+            val rawTrigger = if (hasTrigger) {
+                intent.getLongExtra(ReminderAlarmReceiver.EXTRA_REMINDER_TRIGGER_EPOCH_SEC, -1L)
+            } else {
+                -1L
+            }
+            return parseReminderDeepLinkExtras(
+                action = intent.action,
+                reminderIdExtra = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID),
+                encodedSchemeSpecificPart = intent.data?.encodedSchemeSpecificPart,
+                channelIdExtra = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID),
+                gameIdExtra = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID),
+                hasTriggerExtra = hasTrigger,
+                rawTriggerEpochSec = rawTrigger,
+            )
+        }
+
+        internal fun parseReminderDeepLinkExtras(
+            action: String?,
+            reminderIdExtra: String?,
+            encodedSchemeSpecificPart: String?,
+            channelIdExtra: String?,
+            gameIdExtra: String?,
+            hasTriggerExtra: Boolean,
+            rawTriggerEpochSec: Long,
+        ): ParsedReminderDeepLink? {
+            if (action != ReminderAlarmReceiver.ACTION_WATCH_REMINDER) return null
+            return ParsedReminderDeepLink(
+                reminderId = ReminderAlarmReceiver.extractReminderIdFromRawData(
+                    extraId = reminderIdExtra,
+                    encodedSchemeSpecificPart = encodedSchemeSpecificPart,
+                ).orEmpty(),
+                channelId = channelIdExtra.orEmpty(),
+                gameId = gameIdExtra.orEmpty(),
+                expectedTriggerEpochSec = ReminderAlarmReceiver.extractReminderTriggerEpochSecRaw(
+                    hasExtra = hasTriggerExtra,
+                    rawValue = rawTriggerEpochSec,
+                ),
+            )
+        }
+
+        internal fun buildReadOnlyLocalMediaTreeIntent(): Intent =
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(LOCAL_MEDIA_TREE_INTENT_FLAGS)
+            }
+
+        internal fun buildReadOnlyLocalMediaFileIntent(): Intent =
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, LOCAL_MEDIA_MIME_TYPES)
+                addFlags(LOCAL_MEDIA_FILE_INTENT_FLAGS)
+            }
 
         /**
          * Cold-start readiness predicate for Assistant `MEDIA_PLAY_FROM_SEARCH` (APP-P1-2).

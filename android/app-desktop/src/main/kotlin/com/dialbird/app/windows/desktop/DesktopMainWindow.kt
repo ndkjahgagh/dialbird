@@ -274,6 +274,24 @@ internal suspend fun pickedFolderUriOrNull(pick: () -> java.io.File?): String? =
         .onFailure { System.err.println("DVR folder picker failed: ${it.javaClass.simpleName}") }
         .getOrNull()?.toURI()?.toString()
 
+/** G01: Read-only Local Media folder picker helper (strictly separate from writable DVR folder picker). */
+internal suspend fun pickedLocalMediaFolderOrNull(pick: () -> java.io.File?): java.io.File? =
+    runSuspendCatching { pick() }
+        .onFailure { System.err.println("Local media folder picker failed: ${it.javaClass.simpleName}") }
+        .getOrNull()
+        ?.takeIf { it.isDirectory }
+
+/** G01: Read-only Local Media single-file picker helper; authorizes ONLY the chosen file in [registry]. */
+internal suspend fun pickedLocalMediaFileOrNull(
+    registry: DesktopLocalMediaAccessRegistry,
+    pick: () -> java.io.File?,
+): java.io.File? =
+    runSuspendCatching { pick() }
+        .onFailure { System.err.println("Local media file picker failed: ${it.javaClass.simpleName}") }
+        .getOrNull()
+        ?.takeIf { it.isFile }
+        ?.let { registry.authorizeSingleFile(it) }
+
 @Composable
 internal fun ApplicationScope.DesktopApplicationHost(
     services: DesktopAppServices,

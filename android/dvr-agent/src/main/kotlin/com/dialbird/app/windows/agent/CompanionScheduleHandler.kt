@@ -2,6 +2,7 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -19,6 +20,7 @@ import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
@@ -58,68 +60,47 @@ internal class CompanionScheduleHandler(
     private val canAccessRecording: (DialbirdDatabase, Recording, Boolean, OutputStream) -> Boolean,
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
-    private val smbByteSizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel ->
-        SmbRecordingStorage.recordingByteSize(cfg, rel)
-    },
+    private val smbByteSizeProbe: ((SmbDvrConfig, String) -> Long?)? = null,
     private val nasLeadCacheTtlMs: Long = DEFAULT_NAS_LEAD_CACHE_TTL_MS,
     private val onRecordingMutated: (String?) -> Unit = {},
+    private val smbSizeResultProbe: ((SmbDvrConfig, String) -> SmbSizeResult)? = null,
+    private val sharedNasLeadCache: ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry> = ConcurrentHashMap(),
 ) {
     private val deletingIds = ConcurrentHashMap.newKeySet<String>()
 
-    private data class NasLeadCacheKey(
-        val recordingId: String,
-        val status: String,
-        val smbRelativePath: String,
-        val smbTargetId: String?,
-        val activeTargetId: String?,
-    )
-
-    private data class NasLeadCacheEntry(
-        val hasLeadingNasPart: Boolean,
-        val cachedAtMs: Long,
-    )
-
-    private val nasLeadCache = ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry>()
+    private val effectiveSmbSizeProbe: (SmbDvrConfig, String) -> SmbSizeResult =
+        smbSizeResultProbe ?: { cfg, rel ->
+            val legacy = smbByteSizeProbe
+            if (legacy != null) {
+                when (val bytes = runCatching { legacy(cfg, rel) }.getOrNull()) {
+                    null -> SmbSizeResult.Unreachable
+                    0L -> SmbSizeResult.NotFound
+                    else -> SmbSizeResult.Found(bytes)
+                }
+            } else {
+                SmbRecordingStorage.recordingSizeResult(cfg, rel)
+            }
+        }
 
     internal fun invalidateNasLeadCache(recordingId: String? = null) {
-        if (recordingId == null) {
-            nasLeadCache.clear()
-        } else {
-            nasLeadCache.keys.removeIf { it.recordingId == recordingId }
-        }
+        invalidateSharedNasLeadCache(sharedNasLeadCache, recordingId)
         onRecordingMutated(recordingId)
     }
 
-    private fun hasCachedLeadingNasPart(
+    private fun probeCachedLeadingNasPart(
         rec: Recording,
+        localFiles: List<java.io.File>,
         smbConfig: SmbDvrConfig,
-    ): Boolean {
-        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return false
-        if (!smbConfig.isConfigured || !rec.matchesSmbConfig(smbConfig)) return false
-        val now = nowMsProvider()
-        val key = NasLeadCacheKey(
-            recordingId = rec.id,
-            status = rec.status,
-            smbRelativePath = rel,
-            smbTargetId = rec.smbTargetId,
-            activeTargetId = SmbRecordingStorage.computeTargetId(smbConfig),
-        )
-        nasLeadCache[key]?.let { cached ->
-            if (now - cached.cachedAtMs in 0L until nasLeadCacheTtlMs) {
-                return cached.hasLeadingNasPart
-            }
-        }
-        val bytes = runCatching { smbByteSizeProbe(smbConfig, rel) }.getOrNull() ?: 0L
-        val hasNasLead = bytes >= Recording.MIN_VALID_TS_BYTES
-        if (nasLeadCache.size >= MAX_NAS_LEAD_CACHE_ENTRIES) {
-            nasLeadCache.entries.removeIf { now - it.value.cachedAtMs >= nasLeadCacheTtlMs }
-            if (nasLeadCache.size >= MAX_NAS_LEAD_CACHE_ENTRIES) {
-                nasLeadCache.clear()
-            }
-        }
-        nasLeadCache[key] = NasLeadCacheEntry(hasLeadingNasPart = hasNasLead, cachedAtMs = now)
-        return hasNasLead
-    }
+    ): WindowsRecordingStorage.LeadingNasPartResult = probeLeadingNasCached(
+        cache = sharedNasLeadCache,
+        rec = rec,
+        localFiles = localFiles,
+        smbConfig = smbConfig,
+        nowMsProvider = nowMsProvider,
+        ttlMs = nasLeadCacheTtlMs,
+        maxEntries = MAX_NAS_LEAD_CACHE_ENTRIES,
+        probe = effectiveSmbSizeProbe,
+    )
 
     private data class AppliedTrimRecord(
         val updated: Recording,
@@ -181,18 +162,70 @@ internal class CompanionScheduleHandler(
             WindowsRecordingStorage.localMediaBytes(rec, paths, prefs)
         }
         val ready = localBytes >= Recording.MIN_VALID_TS_BYTES || !rec.smbRelativePath.isNullOrBlank()
-        val resolvedPartCount = if (rec.status == Recording.SCHEDULED) {
-            1
+        val segments: List<CompanionSegmentDto>
+        val resolvedPartCount: Int
+        val manifestRevision: String
+        if (rec.status == Recording.SCHEDULED) {
+            segments = emptyList()
+            resolvedPartCount = 1
+            manifestRevision = ""
         } else {
             val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
-            val localParts = WindowsRecordingStorage.localPlayablePartCount(rec, paths, effectiveRoots)
-            val smbPart = if (localParts > 0 && !rec.smbRelativePath.isNullOrBlank()) {
+            val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots)
+            val builtSegments = ArrayList<CompanionSegmentDto>(localFiles.size + 1)
+            var nasSlotReserved = false
+            val rawSmbRel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
+            if (rawSmbRel != null) {
                 val smbConfig = precomputedSmbConfig ?: creds.getSmbDvrConfig()
-                if (hasCachedLeadingNasPart(rec, smbConfig)) 1 else 0
-            } else {
-                0
+                when (val probe = probeCachedLeadingNasPart(rec, localFiles, smbConfig)) {
+                    is WindowsRecordingStorage.LeadingNasPartResult.Present -> {
+                        nasSlotReserved = true
+                        builtSegments.add(
+                            CompanionSegmentDto(
+                                segmentId = WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID,
+                                partIndex = 0,
+                                storage = "nas",
+                                availability = "available",
+                                fileName = probe.relativePath.substringAfterLast('/').substringAfterLast('\\'),
+                                sizeBytes = probe.sizeBytes,
+                            ),
+                        )
+                    }
+                    is WindowsRecordingStorage.LeadingNasPartResult.Unreachable -> {
+                        // D04: Keep slot 0 reserved during transient NAS outage so local continuations never shift!
+                        nasSlotReserved = true
+                        builtSegments.add(
+                            CompanionSegmentDto(
+                                segmentId = WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID,
+                                partIndex = 0,
+                                storage = "nas",
+                                availability = "unavailable",
+                                fileName = probe.relativePath.substringAfterLast('/').substringAfterLast('\\'),
+                                sizeBytes = 0L,
+                            ),
+                        )
+                    }
+                    WindowsRecordingStorage.LeadingNasPartResult.Absent -> {
+                        nasSlotReserved = false
+                    }
+                }
             }
-            (localParts + smbPart).coerceAtLeast(1)
+            for ((idx, file) in localFiles.withIndex()) {
+                val partIdx = if (nasSlotReserved) idx + 1 else idx
+                builtSegments.add(
+                    CompanionSegmentDto(
+                        segmentId = WindowsRecordingStorage.localSegmentId(file, localFiles),
+                        partIndex = partIdx,
+                        storage = "local",
+                        availability = "available",
+                        fileName = file.name,
+                        sizeBytes = runCatching { file.length() }.getOrDefault(0L),
+                    ),
+                )
+            }
+            segments = builtSegments
+            resolvedPartCount = builtSegments.size.coerceAtLeast(1)
+            manifestRevision = computeManifestRevision(rec, builtSegments)
         }
         return CompanionRecordingDto(
             id = rec.id,
@@ -217,7 +250,30 @@ internal class CompanionScheduleHandler(
             partCount = resolvedPartCount,
             adMarkersJson = rec.adMarkersJson,
             contentRating = rec.contentRating,
+            segments = segments,
+            manifestRevision = manifestRevision,
         )
+    }
+
+    private fun computeManifestRevision(rec: Recording, segments: List<CompanionSegmentDto>): String {
+        val canonical = buildString {
+            append(rec.id).append('|').append(rec.status).append('|')
+            for (seg in segments) {
+                append(seg.segmentId).append(':')
+                    .append(seg.partIndex).append(':')
+                    .append(seg.storage).append(':')
+                    .append(seg.availability).append(';')
+            }
+        }
+        val digest = PlatformCrypto.sha256(canonical.encodeToByteArray())
+        val hex = "0123456789abcdef"
+        return buildString(16) {
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                append(hex[b ushr 4])
+                append(hex[b and 0x0F])
+            }
+        }
     }
 
     fun handleSchedule(req: CompanionHttpRequest, output: OutputStream) {

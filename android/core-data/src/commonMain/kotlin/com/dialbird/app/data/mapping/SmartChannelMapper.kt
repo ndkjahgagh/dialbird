@@ -59,6 +59,8 @@ data class MappedChannelCandidate(
     val streamHeaders: Map<String, String> = emptyMap(),
     /** Provider-declared adult flag (e.g. Xtream `is_adult=1`). */
     val isAdult: Boolean = false,
+    /** Explicit provider declaration that catch-up/archive is disabled on this channel (T02). */
+    val catchupDisabled: Boolean = false,
 )
 
 object SmartChannelMapper {
@@ -1611,6 +1613,7 @@ object SmartChannelMapper {
             catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
             isAdult = cand.isAdult,
+            catchupDisabled = cand.catchupDisabled,
         )
     }
 
@@ -1707,6 +1710,7 @@ object SmartChannelMapper {
             catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
             isAdult = cand.isAdult,
+            catchupDisabled = cand.catchupDisabled,
         )
     }
 

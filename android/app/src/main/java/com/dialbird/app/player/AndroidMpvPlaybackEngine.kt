@@ -19,6 +19,7 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.StreamCapacity
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
@@ -279,6 +281,260 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val videoPtsMs: Long? = null,
     )
 
+    internal data class PendingSeek(
+        val openGen: Long,
+        val seekSeq: Long,
+        val targetMs: Long,
+        val requestedAtMs: Long,
+        val restartObserved: Boolean = false,
+    )
+
+    internal data class SeekCompleted(
+        val openGen: Long,
+        val confirmedPositionMs: Long,
+    )
+
+    /**
+     * Pure confirmed-vs-pending seek and seekable-range state machine (P06, T04).
+     * Never mutates [confirmedPositionMs] optimistically on `seekTo`; only updates it on real
+     * decoder progress or post-seek confirmation for matching `(openGen, seekSeq)`.
+     */
+    internal class SeekRangeStateMachine(
+        private val pendingTimeoutMs: Long = PENDING_SEEK_TIMEOUT_MS,
+        private val rangePollIntervalMs: Long = SEEKABLE_RANGE_POLL_INTERVAL_MS,
+    ) {
+        var openGen: Long = 0L
+            private set
+        var confirmedPositionMs: Long = 0L
+            private set
+        var confirmedTimePosSec: Double = Double.NaN
+            private set
+        var pendingSeek: PendingSeek? = null
+            private set
+        private var nextSeekSeq: Long = 0L
+        private var dispatchedSeekSeq: Long = 0L
+        var seekableRangeMs: SeekableRangeMs? = null
+            private set
+        private var lastRangePollMs: Long = 0L
+
+        fun resetForOpen(newOpenGen: Long) {
+            openGen = newOpenGen
+            confirmedPositionMs = 0L
+            confirmedTimePosSec = Double.NaN
+            pendingSeek = null
+            dispatchedSeekSeq = 0L
+            seekableRangeMs = null
+            lastRangePollMs = 0L
+        }
+
+        fun clearPendingAndRange() {
+            pendingSeek = null
+            dispatchedSeekSeq = 0L
+            seekableRangeMs = null
+        }
+
+        fun beginSeek(
+            currentOpenGen: Long,
+            targetMs: Long,
+            status: SlotPlaybackStatus,
+            hasMediaItem: Boolean,
+            nowMs: Long,
+        ): PendingSeek? {
+            if (!hasMediaItem ||
+                status == SlotPlaybackStatus.ENDED ||
+                status == SlotPlaybackStatus.ERROR ||
+                status == SlotPlaybackStatus.IDLE
+            ) {
+                return null
+            }
+            openGen = currentOpenGen
+            val safeTarget = targetMs.coerceAtLeast(0L)
+            val seq = ++nextSeekSeq
+            val next = PendingSeek(
+                openGen = currentOpenGen,
+                seekSeq = seq,
+                targetMs = safeTarget,
+                requestedAtMs = nowMs,
+                restartObserved = false,
+            )
+            pendingSeek = next
+            return next
+        }
+
+        fun markSeekDispatched(currentOpenGen: Long, seekSeq: Long) {
+            val pending = pendingSeek ?: return
+            if (pending.openGen == currentOpenGen && pending.seekSeq == seekSeq) {
+                dispatchedSeekSeq = seekSeq
+            }
+        }
+
+        fun onTimePosSample(currentOpenGen: Long, timePosSec: Double, nowMs: Long): SeekCompleted? {
+            if (!timePosSec.isFinite() || timePosSec < 0.0) return null
+            val posMs = (timePosSec * 1000.0).toLong().coerceAtLeast(0L)
+            val pending = pendingSeek
+            if (pending == null) {
+                openGen = currentOpenGen
+                confirmedTimePosSec = timePosSec
+                confirmedPositionMs = posMs
+                return null
+            }
+            if (pending.openGen != currentOpenGen) {
+                openGen = currentOpenGen
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                confirmedTimePosSec = timePosSec
+                confirmedPositionMs = posMs
+                return null
+            }
+            if (pending.restartObserved) {
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                confirmedTimePosSec = timePosSec
+                confirmedPositionMs = posMs
+                return SeekCompleted(openGen = currentOpenGen, confirmedPositionMs = posMs)
+            }
+            if (nowMs - pending.requestedAtMs >= pendingTimeoutMs) {
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                confirmedTimePosSec = timePosSec
+                confirmedPositionMs = posMs
+                return null
+            }
+            // Ignore stale pre-seek time-pos samples until MPV_EVENT_PLAYBACK_RESTART confirms the seek.
+            return null
+        }
+
+        fun onPlaybackRestart(currentOpenGen: Long, liveTimePosSec: Double?): SeekCompleted? {
+            val pending = pendingSeek ?: return null
+            if (pending.openGen != currentOpenGen) {
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                return null
+            }
+            if (dispatchedSeekSeq in 1L until pending.seekSeq) {
+                // Restart belongs to an earlier seek superseded by a newer queued seek.
+                return null
+            }
+            if (liveTimePosSec != null && liveTimePosSec.isFinite() && liveTimePosSec >= 0.0) {
+                val posMs = (liveTimePosSec * 1000.0).toLong().coerceAtLeast(0L)
+                confirmedTimePosSec = liveTimePosSec
+                confirmedPositionMs = posMs
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                return SeekCompleted(openGen = currentOpenGen, confirmedPositionMs = posMs)
+            }
+            pendingSeek = pending.copy(restartObserved = true)
+            return null
+        }
+
+        fun pendingSeekPositionMs(currentOpenGen: Long, nowMs: Long): Long? {
+            val pending = pendingSeek ?: return null
+            if (pending.openGen != currentOpenGen || nowMs - pending.requestedAtMs >= pendingTimeoutMs) {
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                return null
+            }
+            return pending.targetMs
+        }
+
+        fun currentPositionMs(currentOpenGen: Long, nowMs: Long): Long =
+            pendingSeekPositionMs(currentOpenGen, nowMs) ?: confirmedPositionMs
+
+        fun updateSeekableRangeFromJson(cacheStateJson: String?, currentTimeSec: Double?) {
+            val parsed = LibMpvLiveEdgeMath.parseSeekableRangeSec(cacheStateJson, currentTimeSec)
+            seekableRangeMs = parsed?.let { (startSec, endSec) ->
+                val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
+                val endMs = (endSec * 1000.0).toLong().coerceAtLeast(0L)
+                SeekableRangeMs(startMs, endMs).takeIf { it.isValid }
+            }
+        }
+
+        fun shouldPollSeekableRange(nowMs: Long, force: Boolean = false): Boolean {
+            if (!force && lastRangePollMs > 0L && nowMs - lastRangePollMs < rangePollIntervalMs) {
+                return false
+            }
+            lastRangePollMs = nowMs
+            return true
+        }
+
+        companion object {
+            const val PENDING_SEEK_TIMEOUT_MS: Long = 10_000L
+            const val SEEKABLE_RANGE_POLL_INTERVAL_MS: Long = 1_000L
+        }
+    }
+
+    internal class AndroidMpvSeekAndRangeTracker(
+        private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    ) {
+        private val lock = Any()
+        private val states = IdentityHashMap<AndroidMpvSlotHolder, SeekRangeStateMachine>()
+
+        private fun stateLocked(holder: AndroidMpvSlotHolder): SeekRangeStateMachine =
+            states.getOrPut(holder) { SeekRangeStateMachine().apply { resetForOpen(holder.prepGen) } }
+
+        fun resetForOpen(holder: AndroidMpvSlotHolder) = synchronized(lock) {
+            stateLocked(holder).resetForOpen(holder.prepGen)
+        }
+
+        fun clearPendingAndRange(holder: AndroidMpvSlotHolder) = synchronized(lock) {
+            states[holder]?.clearPendingAndRange()
+        }
+
+        fun remove(holder: AndroidMpvSlotHolder) = synchronized(lock) {
+            states.remove(holder)
+        }
+
+        fun beginSeek(holder: AndroidMpvSlotHolder, targetMs: Long): PendingSeek? = synchronized(lock) {
+            stateLocked(holder).beginSeek(
+                currentOpenGen = holder.prepGen,
+                targetMs = targetMs,
+                status = holder.status,
+                hasMediaItem = holder.hasMediaItem,
+                nowMs = clockMs(),
+            )
+        }
+
+        fun markSeekDispatched(holder: AndroidMpvSlotHolder, openGen: Long, seekSeq: Long) = synchronized(lock) {
+            states[holder]?.markSeekDispatched(openGen, seekSeq)
+        }
+
+        fun onTimePosSample(holder: AndroidMpvSlotHolder, timePosSec: Double): SeekCompleted? = synchronized(lock) {
+            stateLocked(holder).onTimePosSample(holder.prepGen, timePosSec, clockMs())
+        }
+
+        fun onPlaybackRestart(holder: AndroidMpvSlotHolder, liveTimePosSec: Double?): SeekCompleted? = synchronized(lock) {
+            stateLocked(holder).onPlaybackRestart(holder.prepGen, liveTimePosSec)
+        }
+
+        fun currentPositionMs(holder: AndroidMpvSlotHolder): Long = synchronized(lock) {
+            stateLocked(holder).currentPositionMs(holder.prepGen, clockMs())
+        }
+
+        fun confirmedPositionMs(holder: AndroidMpvSlotHolder): Long = synchronized(lock) {
+            stateLocked(holder).confirmedPositionMs
+        }
+
+        fun confirmedTimePosSec(holder: AndroidMpvSlotHolder): Double = synchronized(lock) {
+            stateLocked(holder).confirmedTimePosSec
+        }
+
+        fun pendingSeekPositionMs(holder: AndroidMpvSlotHolder): Long? = synchronized(lock) {
+            stateLocked(holder).pendingSeekPositionMs(holder.prepGen, clockMs())
+        }
+
+        fun seekableRangeMs(holder: AndroidMpvSlotHolder): SeekableRangeMs? = synchronized(lock) {
+            states[holder]?.seekableRangeMs
+        }
+
+        fun shouldPollSeekableRange(holder: AndroidMpvSlotHolder, force: Boolean = false): Boolean = synchronized(lock) {
+            stateLocked(holder).shouldPollSeekableRange(clockMs(), force = force)
+        }
+
+        fun updateSeekableRange(holder: AndroidMpvSlotHolder, cacheStateJson: String?, currentTimeSec: Double?) = synchronized(lock) {
+            stateLocked(holder).updateSeekableRangeFromJson(cacheStateJson, currentTimeSec)
+        }
+    }
+
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -322,6 +578,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         removeCallbacks = { runnable -> mainHandler.removeCallbacks(runnable) },
         targets = { synchronized(stateLock) { slotHolders.values.toList() } },
     )
+    private val seekAndRangeTracker = AndroidMpvSeekAndRangeTracker()
 
     private lateinit var observerDelegate: AndroidMpvObserverDelegate
     private lateinit var lifecycleDelegate: AndroidMpvLifecycleDelegate
@@ -357,6 +614,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             listeners = listeners,
             audioDelegate = audioDelegate,
             subtitleDelegate = subtitleDelegate,
+            seekAndRangeTracker = seekAndRangeTracker,
             isBackgroundAudioOnly = { backgroundAudioOnly },
             runOnMain = ::runOnMain,
             publishSlotState = ::publishSlotState,
@@ -381,6 +639,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             sessionAdapter = sessionAdapter,
             audioDelegate = audioDelegate,
             subtitleDelegate = subtitleDelegate,
+            seekAndRangeTracker = seekAndRangeTracker,
             nextPrepGen = nextPrepGen,
             isBackgroundAudioOnly = { backgroundAudioOnly },
             globalCaptionOffsetMsProvider = { globalCaptionOffsetMs },
@@ -876,12 +1135,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             runOnMain {
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
-                holder.lastKnownPositionMs = targetMs
+                val pending = seekAndRangeTracker.beginSeek(holder, targetMs) ?: return@runOnMain
                 holder.interruptOutputObservation()
                 holder.smoothnessDetector.reset(nowMs = SystemClock.elapsedRealtime())
                 val targetSec = SharedMpvOptions.formatSecondsMillis(targetMs)
+                val seekMode = if (holder.isLive) "absolute" else "absolute+exact"
                 holder.nativeExecutor.submit {
-                    holder.mpv.command(arrayOf("seek", targetSec, "absolute+exact"))
+                    seekAndRangeTracker.markSeekDispatched(holder, pending.openGen, pending.seekSeq)
+                    holder.mpv.command(arrayOf("seek", targetSec, seekMode))
                 }
                 publishSlotState(holder)
             }
@@ -982,7 +1243,25 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         override fun currentPositionMs(): Long? {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return null
             if (holder.isDisposedOrDestroying()) return null
-            return holder.lastKnownPositionMs.takeIf { it >= 0L }
+            return seekAndRangeTracker.currentPositionMs(holder).takeIf { it >= 0L }
+        }
+
+        override fun confirmedPositionMs(): Long? {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return null
+            if (holder.isDisposedOrDestroying()) return null
+            return seekAndRangeTracker.confirmedPositionMs(holder).takeIf { it >= 0L }
+        }
+
+        override fun pendingSeekPositionMs(): Long? {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return null
+            if (holder.isDisposedOrDestroying()) return null
+            return seekAndRangeTracker.pendingSeekPositionMs(holder)
+        }
+
+        override fun seekableRangeMs(): SeekableRangeMs? {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return null
+            if (holder.isDisposedOrDestroying()) return null
+            return seekAndRangeTracker.seekableRangeMs(holder)
         }
 
         override fun durationMs(): Long? {
@@ -1021,10 +1300,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 cacheEndSec = holder.lastKnownCacheEndSec,
             ) ?: return false
             val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
+            val pending = seekAndRangeTracker.beginSeek(holder, targetMs) ?: return false
             val targetStr = SharedMpvOptions.formatSecondsDouble(targetSec)
-            holder.lastKnownTimePosSec = targetSec
-            holder.lastKnownPositionMs = targetMs
             holder.nativeExecutor.submit {
+                seekAndRangeTracker.markSeekDispatched(holder, pending.openGen, pending.seekSeq)
                 holder.mpv.command(arrayOf("seek", targetStr, "absolute"))
             }
             runOnMain {

@@ -225,18 +225,32 @@ internal object OfflineSidecarFetcher {
             entry.posterUrl
         }
         val nextSidecarsJson = if (entry.subtitleSidecarsJson.isNotBlank() && entry.subtitleSidecarsJson != "[]") {
-            val decoded = runCatching {
-                plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson)
-            }.getOrNull()
-            if (decoded != null && decoded.isNotEmpty()) {
+            val decoded = OfflineSidecarCodec.decode(entry.subtitleSidecarsJson)
+            if (decoded.isNotEmpty()) {
                 var sidecarChanged = false
                 val updated = decoded.map { sub ->
                     val rawSub = sub.url.trim()
-                    if (rawSub.isNotEmpty() && !rawSub.startsWith("http://", true) && !rawSub.startsWith("https://", true)) {
-                        val rebased = rebasePathIntoDir(rawSub, normalizedDir, fileSystem, checkPartSuffix = false)?.toString()
-                        if (rebased != null && rebased != sub.url) {
+                    val isRemote = rawSub.startsWith("http://", true) || rawSub.startsWith("https://", true)
+                    val rebased = when {
+                        !isRemote && rawSub.isNotEmpty() ->
+                            rebasePathIntoDir(rawSub, normalizedDir, fileSystem, checkPartSuffix = false)
+                                ?: sub.localFileName.takeIf { it.isNotBlank() }?.let {
+                                    rebasePathIntoDir(it, normalizedDir, fileSystem, checkPartSuffix = false)
+                                }
+                        sub.localFileName.isNotBlank() && sub.isAcquired ->
+                            rebasePathIntoDir(sub.localFileName, normalizedDir, fileSystem, checkPartSuffix = false)
+                        else -> null
+                    }
+                    if (rebased != null) {
+                        val rebasedStr = rebased.toString()
+                        val nextName = rebased.name
+                        if (rebasedStr != sub.url || nextName != sub.localFileName || !sub.isAcquired) {
                             sidecarChanged = true
-                            sub.copy(url = rebased)
+                            sub.copy(
+                                url = rebasedStr,
+                                localFileName = nextName,
+                                acquisitionState = OfflineSubtitleSidecar.STATE_ACQUIRED,
+                            )
                         } else {
                             sub
                         }
@@ -245,7 +259,7 @@ internal object OfflineSidecarFetcher {
                     }
                 }
                 if (sidecarChanged) {
-                    runCatching { plexJson.encodeToString(updated) }.getOrDefault(entry.subtitleSidecarsJson)
+                    OfflineSidecarCodec.encode(updated)
                 } else {
                     entry.subtitleSidecarsJson
                 }
@@ -294,9 +308,8 @@ internal object OfflineSidecarFetcher {
         if (rawJson.isBlank() || rawJson.trim() == "[]") return rawJson
         val base = requestUrl.trim().substringBefore('?').substringBefore(PLEX_LIBRARY_PATH, missingDelimiterValue = "")
         if (base.isEmpty()) return rawJson
-        val sidecars = runCatching {
-            plexJson.decodeFromString<List<PlexExternalSubtitle>>(rawJson)
-        }.getOrNull() ?: return rawJson
+        val sidecars = OfflineSidecarCodec.decode(rawJson)
+        if (sidecars.isEmpty()) return rawJson
         val rebased = sidecars.map { sub ->
             val url = sub.url.trim()
             val isRemote = url.startsWith("http://", true) || url.startsWith("https://", true)
@@ -304,7 +317,7 @@ internal object OfflineSidecarFetcher {
             if (moved.isEmpty()) sub else sub.copy(url = moved)
         }
         if (rebased == sidecars) return rawJson
-        return runCatching { plexJson.encodeToString(rebased) }.getOrDefault(rawJson)
+        return OfflineSidecarCodec.encode(rebased)
     }
 
     fun usedStorageBytes(
@@ -357,13 +370,8 @@ internal object OfflineSidecarFetcher {
         }
         val parsed = trimmed.toParsedHttpUrlOrNull()
         if (parsed != null) {
-            val builder = parsed.newBuilder()
-            if (parsed.encodedUsername.isNotEmpty() && parsed.username != StreamUrlResolver.PLACEHOLDER_BASIC_AUTH) {
-                builder.username("")
-            }
-            if (parsed.encodedPassword.isNotEmpty()) {
-                builder.password("")
-            }
+            val stripUsername = parsed.encodedUsername.isNotEmpty() && parsed.username != StreamUrlResolver.PLACEHOLDER_BASIC_AUTH
+            val stripPassword = parsed.encodedPassword.isNotEmpty()
             val keysToRemove = LinkedHashSet<String>()
             for (i in 0 until parsed.querySize) {
                 val key = parsed.queryParameterName(i)
@@ -375,6 +383,12 @@ internal object OfflineSidecarFetcher {
                     keysToRemove.add(key)
                 }
             }
+            if (!stripUsername && !stripPassword && keysToRemove.isEmpty()) {
+                return trimmed
+            }
+            val builder = parsed.newBuilder()
+            if (stripUsername) builder.username("")
+            if (stripPassword) builder.password("")
             for (k in keysToRemove) {
                 builder.removeAllQueryParameters(k)
             }
@@ -396,7 +410,7 @@ internal object OfflineSidecarFetcher {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty() || trimmed == "[]") return "[]"
         val sidecars = runCatching {
-            plexJson.decodeFromString<List<PlexExternalSubtitle>>(trimmed)
+            plexJson.decodeFromString<List<OfflineSubtitleSidecar>>(trimmed)
         }.getOrNull() ?: return "[]"
         if (sidecars.isEmpty()) return "[]"
         val cleaned = sidecars.map { sub ->
@@ -507,27 +521,49 @@ internal object OfflineSidecarFetcher {
         return out
     }
 
-    fun deleteLocalPlexSidecarsAndPoster(
+    fun deleteLocalSidecarsAndPoster(
         entry: VodDownloadEntity,
         normalizedDir: Path,
         fileSystem: FileSystem,
     ) {
-        val sidecars = runCatching {
-            plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson)
-        }.getOrDefault(emptyList())
+        val sidecars = OfflineSidecarCodec.decode(entry.subtitleSidecarsJson)
         for (sub in sidecars) {
-            val resolved = rebasePathIntoDir(sub.url, normalizedDir, fileSystem, checkPartSuffix = false)
+            val resolved = rebasePathIntoDir(sub.url, normalizedDir, fileSystem, checkPartSuffix = true)
+                ?: sub.localFileName.takeIf { it.isNotBlank() }?.let {
+                    rebasePathIntoDir(it, normalizedDir, fileSystem, checkPartSuffix = true)
+                }
             if (resolved != null && resolved.parent == normalizedDir) {
+                runCatching { fileSystem.delete("${resolved}.part".toPath(), mustExist = false) }
                 runCatching { fileSystem.delete(resolved, mustExist = false) }
             }
         }
-        val resolvedPoster = rebasePathIntoDir(entry.posterUrl, normalizedDir, fileSystem, checkPartSuffix = false)
+        val resolvedPoster = rebasePathIntoDir(entry.posterUrl, normalizedDir, fileSystem, checkPartSuffix = true)
         if (resolvedPoster != null && resolvedPoster.parent == normalizedDir) {
+            runCatching { fileSystem.delete("${resolvedPoster}.part".toPath(), mustExist = false) }
             runCatching { fileSystem.delete(resolvedPoster, mustExist = false) }
+        }
+        // Also clean up any deterministic sibling poster/subtitle temp files for this download ID on cancel/delete.
+        val idPrefix = runCatching { "${compactIdForFileName(entry.downloadId)}_" }.getOrNull()
+        if (idPrefix != null) {
+            val children = runCatching { fileSystem.listOrNull(normalizedDir) }.getOrNull().orEmpty()
+            for (child in children) {
+                val norm = child.normalized()
+                if (norm.parent != normalizedDir) continue
+                val name = norm.name
+                if (name.startsWith(idPrefix) && (name.startsWith("${idPrefix}sub_") || name.startsWith("${idPrefix}poster."))) {
+                    runCatching { fileSystem.delete(norm, mustExist = false) }
+                }
+            }
         }
     }
 
-    suspend fun downloadPlexSidecarsAndPoster(
+    fun deleteLocalPlexSidecarsAndPoster(
+        entry: VodDownloadEntity,
+        normalizedDir: Path,
+        fileSystem: FileSystem,
+    ) = deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
+
+    suspend fun downloadSidecarsAndPoster(
         downloadId: String,
         entry: VodDownloadEntity,
         downloadsDir: Path,
@@ -547,28 +583,49 @@ internal object OfflineSidecarFetcher {
         val effectiveTrustedOrigin = trustedOriginUrl?.trim()?.takeIf { it.isNotEmpty() }
         var remainingBudget = remainingQuotaBytes.coerceAtLeast(0L)
 
-        val sidecars = runCatching {
-            plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson)
-        }.getOrDefault(emptyList())
+        val sidecars = OfflineSidecarCodec.decode(entry.subtitleSidecarsJson)
         val updatedSidecars = if (sidecars.isEmpty()) {
             sidecars
         } else {
             sidecars.mapIndexed { idx, sub ->
                 val rawUrl = sub.url.trim()
-                if (!rawUrl.startsWith("http://", true) && !rawUrl.startsWith("https://", true)) {
-                    return@mapIndexed sub
+                val isRemote = rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)
+                if (!isRemote) {
+                    val existingLocal = rebasePathIntoDir(rawUrl, normalizedDir, fileSystem, checkPartSuffix = false)
+                        ?: sub.localFileName.takeIf { it.isNotBlank() }?.let {
+                            rebasePathIntoDir(it, normalizedDir, fileSystem, checkPartSuffix = false)
+                        }
+                    return@mapIndexed if (existingLocal != null && fileSystem.exists(existingLocal)) {
+                        sub.copy(
+                            url = existingLocal.toString(),
+                            localFileName = existingLocal.name,
+                            acquisitionState = OfflineSubtitleSidecar.STATE_ACQUIRED,
+                        )
+                    } else {
+                        sub.copy(acquisitionState = OfflineSubtitleSidecar.STATE_MISSING)
+                    }
                 }
-                val normalizedSubUrl = normalizePlexSubtitleDownloadUrl(rawUrl, sub.codec)
-                val parsed = normalizedSubUrl.toParsedHttpUrlOrNull() ?: return@mapIndexed sub
-                if (!StreamUrlResolver.isSafeHttpUrl(normalizedSubUrl)) return@mapIndexed sub
+                val cleanRemote = stripAuthFromUrl(rawUrl)
+                fun failedSidecar(): OfflineSubtitleSidecar = sub.copy(
+                    url = cleanRemote,
+                    localFileName = "",
+                    acquisitionState = OfflineSubtitleSidecar.STATE_FAILED,
+                )
+                val normalizedSubUrl = if (entry.sourceId == "plex") {
+                    normalizePlexSubtitleDownloadUrl(rawUrl, sub.codec)
+                } else {
+                    rawUrl
+                }
+                val parsed = normalizedSubUrl.toParsedHttpUrlOrNull() ?: return@mapIndexed failedSidecar()
+                if (!StreamUrlResolver.isSafeHttpUrl(normalizedSubUrl)) return@mapIndexed failedSidecar()
                 val isLan = StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
                     LanHostAddressPolicy.isAllowedLanHostString(parsed.host)
                 val isSameTrustedOrigin = effectiveTrustedOrigin != null &&
                     isStrictSameOrigin(normalizedSubUrl, effectiveTrustedOrigin)
                 // All private-LAN sidecar fetches MUST match trustedOriginUrl strictly (block LAN pivots).
-                if (isLan && (!allowPrivateLan || !isSameTrustedOrigin)) return@mapIndexed sub
+                if (isLan && (!allowPrivateLan || !isSameTrustedOrigin)) return@mapIndexed failedSidecar()
                 val effectiveCap = minOf(MAX_SUBTITLE_BYTES, remainingBudget)
-                if (effectiveCap <= 0L) return@mapIndexed sub
+                if (effectiveCap <= 0L) return@mapIndexed failedSidecar()
                 val scopedHeaders = filterAuthHeadersForOrigin(normalizedSubUrl, effectiveTrustedOrigin, authHeaders)
                 val safeSubUrl = if (isSameTrustedOrigin) {
                     normalizedSubUrl
@@ -595,17 +652,20 @@ internal object OfflineSidecarFetcher {
                     if (remainingBudget != Long.MAX_VALUE) {
                         remainingBudget = (remainingBudget - writtenBytes).coerceAtLeast(0L)
                     }
-                    sub.copy(url = subTarget.toString())
+                    sub.copy(
+                        url = subTarget.toString(),
+                        localFileName = subTarget.name,
+                        acquisitionState = OfflineSubtitleSidecar.STATE_ACQUIRED,
+                    )
                 } else {
-                    sub
+                    failedSidecar()
                 }
             }
         }
         val updatedSidecarsJson = if (updatedSidecars.isEmpty()) {
             sanitizeSubtitleSidecarsJson(entry.subtitleSidecarsJson)
         } else {
-            runCatching { plexJson.encodeToString(updatedSidecars) }
-                .getOrElse { sanitizeSubtitleSidecarsJson(entry.subtitleSidecarsJson) }
+            OfflineSidecarCodec.encode(updatedSidecars)
         }
 
         var updatedPosterUrl = entry.posterUrl
@@ -655,6 +715,36 @@ internal object OfflineSidecarFetcher {
         }
         return updatedSidecarsJson to updatedPosterUrl
     }
+
+    suspend fun downloadPlexSidecarsAndPoster(
+        downloadId: String,
+        entry: VodDownloadEntity,
+        downloadsDir: Path,
+        fileSystem: FileSystem,
+        openStreamFn: suspend (url: String, userAgent: String, headers: Map<String, String>, allowPrivateLan: Boolean) -> HttpBufferedResponse,
+        userAgent: String,
+        authHeaders: Map<String, String>,
+        allowPrivateLan: Boolean,
+        posterSourceUrl: String? = null,
+        trustedOriginUrl: String? = null,
+        remainingQuotaBytes: Long = Long.MAX_VALUE,
+        networkAllowed: () -> Boolean = { true },
+        onFileCreated: (Path) -> Unit = {},
+    ): Pair<String, String> = downloadSidecarsAndPoster(
+        downloadId = downloadId,
+        entry = entry,
+        downloadsDir = downloadsDir,
+        fileSystem = fileSystem,
+        openStreamFn = openStreamFn,
+        userAgent = userAgent,
+        authHeaders = authHeaders,
+        allowPrivateLan = allowPrivateLan,
+        posterSourceUrl = posterSourceUrl,
+        trustedOriginUrl = trustedOriginUrl,
+        remainingQuotaBytes = remainingQuotaBytes,
+        networkAllowed = networkAllowed,
+        onFileCreated = onFileCreated,
+    )
 
     fun normalizePlexSubtitleDownloadUrl(rawUrl: String, codec: String): String {
         if ("/library/streams/" !in rawUrl) return rawUrl

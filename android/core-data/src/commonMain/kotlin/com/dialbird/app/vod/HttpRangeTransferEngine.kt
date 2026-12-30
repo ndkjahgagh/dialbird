@@ -169,6 +169,7 @@ internal class HttpRangeTransferEngine(
                         runCatching { fileSystem.delete(partPath, mustExist = false) }
                         runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                         runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                        OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
                         persistProgress(
                             cleanId = cleanId,
                             fallbackEntry = entry,
@@ -728,6 +729,7 @@ internal class HttpRangeTransferEngine(
                                             runCatching { fileSystem.delete(partPath, mustExist = false) }
                                             runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                                             runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                                            OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
                                             return@use persistProgress(
                                                 cleanId = cleanId,
                                                 fallbackEntry = entry,
@@ -857,6 +859,7 @@ internal class HttpRangeTransferEngine(
                         runCatching { fileSystem.delete(partPath, mustExist = false) }
                         runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                         runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                        OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
                         dao.updateProgress(cleanId, 0L, totalBytes, VodDownloadEntity.STATUS_CANCELLED, "", nowMs())
                     } else {
                         dao.updateProgress(cleanId, currentDownloaded, totalBytes, VodDownloadEntity.STATUS_PAUSED, "", nowMs())
@@ -869,6 +872,7 @@ internal class HttpRangeTransferEngine(
                     runCatching { fileSystem.delete(partPath, mustExist = false) }
                     runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                     runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                    OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     return withContext(NonCancellable) {
                         persistProgress(
                             cleanId = cleanId,
@@ -961,8 +965,14 @@ internal class HttpRangeTransferEngine(
         }
         val created = mutableListOf<Path>()
         try {
-            val (updatedSidecarsJson, updatedPosterUrl) = if (entry.sourceId == "plex") {
-                OfflineSidecarFetcher.downloadPlexSidecarsAndPoster(
+            val supportsSidecars = entry.sourceId == "plex" || entry.sourceId == "jellyfin"
+            val sidecarHeaders = LinkedHashMap<String, String>(activeReq.headers).apply {
+                for ((k, v) in posterHeaders) {
+                    if (v.isNotBlank()) putHeaderCaseInsensitive(this, k, v)
+                }
+            }
+            val (updatedSidecarsJson, updatedPosterUrl) = if (supportsSidecars) {
+                OfflineSidecarFetcher.downloadSidecarsAndPoster(
                     downloadId = cleanId,
                     entry = entry,
                     downloadsDir = normalizedDir,
@@ -974,7 +984,7 @@ internal class HttpRangeTransferEngine(
                         )
                     },
                     userAgent = activeReq.userAgent,
-                    authHeaders = posterHeaders.ifEmpty { activeReq.headers },
+                    authHeaders = sidecarHeaders,
                     allowPrivateLan = activeReq.allowPrivateLan || posterAllowPrivateLan,
                     posterSourceUrl = posterDownloadUrl,
                     trustedOriginUrl = activeReq.url,
@@ -1000,9 +1010,26 @@ internal class HttpRangeTransferEngine(
                 }
                 val finalSize = expectedExactPartSize ?: reportedDownloadedBytes
                 val fresh = dao.getById(cleanId) ?: entry
+                val updatedMarkersJson = if (supportsSidecars) {
+                    val decodedSidecars = OfflineSidecarCodec.decode(updatedSidecarsJson)
+                    val failedCount = decodedSidecars.count { it.isFailed }
+                    val hasFailedMandatory = decodedSidecars.any { it.isMandatory && it.isFailed }
+                    if (failedCount > 0 || hasFailedMandatory) {
+                        OfflineDownloadMetadataCodec.withSidecarStatus(
+                            rawJson = fresh.markersJson,
+                            hasFailedMandatorySidecars = hasFailedMandatory,
+                            failedSidecarCount = failedCount,
+                        )
+                    } else {
+                        fresh.markersJson
+                    }
+                } else {
+                    fresh.markersJson
+                }
                 DownloadPromotion.commit(dao, fileSystem, targetPath, fresh.copy(
                     posterUrl = updatedPosterUrl,
                     subtitleSidecarsJson = updatedSidecarsJson,
+                    markersJson = updatedMarkersJson,
                     bytesDownloaded = finalSize,
                     totalBytes = finalSize,
                     status = VodDownloadEntity.STATUS_COMPLETED,

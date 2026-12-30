@@ -853,18 +853,28 @@ object M3uStreamParser {
                 val ownCatchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
                 val ownCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
                     ?.takeIf { it.isNotBlank() }
-                // An explicit zero opts this channel out of the archive declared for the whole playlist.
-                val declinesCatchup = ownCatchupDays?.trim()?.toIntOrNull() == 0 &&
+                // An explicit zero (or catchup="none") opts this channel out of archive playback and sibling fallback (T02).
+                val ownDeclinesType = ownCatchupType == "none"
+                val ownDeclinesZero = ownCatchupDays?.trim()?.toIntOrNull() == 0 &&
                     ownCatchupType.isEmpty() && ownCatchupSource.isEmpty()
-                val rawCatchupSource = if (declinesCatchup) "" else ownCatchupSource.ifEmpty { playlistCatchupSource }
-                val catchupType = if (declinesCatchup) "" else ownCatchupType.ifEmpty { playlistCatchupType }
-                val rawCatchupDays = ownCatchupDays ?: playlistCatchupDays
+                val declinesCatchup = ownDeclinesType || ownDeclinesZero
+                val headerDeclinesType = playlistCatchupType == "none"
+                val headerDeclinesZero = playlistCatchupDays?.trim()?.toIntOrNull() == 0 &&
+                    playlistCatchupType.isEmpty() && playlistCatchupSource.isEmpty()
+                val ownDeclaresAny = ownCatchupType.isNotEmpty() || ownCatchupDays != null || ownCatchupSource.isNotEmpty()
+                val effectiveDeclinesCatchup = declinesCatchup || (!ownDeclaresAny && (headerDeclinesType || headerDeclinesZero))
+                val effectivePlaylistCatchupType = if (headerDeclinesType) "" else playlistCatchupType
+                val effectivePlaylistCatchupSource = if (headerDeclinesType || headerDeclinesZero) "" else playlistCatchupSource
+                val rawCatchupSource = if (effectiveDeclinesCatchup) "" else ownCatchupSource.ifEmpty { effectivePlaylistCatchupSource }
+                val catchupType = if (effectiveDeclinesCatchup) "" else ownCatchupType.ifEmpty { effectivePlaylistCatchupType }
+                val rawCatchupDays = if (effectiveDeclinesCatchup) "0" else (ownCatchupDays ?: playlistCatchupDays)
                 val catchupDays = (rawCatchupDays ?: "")
                     .trim()
                     .toIntOrNull()
                     ?.coerceIn(0, 30)
                     ?: 0
-                val hasCatchup = catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty()
+                val hasCatchup = !effectiveDeclinesCatchup && (catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty())
+                val catchupDisabled = effectiveDeclinesCatchup && !hasCatchup
                 val tvgShiftMinutes = attrs["tvg-shift"]?.takeIf { it.isNotBlank() }
                     ?.let(StreamUrlResolver::parseTvgShiftMinutes)
                     ?: playlistTvgShiftMinutes
@@ -927,6 +937,7 @@ object M3uStreamParser {
                     tvgShiftMinutes = tvgShiftMinutes,
                     catchupCorrectionMinutes = catchupCorrectionMinutes,
                     streamHeaders = entryStreamHeaders(cleanCookie, parsedPipe.extraHeaders),
+                    catchupDisabled = catchupDisabled,
                 )
             }
             if (!truncated && lineCount >= MAX_LINES && !lineReader.isExhausted()) truncated = true

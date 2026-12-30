@@ -852,8 +852,8 @@ class XtreamClient(
             var icon = ""
             var epgId = ""
             var added = 0L
-            var tvArchive = 0
-            var tvArchiveDuration = 0
+            var tvArchiveExplicit: Int? = null
+            var tvArchiveDurationExplicit: Int? = null
             var isAdult = false
             var streamType = ""
 
@@ -869,8 +869,8 @@ class XtreamClient(
                     "epg_channel_id" -> epgId = readFlexibleString(reader, "").trim()
                     "stream_type" -> streamType = readFlexibleString(reader, "").trim().lowercase()
                     "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
-                    "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
-                    "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
+                    "tv_archive" -> tvArchiveExplicit = readExplicitFlexibleInt(reader)
+                    "tv_archive_duration" -> tvArchiveDurationExplicit = readExplicitFlexibleInt(reader)
                     "is_adult" -> isAdult = readAdultFlag(reader)
                     else -> reader.skipValue()
                 }
@@ -886,7 +886,14 @@ class XtreamClient(
             }
             val groupName = categoriesById[resolvedCatId] ?: ""
             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
+            val tvArchive = tvArchiveExplicit ?: 0
+            val tvArchiveDuration = tvArchiveDurationExplicit ?: 0
             val hasCatchup = tvArchive > 0
+            // T02: Mark catchupDisabled only when the provider explicitly reports tv_archive <= 0 AND
+            // an explicit non-null tv_archive_duration <= 0; omitted/null duration remains unspecified.
+            val catchupDisabled = !hasCatchup &&
+                tvArchiveExplicit != null && tvArchiveExplicit <= 0 &&
+                tvArchiveDurationExplicit != null && tvArchiveDurationExplicit <= 0
             val rawDays = tvArchiveDuration.coerceAtLeast(0)
             val normalizedDays = if (rawDays > 30) ((rawDays + 12) / 24).coerceIn(1, 30) else rawDays
             val isRadio = streamType == "radio_streams" || streamType == "radio"
@@ -906,6 +913,7 @@ class XtreamClient(
                     addedEpochSec = added,
                     sortOrder = orderIdx,
                     isAdult = isAdult,
+                    catchupDisabled = catchupDisabled,
                 ),
                 isRadio = isRadio,
                 categoryId = catId,
@@ -1651,6 +1659,37 @@ class XtreamClient(
             if (reader.peek() != PureJsonToken.STRING) return readFlexibleInt(reader, 0) > 0
             val raw = reader.nextStringTruncated(64).trim()
             return raw.equals("true", ignoreCase = true) || (raw.toDoubleOrNull() ?: 0.0) > 0
+        }
+
+        private fun readExplicitFlexibleInt(reader: PureJsonReader): Int? {
+            return when (reader.peek()) {
+                PureJsonToken.NULL -> {
+                    reader.nextNull()
+                    null
+                }
+                PureJsonToken.NUMBER, PureJsonToken.STRING -> {
+                    val raw = try {
+                        reader.nextStringTruncated(64).trim()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                        runCatching { reader.skipValue() }
+                        return null
+                    }
+                    if (raw.isEmpty()) {
+                        null
+                    } else {
+                        raw.toIntOrNull()
+                            ?: raw.toLongOrNull()?.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())?.toInt()
+                            ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
+                    }
+                }
+                PureJsonToken.BOOLEAN -> if (reader.nextBoolean()) 1 else 0
+                else -> {
+                    reader.skipValue()
+                    null
+                }
+            }
         }
 
         private fun readFlexibleInt(reader: PureJsonReader, defaultValue: Int): Int {

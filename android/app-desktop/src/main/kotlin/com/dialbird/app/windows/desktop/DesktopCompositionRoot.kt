@@ -14,6 +14,7 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.CrossProcessRecordingInvalidator
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
@@ -311,6 +312,7 @@ internal class DesktopAppServices(
     private val companionPairingState: DeferredCompanionPairingState,
     val prefs: WindowsPreferencesStore,
     val appScope: CoroutineScope,
+    val localMediaAccessRegistry: DesktopLocalMediaAccessRegistry,
     val rawPlaybackEngine: LibMpvPlaybackEngine,
     val playbackEngine: DesktopPlaybackEngine,
     val initialNativeHdrSurface: Boolean,
@@ -394,6 +396,19 @@ internal class DesktopAppServices(
     }
 
     companion object {
+        /**
+         * D06: Captures `reminder.triggerEpochSec` alongside desktop reminder deep-link dispatch so
+         * Wave 2B can forward `expectedTriggerEpochSec` in 1 line once `DialbirdStore.handleReminderDeepLink`
+         * accepts the optional 4th parameter.
+         */
+        internal fun dispatchDesktopReminderDeepLink(
+            store: DialbirdStore?,
+            reminder: ReminderEntity,
+        ): Long {
+            store?.handleReminderDeepLink(reminder.reminderId, reminder.channelId, reminder.gameId)
+            return reminder.triggerEpochSec
+        }
+
         /**
          * Resolves the local provider quota for a recording mirrored into [StreamCapacity.device],
          * returning null for Dispatcharr server-managed captures so they never consume a local slot (VP1-DSK-07).
@@ -577,10 +592,12 @@ internal class DesktopAppServices(
             }
 
             val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            val localMediaAccessRegistry = DesktopLocalMediaAccessRegistry()
             val rawPlaybackEngine = LibMpvPlaybackEngine(
                 paths = paths,
                 plexConfigProvider = { plexSecretStore.getPlexConfig() },
                 fallbackSmbDvrConfigProvider = { creds.getSmbDvrConfig() },
+                extraAllowedLocalRootsProvider = localMediaAccessRegistry::allowedLocalRoots,
             )
             if (Platform.isWindows()) rawPlaybackEngine.displayHdrController.recoverCrashMarkerAsync()
         val initialNativeHdrSurface = Platform.isWindows() &&
@@ -728,7 +745,7 @@ internal class DesktopAppServices(
                         trayManager.showNotification(caption, body) {
                             appScope.launch {
                                 SwingUtilities.invokeLater { raiseExistingWindowCallback.get()?.invoke() }
-                                storeRef?.handleReminderDeepLink(reminder.reminderId, reminder.channelId, reminder.gameId)
+                                dispatchDesktopReminderDeepLink(storeRef, reminder)
                             }
                         }
                     },
@@ -753,6 +770,13 @@ internal class DesktopAppServices(
             }
 
             // D-06 & VP1-DSK-15: open Room DB on Dispatchers.IO so SQLite/migrations never block the Swing EDT.
+            dbWatchScope.launch {
+                runSuspendCatching {
+                    getDb().localMediaDao().observeAllRoots().collect { roots ->
+                        localMediaAccessRegistry.updateFromEntities(roots)
+                    }
+                }
+            }
             playbackEngine.capacityMessages = DesktopCapacityMessages.forLanguage { languageTagState.value }
             val recordingCapacityMirror = DesktopRecordingCapacityMirror()
             appScope.launch {
@@ -843,6 +867,7 @@ internal class DesktopAppServices(
                 companionPairingState = companionPairingState,
                 prefs = prefs,
                 appScope = appScope,
+                localMediaAccessRegistry = localMediaAccessRegistry,
                 rawPlaybackEngine = rawPlaybackEngine,
                 playbackEngine = playbackEngine,
                 initialNativeHdrSurface = initialNativeHdrSurface,

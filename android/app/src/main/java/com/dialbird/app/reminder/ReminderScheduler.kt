@@ -66,10 +66,12 @@ object ReminderScheduler {
     const val EXTRA_REMINDER_GAME_ID = "extra_reminder_game_id"
     const val EXTRA_REMINDER_TITLE = "extra_reminder_title"
     const val EXTRA_REMINDER_SUBTITLE = "extra_reminder_subtitle"
+    const val EXTRA_REMINDER_TRIGGER_EPOCH_SEC = "extra_reminder_trigger_epoch_sec"
 
     const val NOTIFICATION_CHANNEL_ID = "dialbird_game_reminders"
     internal const val NOTIFICATION_ID_BASE = 2820
     internal const val UNIQUE_RESCHEDULE_WORK_NAME = "dialbird_reminder_reschedule"
+    internal val DELIVERY_WORK_POLICY: ExistingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE
     internal const val PREFS_NAME = "dialbird_prefs"
     internal const val PREF_REMINDER_OWNER_PREFIX = "reminder_owner_profile_"
     internal const val MAX_LATE_WINDOW_SEC = 3600L
@@ -115,8 +117,8 @@ object ReminderScheduler {
         sdkInt >= Build.VERSION_CODES.S
 
     internal fun enqueueDelivery(context: Context, id: String) {
-        // One durable claim per reminder. A redelivery after a process restart uses
-        // the same notification tag and ID, and rechecks the pending database row.
+        // D05: Use APPEND_OR_REPLACE so concurrent or rescheduled deliveries for a reminder
+        // are not silently dropped while an earlier run is finishing or retrying.
         val request = OneTimeWorkRequestBuilder<ReminderDeliveryWorker>()
             .setInputData(androidx.work.workDataOf(EXTRA_REMINDER_ID to id))
             .apply {
@@ -126,7 +128,7 @@ object ReminderScheduler {
             }
             .build()
         WorkManager.getInstance(context.applicationContext)
-            .enqueueUniqueWork("dialbird_reminder_delivery_$id", ExistingWorkPolicy.KEEP, request)
+            .enqueueUniqueWork("dialbird_reminder_delivery_$id", DELIVERY_WORK_POLICY, request)
     }
 
     fun enqueueReschedule(context: Context) {
@@ -143,6 +145,14 @@ object ReminderScheduler {
         }
     }
 
+    internal fun cancelReminderNotification(context: Context, reminderId: String) {
+        if (reminderId.isBlank()) return
+        runCatching {
+            androidx.core.app.NotificationManagerCompat.from(context)
+                .cancel(reminderId, NOTIFICATION_ID_BASE)
+        }
+    }
+
     @SuppressLint("ScheduleExactAlarm")
     fun scheduleReminder(context: Context, reminder: ReminderEntity): Boolean {
         if (reminder.fired || reminder.reminderId.isBlank()) {
@@ -155,6 +165,10 @@ object ReminderScheduler {
         if (triggerAtMs < nowMs - MAX_LATE_WINDOW_SEC * 1000L) {
             cancelReminder(context, reminder.reminderId)
             return true
+        }
+        if (triggerAtMs > nowMs) {
+            // D06: Dismiss any stale delivered tray notification when rescheduling a future occurrence.
+            cancelReminderNotification(context, reminder.reminderId)
         }
         val effectiveTriggerMs = maxOf(triggerAtMs, nowMs + 1_000L)
         val pendingIntent = buildAlarmPendingIntent(context, reminder)
@@ -203,10 +217,7 @@ object ReminderScheduler {
                 existing.cancel()
             }
         }
-        runCatching {
-            context.getSystemService(NotificationManager::class.java)
-                ?.cancel(reminderId, NOTIFICATION_ID_BASE)
-        }
+        cancelReminderNotification(context, reminderId)
     }
 
     suspend fun rescheduleAll(context: Context) = withContext(Dispatchers.IO) {
@@ -263,6 +274,7 @@ object ReminderScheduler {
             .putExtra(EXTRA_REMINDER_GAME_ID, reminder.gameId)
             .putExtra(EXTRA_REMINDER_TITLE, reminder.title)
             .putExtra(EXTRA_REMINDER_SUBTITLE, reminder.subtitle)
+            .putExtra(EXTRA_REMINDER_TRIGGER_EPOCH_SEC, reminder.triggerEpochSec)
         return PendingIntent.getBroadcast(
             context,
             0,

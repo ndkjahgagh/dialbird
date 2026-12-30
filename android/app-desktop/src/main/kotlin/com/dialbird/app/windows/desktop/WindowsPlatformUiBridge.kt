@@ -80,6 +80,7 @@ internal object Win32WindowStyle {
     internal const val FOS_PICKFOLDERS = 0x00000020
     internal const val FOS_FORCEFILESYSTEM = 0x00000040
     internal const val FOS_PATHMUSTEXIST = 0x00000800
+    internal const val FOS_FILEMUSTEXIST = 0x00001000
     internal const val SIGDN_FILESYSPATH = 0x80058000.toInt()
     internal const val S_OK = 0
     internal const val S_FALSE = 1
@@ -160,6 +161,10 @@ internal object Win32WindowStyle {
         fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome
     }
 
+    internal interface Win32FileDialogBridge {
+        fun pickFile(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome
+    }
+
     fun applyTitlebarTheme(window: Window?, isDark: Boolean) {
         if (!Platform.isWindows() || window == null || !window.isDisplayable) return
         val hwnd = runCatching { Native.getWindowPointer(window) }.getOrNull() ?: return
@@ -184,6 +189,13 @@ internal object Win32WindowStyle {
     internal fun requiredFolderDialogOptions(existingOptions: Int = 0): Int =
         existingOptions or FOS_PICKFOLDERS or FOS_FORCEFILESYSTEM or FOS_PATHMUSTEXIST or FOS_NOCHANGEDIR
 
+    internal fun requiredFileDialogOptions(existingOptions: Int = 0): Int =
+        (existingOptions and FOS_PICKFOLDERS.inv()) or
+            FOS_FORCEFILESYSTEM or
+            FOS_PATHMUSTEXIST or
+            FOS_FILEMUSTEXIST or
+            FOS_NOCHANGEDIR
+
     internal fun interpretDialogShowHresult(showHr: Int, selectedPath: String?): ComFolderPickOutcome = when {
         showHr == HRESULT_ERROR_CANCELLED -> ComFolderPickOutcome(completed = true, selectedFile = null)
         showHr < 0 -> ComFolderPickOutcome(completed = false, selectedFile = null)
@@ -203,99 +215,130 @@ internal object Win32WindowStyle {
         if (obj != null) runCatching { vcall(obj, VT_RELEASE) }
     }
 
-    private val jnaComFolderDialogBridge = object : Win32FolderDialogBridge {
-        override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome {
-            val ole32 = Ole32Com.INSTANCE ?: return ComFolderPickOutcome(completed = false, selectedFile = null)
-            val shell32 = Shell32Com.INSTANCE
-            val resultRef = AtomicReference(ComFolderPickOutcome(completed = false, selectedFile = null))
-            val staThread = Thread({
-                var coInitialized = false
-                var dialogPtr: Pointer? = null
-                var initialItemPtr: Pointer? = null
-                var resultItemPtr: Pointer? = null
-                var pathPtr: Pointer? = null
-                try {
-                    val initHr = ole32.CoInitializeEx(null, COINIT_APARTMENTTHREADED or COINIT_DISABLE_OLE1DDE)
-                    if (initHr == S_OK || initHr == S_FALSE) {
-                        coInitialized = true
-                    } else if (initHr < 0) {
-                        return@Thread
-                    }
-                    val dlgOut = PointerByReference()
-                    val createHr = ole32.CoCreateInstance(
-                        Guid.GUID.fromString(CLSID_FILE_OPEN_DIALOG),
+    private fun runComOpenDialog(
+        initialDir: File?,
+        title: String,
+        ownerHwnd: Long?,
+        pickFolders: Boolean,
+        threadName: String,
+    ): ComFolderPickOutcome {
+        val ole32 = Ole32Com.INSTANCE ?: return ComFolderPickOutcome(completed = false, selectedFile = null)
+        val shell32 = Shell32Com.INSTANCE
+        val resultRef = AtomicReference(ComFolderPickOutcome(completed = false, selectedFile = null))
+        val staThread = Thread({
+            var coInitialized = false
+            var dialogPtr: Pointer? = null
+            var initialItemPtr: Pointer? = null
+            var resultItemPtr: Pointer? = null
+            var pathPtr: Pointer? = null
+            try {
+                val initHr = ole32.CoInitializeEx(null, COINIT_APARTMENTTHREADED or COINIT_DISABLE_OLE1DDE)
+                if (initHr == S_OK || initHr == S_FALSE) {
+                    coInitialized = true
+                } else if (initHr < 0) {
+                    return@Thread
+                }
+                val dlgOut = PointerByReference()
+                val createHr = ole32.CoCreateInstance(
+                    Guid.GUID.fromString(CLSID_FILE_OPEN_DIALOG),
+                    null,
+                    CLSCTX_INPROC_SERVER,
+                    Guid.GUID.fromString(IID_IFILE_OPEN_DIALOG),
+                    dlgOut,
+                )
+                dialogPtr = dlgOut.value
+                if (createHr < 0 || dialogPtr == null) return@Thread
+
+                val optionsRef = IntByReference(0)
+                vcall(dialogPtr, VT_GET_OPTIONS, optionsRef)
+                val nextOpts = if (pickFolders) {
+                    requiredFolderDialogOptions(optionsRef.value)
+                } else {
+                    requiredFileDialogOptions(optionsRef.value)
+                }
+                val setOptHr = vcall(dialogPtr, VT_SET_OPTIONS, nextOpts)
+                if (setOptHr < 0) return@Thread
+
+                vcall(dialogPtr, VT_SET_TITLE, WString(title))
+
+                if (shell32 != null && initialDir != null && initialDir.isDirectory) {
+                    val initOut = PointerByReference()
+                    val itemHr = shell32.SHCreateItemFromParsingName(
+                        WString(initialDir.absolutePath),
                         null,
-                        CLSCTX_INPROC_SERVER,
-                        Guid.GUID.fromString(IID_IFILE_OPEN_DIALOG),
-                        dlgOut,
+                        Guid.GUID.fromString(IID_ISHELL_ITEM),
+                        initOut,
                     )
-                    dialogPtr = dlgOut.value
-                    if (createHr < 0 || dialogPtr == null) return@Thread
-
-                    val optionsRef = IntByReference(0)
-                    vcall(dialogPtr, VT_GET_OPTIONS, optionsRef)
-                    val setOptHr = vcall(dialogPtr, VT_SET_OPTIONS, requiredFolderDialogOptions(optionsRef.value))
-                    if (setOptHr < 0) return@Thread
-
-                    vcall(dialogPtr, VT_SET_TITLE, WString(title))
-
-                    if (shell32 != null && initialDir != null && initialDir.isDirectory) {
-                        val initOut = PointerByReference()
-                        val itemHr = shell32.SHCreateItemFromParsingName(
-                            WString(initialDir.absolutePath),
-                            null,
-                            Guid.GUID.fromString(IID_ISHELL_ITEM),
-                            initOut,
-                        )
-                        initialItemPtr = initOut.value
-                        if (itemHr >= 0 && initialItemPtr != null) {
-                            vcall(dialogPtr, VT_SET_FOLDER, initialItemPtr)
-                        }
-                    }
-
-                    val hwndPtr = ownerHwnd?.takeIf { it != 0L }?.let(::Pointer)
-                    val showHr = vcall(dialogPtr, VT_SHOW, hwndPtr)
-                    if (showHr == HRESULT_ERROR_CANCELLED) {
-                        resultRef.set(ComFolderPickOutcome(completed = true, selectedFile = null))
-                        return@Thread
-                    }
-                    if (showHr < 0) return@Thread
-
-                    val resItemOut = PointerByReference()
-                    val getResHr = vcall(dialogPtr, VT_GET_RESULT, resItemOut)
-                    resultItemPtr = resItemOut.value
-                    if (getResHr < 0 || resultItemPtr == null) return@Thread
-
-                    val pathOut = PointerByReference()
-                    val dispHr = vcall(resultItemPtr, VT_SHELL_ITEM_GET_DISPLAY_NAME, SIGDN_FILESYSPATH, pathOut)
-                    pathPtr = pathOut.value
-                    if (dispHr < 0 || pathPtr == null) return@Thread
-
-                    val selectedPath = pathPtr.getWideString(0L)
-                    resultRef.set(interpretDialogShowHresult(showHr, selectedPath))
-                } catch (_: Throwable) {
-                    resultRef.set(ComFolderPickOutcome(completed = false, selectedFile = null))
-                } finally {
-                    pathPtr?.let { runCatching { ole32.CoTaskMemFree(it) } }
-                    releaseCom(resultItemPtr)
-                    releaseCom(initialItemPtr)
-                    releaseCom(dialogPtr)
-                    if (coInitialized) {
-                        runCatching { ole32.CoUninitialize() }
+                    initialItemPtr = initOut.value
+                    if (itemHr >= 0 && initialItemPtr != null) {
+                        vcall(dialogPtr, VT_SET_FOLDER, initialItemPtr)
                     }
                 }
-            }, "dialbird-win32-folder-picker").apply {
-                isDaemon = true
+
+                val hwndPtr = ownerHwnd?.takeIf { it != 0L }?.let(::Pointer)
+                val showHr = vcall(dialogPtr, VT_SHOW, hwndPtr)
+                if (showHr == HRESULT_ERROR_CANCELLED) {
+                    resultRef.set(ComFolderPickOutcome(completed = true, selectedFile = null))
+                    return@Thread
+                }
+                if (showHr < 0) return@Thread
+
+                val resItemOut = PointerByReference()
+                val getResHr = vcall(dialogPtr, VT_GET_RESULT, resItemOut)
+                resultItemPtr = resItemOut.value
+                if (getResHr < 0 || resultItemPtr == null) return@Thread
+
+                val pathOut = PointerByReference()
+                val dispHr = vcall(resultItemPtr, VT_SHELL_ITEM_GET_DISPLAY_NAME, SIGDN_FILESYSPATH, pathOut)
+                pathPtr = pathOut.value
+                if (dispHr < 0 || pathPtr == null) return@Thread
+
+                val selectedPath = pathPtr.getWideString(0L)
+                resultRef.set(interpretDialogShowHresult(showHr, selectedPath))
+            } catch (_: Throwable) {
+                resultRef.set(ComFolderPickOutcome(completed = false, selectedFile = null))
+            } finally {
+                pathPtr?.let { runCatching { ole32.CoTaskMemFree(it) } }
+                releaseCom(resultItemPtr)
+                releaseCom(initialItemPtr)
+                releaseCom(dialogPtr)
+                if (coInitialized) {
+                    runCatching { ole32.CoUninitialize() }
+                }
             }
-            staThread.start()
-            try {
-                staThread.join()
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return ComFolderPickOutcome(completed = true, selectedFile = null)
-            }
-            return resultRef.get()
+        }, threadName).apply {
+            isDaemon = true
         }
+        staThread.start()
+        try {
+            staThread.join()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return ComFolderPickOutcome(completed = true, selectedFile = null)
+        }
+        return resultRef.get()
+    }
+
+    private val jnaComFolderDialogBridge = object : Win32FolderDialogBridge {
+        override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome =
+            runComOpenDialog(
+                initialDir = initialDir,
+                title = title,
+                ownerHwnd = ownerHwnd,
+                pickFolders = true,
+                threadName = "dialbird-win32-folder-picker",
+            )
+    }
+
+    private val jnaComFileDialogBridge = object : Win32FileDialogBridge {
+        override fun pickFile(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome =
+            runComOpenDialog(
+                initialDir = initialDir,
+                title = title,
+                ownerHwnd = ownerHwnd,
+                pickFolders = false,
+                threadName = "dialbird-win32-file-picker",
+            )
     }
 
     internal fun pickDirectoryWindowsCom(
@@ -305,6 +348,15 @@ internal object Win32WindowStyle {
         bridge: Win32FolderDialogBridge = jnaComFolderDialogBridge,
     ): ComFolderPickOutcome = runCatching {
         bridge.pickFolder(initialDir, title, ownerHwnd)
+    }.getOrDefault(ComFolderPickOutcome(completed = false, selectedFile = null))
+
+    internal fun pickFileWindowsCom(
+        initialDir: File?,
+        title: String,
+        ownerHwnd: Long?,
+        bridge: Win32FileDialogBridge = jnaComFileDialogBridge,
+    ): ComFolderPickOutcome = runCatching {
+        bridge.pickFile(initialDir, title, ownerHwnd)
     }.getOrDefault(ComFolderPickOutcome(completed = false, selectedFile = null))
 
     fun pickDirectoryNative(
@@ -341,6 +393,56 @@ internal object Win32WindowStyle {
             val chooser = JFileChooser(initialDir).apply {
                 fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
                 setDialogTitle(effectiveTitle)
+            }
+            if (chooser.showOpenDialog(activeOwner) == JFileChooser.APPROVE_OPTION) {
+                chosen = chooser.selectedFile
+            }
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            showChooser()
+        } else {
+            SwingUtilities.invokeAndWait(showChooser)
+        }
+        return chosen
+    }
+
+    fun pickMediaFileNative(
+        initialDir: File?,
+        dialogTitle: String = "Select local video file",
+        owner: Window? = null,
+    ): File? {
+        if (GraphicsEnvironment.isHeadless()) return null
+        val effectiveTitle = dialogTitle.ifBlank { "Select local video file" }
+        val resolveOwner = java.util.concurrent.FutureTask<Pair<Window?, Long?>> {
+            val active = owner?.takeIf { it.isShowing }
+                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isShowing }
+                ?: Window.getWindows().firstOrNull { it.isShowing && it.isActive }
+                ?: Window.getWindows().firstOrNull { it.isShowing }
+            val hwnd = if (Platform.isWindows() && active != null) {
+                runCatching { Pointer.nativeValue(Native.getWindowPointer(active)) }.getOrNull()?.takeIf { it != 0L }
+            } else null
+            active to hwnd
+        }
+        if (SwingUtilities.isEventDispatchThread()) resolveOwner.run() else SwingUtilities.invokeAndWait(resolveOwner)
+        val (activeOwner, ownerHwnd) = resolveOwner.get()
+        if (Platform.isWindows()) {
+            val outcome = pickFileWindowsCom(
+                initialDir = initialDir,
+                title = effectiveTitle,
+                ownerHwnd = ownerHwnd,
+            )
+            if (outcome.completed) return outcome.selectedFile
+        }
+        var chosen: File? = null
+        val showChooser = {
+            val chooser = JFileChooser(initialDir).apply {
+                fileSelectionMode = JFileChooser.FILES_ONLY
+                isMultiSelectionEnabled = false
+                setDialogTitle(effectiveTitle)
+                fileFilter = javax.swing.filechooser.FileNameExtensionFilter(
+                    "Video files",
+                    "mp4", "m4v", "mkv", "mov", "avi", "ts", "m2ts", "webm", "mpg", "mpeg", "wmv", "flv",
+                )
             }
             if (chooser.showOpenDialog(activeOwner) == JFileChooser.APPROVE_OPTION) {
                 chosen = chooser.selectedFile
@@ -781,6 +883,26 @@ class WindowsPlatformUiBridge(
         val title = DesktopTrayAndDialogStrings.forLanguageTag(activeLocale().toLanguageTag()).selectDvrFolderTitle
         return Win32WindowStyle.pickDirectoryNative(initialDirProvider(), title, owner)
     }
+
+    /** G01: Native read-only folder chooser for Local Media libraries (separate from writable DVR folder picker). */
+    fun pickLocalMediaFolder(owner: Window? = null, initialDir: File? = null): File? {
+        if (GraphicsEnvironment.isHeadless()) return null
+        val startDir = initialDir?.takeIf { it.isDirectory } ?: defaultUserMediaDir()
+        return Win32WindowStyle.pickDirectoryNative(startDir, "Select local media folder", owner)
+    }
+
+    /** G01: Native read-only single-file chooser for Local Media playback (separate from writable DVR folder picker). */
+    fun pickLocalMediaFile(owner: Window? = null, initialDir: File? = null): File? {
+        if (GraphicsEnvironment.isHeadless()) return null
+        val startDir = initialDir?.takeIf { it.isDirectory } ?: defaultUserMediaDir()
+        return Win32WindowStyle.pickMediaFileNative(startDir, "Select local media file", owner)
+    }
+
+    private fun defaultUserMediaDir(): File? =
+        System.getProperty("user.home")
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.isDirectory }
 
     companion object {
         const val PREF_DESKTOP_VOLUME_PERCENT = "desktop_volume_percent"

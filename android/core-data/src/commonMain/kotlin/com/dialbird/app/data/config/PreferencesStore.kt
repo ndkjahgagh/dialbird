@@ -179,29 +179,38 @@ object ModuleGatingPolicy {
         ).ensureValidSelection()
     }
 
+    internal fun writeModulesToEditor(
+        editor: PreferencesEditor,
+        modules: EnabledAppModules,
+        configured: Boolean = true,
+    ): EnabledAppModules {
+        val normalized = modules.ensureValidSelection()
+        val encoded = json.encodeToString(normalized)
+        editor.putString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, encoded)
+        editor.putBoolean(ModulePreferenceKeys.KEY_MODULES_CONFIGURED, configured)
+        editor.putBoolean(ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED, normalized.iptvVod)
+        editor.putBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, normalized.iptvLive)
+        editor.putBoolean(ModulePreferenceKeys.PREF_MODULE_SPORTS, normalized.effectiveSports)
+        editor.putBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, normalized.effectiveDvr)
+        editor.putBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, normalized.plex)
+        editor.putBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, normalized.jellyfin)
+        editor.putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE, normalized.iptvLive)
+        editor.putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_SPORTS, normalized.effectiveSports)
+        editor.putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_DVR, normalized.effectiveDvr)
+        editor.putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_PLEX, normalized.plex)
+        editor.putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN, normalized.jellyfin)
+        return normalized
+    }
+
     fun persistModules(
         prefs: PreferencesStore,
         modules: EnabledAppModules,
         configured: Boolean = true,
         commit: Boolean = false,
     ) {
-        val normalized = modules.ensureValidSelection()
-        val encoded = json.encodeToString(normalized)
         // P1-47: Write JSON + legacy boolean keys in a single atomic SharedPreferences edit block.
         prefs.edit(commit = commit) {
-            putString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, encoded)
-            putBoolean(ModulePreferenceKeys.KEY_MODULES_CONFIGURED, configured)
-            putBoolean(ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED, normalized.iptvVod)
-            putBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, normalized.iptvLive)
-            putBoolean(ModulePreferenceKeys.PREF_MODULE_SPORTS, normalized.effectiveSports)
-            putBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, normalized.effectiveDvr)
-            putBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, normalized.plex)
-            putBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, normalized.jellyfin)
-            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE, normalized.iptvLive)
-            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_SPORTS, normalized.effectiveSports)
-            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_DVR, normalized.effectiveDvr)
-            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_PLEX, normalized.plex)
-            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN, normalized.jellyfin)
+            writeModulesToEditor(this, modules, configured = configured)
         }
     }
 
@@ -379,16 +388,55 @@ object UxPreferenceKeys {
 }
 
 /**
+ * Explicit four-state read outcome for persisted household personalization stores
+ * (VOD watchlist and Followed Programmes) so corrupt edit journals or base snapshots
+ * are never confused with an empty list (S01).
+ */
+sealed class PersonalizationReadResult<out T> {
+    data object Absent : PersonalizationReadResult<Nothing>()
+    data class Valid<T>(val items: List<T>) : PersonalizationReadResult<T>()
+    data class RecoverableBase<T>(
+        val baseItems: List<T>,
+        val rawBase: String,
+        val rawEdits: String,
+    ) : PersonalizationReadResult<T>()
+
+    data class UnreadableBase(
+        val rawBase: String?,
+        val rawEdits: String?,
+    ) : PersonalizationReadResult<Nothing>()
+
+    val isDamaged: Boolean
+        get() = this is RecoverableBase || this is UnreadableBase
+
+    val readableItems: List<T>
+        get() = when (this) {
+            is Valid -> items
+            is RecoverableBase -> baseItems
+            Absent, is UnreadableBase -> emptyList()
+        }
+}
+
+/** Thrown when a bulk replace or sync attempts to overwrite a damaged personalization store before repair (S01). */
+class CorruptPersonalizationStoreException(
+    val storeKey: String,
+    message: String,
+) : IllegalStateException(message)
+
+/**
  * Multiplatform persistence helpers for synced UX preferences, profile-scoped VOD watchlist,
  * Follow-a-Programme rules, and Speed Test / Diagnostics history without any Room schema bump.
  */
 object UxPreferencesStore {
-    private const val MAX_ACTIVE_WATCHLIST_ITEMS = ConfigBackupCodec.MAX_VOD_WATCHLIST
-    private const val MAX_ACTIVE_FOLLOWED_RULES = ConfigBackupCodec.MAX_FOLLOWED_PROGRAMMES
+    const val MAX_VOD_WATCHLIST_ITEMS = ConfigBackupCodec.MAX_VOD_WATCHLIST
+    const val MAX_FOLLOWED_PROGRAMMES = ConfigBackupCodec.MAX_FOLLOWED_PROGRAMMES
+    private const val MAX_ACTIVE_WATCHLIST_ITEMS = MAX_VOD_WATCHLIST_ITEMS
+    private const val MAX_ACTIVE_FOLLOWED_RULES = MAX_FOLLOWED_PROGRAMMES
     // Every active item can be removed between two syncs, and a forgotten removal is undone by the next one.
     private const val MAX_WATCHLIST_TOMBSTONES = MAX_ACTIVE_WATCHLIST_ITEMS
     private const val MAX_FOLLOWED_TOMBSTONES = 500
     const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
+    private const val MAX_RECOVERY_COPY_CHARS = 512 * 1024
 
     private val lock = SynchronizedObject()
 
@@ -448,7 +496,7 @@ object UxPreferencesStore {
     // publish if no intervening sync, profile removal or edit changed either value.
     private val writer = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
     private class Journal<T>(
-        private val key: String,
+        val key: String,
         private val decode: (String) -> List<T>,
         private val encode: (List<T>) -> String,
         private val identity: (T) -> Pair<String, String>,
@@ -456,27 +504,113 @@ object UxPreferencesStore {
         private val timestamp: (T) -> Long,
         private val maxDeleted: Int,
     ) {
-        private val editsKey = key + "_edits"
+        val editsKey = key + "_edits"
+        val recoveryBaseKey = key + "_recovery_base"
+        val recoveryEditsKey = key + "_recovery_edits"
         private var base: String? = null
         private var edits = ""
         private var snapshot: List<T>? = null
 
-        fun read(prefs: PreferencesStore): List<T>? {
+        private fun preserveRecoverySnapshotLocked(
+            prefs: PreferencesStore,
+            rawBase: String?,
+            rawEdits: String?,
+        ) {
+            // Bounded one-time copy preserving the original raw values without mutating key or editsKey (S01).
+            if (prefs.contains(recoveryBaseKey) || prefs.contains(recoveryEditsKey)) return
+            if (rawBase == null && rawEdits == null) return
+            prefs.edit(commit = true) {
+                if (rawBase != null) putString(recoveryBaseKey, rawBase.take(MAX_RECOVERY_COPY_CHARS))
+                if (rawEdits != null) putString(recoveryEditsKey, rawEdits.take(MAX_RECOVERY_COPY_CHARS))
+            }
+        }
+
+        fun readResult(
+            prefs: PreferencesStore,
+            captureRecoverySnapshot: Boolean = true,
+        ): PersonalizationReadResult<T> {
             val raw = if (prefs.contains(key)) prefs.getString(key, null) else null
-            val log = prefs.getString(editsKey, "").orEmpty()
-            if (raw == base && log == edits) snapshot?.let { return it }
-            val rows = runCatching {
-                val original = if (raw.isNullOrBlank()) emptyList() else decode(raw)
-                if (log.isEmpty()) original else {
-                    val delta = decode("[" + log + "]")
-                    val merged = (delta + original).distinctBy(identity)
-                    merged.filterNot(deleted) + merged.filter(deleted).sortedByDescending(timestamp).take(maxDeleted)
+            val rawEdits = prefs.getString(editsKey, null)
+            val log = rawEdits.orEmpty()
+            if (raw.isNullOrBlank() && log.isBlank()) {
+                base = raw
+                edits = ""
+                snapshot = null
+                return PersonalizationReadResult.Absent
+            }
+            if (raw == base && log == edits) {
+                snapshot?.let { return PersonalizationReadResult.Valid(it) }
+            }
+            if (!raw.isNullOrBlank()) {
+                val decodedBase = runCatching { decode(raw) }.getOrNull()
+                if (decodedBase == null) {
+                    if (captureRecoverySnapshot) {
+                        preserveRecoverySnapshotLocked(prefs, rawBase = raw, rawEdits = rawEdits)
+                    }
+                    return PersonalizationReadResult.UnreadableBase(rawBase = raw, rawEdits = rawEdits)
                 }
-            }.getOrNull() ?: return null
+                if (log.isBlank()) {
+                    base = raw
+                    edits = ""
+                    snapshot = decodedBase
+                    return PersonalizationReadResult.Valid(decodedBase)
+                }
+                val decodedDelta = runCatching { decode("[$log]") }.getOrNull()
+                if (decodedDelta == null) {
+                    if (captureRecoverySnapshot) {
+                        preserveRecoverySnapshotLocked(prefs, rawBase = raw, rawEdits = log)
+                    }
+                    return PersonalizationReadResult.RecoverableBase(
+                        baseItems = decodedBase,
+                        rawBase = raw,
+                        rawEdits = log,
+                    )
+                }
+                val merged = (decodedDelta + decodedBase).distinctBy(identity)
+                val rows = merged.filterNot(deleted) + merged.filter(deleted).sortedByDescending(timestamp).take(maxDeleted)
+                base = raw
+                edits = log
+                snapshot = rows
+                return PersonalizationReadResult.Valid(rows)
+            }
+            // Base is absent/blank, edits are present: decode edits independently.
+            val decodedDelta = runCatching { decode("[$log]") }.getOrNull()
+            if (decodedDelta == null) {
+                if (captureRecoverySnapshot) {
+                    preserveRecoverySnapshotLocked(prefs, rawBase = raw, rawEdits = log)
+                }
+                return PersonalizationReadResult.UnreadableBase(rawBase = raw, rawEdits = log)
+            }
+            val merged = decodedDelta.distinctBy(identity)
+            val rows = merged.filterNot(deleted) + merged.filter(deleted).sortedByDescending(timestamp).take(maxDeleted)
             base = raw
             edits = log
             snapshot = rows
-            return rows
+            return PersonalizationReadResult.Valid(rows)
+        }
+
+        fun read(prefs: PreferencesStore): List<T>? = when (val res = readResult(prefs, captureRecoverySnapshot = false)) {
+            PersonalizationReadResult.Absent -> emptyList()
+            is PersonalizationReadResult.Valid -> res.items
+            is PersonalizationReadResult.RecoverableBase,
+            is PersonalizationReadResult.UnreadableBase,
+            -> null
+        }
+
+        fun encodeRows(rows: List<T>): String = encode(rows)
+
+        fun markReplacedLocked(raw: String) {
+            base = raw
+            edits = ""
+            snapshot = null
+        }
+
+        fun clearRecoverySnapshot(prefs: PreferencesStore) {
+            if (!prefs.contains(recoveryBaseKey) && !prefs.contains(recoveryEditsKey)) return
+            prefs.edit(commit = true) {
+                remove(recoveryBaseKey)
+                remove(recoveryEditsKey)
+            }
         }
 
         fun write(prefs: PreferencesStore, rows: List<T>, commit: Boolean, change: T?) {
@@ -527,6 +661,14 @@ object UxPreferencesStore {
         { it.profileId to it.id }, { it.deleted }, { it.updatedAtEpochMs }, MAX_FOLLOWED_TOMBSTONES,
     )
 
+    fun readVodWatchlistResult(prefs: PreferencesStore): PersonalizationReadResult<VodWatchlistItem> = synchronized(lock) {
+        watchJournal.readResult(prefs, captureRecoverySnapshot = true)
+    }
+
+    fun readFollowedProgrammesResult(prefs: PreferencesStore): PersonalizationReadResult<FollowedProgrammeRule> = synchronized(lock) {
+        followJournal.readResult(prefs, captureRecoverySnapshot = true)
+    }
+
     private fun tryDecodeVodWatchlistLocked(prefs: PreferencesStore): List<VodWatchlistItem>? = watchJournal.read(prefs)
 
     private fun readVodWatchlistLocked(
@@ -534,11 +676,22 @@ object UxPreferencesStore {
         profileId: String?,
         includeDeleted: Boolean,
     ): List<VodWatchlistItem> {
-        val all = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
+        // S01: Display recoverable base rows alongside a UI warning rather than pretending the list is empty.
+        val all = watchJournal.readResult(prefs, captureRecoverySnapshot = false).readableItems
         return all.filter { item ->
             (profileId == null || item.profileId == profileId) &&
                 (includeDeleted || !item.deleted)
         }.sortedByDescending { it.addedAtEpochMs }
+    }
+
+    private fun prepareWatchlistForWrite(items: List<VodWatchlistItem>): List<VodWatchlistItem> {
+        val active = items.filterNot { it.deleted }
+            .sortedByDescending { it.addedAtEpochMs }
+        require(active.size <= MAX_ACTIVE_WATCHLIST_ITEMS) { "Household VodWatchlist limit exceeded" }
+        val tombstones = items.filter { it.deleted }
+            .sortedByDescending { it.updatedAtEpochMs }
+            .take(MAX_WATCHLIST_TOMBSTONES)
+        return active + tombstones
     }
 
     private fun replaceVodWatchlistAllLocked(
@@ -546,14 +699,19 @@ object UxPreferencesStore {
         items: List<VodWatchlistItem>,
         commit: Boolean = false,
         change: VodWatchlistItem? = null,
+        alreadyValidatedHealthy: Boolean = false,
     ) {
-        val active = items.filterNot { it.deleted }
-            .sortedByDescending { it.addedAtEpochMs }
-        require(active.size <= MAX_ACTIVE_WATCHLIST_ITEMS) { "Household VodWatchlist limit exceeded" }
-        val tombstones = items.filter { it.deleted }
-            .sortedByDescending { it.updatedAtEpochMs }
-            .take(MAX_WATCHLIST_TOMBSTONES)
-        watchJournal.write(prefs, active + tombstones, commit, change)
+        if (!alreadyValidatedHealthy) {
+            val current = watchJournal.readResult(prefs, captureRecoverySnapshot = true)
+            if (current.isDamaged) {
+                throw CorruptPersonalizationStoreException(
+                    storeKey = UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON,
+                    message = "VOD watchlist store is damaged and cannot be overwritten until repaired.",
+                )
+            }
+        }
+        val prepared = prepareWatchlistForWrite(items)
+        watchJournal.write(prefs, prepared, commit, change)
     }
 
     fun readVodWatchlist(
@@ -602,7 +760,7 @@ object UxPreferencesStore {
             val updated = listOf(tombstone) + decoded.filterNot {
                 it.profileId == scopedProfile && it.itemKey == existing.itemKey
             }
-            replaceVodWatchlistAllLocked(prefs, updated, commit = commit, change = tombstone)
+            replaceVodWatchlistAllLocked(prefs, updated, commit = commit, change = tombstone, alreadyValidatedHealthy = true)
             val active = updated.filter { it.profileId == scopedProfile && !it.deleted }
                 .sortedByDescending { it.addedAtEpochMs }
             false to active
@@ -619,7 +777,7 @@ object UxPreferencesStore {
             )
             val cur = decoded.filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
             val updated = listOf(normalized) + cur
-            replaceVodWatchlistAllLocked(prefs, updated, commit = commit, change = normalized)
+            replaceVodWatchlistAllLocked(prefs, updated, commit = commit, change = normalized, alreadyValidatedHealthy = true)
             val active = updated.filter { it.profileId == scopedProfile && !it.deleted }
                 .sortedByDescending { it.addedAtEpochMs }
                 .take(MAX_ACTIVE_WATCHLIST_ITEMS)
@@ -630,12 +788,12 @@ object UxPreferencesStore {
     fun removeProfilePersonalization(prefs: PreferencesStore, profileId: String) = synchronized(lock) {
         tryDecodeVodWatchlistLocked(prefs)?.let { items ->
             if (items.any { it.profileId == profileId }) {
-                replaceVodWatchlistAllLocked(prefs, items.filterNot { it.profileId == profileId }, commit = true)
+                replaceVodWatchlistAllLocked(prefs, items.filterNot { it.profileId == profileId }, commit = true, alreadyValidatedHealthy = true)
             }
         }
         tryDecodeFollowedProgrammesLocked(prefs)?.let { rules ->
             if (rules.any { it.profileId == profileId }) {
-                replaceFollowedProgrammesAllLocked(prefs, rules.filterNot { it.profileId == profileId })
+                replaceFollowedProgrammesAllLocked(prefs, rules.filterNot { it.profileId == profileId }, alreadyValidatedHealthy = true)
             }
         }
         Unit
@@ -643,6 +801,29 @@ object UxPreferencesStore {
 
     fun replaceVodWatchlistAll(prefs: PreferencesStore, items: List<VodWatchlistItem>) = synchronized(lock) {
         replaceVodWatchlistAllLocked(prefs, items)
+    }
+
+    /** Explicitly repairs a damaged VOD watchlist store, preserving any one-time recovery snapshot until cleared (S01). */
+    fun repairVodWatchlistStore(
+        prefs: PreferencesStore,
+        keepRecoverableBase: Boolean,
+        commit: Boolean = true,
+    ): List<VodWatchlistItem> = synchronized(lock) {
+        val current = watchJournal.readResult(prefs, captureRecoverySnapshot = true)
+        val restored = when (current) {
+            is PersonalizationReadResult.Valid -> current.items
+            is PersonalizationReadResult.RecoverableBase -> if (keepRecoverableBase) current.baseItems else emptyList()
+            PersonalizationReadResult.Absent,
+            is PersonalizationReadResult.UnreadableBase,
+            -> emptyList()
+        }
+        val prepared = prepareWatchlistForWrite(restored)
+        watchJournal.write(prefs, prepared, commit = commit, change = null)
+        prepared.filterNot { it.deleted }.sortedByDescending { it.addedAtEpochMs }
+    }
+
+    fun clearVodWatchlistRecoverySnapshot(prefs: PreferencesStore) = synchronized(lock) {
+        watchJournal.clearRecoverySnapshot(prefs)
     }
 
     /** Returns `null` when persisted JSON is non-blank and corrupt so callers never silently overwrite stored data (`P2-29`). */
@@ -653,11 +834,22 @@ object UxPreferencesStore {
         profileId: String?,
         includeDeleted: Boolean,
     ): List<FollowedProgrammeRule> {
-        val all = tryDecodeFollowedProgrammesLocked(prefs) ?: return emptyList()
+        // S01: Display recoverable base rows alongside a UI warning rather than pretending the list is empty.
+        val all = followJournal.readResult(prefs, captureRecoverySnapshot = false).readableItems
         return all.filter { rule ->
             (profileId == null || rule.profileId == profileId) &&
                 (includeDeleted || !rule.deleted)
         }.sortedByDescending { it.createdAtEpochMs }
+    }
+
+    private fun prepareFollowedForWrite(rules: List<FollowedProgrammeRule>): List<FollowedProgrammeRule> {
+        val active = rules.filterNot { it.deleted }
+            .sortedByDescending { it.createdAtEpochMs }
+        require(active.size <= MAX_ACTIVE_FOLLOWED_RULES) { "Household FollowedProgrammes limit exceeded" }
+        val tombstones = rules.filter { it.deleted }
+            .sortedByDescending { it.updatedAtEpochMs }
+            .take(MAX_FOLLOWED_TOMBSTONES)
+        return active + tombstones
     }
 
     private fun replaceFollowedProgrammesAllLocked(
@@ -665,14 +857,19 @@ object UxPreferencesStore {
         rules: List<FollowedProgrammeRule>,
         commit: Boolean = true,
         change: FollowedProgrammeRule? = null,
+        alreadyValidatedHealthy: Boolean = false,
     ) {
-        val active = rules.filterNot { it.deleted }
-            .sortedByDescending { it.createdAtEpochMs }
-        require(active.size <= MAX_ACTIVE_FOLLOWED_RULES) { "Household FollowedProgrammes limit exceeded" }
-        val tombstones = rules.filter { it.deleted }
-            .sortedByDescending { it.updatedAtEpochMs }
-            .take(MAX_FOLLOWED_TOMBSTONES)
-        followJournal.write(prefs, active + tombstones, commit, change)
+        if (!alreadyValidatedHealthy) {
+            val current = followJournal.readResult(prefs, captureRecoverySnapshot = true)
+            if (current.isDamaged) {
+                throw CorruptPersonalizationStoreException(
+                    storeKey = UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON,
+                    message = "Followed programmes store is damaged and cannot be overwritten until repaired.",
+                )
+            }
+        }
+        val prepared = prepareFollowedForWrite(rules)
+        followJournal.write(prefs, prepared, commit, change)
     }
 
     fun activeFollowAlertOwnersOrNull(prefs: PreferencesStore): Map<String, String>? = synchronized(lock) {
@@ -696,7 +893,7 @@ object UxPreferencesStore {
             if (rule.deleted || target == null || target == rule.channelId) rule
             else rule.copy(channelId = target, updatedAtEpochMs = maxOf(nowMs, rule.updatedAtEpochMs.coerceAtMost(Long.MAX_VALUE - 1) + 1))
         }
-        if (rules != updated) replaceFollowedProgrammesAllLocked(prefs, updated)
+        if (rules != updated) replaceFollowedProgrammesAllLocked(prefs, updated, alreadyValidatedHealthy = true)
     }
 
     fun readFollowedProgrammes(
@@ -725,7 +922,7 @@ object UxPreferencesStore {
             titleQuery = "",
         )).copy(deleted = true, updatedAtEpochMs = deleteTs)
         val updated = listOf(tombstone) + decoded.filterNot { it.profileId == scopedProfile && it.id == ruleId }
-        replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit)
+        replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit, alreadyValidatedHealthy = true)
         updated.filter { it.profileId == scopedProfile && !it.deleted }
             .sortedByDescending { it.createdAtEpochMs }
     }
@@ -754,7 +951,7 @@ object UxPreferencesStore {
             val updated = listOf(tombstone) + decoded.filterNot {
                 it.profileId == scopedProfile && it.id == existing.id
             }
-            replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit, change = tombstone)
+            replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit, change = tombstone, alreadyValidatedHealthy = true)
             val active = updated.filter { it.profileId == scopedProfile && !it.deleted }
                 .sortedByDescending { it.createdAtEpochMs }
             null to active
@@ -773,7 +970,7 @@ object UxPreferencesStore {
             )
             val cur = decoded.filterNot { it.profileId == scopedProfile && it.id == normalized.id }
             val updated = listOf(normalized) + cur
-            replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit, change = normalized)
+            replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit, change = normalized, alreadyValidatedHealthy = true)
             val active = updated.filter { it.profileId == scopedProfile && !it.deleted }
                 .sortedByDescending { it.createdAtEpochMs }
                 .take(MAX_ACTIVE_FOLLOWED_RULES)
@@ -783,6 +980,106 @@ object UxPreferencesStore {
 
     fun replaceFollowedProgrammesAll(prefs: PreferencesStore, rules: List<FollowedProgrammeRule>) = synchronized(lock) {
         replaceFollowedProgrammesAllLocked(prefs, rules)
+    }
+
+    /** Explicitly repairs a damaged followed-programmes store, preserving any one-time recovery snapshot until cleared (S01). */
+    fun repairFollowedProgrammesStore(
+        prefs: PreferencesStore,
+        keepRecoverableBase: Boolean,
+        commit: Boolean = true,
+    ): List<FollowedProgrammeRule> = synchronized(lock) {
+        val current = followJournal.readResult(prefs, captureRecoverySnapshot = true)
+        val restored = when (current) {
+            is PersonalizationReadResult.Valid -> current.items
+            is PersonalizationReadResult.RecoverableBase -> if (keepRecoverableBase) current.baseItems else emptyList()
+            PersonalizationReadResult.Absent,
+            is PersonalizationReadResult.UnreadableBase,
+            -> emptyList()
+        }
+        val prepared = prepareFollowedForWrite(restored)
+        followJournal.write(prefs, prepared, commit = commit, change = null)
+        prepared.filterNot { it.deleted }.sortedByDescending { it.createdAtEpochMs }
+    }
+
+    fun clearFollowedProgrammesRecoverySnapshot(prefs: PreferencesStore) = synchronized(lock) {
+        followJournal.clearRecoverySnapshot(prefs)
+    }
+
+    /**
+     * Validates personalization store health and household limits (`<= MAX_VOD_WATCHLIST_ITEMS`,
+     * `<= MAX_FOLLOWED_PROGRAMMES`) before opening a single atomic `prefs.edit(commit = true)` block
+     * for sync/restore commits (S01, S02).
+     */
+    fun commitAtomicPersonalizationBatch(
+        prefs: PreferencesStore,
+        watchlist: List<VodWatchlistItem>? = null,
+        followedProgrammes: List<FollowedProgrammeRule>? = null,
+        uxSettings: SyncedUxSettings? = null,
+        speedTestEntries: List<SpeedTestHistoryEntry>? = null,
+        speedTestRemoteClear: Long = 0L,
+        extraWrites: (PreferencesEditor.() -> Unit)? = null,
+    ) = synchronized(lock) {
+        if (watchlist != null) {
+            val health = watchJournal.readResult(prefs, captureRecoverySnapshot = true)
+            if (health.isDamaged) {
+                throw CorruptPersonalizationStoreException(
+                    storeKey = UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON,
+                    message = "VOD watchlist store is damaged and cannot be overwritten until repaired.",
+                )
+            }
+        }
+        if (followedProgrammes != null) {
+            val health = followJournal.readResult(prefs, captureRecoverySnapshot = true)
+            if (health.isDamaged) {
+                throw CorruptPersonalizationStoreException(
+                    storeKey = UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON,
+                    message = "Followed programmes store is damaged and cannot be overwritten until repaired.",
+                )
+            }
+        }
+        val encodedWatchlist = watchlist?.let { watchJournal.encodeRows(prepareWatchlistForWrite(it)) }
+        val encodedFollowed = followedProgrammes?.let { followJournal.encodeRows(prepareFollowedForWrite(it)) }
+        val normalizedUx = uxSettings?.normalized()
+        val speedTestPayload = if (speedTestEntries != null || speedTestRemoteClear > 0L) {
+            val cleared = maxOf(speedTestRemoteClear, prefs.getLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED))
+            val kept = (readSpeedTestHistoryLocked(prefs) + speedTestEntries.orEmpty())
+                .filter { it.testedAtEpochMs > cleared }
+                .sortedByDescending { it.testedAtEpochMs }
+                .distinctBy { it.id }
+                .take(DEFAULT_MAX_SPEED_TEST_ENTRIES)
+            cleared to json.encodeToString(kept)
+        } else {
+            null
+        }
+        check(
+            prefs.edit(commit = true) {
+                if (encodedWatchlist != null) {
+                    putString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, encodedWatchlist)
+                    remove(watchJournal.editsKey)
+                }
+                if (encodedFollowed != null) {
+                    putString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON, encodedFollowed)
+                    remove(followJournal.editsKey)
+                }
+                if (normalizedUx != null) {
+                    putBoolean(UxPreferenceKeys.KEY_SHOW_FORMAT_BADGES, normalizedUx.showFormatBadges)
+                    putBoolean(UxPreferenceKeys.KEY_SUB_USE_MARGINS, normalizedUx.subUseMargins)
+                    putBoolean(UxPreferenceKeys.KEY_SIMPLE_TV_MODE, normalizedUx.simpleTvMode)
+                    putInt(UxPreferenceKeys.KEY_REWIND_ON_RESUME_SEC, normalizedUx.rewindOnResumeSec)
+                    putInt(UxPreferenceKeys.KEY_WATCHED_THRESHOLD_PERCENT, normalizedUx.watchedThresholdPercent)
+                    putBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, normalizedUx.dohEnabled)
+                    putString(UxPreferenceKeys.KEY_DOH_PROVIDER, normalizedUx.dohProvider)
+                    putLong(UxPreferenceKeys.KEY_UX_SETTINGS_UPDATED_AT_MS, normalizedUx.updatedAtEpochMs)
+                }
+                if (speedTestPayload != null) {
+                    putLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED, speedTestPayload.first)
+                    putString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, speedTestPayload.second)
+                }
+                extraWrites?.invoke(this)
+            },
+        )
+        if (encodedWatchlist != null) watchJournal.markReplacedLocked(encodedWatchlist)
+        if (encodedFollowed != null) followJournal.markReplacedLocked(encodedFollowed)
     }
 
     fun matchesFollowedProgramme(

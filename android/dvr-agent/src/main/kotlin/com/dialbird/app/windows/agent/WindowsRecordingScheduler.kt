@@ -19,6 +19,7 @@ import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
@@ -57,9 +58,25 @@ class WindowsRecordingScheduler(
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     /** How long a refused immediate start waits for the task's own trigger to launch the agent (D-46). */
     private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
-    /** NAS recording size probe (overridable in tests); null when the size cannot be read. */
-    private val smbByteSizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel -> SmbRecordingStorage.recordingByteSize(cfg, rel) },
+    /** Legacy NAS recording size probe (overridable in tests); null represents unreachable, 0L absent. */
+    private val smbByteSizeProbe: ((SmbDvrConfig, String) -> Long?)? = null,
+    /** Tri-state NAS size probe (D04); defaults to [SmbRecordingStorage.recordingSizeResult] unless [smbByteSizeProbe] is supplied. */
+    private val smbSizeResultProbe: ((SmbDvrConfig, String) -> SmbSizeResult)? = null,
 ) : DvrPlatform, Closeable {
+
+    private val effectiveSmbSizeProbe: (SmbDvrConfig, String) -> SmbSizeResult =
+        smbSizeResultProbe ?: { cfg, rel ->
+            val legacy = smbByteSizeProbe
+            if (legacy != null) {
+                when (val bytes = runCatching { legacy(cfg, rel) }.getOrNull()) {
+                    null -> SmbSizeResult.Unreachable
+                    0L -> SmbSizeResult.NotFound
+                    else -> SmbSizeResult.Found(bytes)
+                }
+            } else {
+                SmbRecordingStorage.recordingSizeResult(cfg, rel)
+            }
+        }
 
     private val deletingIds = ConcurrentHashMap.newKeySet<String>()
     private val scheduleMutex = Mutex()
@@ -710,14 +727,73 @@ class WindowsRecordingScheduler(
         return (custom ?: paths.recordingsDir).absolutePath
     }
 
+    /**
+     * Retimes an existing rule-owned `SCHEDULED` recording in Room (honoring `userOverridden == 0`)
+     * and re-arms its OS scheduler task (D07).
+     */
+    suspend fun retimeScheduledRecording(
+        recordingId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newTitle: String,
+        programUid: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isDvrModuleEnabled() || !WindowsTaskScheduler.isValidRecordingId(recordingId) || newEndMs <= newStartMs) {
+            return@withContext false
+        }
+        scheduleMutex.withLock {
+            val db = dbProvider()
+            val dao = db.recordingDao()
+            var updatedRec: Recording? = null
+            db.runInWriteTransaction {
+                val updatedRows = dao.updateScheduledWindow(
+                    id = recordingId,
+                    startTimeMs = newStartMs,
+                    endTimeMs = newEndMs,
+                    title = newTitle,
+                    programUid = programUid,
+                )
+                if (updatedRows == 1) {
+                    updatedRec = dao.find(recordingId)
+                }
+            }
+            val target = updatedRec ?: return@withLock false
+            if (registerWindowsTasks && isDvrModuleEnabled()) {
+                DvrSchedulePlanner.scheduleWindowTasks(
+                    scheduler = scheduler,
+                    recordings = listOf(target),
+                    allowLoopback = false,
+                    wakeToRun = true,
+                    deleteBeforeSchedule = true,
+                )
+            }
+            true
+        }
+    }
+
     override fun resolvePlaybackUris(item: Recording): List<String> {
         val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(item, paths, prefs)
         if (localFiles.isNotEmpty()) {
             val localUris = localFiles.map { it.toURI().toString() }
-            // D-24: a NAS first part (run 1 before a crash/reboot or a storage fallback) plays before the local parts.
-            val nasLead = runCatching {
-                WindowsRecordingStorage.leadingNasPartRelativePath(item, localFiles, smbSecretStore.getSmbDvrConfig(), smbByteSizeProbe)
-            }.getOrNull()?.let(SmbRecordingStorage::buildSmbUriString)
+            // D-24 / D04: a NAS first part plays before the local parts; preserve slot 0 on Unreachable
+            // so local continuations never shift into slot 0 during transient NAS outages.
+            val nasLead = when (
+                val probe = runCatching {
+                    WindowsRecordingStorage.probeLeadingNasPart(
+                        recording = item,
+                        localParts = localFiles,
+                        smbConfig = smbSecretStore.getSmbDvrConfig(),
+                        probe = effectiveSmbSizeProbe,
+                    )
+                }.getOrElse {
+                    item.smbRelativePath?.takeIf { it.isNotBlank() }?.let(WindowsRecordingStorage.LeadingNasPartResult::Unreachable)
+                        ?: WindowsRecordingStorage.LeadingNasPartResult.Absent
+                }
+            ) {
+                is WindowsRecordingStorage.LeadingNasPartResult.Present -> SmbRecordingStorage.buildSmbUriString(probe.relativePath)
+                is WindowsRecordingStorage.LeadingNasPartResult.Unreachable -> SmbRecordingStorage.buildSmbUriString(probe.relativePath)
+                WindowsRecordingStorage.LeadingNasPartResult.Absent -> null
+            }
             return if (nasLead != null) listOf(nasLead) + localUris else localUris
         }
         val rel = item.smbRelativePath?.takeIf { it.isNotBlank() }

@@ -44,6 +44,12 @@ internal enum class ReminderDeliveryDecision {
     MARK_FIRED_SKIP,
 }
 
+internal enum class ReminderTimingAction {
+    DUE,
+    REARM_FUTURE,
+    EXPIRED,
+}
+
 class ReminderAlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -63,6 +69,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
                 // Offload reschedule work to expedited WorkManager so BOOT_COMPLETED never hits
                 // the 10s BroadcastReceiver ANR window under Room/sync contention.
@@ -77,16 +84,27 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        private data class ReminderFireEvaluation(
+            val reminder: ReminderEntity? = null,
+            val decision: ReminderDeliveryDecision? = null,
+            val rearmFuture: Boolean = false,
+        )
+
         internal suspend fun handleReminderFired(context: Context, reminderId: String) {
             val db = DialbirdDatabase.getInstance(context)
             // M168: Bound only the pre-delivery Room reads inside the 8s timeout; never wrap post/markFired
             // so a slow sync write lock cannot cancel notification delivery after markFired runs.
             val evaluated = withTimeoutOrNull(FIRE_HANDLER_TIMEOUT_MS) {
                 val reminder = db.reminderDao().getPending().firstOrNull { it.reminderId == reminderId }
-                    ?: return@withTimeoutOrNull null to null
+                    ?: return@withTimeoutOrNull ReminderFireEvaluation()
 
-                if (!isDue(reminder.triggerEpochSec, System.currentTimeMillis() / 1000L)) {
-                    return@withTimeoutOrNull null to null
+                val nowSec = System.currentTimeMillis() / 1000L
+                when (classifyReminderTiming(reminder.triggerEpochSec, nowSec)) {
+                    ReminderTimingAction.REARM_FUTURE ->
+                        return@withTimeoutOrNull ReminderFireEvaluation(reminder = reminder, rearmFuture = true)
+                    ReminderTimingAction.EXPIRED ->
+                        return@withTimeoutOrNull ReminderFireEvaluation()
+                    ReminderTimingAction.DUE -> Unit
                 }
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
@@ -99,7 +117,10 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                         com.dialbird.app.data.config.AndroidSharedPreferencesStore(prefs),
                     )
                     checkNotNull(owners) { "Could not read follow rules" }[followId]
-                        ?: return@withTimeoutOrNull reminder to ReminderDeliveryDecision.MARK_FIRED_SKIP
+                        ?: return@withTimeoutOrNull ReminderFireEvaluation(
+                            reminder = reminder,
+                            decision = ReminderDeliveryDecision.MARK_FIRED_SKIP,
+                        )
                 } else {
                     // Only legacy unowned reminders default to the Default profile.
                     ReminderScheduler.readReminderOwnerProfile(context, reminderId)
@@ -111,7 +132,10 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     db.userProfileDao().getById(ownerProfileId)
                 }
                 if (ownerProfile == null && ownerProfileId != UserProfileEntity.DEFAULT_ID) {
-                    return@withTimeoutOrNull reminder to ReminderDeliveryDecision.MARK_FIRED_SKIP
+                    return@withTimeoutOrNull ReminderFireEvaluation(
+                        reminder = reminder,
+                        decision = ReminderDeliveryDecision.MARK_FIRED_SKIP,
+                    )
                 }
                 val rawRules = ParentalControls(context).rules()
                 val channel = if (reminder.channelId.isNotBlank()) {
@@ -139,18 +163,32 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                         ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, checkNotNull(ownerProfile))),
                         ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, checkNotNull(activeProfile))),
                     )
-                reminder to if (show) decision else ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING
+                ReminderFireEvaluation(
+                    reminder = reminder,
+                    decision = if (show) decision else ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING,
+                )
             }
 
             checkNotNull(evaluated) { "Reminder lookup timed out" }
-            val (reminder, decision) = evaluated
+            if (evaluated.rearmFuture && evaluated.reminder != null) {
+                // D05: Early wakeup / clock jump / postponed reminder — re-arm instead of dropping or firing early.
+                ReminderScheduler.scheduleReminder(context, evaluated.reminder)
+                return
+            }
+            val reminder = evaluated.reminder
+            val decision = evaluated.decision
             if (reminder == null || decision == null) return
 
             when (decision) {
                 ReminderDeliveryDecision.MARK_FIRED_SKIP -> {
                     withContext(NonCancellable) {
-                        db.reminderDao().markFired(reminderId)
-                        ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+                        val updated = db.reminderDao().markFiredIfTriggerMatches(
+                            reminder.reminderId,
+                            reminder.triggerEpochSec,
+                        )
+                        if (updated > 0) {
+                            ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+                        }
                     }
                     return
                 }
@@ -174,9 +212,24 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             if (!posted) return
 
             withContext(NonCancellable) {
-                db.reminderDao().markFired(reminderId)
-                ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+                // D06: Conditional update ensures a stale broadcast can never mark a rescheduled future
+                // reminder as fired.
+                val updated = db.reminderDao().markFiredIfTriggerMatches(
+                    reminder.reminderId,
+                    reminder.triggerEpochSec,
+                )
+                if (updated > 0) {
+                    ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
+                }
             }
+        }
+
+        internal const val EARLY_WAKEUP_REARM_THRESHOLD_SEC = 15L
+
+        internal fun classifyReminderTiming(triggerEpochSec: Long, nowSec: Long): ReminderTimingAction = when {
+            triggerEpochSec > nowSec -> ReminderTimingAction.REARM_FUTURE
+            isDue(triggerEpochSec, nowSec) -> ReminderTimingAction.DUE
+            else -> ReminderTimingAction.EXPIRED
         }
 
         internal fun isDue(trigger: Long, now: Long): Boolean =
@@ -333,6 +386,16 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             return true
         }
 
+        internal fun extractReminderTriggerEpochSec(intent: Intent?): Long? {
+            if (intent == null) return null
+            val hasExtra = intent.hasExtra(EXTRA_REMINDER_TRIGGER_EPOCH_SEC)
+            val rawValue = if (hasExtra) intent.getLongExtra(EXTRA_REMINDER_TRIGGER_EPOCH_SEC, -1L) else -1L
+            return extractReminderTriggerEpochSecRaw(hasExtra = hasExtra, rawValue = rawValue)
+        }
+
+        internal fun extractReminderTriggerEpochSecRaw(hasExtra: Boolean, rawValue: Long): Long? =
+            if (hasExtra && rawValue > 0L) rawValue else null
+
         internal fun buildWatchReminderIntent(context: Context, reminder: ReminderEntity): Intent =
             Intent(context, MainActivity::class.java)
                 .setAction(ACTION_WATCH_REMINDER)
@@ -340,6 +403,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 .putExtra(EXTRA_REMINDER_ID, reminder.reminderId)
                 .putExtra(EXTRA_REMINDER_CHANNEL_ID, reminder.channelId)
                 .putExtra(EXTRA_REMINDER_GAME_ID, reminder.gameId)
+                .putExtra(EXTRA_REMINDER_TRIGGER_EPOCH_SEC, reminder.triggerEpochSec)
                 .putExtra(EXTRA_INTERNAL_TOKEN, internalIntentToken(context))
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 
@@ -348,6 +412,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_REMINDER_ID = ReminderScheduler.EXTRA_REMINDER_ID
         const val EXTRA_REMINDER_CHANNEL_ID = ReminderScheduler.EXTRA_REMINDER_CHANNEL_ID
         const val EXTRA_REMINDER_GAME_ID = ReminderScheduler.EXTRA_REMINDER_GAME_ID
+        const val EXTRA_REMINDER_TRIGGER_EPOCH_SEC = ReminderScheduler.EXTRA_REMINDER_TRIGGER_EPOCH_SEC
         const val EXTRA_INTERNAL_TOKEN = "com.dialbird.app.extra.INTERNAL_TOKEN"
         private const val PREFS_NAME = "dialbird_prefs"
         private const val PREF_INTENT_SECRET = "internal_intent_secret"

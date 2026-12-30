@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramCoverageRow
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -16,6 +17,8 @@ import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.time.Clock
 import okio.HashingSink
 import okio.IOException
@@ -36,9 +39,264 @@ internal data class EpgSyncOutcome(
     val emptyFeedReturned: Boolean = false,
     /** New rows were published. [keptCount] alone cannot tell, because a failure reports the retained rows. */
     val committedNewPrograms: Boolean = false,
+    /** T01: True when at least one refreshed feed was held back for severe coverage contraction. */
+    val heldContraction: Boolean = false,
 ) {
     /** One broken secondary feed must not keep a source permanently due. */
     val guideAdvanced: Boolean get() = errorMessage.isBlank() || committedNewPrograms
+}
+
+internal data class FeedCoverageMetrics(
+    val distinctStations: Int,
+    val stationHours: Double,
+    val programCount: Int,
+    val fingerprint: String,
+    val bodyDigest: String,
+)
+
+/**
+ * Streaming coverage accumulator measuring incoming breadth (distinct mapped stations) and horizon
+ * coverage (clamped station-hours in the rolling guide window) BEFORE diffing against live rows,
+ * so single-programme corrections on large feeds never look like contractions (`T01`).
+ */
+internal class IncomingCoverageAccumulator(
+    private val windowStartSec: Long,
+    private val windowEndSec: Long,
+) {
+    private val perStationClampedSec = HashMap<String, Long>()
+    private var programCountInWindow: Int = 0
+    private var totalProgramCount: Int = 0
+    private var xorHash: Long = 0L
+    private var sumHash: Long = 0L
+
+    fun addBatch(batch: List<EpgProgramEntity>) {
+        for (p in batch) {
+            totalProgramCount++
+            val rowHash = rowContentHash(p.tvgIdLower, p.startEpochSec, p.endEpochSec, p.title)
+            xorHash = xorHash xor rowHash
+            sumHash += rowHash
+            val clampedStart = maxOf(p.startEpochSec, windowStartSec)
+            val clampedEnd = minOf(p.endEpochSec, windowEndSec)
+            if (clampedEnd > clampedStart) {
+                programCountInWindow++
+                val dur = clampedEnd - clampedStart
+                perStationClampedSec[p.tvgIdLower] = (perStationClampedSec[p.tvgIdLower] ?: 0L) + dur
+            }
+        }
+    }
+
+    fun snapshot(): FeedCoverageMetrics {
+        val maxStationSec = (windowEndSec - windowStartSec).coerceAtLeast(1L)
+        val hours = perStationClampedSec.values.sumOf { sec ->
+            sec.coerceAtMost(maxStationSec).toDouble() / 3600.0
+        }
+        val stations = perStationClampedSec.size
+        val tenths = (hours * 10.0).roundToLong()
+        val fp = "$stations:$programCountInWindow:$tenths"
+        val digest = "${xorHash.toULong().toString(16)}:${sumHash.toULong().toString(16)}:$totalProgramCount"
+        return FeedCoverageMetrics(
+            distinctStations = stations,
+            stationHours = hours,
+            programCount = programCountInWindow,
+            fingerprint = fp,
+            bodyDigest = digest,
+        )
+    }
+
+    companion object {
+        private fun rowContentHash(tvgIdLower: String, startSec: Long, endSec: Long, title: String): Long {
+            var h = -3750763034362895579L
+            for (ch in tvgIdLower) {
+                h = (h xor ch.code.toLong()) * 1099511628211L
+            }
+            h = (h xor 0x1FL) * 1099511628211L
+            h = (h xor startSec) * 1099511628211L
+            h = (h xor endSec) * 1099511628211L
+            for (ch in title) {
+                h = (h xor ch.code.toLong()) * 1099511628211L
+            }
+            return h
+        }
+    }
+}
+
+/**
+ * Pre-commit XMLTV / inline guide coverage invariant (`T01`).
+ * Protects active listings and HTTP validators when a well-formed but severely incomplete guide
+ * collapses either distinct mapped stations or populated station-hours by >50%, while allowing
+ * legitimate single-programme corrections, group-filter/mapping changes, backup feed takeovers,
+ * explicit user acceptance, and genuinely confirmed permanent contractions.
+ */
+internal object GuideCoverageGuard {
+    const val MIN_BASELINE_STATIONS: Int = 10
+    const val MIN_BASELINE_STATION_HOURS: Double = 24.0
+    const val HELD_CONFIRMATION_MIN_AGE_MS: Long = 6L * 3_600_000L
+
+    sealed class Decision {
+        data object Accept : Decision()
+        data class Hold(
+            val prevStations: Int,
+            val prevStationHours: Double,
+            val prevProgramCount: Int,
+            val reason: String,
+        ) : Decision()
+    }
+
+    fun computeMetricsFromRows(
+        rows: List<EpgProgramCoverageRow>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+        activeTvgIdsLower: Set<String> = emptySet(),
+    ): FeedCoverageMetrics {
+        val perStationClampedSec = HashMap<String, Long>()
+        var countInWindow = 0
+        for (row in rows) {
+            if (activeTvgIdsLower.isNotEmpty() && row.tvgIdLower !in activeTvgIdsLower) continue
+            val clampedStart = maxOf(row.startEpochSec, windowStartSec)
+            val clampedEnd = minOf(row.endEpochSec, windowEndSec)
+            if (clampedEnd > clampedStart) {
+                countInWindow++
+                val dur = clampedEnd - clampedStart
+                perStationClampedSec[row.tvgIdLower] = (perStationClampedSec[row.tvgIdLower] ?: 0L) + dur
+            }
+        }
+        val maxStationSec = (windowEndSec - windowStartSec).coerceAtLeast(1L)
+        val hours = perStationClampedSec.values.sumOf { sec ->
+            sec.coerceAtMost(maxStationSec).toDouble() / 3600.0
+        }
+        val stations = perStationClampedSec.size
+        val tenths = (hours * 10.0).roundToLong()
+        return FeedCoverageMetrics(
+            distinctStations = stations,
+            stationHours = hours,
+            programCount = countInWindow,
+            fingerprint = "$stations:$countInWindow:$tenths",
+            bodyDigest = "",
+        )
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun computeMappingSignature(
+        includedGroupsJson: String?,
+        activeTvgIdsLower: Collection<String>,
+    ): String {
+        val hashingSink = HashingSink.sha256(blackholeSink())
+        hashingSink.buffer().use { sink ->
+            sink.writeUtf8("t01-map-v1")
+            sink.writeByte(0)
+            sink.writeUtf8(includedGroupsJson.orEmpty())
+            sink.writeByte(0)
+            activeTvgIdsLower.asSequence().distinct().sorted().forEach { id ->
+                sink.writeUtf8(id)
+                sink.writeByte(0)
+            }
+            sink.flush()
+        }
+        return Base64.encode(hashingSink.hash.toByteArray())
+    }
+
+    fun isSevereContraction(
+        prevStations: Int,
+        prevStationHours: Double,
+        incomingStations: Int,
+        incomingStationHours: Double,
+    ): Boolean {
+        val stationContraction = prevStations >= MIN_BASELINE_STATIONS && incomingStations * 2 < prevStations
+        val horizonContraction = prevStationHours >= MIN_BASELINE_STATION_HOURS && incomingStationHours * 2.0 < prevStationHours
+        return stationContraction || horizonContraction
+    }
+
+    fun isCompatibleHeldConfirmation(
+        held: FeedGuideBaseline,
+        incoming: FeedCoverageMetrics,
+        incomingValidator: String,
+        nowMs: Long,
+    ): Boolean {
+        if (!held.isHeld || held.heldCandidateFingerprint.isBlank()) return false
+        val ageElapsed = nowMs >= held.heldAtEpochMs && (nowMs - held.heldAtEpochMs) >= HELD_CONFIRMATION_MIN_AGE_MS
+        val stationTol = maxOf(1, (held.heldCandidateStations * 0.10).toInt())
+        val stationMatch = abs(incoming.distinctStations - held.heldCandidateStations) <= stationTol
+        val hoursTol = maxOf(1.0, held.heldCandidateStationHours * 0.10)
+        val hoursMatch = abs(incoming.stationHours - held.heldCandidateStationHours) <= hoursTol ||
+            (ageElapsed && incoming.stationHours <= held.heldCandidateStationHours + hoursTol)
+        if (!stationMatch || !hoursMatch) return false
+
+        val validatorChanged = incomingValidator.isNotBlank() &&
+            held.heldCandidateValidator.isNotBlank() &&
+            incomingValidator != held.heldCandidateValidator
+        val bodyChanged = incoming.bodyDigest.isNotBlank() &&
+            held.heldCandidateBodyDigest.isNotBlank() &&
+            incoming.bodyDigest != held.heldCandidateBodyDigest
+        return ageElapsed || validatorChanged || bodyChanged
+    }
+
+    suspend fun evaluateFeedBeforeCommit(
+        db: DialbirdDatabase,
+        guideHealthStore: GuideHealthStore?,
+        healthKey: String,
+        liveSourceId: String,
+        feedKey: Long,
+        singleFeedSource: Boolean,
+        activeTvgIdsLower: Set<String>,
+        mappingSignature: String,
+        covWinStartSec: Long,
+        covWinEndSec: Long,
+        windowHours: Int,
+        incoming: FeedCoverageMetrics,
+        incomingValidator: String,
+        nowMs: Long,
+    ): Decision {
+        val feedKeyStr = feedKey.toString()
+        if (guideHealthStore?.isFeedAcceptedByUser(healthKey, feedKeyStr) == true) {
+            return Decision.Accept
+        }
+        val baseline = guideHealthStore?.getFeedBaseline(healthKey, feedKeyStr)
+        if (baseline != null &&
+            baseline.mappingSignature.isNotBlank() &&
+            mappingSignature.isNotBlank() &&
+            baseline.mappingSignature != mappingSignature
+        ) {
+            // Group filters, source config, or mapped lineup changed: invalidate baseline comparison.
+            return Decision.Accept
+        }
+        var liveRows = db.epgProgramDao().listLiveWindowForFeed(liveSourceId, feedKey, covWinStartSec, covWinEndSec)
+        if (liveRows.isEmpty() && singleFeedSource) {
+            liveRows = db.epgProgramDao().listLiveWindowForSource(liveSourceId, covWinStartSec, covWinEndSec)
+        }
+        val liveMetrics = computeMetricsFromRows(liveRows, covWinStartSec, covWinEndSec, activeTvgIdsLower)
+        val hasStoredBaseline = baseline != null &&
+            (baseline.acceptedDistinctStations > 0 || baseline.acceptedStationHours > 0.0)
+        val sameWindow = baseline == null || baseline.windowHours <= 0 || baseline.windowHours == windowHours
+        val prevStations = if (hasStoredBaseline) {
+            maxOf(liveMetrics.distinctStations, baseline!!.acceptedDistinctStations)
+        } else {
+            liveMetrics.distinctStations
+        }
+        val prevStationHours = if (hasStoredBaseline && sameWindow) {
+            maxOf(liveMetrics.stationHours, baseline!!.acceptedStationHours)
+        } else {
+            liveMetrics.stationHours
+        }
+        val prevProgramCount = if (hasStoredBaseline && sameWindow) {
+            maxOf(liveMetrics.programCount, baseline!!.acceptedProgramCount)
+        } else {
+            liveMetrics.programCount
+        }
+        if (!isSevereContraction(prevStations, prevStationHours, incoming.distinctStations, incoming.stationHours)) {
+            return Decision.Accept
+        }
+        if (baseline != null && isCompatibleHeldConfirmation(baseline, incoming, incomingValidator, nowMs)) {
+            return Decision.Accept
+        }
+        val reason = "Held guide contraction (${incoming.distinctStations}/$prevStations stations, " +
+            "${incoming.stationHours.roundToLong()}h/${prevStationHours.roundToLong()}h)"
+        return Decision.Hold(
+            prevStations = prevStations,
+            prevStationHours = prevStationHours,
+            prevProgramCount = prevProgramCount,
+            reason = reason,
+        )
+    }
 }
 
 /**
@@ -234,6 +492,15 @@ internal object EpgSyncCoordinator {
         ),
     )
 
+    private class GuideContractionHeldException(
+        val decision: GuideCoverageGuard.Decision.Hold,
+        val metrics: FeedCoverageMetrics,
+        val validator: String,
+        val feedUrl: String,
+    ) : Exception(decision.reason)
+
+    internal class GuideFeedHeldErrorException(message: String) : IOException(message)
+
     /**
      * Shared ingestion of a guide that comes from the server's own API, used by both EPG-only refresh and full
      * playlist sync (`P3-2`). [read] hands over rows of the staging source and returns how many there were.
@@ -244,19 +511,92 @@ internal object EpgSyncCoordinator {
         read: suspend (stagingId: String, onBatch: suspend (List<EpgProgramEntity>) -> Unit) -> Int,
         onFailure: () -> Unit = {},
         unavailableMessage: () -> String,
+        guideHealthStore: GuideHealthStore? = null,
+        activeTvgIdsLower: Set<String> = emptySet(),
+        mappingSignature: String = "",
+        futureHours: Int = 48,
+        nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+        guideShrankMessage: () -> String = { "Guide feed shrank unexpectedly. Existing guide retained." },
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
         val unchanged = UnchangedRows()
+        val nowEpochMs = nowMs()
+        val nowSec = nowEpochMs / 1000L
+        val covWinStart = nowSec - 3600L
+        val covWinEnd = nowSec + futureHours.coerceAtLeast(1) * 3600L
+        val covAcc = IncomingCoverageAccumulator(covWinStart, covWinEnd)
         return try {
             val existingCount = db.epgProgramDao().countForSource(source.id)
             db.epgProgramDao().deleteStagingBySource(stagingId)
             val totalInserted = read(stagingId) { chunk ->
+                covAcc.addBatch(chunk)
                 db.stageAgainstLive(source.id, stagingId, chunk, unchanged, liveEmpty = existingCount == 0)
             }
             if (totalInserted > 0) {
+                val incomingMetrics = covAcc.snapshot()
+                val decision = GuideCoverageGuard.evaluateFeedBeforeCommit(
+                    db = db,
+                    guideHealthStore = guideHealthStore,
+                    healthKey = source.id,
+                    liveSourceId = source.id,
+                    feedKey = 0L,
+                    singleFeedSource = true,
+                    activeTvgIdsLower = activeTvgIdsLower,
+                    mappingSignature = mappingSignature,
+                    covWinStartSec = covWinStart,
+                    covWinEndSec = covWinEnd,
+                    windowHours = futureHours,
+                    incoming = incomingMetrics,
+                    incomingValidator = "",
+                    nowMs = nowEpochMs,
+                )
+                if (decision is GuideCoverageGuard.Decision.Hold) {
+                    db.epgProgramDao().deleteStagingBySource(stagingId)
+                    guideHealthStore?.recordFeedHeld(
+                        sourceId = source.id,
+                        sourceName = source.name,
+                        feedKey = "0",
+                        prevAcceptedStations = decision.prevStations,
+                        prevAcceptedStationHours = decision.prevStationHours,
+                        prevAcceptedProgramCount = decision.prevProgramCount,
+                        prevMappingSignature = mappingSignature,
+                        prevWindowHours = futureHours,
+                        candidateStations = incomingMetrics.distinctStations,
+                        candidateStationHours = incomingMetrics.stationHours,
+                        candidateProgramCount = incomingMetrics.programCount,
+                        candidateFingerprint = incomingMetrics.fingerprint,
+                        candidateValidator = "",
+                        candidateBodyDigest = incomingMetrics.bodyDigest,
+                        feedUrl = "",
+                        reason = decision.reason,
+                        nowMs = nowEpochMs,
+                    )
+                    return EpgSyncOutcome(
+                        keptCount = existingCount,
+                        etag = source.epgEtag,
+                        lastModified = source.epgLastModified,
+                        parsedRawCount = totalInserted,
+                        epgConfigured = true,
+                        errorMessage = guideShrankMessage(),
+                        committedNewPrograms = false,
+                        heldContraction = true,
+                    )
+                }
                 db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id, mapOf(0L to unchanged))
                 }
+                guideHealthStore?.recordFeedBaselineAccepted(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    feedKey = "0",
+                    distinctStations = incomingMetrics.distinctStations,
+                    stationHours = incomingMetrics.stationHours,
+                    programCount = incomingMetrics.programCount,
+                    fingerprint = incomingMetrics.fingerprint,
+                    mappingSignature = mappingSignature,
+                    windowHours = futureHours,
+                    nowMs = nowEpochMs,
+                )
                 EpgSyncOutcome(
                     keptCount = totalInserted,
                     etag = source.epgEtag,
@@ -317,6 +657,10 @@ internal object EpgSyncCoordinator {
         emptyXmltvPreservedMessage: () -> String,
         readFeedValidators: () -> String,
         saveFeedValidators: (String) -> Unit,
+        guideHealthStore: GuideHealthStore? = null,
+        mappingSignature: String = "",
+        nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+        guideShrankMessage: () -> String = { "Guide feed shrank unexpectedly. Existing guide retained." },
     ): EpgSyncOutcome {
         val existingCount = db.epgProgramDao().countForSource(source.id)
         if (epgUrls.isEmpty()) {
@@ -336,9 +680,12 @@ internal object EpgSyncCoordinator {
             )
         }
 
-        val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
+        val nowEpochMs = nowMs()
+        val nowSec = nowEpochMs / 1000L
         val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
         val winEnd = nowSec + futureHours * 3600L + 14L * 3600L
+        val covWinStart = nowSec - 3600L
+        val covWinEnd = nowSec + futureHours.coerceAtLeast(1) * 3600L
         val stagingId = "${source.id}__staging"
         val feedStagingId = "${source.id}__staging_feed"
         val keys = GuideFeedKeys.forSource(source.id, epgUrls)
@@ -346,6 +693,8 @@ internal object EpgSyncCoordinator {
         val unchanged = HashMap<Long, UnchangedRows>()
         val refreshedBodyKeys = LinkedHashSet<Long>()
         val succeededFeedKeys = LinkedHashSet<Long>()
+        val acceptedBaselines = LinkedHashMap<Long, FeedCoverageMetrics>()
+        var anyFeedHeld = false
 
         return runCatching {
             val singleFeed = epgUrls.size == 1
@@ -386,11 +735,12 @@ internal object EpgSyncCoordinator {
                 feedKey: Long,
                 feedUrl: String,
                 allowPrivateLan: Boolean,
-            ): XmltvParseStats {
+            ): Pair<XmltvParseStats, FeedCoverageMetrics> {
                 val lanPin = if (allowPrivateLan) {
                     feedUrl.toParsedHttpUrlOrNull()?.let { LanArtworkOriginPolicy.pinOf(it.host, it.port) }
                 } else null
                 val same = UnchangedRows()
+                val covAcc = IncomingCoverageAccumulator(covWinStart, covWinEnd)
                 val stats = condRes.response.use { resp ->
                     XmltvStreamParser.parseAndStreamBatchesAsync(
                         source = resp.source,
@@ -410,10 +760,40 @@ internal object EpgSyncCoordinator {
                         nowEpochSec = nowSec,
                         lowMemory = lowMemoryDevice,
                     ) { batch ->
+                        covAcc.addBatch(batch)
                         db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey, liveEmpty = existingCount == 0)
                     }
                 }
-                val validNonEmptyFeed = stats.programsKept > 0 || stats.programsParsedRaw > 0 || stats.programsSkipped > 0
+                val incomingMetrics = covAcc.snapshot()
+                val incomingValidator = "${condRes.etag.trim()}|${condRes.lastModified.trim()}"
+                if (existingCount > 0) {
+                    val decision = GuideCoverageGuard.evaluateFeedBeforeCommit(
+                        db = db,
+                        guideHealthStore = guideHealthStore,
+                        healthKey = source.id,
+                        liveSourceId = source.id,
+                        feedKey = feedKey,
+                        singleFeedSource = singleFeed,
+                        activeTvgIdsLower = activeTvgIdsLower,
+                        mappingSignature = mappingSignature,
+                        covWinStartSec = covWinStart,
+                        covWinEndSec = covWinEnd,
+                        windowHours = futureHours,
+                        incoming = incomingMetrics,
+                        incomingValidator = incomingValidator,
+                        nowMs = nowEpochMs,
+                    )
+                    if (decision is GuideCoverageGuard.Decision.Hold) {
+                        db.epgProgramDao().deleteStagingBySource(targetStaging)
+                        throw GuideContractionHeldException(
+                            decision = decision,
+                            metrics = incomingMetrics,
+                            validator = incomingValidator,
+                            feedUrl = feedUrl,
+                        )
+                    }
+                }
+                val validNonEmptyFeed = stats.programsKept > 0 || (existingCount == 0 && (stats.programsParsedRaw > 0 || stats.programsSkipped > 0))
                 if (promoteToParentStaging) {
                     if (stats.programsKept > 0) {
                         // With a stored guide, a staged row can still lose its slot. The commit settles those overlaps.
@@ -431,7 +811,7 @@ internal object EpgSyncCoordinator {
                     pendingIds[feedKey] = stats.catchupIdsByProgramKey
                     unchanged[feedKey] = same
                 }
-                return stats
+                return stats to incomingMetrics
             }
 
             suspend fun commitStagedEpgLocked(stagedCount: Int): Int {
@@ -500,6 +880,7 @@ internal object EpgSyncCoordinator {
                 // A feed that fails keeps its rows, so what is known about them still holds.
                 if (reuseValidators) feedValidators[feedKey] = "$feedKey\t$savedEtag\t$savedLastModified"
                 var lastErr: Exception? = null
+                var heldCandidate: GuideContractionHeldException? = null
                 for ((candIdx, candidateUrl) in candidateUrls.withIndex()) {
                     val usedBackup = candIdx > 0 || preferredXtreamDnsIndex > 0
                     val zonePolicy = originZonePolicyForEpgUrl(
@@ -530,7 +911,7 @@ internal object EpgSyncCoordinator {
                                     succeededFeedKeys.add(feedKey)
                                 }
                                 is ConditionalBufferedResult.Modified -> {
-                                    val stats = ingestModifiedFeed(
+                                    val (stats, incomingMetrics) = ingestModifiedFeed(
                                         condRes,
                                         targetStaging,
                                         promoteToParentStaging,
@@ -543,13 +924,16 @@ internal object EpgSyncCoordinator {
                                     } else {
                                         stats.programsKept
                                     }
+                                    if (stats.programsKept > 0) {
+                                        acceptedBaselines[feedKey] = incomingMetrics
+                                    }
                                     anyFeedSucceeded = true
                                     anyModified = true
                                     // Lower feeds only hold what this one left free, so they are read again too.
                                     reuseValidators = false
                                     if (!usedBackup && feedKey in refreshedBodyKeys) {
                                         feedValidators[feedKey] = "$feedKey\t${condRes.etag}\t${condRes.lastModified}"
-                                    } else {
+                                    } else if (stats.programsKept > 0) {
                                         feedValidators.remove(feedKey)
                                     }
                                     latestEtag = if (singleFeed && !usedBackup) condRes.etag else ""
@@ -564,12 +948,40 @@ internal object EpgSyncCoordinator {
                             }
                         }
                         return
+                    } catch (held: GuideContractionHeldException) {
+                        runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(targetStaging) } }
+                        if (heldCandidate == null) heldCandidate = held
+                        lastErr = held
                     } catch (exc: Exception) {
                         runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(targetStaging) } }
                         if (exc is CancellationException) throw exc
                         if (isXmltvLimitExceeded(exc)) throw exc
                         lastErr = exc
                     }
+                }
+                if (heldCandidate != null) {
+                    // Record held state only after backup candidate URLs also failed to deliver healthy coverage.
+                    anyFeedHeld = true
+                    guideHealthStore?.recordFeedHeld(
+                        sourceId = source.id,
+                        sourceName = source.name,
+                        feedKey = feedKey.toString(),
+                        prevAcceptedStations = heldCandidate.decision.prevStations,
+                        prevAcceptedStationHours = heldCandidate.decision.prevStationHours,
+                        prevAcceptedProgramCount = heldCandidate.decision.prevProgramCount,
+                        prevMappingSignature = mappingSignature,
+                        prevWindowHours = futureHours,
+                        candidateStations = heldCandidate.metrics.distinctStations,
+                        candidateStationHours = heldCandidate.metrics.stationHours,
+                        candidateProgramCount = heldCandidate.metrics.programCount,
+                        candidateFingerprint = heldCandidate.metrics.fingerprint,
+                        candidateValidator = heldCandidate.validator,
+                        candidateBodyDigest = heldCandidate.metrics.bodyDigest,
+                        feedUrl = heldCandidate.feedUrl,
+                        reason = heldCandidate.decision.reason,
+                        nowMs = nowEpochMs,
+                    )
+                    throw GuideFeedHeldErrorException(guideShrankMessage())
                 }
                 if (lastErr != null) throw lastErr
             }
@@ -621,13 +1033,27 @@ internal object EpgSyncCoordinator {
             }
 
             if (totalKept > 0) {
+                for ((fk, metrics) in acceptedBaselines) {
+                    guideHealthStore?.recordFeedBaselineAccepted(
+                        sourceId = source.id,
+                        sourceName = source.name,
+                        feedKey = fk.toString(),
+                        distinctStations = metrics.distinctStations,
+                        stationHours = metrics.stationHours,
+                        programCount = metrics.programCount,
+                        fingerprint = metrics.fingerprint,
+                        mappingSignature = mappingSignature,
+                        windowHours = futureHours,
+                        nowMs = nowEpochMs,
+                    )
+                }
                 // Publish in reverse feed-priority order so higher-priority feeds win any legacy fallback lookup (P1-39).
                 val orderedPendingIds = LinkedHashMap<Long, Map<String, String>>(pendingIds.size)
                 for (fk in keys.values.reversed()) {
                     pendingIds[fk]?.let { orderedPendingIds[fk] = it }
                 }
                 StreamUrlResolver.publishProgrammeIds(source.id, orderedPendingIds)
-                val partialSuccess = emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty()
+                val partialSuccess = emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty() || anyFeedHeld
                 val latestEpgSecrets = secretProvider.getSecrets(source.id)
                 if (!partialSuccess && scope != latestEpgSecrets.epgCacheScope) {
                     secretProvider.setSecrets(source.id, latestEpgSecrets.copy(epgCacheScope = scope))
@@ -644,8 +1070,9 @@ internal object EpgSyncCoordinator {
                     unmatchedChannelCount = totalUnmatchedChannel,
                     epgConfigured = true,
                     emptyFeedReturned = emptyXmltvFeedCount > 0,
+                    heldContraction = anyFeedHeld,
                 )
-            } else if (!anyModified && anyFeedSucceeded && feedErrors.isEmpty()) {
+            } else if (!anyModified && anyFeedSucceeded && feedErrors.isEmpty() && !anyFeedHeld) {
                 EpgSyncOutcome(
                     keptCount = existingCount,
                     etag = source.epgEtag,
@@ -664,6 +1091,7 @@ internal object EpgSyncCoordinator {
                     unmatchedChannelCount = totalUnmatchedChannel,
                     epgConfigured = true,
                     emptyFeedReturned = emptyXmltvFeedCount > 0,
+                    heldContraction = anyFeedHeld,
                 )
             }
         }.getOrElse { exc ->

@@ -6,6 +6,7 @@ import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbSizeResult
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.Closeable
@@ -1221,23 +1222,89 @@ object WindowsRecordingStorage {
     ): Boolean = resolveLocalPlayableFiles(recording, paths, prefs).isNotEmpty()
 
     /**
-     * D-24 (Android `resolvePlaybackUris` parity): a capture that started on the NAS and continued into local parts
-     * (resumed after a crash/reboot, or a mid-capture storage fallback) plays its NAS part first, then the local
-     * parts. Returns the NAS relative path that leads playback when [localFiles] exist and the NAS part on the
-     * matching share holds real media, otherwise null. Resumed runs never open a NAS file, so the NAS part is
-     * always the earliest one.
+     * D04: Tri-state result for probing whether a recording has a leading NAS media part at slot 0.
+     * [Unreachable] MUST preserve slot 0 (never shifting local continuations into slot 0).
+     */
+    sealed class LeadingNasPartResult {
+        data class Present(val relativePath: String, val sizeBytes: Long) : LeadingNasPartResult()
+        data object Absent : LeadingNasPartResult()
+        data class Unreachable(val relativePath: String) : LeadingNasPartResult()
+    }
+
+    const val NAS_LEAD_SEGMENT_ID = "seg_nas_0"
+
+    /** Returns an immutable segment identifier for a local continuation file (D04). */
+    fun localSegmentId(file: File, allLocalFiles: List<File> = emptyList()): String {
+        val hasDuplicateName = allLocalFiles.size > 1 &&
+            allLocalFiles.count { it.name.equals(file.name, ignoreCase = true) } > 1
+        val parentName = file.parentFile?.name.orEmpty()
+        return if (hasDuplicateName && parentName.startsWith("session-")) {
+            "seg_local_${parentName}_${file.name}"
+        } else {
+            "seg_local_${file.name}"
+        }
+    }
+
+    /**
+     * Probes whether [recording] has a leading NAS media part using tri-state [SmbSizeResult] (D04):
+     * - Blank [Recording.smbRelativePath], unconfigured SMB, or mismatched target -> [LeadingNasPartResult.Absent].
+     * - [SmbSizeResult.Found] with `bytes >= MIN_VALID_TS_BYTES` -> [LeadingNasPartResult.Present].
+     * - [SmbSizeResult.Found] with `bytes < MIN_VALID_TS_BYTES` or [SmbSizeResult.NotFound] -> [LeadingNasPartResult.Absent].
+     * - [SmbSizeResult.Unreachable] (or thrown probe error) -> [LeadingNasPartResult.Unreachable].
+     */
+    fun probeLeadingNasPart(
+        recording: Recording,
+        localParts: List<File>,
+        smbConfig: SmbDvrConfig,
+        probe: (SmbDvrConfig, String) -> SmbSizeResult = { cfg, rel -> SmbRecordingStorage.recordingSizeResult(cfg, rel) },
+    ): LeadingNasPartResult {
+        val rel = recording.smbRelativePath?.takeIf { it.isNotBlank() } ?: return LeadingNasPartResult.Absent
+        if (!smbConfig.isConfigured || !recording.matchesSmbConfig(smbConfig)) return LeadingNasPartResult.Absent
+        return when (val res = runCatching { probe(smbConfig, rel) }.getOrElse { SmbSizeResult.Unreachable }) {
+            is SmbSizeResult.Found -> {
+                if (res.bytes >= Recording.MIN_VALID_TS_BYTES) {
+                    LeadingNasPartResult.Present(rel, res.bytes)
+                } else {
+                    LeadingNasPartResult.Absent
+                }
+            }
+            SmbSizeResult.NotFound -> LeadingNasPartResult.Absent
+            SmbSizeResult.Unreachable -> LeadingNasPartResult.Unreachable(rel)
+        }
+    }
+
+    /**
+     * D-24 / D04 (Android `resolvePlaybackUris` parity): a capture that started on the NAS and continued into local
+     * parts plays its NAS part first, then the local parts. Returns the NAS relative path that leads playback when
+     * [localFiles] exist and the NAS part is present OR temporarily unreachable (`sizeProbe` returns `null`), so
+     * local continuations NEVER shift into slot 0 during transient NAS outages. Returns `null` only when the NAS
+     * path is blank, target-mismatched, or confirmed absent/empty (`< MIN_VALID_TS_BYTES`, e.g. `0L`).
      */
     fun leadingNasPartRelativePath(
         recording: Recording,
         localFiles: List<File>,
         smbConfig: SmbDvrConfig,
-        sizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel -> SmbRecordingStorage.recordingByteSize(cfg, rel) },
+        sizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel ->
+            when (val res = SmbRecordingStorage.recordingSizeResult(cfg, rel)) {
+                is SmbSizeResult.Found -> res.bytes
+                SmbSizeResult.NotFound -> 0L
+                SmbSizeResult.Unreachable -> null
+            }
+        },
     ): String? {
         if (localFiles.isEmpty()) return null
         val rel = recording.smbRelativePath?.takeIf { it.isNotBlank() } ?: return null
         if (!smbConfig.isConfigured || !recording.matchesSmbConfig(smbConfig)) return null
-        val bytes = runCatching { sizeProbe(smbConfig, rel) }.getOrNull() ?: 0L
-        return rel.takeIf { bytes >= Recording.MIN_VALID_TS_BYTES }
+        val bytes = try {
+            sizeProbe(smbConfig, rel)
+        } catch (_: Throwable) {
+            null
+        }
+        return when {
+            bytes == null -> rel
+            bytes >= Recording.MIN_VALID_TS_BYTES -> rel
+            else -> null
+        }
     }
 
     fun isChasePlayReady(

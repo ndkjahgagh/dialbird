@@ -72,6 +72,7 @@ enum class SyncStringKey {
     ERR_PLAYLIST_CATALOG_LIMIT,
     ERR_PLAYLIST_PARTIAL,
     ERR_PLAYLIST_SHRANK,
+    ERR_GUIDE_SHRANK,
     ERR_SELECT_DOC_AGAIN,
     PLURAL_INSECURE_LIVE_ENTRIES,
     ERR_NO_LIVE_CHANNELS,
@@ -142,6 +143,9 @@ class SyncRepository(
     private val lowMemoryDevice: Boolean = false,
 ) {
     private val effectiveGuideHealthStore: GuideHealthStore = guideHealthStore ?: GuideHealthStore()
+
+    /** Overridable clock for deterministic T01 held-guide confirmation tests. */
+    internal var clockNowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() }
 
     /**
      * A playlist location that must be read as a local document (`content://`, `file:` URI or absolute path)
@@ -236,6 +240,16 @@ class SyncRepository(
     }
 
     fun guideHealthSnapshot(): Map<String, SourceGuideHealthEntry> = effectiveGuideHealthStore.snapshot()
+
+    /** T01: Explicitly accept a held reduced guide feed on the next refresh of [sourceId]. */
+    fun acceptHeldGuideFeed(sourceId: String, feedKey: String = "*") {
+        effectiveGuideHealthStore.markFeedAcceptedByUser(sourceId, feedKey)
+    }
+
+    /** T01: Reset stored guide coverage baselines when group filters, mapping, or EPG URLs change. */
+    fun resetGuideBaselinesForSource(sourceId: String) {
+        effectiveGuideHealthStore.resetBaselinesForSource(sourceId)
+    }
 
     /** A9: Clear any stored offset suggestion for [sourceId] after accepting it. */
     fun clearSuggestedOffset(sourceId: String) = effectiveGuideHealthStore.recordSuggestedOffset(sourceId, 0)
@@ -1043,6 +1057,17 @@ class SyncRepository(
                                     "Portal guide unavailable. You can add an XMLTV URL.",
                                 )
                             },
+                            guideHealthStore = effectiveGuideHealthStore,
+                            activeTvgIdsLower = activeTvgIdsLower,
+                            mappingSignature = GuideCoverageGuard.computeMappingSignature(src.includedGroupsJson, activeTvgIdsLower),
+                            futureHours = futureHours,
+                            nowMs = clockNowMs,
+                            guideShrankMessage = {
+                                msg(
+                                    SyncStringKey.ERR_GUIDE_SHRANK,
+                                    "The guide feed shrank unexpectedly. Existing listings retained. Refresh again after confirming or accept the reduced guide.",
+                                )
+                            },
                         )
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
@@ -1701,7 +1726,7 @@ class SyncRepository(
         catchupDaysById: Map<String, Int> = emptyMap(),
         sharedScope: String,
     ): EpgSyncOutcome = if (source.sourceType == SourceType.JELLYFIN_LIVE.name && epgUrls.isEmpty()) {
-        syncJellyfinGuideLocked(source, futureHours)
+        syncJellyfinGuideLocked(source, futureHours, activeTvgIdsLower)
     } else EpgSyncCoordinator.syncEpgForSourceLocked(
         db = db,
         secretProvider = secretProvider,
@@ -1727,6 +1752,15 @@ class SyncRepository(
         },
         readFeedValidators = { readExtraEpgScope(source.id) },
         saveFeedValidators = { saveExtraEpgScope(source.id, it) },
+        guideHealthStore = effectiveGuideHealthStore,
+        mappingSignature = GuideCoverageGuard.computeMappingSignature(source.includedGroupsJson, activeTvgIdsLower),
+        nowMs = clockNowMs,
+        guideShrankMessage = {
+            msg(
+                SyncStringKey.ERR_GUIDE_SHRANK,
+                "The guide feed shrank unexpectedly. Existing listings retained. Refresh again after confirming or accept the reduced guide.",
+            )
+        },
     )
 
     private fun requireJellyfinConfig(): JellyfinConfig =
@@ -1738,8 +1772,12 @@ class SyncRepository(
     private suspend fun fetchJellyfinChannels(): List<MappedChannelCandidate> =
         jellyfinClient.fetchLiveChannelsAsync(requireJellyfinConfig())
 
-    private suspend fun syncJellyfinGuideLocked(source: PlaylistSourceEntity, futureHours: Int): EpgSyncOutcome {
-        val nowSec = Clock.System.now().epochSeconds
+    private suspend fun syncJellyfinGuideLocked(
+        source: PlaylistSourceEntity,
+        futureHours: Int,
+        activeTvgIdsLower: Set<String> = emptySet(),
+    ): EpgSyncOutcome {
+        val nowSec = clockNowMs() / 1000L
         return EpgSyncCoordinator.syncInlineGuideLocked(
             db = db,
             source = source,
@@ -1755,6 +1793,17 @@ class SyncRepository(
                 )
             },
             unavailableMessage = { msg(SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE, "Could not read the guide from Jellyfin.") },
+            guideHealthStore = effectiveGuideHealthStore,
+            activeTvgIdsLower = activeTvgIdsLower,
+            mappingSignature = GuideCoverageGuard.computeMappingSignature(source.includedGroupsJson, activeTvgIdsLower),
+            futureHours = futureHours,
+            nowMs = clockNowMs,
+            guideShrankMessage = {
+                msg(
+                    SyncStringKey.ERR_GUIDE_SHRANK,
+                    "The guide feed shrank unexpectedly. Existing listings retained. Refresh again after confirming or accept the reduced guide.",
+                )
+            },
         )
     }
 
@@ -1778,9 +1827,13 @@ class SyncRepository(
                 val fallbackTargets = guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-                val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
+                val nowEpochMs = clockNowMs()
+                val nowSec = nowEpochMs / 1000L
                 val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
                 val winEnd = nowSec + futureHours * 3600L + 14L * 3600L
+                val covWinStart = nowSec - 3600L
+                val covWinEnd = nowSec + futureHours.coerceAtLeast(1) * 3600L
+                val extraMappingSignature = GuideCoverageGuard.computeMappingSignature(null, activeTvgIdsLower)
                 val hasActiveTargets = activeTvgIdsLower.isNotEmpty() ||
                     displayNameToTvgIdLower.isNotEmpty() ||
                     fallbackTargets.isNotEmpty()
@@ -1869,6 +1922,7 @@ class SyncRepository(
                                 is ConditionalBufferedResult.Modified -> {
                                     val same = UnchangedRows()
                                     val unchanged = mapOf(feedKey to same)
+                                    val covAcc = IncomingCoverageAccumulator(covWinStart, covWinEnd)
                                     val lanPin = if (zonePolicy.allowPrivateLan) {
                                         url.toParsedHttpUrlOrNull()?.let { LanArtworkOriginPolicy.pinOf(it.host, it.port) }
                                     } else null
@@ -1891,10 +1945,64 @@ class SyncRepository(
                                             nowEpochSec = nowSec,
                                             lowMemory = lowMemoryDevice,
                                         ) { batch ->
+                                            covAcc.addBatch(batch)
                                             db.stageAgainstLive(src.id, stagingId, batch, same, feedKey, liveEmpty = existingCount == 0)
                                         }
                                     }
-                                    if (stats.programsKept > 0) {
+                                    val extraHealthKey = GuideHealthStore.extraEpgKey(src.id) ?: src.id
+                                    val incomingMetrics = covAcc.snapshot()
+                                    val incomingValidator = "${condRes.etag.trim()}|${condRes.lastModified.trim()}"
+                                    val coverageDecision = if (existingCount > 0) {
+                                        GuideCoverageGuard.evaluateFeedBeforeCommit(
+                                            db = db,
+                                            guideHealthStore = effectiveGuideHealthStore,
+                                            healthKey = extraHealthKey,
+                                            liveSourceId = src.id,
+                                            feedKey = feedKey,
+                                            singleFeedSource = true,
+                                            activeTvgIdsLower = activeTvgIdsLower,
+                                            mappingSignature = extraMappingSignature,
+                                            covWinStartSec = covWinStart,
+                                            covWinEndSec = covWinEnd,
+                                            windowHours = futureHours,
+                                            incoming = incomingMetrics,
+                                            incomingValidator = incomingValidator,
+                                            nowMs = nowEpochMs,
+                                        )
+                                    } else {
+                                        GuideCoverageGuard.Decision.Accept
+                                    }
+                                    if (coverageDecision is GuideCoverageGuard.Decision.Hold) {
+                                        db.epgProgramDao().deleteStagingBySource(stagingId)
+                                        effectiveGuideHealthStore.recordFeedHeld(
+                                            sourceId = extraHealthKey,
+                                            sourceName = src.name,
+                                            feedKey = feedKey.toString(),
+                                            prevAcceptedStations = coverageDecision.prevStations,
+                                            prevAcceptedStationHours = coverageDecision.prevStationHours,
+                                            prevAcceptedProgramCount = coverageDecision.prevProgramCount,
+                                            prevMappingSignature = extraMappingSignature,
+                                            prevWindowHours = futureHours,
+                                            candidateStations = incomingMetrics.distinctStations,
+                                            candidateStationHours = incomingMetrics.stationHours,
+                                            candidateProgramCount = incomingMetrics.programCount,
+                                            candidateFingerprint = incomingMetrics.fingerprint,
+                                            candidateValidator = incomingValidator,
+                                            candidateBodyDigest = incomingMetrics.bodyDigest,
+                                            feedUrl = url,
+                                            reason = coverageDecision.reason,
+                                            nowMs = nowEpochMs,
+                                        )
+                                        ExtraEpgResult(
+                                            id = src.id,
+                                            etag = src.etag,
+                                            programCount = existingCount,
+                                            error = msg(
+                                                SyncStringKey.ERR_GUIDE_SHRANK,
+                                                "The guide feed shrank unexpectedly. Existing listings retained. Refresh again after confirming or accept the reduced guide.",
+                                            ),
+                                        )
+                                    } else if (stats.programsKept > 0) {
                                         anyPublished = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
                                             if (existingCount > 0) {
                                                 db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
@@ -1911,6 +2019,18 @@ class SyncRepository(
                                                 db.epgProgramDao().commitStagingPrograms(stagingId, src.id)
                                             }
                                         } || anyPublished
+                                        effectiveGuideHealthStore.recordFeedBaselineAccepted(
+                                            sourceId = extraHealthKey,
+                                            sourceName = src.name,
+                                            feedKey = feedKey.toString(),
+                                            distinctStations = incomingMetrics.distinctStations,
+                                            stationHours = incomingMetrics.stationHours,
+                                            programCount = incomingMetrics.programCount,
+                                            fingerprint = incomingMetrics.fingerprint,
+                                            mappingSignature = extraMappingSignature,
+                                            windowHours = futureHours,
+                                            nowMs = nowEpochMs,
+                                        )
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
                                         saveExtraEpgScope(src.id, "$scope\n${condRes.lastModified}")
                                         db.epgProgramDao().maxEndEpochSecForSource(src.id)?.let {
@@ -2098,6 +2218,12 @@ class SyncRepository(
     }
 
     private fun providerError(error: Throwable, secrets: SourceSecrets): String = when (error) {
+        is EpgSyncCoordinator.GuideFeedHeldErrorException -> error.message.orEmpty().ifBlank {
+            msg(
+                SyncStringKey.ERR_GUIDE_SHRANK,
+                "The guide feed shrank unexpectedly. Existing listings retained. Refresh again after confirming or accept the reduced guide.",
+            )
+        }
         is DispatcharrHttpException -> when {
             error.code == 401 || error.code == 403 ->
                 msg(SyncStringKey.ERR_DISPATCHARR_AUTH, "Dispatcharr refused access. Check the XC username and password or Network Access settings.")

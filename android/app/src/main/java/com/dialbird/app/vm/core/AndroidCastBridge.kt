@@ -292,8 +292,16 @@ class AndroidCastBridge(
         }
     }
     override fun toggleCastPlayPause() = controller.toggleCastPlayPause()
-    override fun seekCastRelative(deltaMs: Long) = controller.seekCastRelative(deltaMs)
-    override fun seekCastTo(positionMs: Long) = controller.seekCastTo(positionMs)
+    override fun seekCastRelative(deltaMs: Long) {
+        if (shouldForwardCastSeek(castDevice.state.value)) {
+            controller.seekCastRelative(deltaMs)
+        }
+    }
+    override fun seekCastTo(positionMs: Long) {
+        if (shouldForwardCastSeek(castDevice.state.value)) {
+            controller.seekCastTo(positionMs)
+        }
+    }
     override fun adjustCastVolume(delta: Double) = controller.adjustCastVolume(delta)
     override fun setCastVolume(volume: Double) = controller.setCastVolume(volume)
     override fun toggleCastMute() = controller.toggleCastMute()
@@ -1341,6 +1349,10 @@ class AndroidCastBridge(
     override fun onCleared() = controller.onCleared()
 
     companion object {
+        /** U03: Only forward Cast seeks when connected to an active, seekable, non-live remote stream. */
+        internal fun shouldForwardCastSeek(state: com.dialbird.app.cast.CastSessionUiState): Boolean =
+            state.allowsCastSeeking
+
         /**
          * `M55`: Converts part-local receiver progress into whole-title `(positionMs, durationMs)`
          * for multi-part Plex movies so finishing Part 1 reports Part 1's end against total title

@@ -68,6 +68,7 @@ data class JellyfinItem(
     val libraryViewName: String = "",
     val lastPlayedEpochMs: Long = 0L,
     val dateCreatedEpochMs: Long = 0L,
+    val primaryMediaSourceId: String = "",
 ) {
     val durationMs: Long get() = if (runTimeTicks > 0L) runTimeTicks / 10_000L else 0L
     val resumePositionMs: Long get() = if (playbackPositionTicks > 0L) playbackPositionTicks / 10_000L else 0L
@@ -136,6 +137,8 @@ data class JellyfinPlaybackPlan(
     val selectedAudioStreamIndex: Int? = null,
     val selectedSubtitleStreamIndex: Int? = null,
     val mediaStreams: List<JellyfinMediaStream> = emptyList(),
+    val videoCodecCopied: Boolean = false,
+    val confirmedVideoTranscode: Boolean = false,
 ) {
     fun effectiveStreamUrl(forceTranscode: Boolean = false): String = when {
         forceTranscode || playMethod == JellyfinPlayMethod.TRANSCODE ->

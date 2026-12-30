@@ -29,10 +29,12 @@ import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VideoFrameStallDetector
 import com.dialbird.app.player.ViewerTransport
+import com.dialbird.app.player.api.LibMpvLiveEdgeMath
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -329,6 +331,9 @@ class LibMpvPlaybackEngine(
         override fun selectTrack(type: TrackType, trackId: String?) = Unit
         override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
         override fun currentPositionMs(): Long? = null
+        override fun confirmedPositionMs(): Long? = null
+        override fun pendingSeekPositionMs(): Long? = null
+        override fun seekableRangeMs(): SeekableRangeMs? = null
         override fun durationMs(): Long? = null
         override fun bufferedPositionMs(): Long = 0L
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
@@ -553,6 +558,14 @@ class LibMpvPlaybackEngine(
         val targetHwnd: Long,
     )
 
+    private data class PendingDesktopSeek(
+        val openGen: Long,
+        val seekSeq: Long,
+        val targetMs: Long,
+        val requestedAtMs: Long,
+        val restartObserved: Boolean = false,
+    )
+
     private inner class MpvSlotPlayer(
         private val slotId: Int,
     ) : PlayerSlotHandle {
@@ -648,9 +661,17 @@ class LibMpvPlaybackEngine(
         @Volatile private var lastAppliedBt2408: Bt2408WhiteLevelMetadata? = null
         @Volatile private var lastHdrDispatchKey: HdrControllerDispatchKey? = null
         private val sceneMaxLatch = MpvHdrMetadataExtractor.SceneMaxLatch()
-        @Volatile private var cachedPositionMs: Long = 0L
+
+        private val seekLock = Any()
+        @Volatile private var confirmedPositionMs: Long = 0L
+        @Volatile private var pendingSeek: PendingDesktopSeek? = null
+        private var nextSeekSeq: Long = 0L
+        @Volatile private var dispatchedSeekSeq: Long = 0L
         @Volatile private var cachedTimePosSec: Double = Double.NaN
         @Volatile private var cachedDurationMs: Long = 0L
+        @Volatile private var cachedSeekableRangeMs: SeekableRangeMs? = null
+        @Volatile private var cachedSeekableRangeGen: Long = -1L
+        @Volatile private var lastSeekableRangeSampleMs: Long = Long.MIN_VALUE
         // M44: Gate time-pos / duration updates and getters until MPV_EVENT_START_FILE for loadedOpenGen.
         @Volatile private var positionGen: Long = -1L
         @Volatile private var savedVidBeforeBgAudio: String? = null
@@ -821,7 +842,7 @@ class LibMpvPlaybackEngine(
                                 }
                             }
                             if (shouldReopen) {
-                                resumeMs = cachedPositionMs
+                                resumeMs = confirmedPositionMs
                                 // M177: Preserve speed and chosen audio/sub/video tracks across surface-mode reopen.
                                 reopenState = mpvPtr?.let(::snapshotReopenState)
                             }
@@ -1139,7 +1160,7 @@ class LibMpvPlaybackEngine(
             val channel = currentConfig.channelId
             val frame = when {
                 !observingOutput(gen, epoch) -> null
-                !currentConfig.isLive && VideoFrameStallDetector.isNearEnd(cachedPositionMs, cachedDurationMs) -> null
+                !currentConfig.isLive && VideoFrameStallDetector.isNearEnd(confirmedPositionMs, cachedDurationMs) -> null
                 initializedInWidMode -> MpvRenderSample.freshToken(withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vo-passes") })
                 else -> lastDrawnFrame.takeIf { it >= 0L }
             }
@@ -1156,7 +1177,7 @@ class LibMpvPlaybackEngine(
                     val config = currentConfig
                     openInternal(
                         request,
-                        if (config.isLive) config else config.copy(startPositionMs = cachedPositionMs),
+                        if (config.isLive) config else config.copy(startPositionMs = confirmedPositionMs),
                         expectedOpenGen = gen,
                         internalReopenState = snapshotReopenState(mpv),
                     )
@@ -1196,6 +1217,67 @@ class LibMpvPlaybackEngine(
             )
         }
 
+        private fun resetSeekAndRangeState(clearConfirmed: Boolean = true) {
+            synchronized(seekLock) {
+                if (clearConfirmed) {
+                    confirmedPositionMs = 0L
+                    cachedTimePosSec = Double.NaN
+                }
+                pendingSeek = null
+                dispatchedSeekSeq = 0L
+                cachedSeekableRangeMs = null
+                cachedSeekableRangeGen = -1L
+                lastSeekableRangeSampleMs = Long.MIN_VALUE
+            }
+        }
+
+        private fun activePendingSeekLocked(
+            gen: Long,
+            nowMs: Long = System.nanoTime() / 1_000_000L,
+        ): PendingDesktopSeek? {
+            val pending = pendingSeek ?: return null
+            if (pending.openGen != gen) {
+                pendingSeek = null
+                return null
+            }
+            if (nowMs - pending.requestedAtMs >= PENDING_SEEK_TIMEOUT_MS) {
+                pendingSeek = null
+                return null
+            }
+            return pending
+        }
+
+        private fun refreshSeekableRange(
+            mpv: Pointer,
+            gen: Long,
+            nowMs: Long,
+            force: Boolean = false,
+        ) {
+            if (!ownsOutput(gen) || positionGen != gen) return
+            if (!force && lastSeekableRangeSampleMs != Long.MIN_VALUE &&
+                nowMs - lastSeekableRangeSampleMs < SEEKABLE_RANGE_SAMPLE_INTERVAL_MS
+            ) {
+                return
+            }
+            lastSeekableRangeSampleMs = nowMs
+            val rawJson = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "demuxer-cache-state") }
+            if (!ownsOutput(gen) || positionGen != gen) return
+            val curSec = cachedTimePosSec.takeIf { it.isFinite() && it >= 0.0 }
+                ?: confirmedPositionMs.takeIf { it > 0L }?.let { it / 1000.0 }
+            val parsed = LibMpvLiveEdgeMath.parseSeekableRangeSec(rawJson, curSec)
+            synchronized(seekLock) {
+                if (openGeneration.get() == gen && positionGen == gen) {
+                    cachedSeekableRangeMs = parsed?.let { (startSec, endSec) ->
+                        SeekableRangeMs(
+                            startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L),
+                            endMs = (endSec * 1000.0).toLong().coerceAtLeast(0L),
+                        )
+                    }
+                    cachedSeekableRangeGen = gen
+                }
+            }
+        }
+
         private fun startEventLoop(mpv: Pointer, stopFlag: AtomicBoolean) {
             val thread = Thread {
                 val api = LibMpvNative.api
@@ -1204,9 +1286,11 @@ class LibMpvPlaybackEngine(
                     val nowMs = System.nanoTime() / 1_000_000L
                     if (nowMs >= nextSampleMs) {
                         nextSampleMs = nowMs + 1_000L
-                        checkNativeFirstFrame(mpv, openGeneration.get())
-                        sampleRadio(mpv, openGeneration.get())
+                        val sampleGen = openGeneration.get()
+                        checkNativeFirstFrame(mpv, sampleGen)
+                        sampleRadio(mpv, sampleGen)
                         sampleVideoOutput(mpv, nowMs)
+                        refreshSeekableRange(mpv, sampleGen, nowMs, force = false)
                     }
                     // P150: Wait up to the next 1 s sampling deadline (4 Hz -> ~1 Hz idle) while mpv_wakeup wakes teardown instantly.
                     val waitSec = (nextSampleMs - (System.nanoTime() / 1_000_000L)).coerceIn(50L, 1_000L) / 1000.0
@@ -1235,6 +1319,7 @@ class LibMpvPlaybackEngine(
                                 val entry = ev.data?.getLong(0)
                                 if (ownsOutput(loadedOpenGen) && (requestedEntryId == null || requestedEntryId == entry)) {
                                     startedEntryId = entry
+                                    resetSeekAndRangeState(clearConfirmed = true)
                                     positionGen = loadedOpenGen
                                 }
                             }
@@ -1246,6 +1331,7 @@ class LibMpvPlaybackEngine(
                             lastObservedHttpError.set(null)
                             refreshTracksFromMpv(mpv)
                             applyQueuedExternalSubtitles(mpv, gen)
+                            refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
                             val ready = synchronized(openGenerationLock) {
                                 if (!ownsOutput(gen)) {
                                     false
@@ -1296,12 +1382,38 @@ class LibMpvPlaybackEngine(
                             renderPipeline.invalidateReadback()
                             playingGen = gen
                             refreshSelectedVideo(mpv, gen)
+                            val reportedTimeSec = withLiveMpvResult(mpv) { LibMpvNative.getDoubleProp(it, "time-pos") }
+                                ?.takeIf { it.isFinite() && it >= 0.0 }
+                            var completedSeekPosMs: Long? = null
+                            synchronized(seekLock) {
+                                val pending = activePendingSeekLocked(gen)
+                                if (pending != null) {
+                                    val supersededByNewerSeek = dispatchedSeekSeq in 1L until pending.seekSeq
+                                    if (!supersededByNewerSeek) {
+                                        if (reportedTimeSec != null) {
+                                            val posMs = (reportedTimeSec * 1000.0).toLong().coerceAtLeast(0L)
+                                            confirmedPositionMs = posMs
+                                            cachedTimePosSec = reportedTimeSec
+                                            pendingSeek = null
+                                            completedSeekPosMs = posMs
+                                        } else {
+                                            pendingSeek = pending.copy(restartObserved = true)
+                                        }
+                                    }
+                                }
+                            }
+                            refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
                             updateSlotState(slotId) { st ->
                                 st.copy(
                                     isBuffering = false,
                                     isConnecting = false,
                                     status = if (st.hasMediaItem) SlotPlaybackStatus.READY else st.status,
                                 )
+                            }
+                            completedSeekPosMs?.let { settledPos ->
+                                dispatchListeners {
+                                    if (ownsOutput(gen)) it.onSeekCompleted(slotId, settledPos)
+                                }
                             }
                             checkNativeFirstFrame(mpv, gen)
                             if (isPausedState) {
@@ -1348,7 +1460,7 @@ class LibMpvPlaybackEngine(
                 if (!fallbackUrl.isNullOrBlank() && !smbFallbackAttemptedForGen && !released.get()) {
                     smbFallbackAttemptedForGen = true
                     pendingSmbFallbackUrl = null
-                    val resumeMs = cachedPositionMs.takeIf { positionGen == gen && it > 0L } ?: pendingSmbFallbackResumePosMs
+                    val resumeMs = confirmedPositionMs.takeIf { positionGen == gen && it > 0L } ?: pendingSmbFallbackResumePosMs
                     val fallbackReopenState = snapshotReopenState(mpv)
                     val fallbackReq = savedReq.copy(
                         url = fallbackUrl,
@@ -1380,6 +1492,7 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != gen || currentRequest !== savedReq) {
                         false
                     } else {
+                        resetSeekAndRangeState(clearConfirmed = false)
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ERROR,
@@ -1423,6 +1536,7 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != eventGen || currentRequest !== savedReq) {
                         false
                     } else {
+                        resetSeekAndRangeState(clearConfirmed = false)
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ENDED,
@@ -1504,8 +1618,29 @@ class LibMpvPlaybackEngine(
                     if (positionGen == curGen && loadedOpenGen == curGen) {
                         val sec = data.getDouble(0)
                         if (sec.isFinite() && sec >= 0.0) {
-                            cachedTimePosSec = sec
-                            cachedPositionMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                            val posMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                            val nowMs = System.nanoTime() / 1_000_000L
+                            var completedSeekPosMs: Long? = null
+                            synchronized(seekLock) {
+                                val pending = activePendingSeekLocked(curGen, nowMs)
+                                if (pending != null) {
+                                    if (pending.restartObserved) {
+                                        confirmedPositionMs = posMs
+                                        cachedTimePosSec = sec
+                                        pendingSeek = null
+                                        completedSeekPosMs = posMs
+                                    }
+                                    // Else ignore stale pre-seek time-pos samples until PLAYBACK_RESTART settles.
+                                } else {
+                                    confirmedPositionMs = posMs
+                                    cachedTimePosSec = sec
+                                }
+                            }
+                            completedSeekPosMs?.let { settledPos ->
+                                dispatchListeners {
+                                    if (ownsOutput(curGen)) it.onSeekCompleted(slotId, settledPos)
+                                }
+                            }
                         }
                     }
                 }
@@ -1874,7 +2009,7 @@ class LibMpvPlaybackEngine(
                 pendingSmbFallbackUrl = null
                 firstFrameSeenForGen = -1L
                 retireHdrRequest()
-                cachedPositionMs = 0L
+                resetSeekAndRangeState(clearConfirmed = true)
                 cachedDurationMs = 0L
                 unregisterAllProxySessions()
                 clearPublishedFrames()
@@ -2339,8 +2474,7 @@ class LibMpvPlaybackEngine(
                         }
                         sceneMaxLatch.reset(gen)
                         currentSpeed = internalReopenState?.speed?.coerceIn(0.25f, 4.0f) ?: 1.0f
-                        cachedPositionMs = 0L
-                        cachedTimePosSec = Double.NaN
+                        resetSeekAndRangeState(clearConfirmed = true)
                         cachedDurationMs = 0L
                         positionGen = -1L
                         savedVidBeforeBgAudio = null
@@ -2817,16 +2951,61 @@ class LibMpvPlaybackEngine(
         override fun seekTo(positionMs: Long) {
             interruptVideoObservation()
             val gen = openGeneration.get()
-            val targetMs = positionMs.coerceAtLeast(0L)
-            // A seek past the end can finish the file before mpv reports a new time.
-            if (positionGen == gen) {
-                cachedTimePosSec = targetMs / 1000.0
-                cachedPositionMs = targetMs
+            val slotState = _slots.value[slotId]
+            if (released.get() || mpvPtr == null || positionGen != gen || loadedOpenGen != gen) return
+            if (slotState == null || !slotState.hasMediaItem ||
+                slotState.status == SlotPlaybackStatus.ENDED ||
+                slotState.status == SlotPlaybackStatus.ERROR ||
+                slotState.status == SlotPlaybackStatus.IDLE
+            ) {
+                return
             }
+            val targetMs = positionMs.coerceAtLeast(0L)
+            val nowMs = System.nanoTime() / 1_000_000L
+            // P06: Keep confirmedPositionMs untouched until libmpv confirms the post-seek clock;
+            // pendingSeek tracks the optimistic UI scrub target tagged with (openGen, seekSeq).
+            val seekSeq = synchronized(seekLock) {
+                val seq = ++nextSeekSeq
+                pendingSeek = PendingDesktopSeek(
+                    openGen = gen,
+                    seekSeq = seq,
+                    targetMs = targetMs,
+                    requestedAtMs = nowMs,
+                    restartObserved = false,
+                )
+                seq
+            }
+            val seekMode = resolveDesktopSeekMode(currentConfig.isLive)
             val secs = String.format(Locale.US, "%.3f", targetMs / 1000.0)
             withLiveMpv(expectedGen = gen) { mpv ->
+                val latestState = _slots.value[slotId]
+                if (latestState == null || !latestState.hasMediaItem ||
+                    latestState.status == SlotPlaybackStatus.ENDED ||
+                    latestState.status == SlotPlaybackStatus.ERROR ||
+                    latestState.status == SlotPlaybackStatus.IDLE
+                ) {
+                    synchronized(seekLock) {
+                        if (pendingSeek?.openGen == gen && pendingSeek?.seekSeq == seekSeq) {
+                            pendingSeek = null
+                        }
+                    }
+                    return@withLiveMpv
+                }
+                synchronized(seekLock) {
+                    if (pendingSeek?.openGen == gen && seekSeq > dispatchedSeekSeq) {
+                        dispatchedSeekSeq = seekSeq
+                    }
+                }
                 renderPipeline.invalidateReadback()
-                LibMpvNative.command(mpv, "seek", secs, "absolute")
+                val rc = LibMpvNative.command(mpv, "seek", secs, seekMode)
+                if (rc < 0) {
+                    synchronized(seekLock) {
+                        if (pendingSeek?.openGen == gen && pendingSeek?.seekSeq == seekSeq) {
+                            pendingSeek = null
+                        }
+                    }
+                    return@withLiveMpv
+                }
                 if (isPausedState) {
                     renderPipeline.triggerPausedFrameDrain()
                 }
@@ -2845,8 +3024,7 @@ class LibMpvPlaybackEngine(
                 pendingSmbFallbackUrl = null
                 pendingSmbFallbackResumePosMs = null
                 smbFallbackAttemptedForGen = false
-                cachedPositionMs = 0L
-                cachedTimePosSec = Double.NaN
+                resetSeekAndRangeState(clearConfirmed = true)
                 cachedDurationMs = 0L
                 cachedBufferSec = 0.0
                 cachedCacheEndSec = Double.NaN
@@ -2959,13 +3137,38 @@ class LibMpvPlaybackEngine(
         override fun resetRetryFlags() = updateSlotState(slotId) { it.copy(formatFlipAttempted = false) }
         override fun markFormatFlipAttempted() = updateSlotState(slotId) { it.copy(formatFlipAttempted = true) }
 
-        override fun currentPositionMs(): Long? =
-            if (mpvPtr != null && positionGen == openGeneration.get()) cachedPositionMs else null
+        override fun currentPositionMs(): Long? {
+            val gen = openGeneration.get()
+            if (mpvPtr == null || positionGen != gen) return null
+            return synchronized(seekLock) {
+                activePendingSeekLocked(gen)?.targetMs ?: confirmedPositionMs
+            }
+        }
+
+        override fun confirmedPositionMs(): Long? {
+            val gen = openGeneration.get()
+            if (mpvPtr == null || positionGen != gen) return null
+            return confirmedPositionMs
+        }
+
+        override fun pendingSeekPositionMs(): Long? {
+            val gen = openGeneration.get()
+            if (mpvPtr == null || positionGen != gen) return null
+            return synchronized(seekLock) {
+                activePendingSeekLocked(gen)?.targetMs
+            }
+        }
+
+        override fun seekableRangeMs(): SeekableRangeMs? {
+            val gen = openGeneration.get()
+            if (mpvPtr == null || positionGen != gen || cachedSeekableRangeGen != gen) return null
+            return cachedSeekableRangeMs
+        }
 
         override fun durationMs(): Long? =
             if (mpvPtr != null && positionGen == openGeneration.get() && cachedDurationMs > 0L) cachedDurationMs else null
 
-        override fun bufferedPositionMs(): Long = cachedPositionMs + (cachedBufferSec * 1000.0).toLong()
+        override fun bufferedPositionMs(): Long = confirmedPositionMs + (cachedBufferSec * 1000.0).toLong()
 
         override fun currentLiveOffsetMs(): Long? {
             if (mpvPtr == null || released.get()) return null
@@ -3159,6 +3362,7 @@ class LibMpvPlaybackEngine(
                 synchronized(openGenerationLock) {
                     externalPrepGen = openGeneration.incrementAndGet()
                     currentRequest = null
+                    resetSeekAndRangeState(clearConfirmed = true)
                 }
                 commandDispatcher.close()
                 renderPaused = true
@@ -3195,6 +3399,11 @@ class LibMpvPlaybackEngine(
         internal val OBSERVED_MPV_PROPERTIES: List<Pair<String, Int>> = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES
         internal val VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES: Set<String> = MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES
         internal const val FPS_UPDATE_DEADBAND: Float = 0.05f
+        internal const val PENDING_SEEK_TIMEOUT_MS: Long = 10_000L
+        internal const val SEEKABLE_RANGE_SAMPLE_INTERVAL_MS: Long = 1_000L
+
+        internal fun resolveDesktopSeekMode(isLive: Boolean): String =
+            if (isLive) "absolute" else "absolute+exact"
 
         internal fun shouldAcceptFpsUpdate(previousFps: Float, candidateFps: Float): Boolean {
             if (!candidateFps.isFinite() || candidateFps <= 0f) return false

@@ -3,6 +3,10 @@ package com.dialbird.app.vod
 import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.jellyfin.JellyfinExternalSubtitle
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.jellyfin.MediaSegmentType
+import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMarker
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -35,10 +39,245 @@ data class OfflineDownloadMetadataEnvelope(
     /** The IPTV provider's own adult flag, which can be set on titles in ordinary categories. */
     val isAdult: Boolean = false,
     val plexVersionKey: String = "",
+    /** Verified Jellyfin provider server ID (P03/P04) decoupled from mutable LAN/WAN URLs. */
+    val jellyfinServerId: String = "",
+    /** True when one or more mandatory offline subtitle sidecars failed to download before disconnect (P04). */
+    val hasFailedMandatorySidecars: Boolean = false,
+    /** Count of subtitle sidecars whose acquisition failed or went missing (P04). */
+    val failedSidecarCount: Int = 0,
 ) {
     companion object {
         const val CURRENT_VERSION: Int = 1
     }
+}
+
+/**
+ * Provider-independent offline subtitle sidecar record stored in [com.dialbird.app.data.db.VodDownloadEntity.subtitleSidecarsJson].
+ * Field names match [PlexExternalSubtitle] so existing Plex serialized rows and legacy decoders remain 100% compatible.
+ * Once acquired, durable local identity relies on [localFileName] (plus [streamId]/[language]/[role]) rather than signed delivery URLs.
+ */
+@Serializable
+data class OfflineSubtitleSidecar(
+    val streamId: Long = 0L,
+    val language: String = "",
+    val languageCode: String = "",
+    val displayTitle: String = "",
+    val codec: String = "",
+    val url: String = "",
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false,
+    val isHearingImpaired: Boolean = false,
+    val role: String = "",
+    val acquisitionState: String = STATE_PENDING,
+    val isMandatory: Boolean = false,
+    val localFileName: String = "",
+    val mimeType: String = "",
+    val providerKind: String = "",
+) {
+    val isAcquired: Boolean get() = acquisitionState == STATE_ACQUIRED
+    val isFailed: Boolean get() = acquisitionState == STATE_FAILED || acquisitionState == STATE_MISSING
+
+    fun toPlexExternalSubtitle(): PlexExternalSubtitle = PlexExternalSubtitle(
+        streamId = streamId,
+        language = language,
+        languageCode = languageCode,
+        displayTitle = displayTitle,
+        codec = codec,
+        url = url,
+        isDefault = isDefault,
+        isForced = isForced,
+        isHearingImpaired = isHearingImpaired,
+    )
+
+    companion object {
+        const val STATE_PENDING = "PENDING"
+        const val STATE_ACQUIRED = "ACQUIRED"
+        const val STATE_FAILED = "FAILED"
+        const val STATE_MISSING = "MISSING"
+
+        const val ROLE_REGULAR = "regular"
+        const val ROLE_FORCED = "forced"
+        const val ROLE_SDH = "sdh"
+        const val ROLE_DEFAULT = "default"
+    }
+}
+
+fun JellyfinExternalSubtitle.toOfflineSidecar(
+    isMandatory: Boolean = isForced,
+): OfflineSubtitleSidecar {
+    val cleanLang = language.trim()
+    val cleanTitle = displayTitle.trim()
+    val isSdh = cleanTitle.contains("sdh", ignoreCase = true) ||
+        cleanTitle.contains("hearing", ignoreCase = true) ||
+        cleanTitle.contains("closed caption", ignoreCase = true)
+    val resolvedRole = when {
+        isForced -> OfflineSubtitleSidecar.ROLE_FORCED
+        isSdh -> OfflineSubtitleSidecar.ROLE_SDH
+        isDefault -> OfflineSubtitleSidecar.ROLE_DEFAULT
+        else -> OfflineSubtitleSidecar.ROLE_REGULAR
+    }
+    return OfflineSubtitleSidecar(
+        streamId = index.toLong(),
+        language = cleanLang,
+        languageCode = cleanLang.lowercase(),
+        displayTitle = cleanTitle.ifBlank { cleanLang.ifBlank { codec.uppercase() } },
+        codec = codec.trim().lowercase(),
+        url = OfflineSidecarFetcher.stripAuthFromUrl(deliveryUrl),
+        isDefault = isDefault,
+        isForced = isForced,
+        isHearingImpaired = isSdh,
+        role = resolvedRole,
+        acquisitionState = OfflineSubtitleSidecar.STATE_PENDING,
+        isMandatory = isMandatory,
+        localFileName = "",
+        mimeType = mimeType.trim(),
+        providerKind = "jellyfin",
+    )
+}
+
+fun PlexExternalSubtitle.toOfflineSidecar(
+    isMandatory: Boolean = isForced,
+): OfflineSubtitleSidecar {
+    val resolvedRole = when {
+        isForced -> OfflineSubtitleSidecar.ROLE_FORCED
+        isHearingImpaired -> OfflineSubtitleSidecar.ROLE_SDH
+        isDefault -> OfflineSubtitleSidecar.ROLE_DEFAULT
+        else -> OfflineSubtitleSidecar.ROLE_REGULAR
+    }
+    val trimmedUrl = url.trim()
+    val isRemote = trimmedUrl.startsWith("http://", ignoreCase = true) ||
+        trimmedUrl.startsWith("https://", ignoreCase = true)
+    val localName = if (!isRemote && trimmedUrl.isNotEmpty()) {
+        trimmedUrl.substringAfterLast('/').substringAfterLast('\\')
+    } else {
+        ""
+    }
+    return OfflineSubtitleSidecar(
+        streamId = streamId,
+        language = language,
+        languageCode = languageCode,
+        displayTitle = displayTitle,
+        codec = codec,
+        url = if (isRemote) OfflineSidecarFetcher.stripAuthFromUrl(trimmedUrl) else trimmedUrl,
+        isDefault = isDefault,
+        isForced = isForced,
+        isHearingImpaired = isHearingImpaired,
+        role = resolvedRole,
+        acquisitionState = if (!isRemote && trimmedUrl.isNotEmpty()) {
+            OfflineSubtitleSidecar.STATE_ACQUIRED
+        } else {
+            OfflineSubtitleSidecar.STATE_PENDING
+        },
+        isMandatory = isMandatory,
+        localFileName = localName,
+        providerKind = "plex",
+    )
+}
+
+fun JellyfinMediaSegment.toOfflineMarker(): PlexMarker {
+    val markerType = when (type) {
+        MediaSegmentType.INTRO -> "intro"
+        MediaSegmentType.OUTRO -> "credits"
+        MediaSegmentType.COMMERCIAL -> "commercial"
+        MediaSegmentType.PREVIEW -> "preview"
+        MediaSegmentType.RECAP -> "recap"
+        MediaSegmentType.UNKNOWN -> "unknown"
+    }
+    val safeStart = startMs.coerceAtLeast(0L)
+    val safeEnd = endMs.coerceAtLeast(safeStart)
+    return PlexMarker(
+        id = id.hashCode().toLong() and 0x7FFF_FFFFL,
+        type = markerType,
+        startTimeOffsetMs = safeStart,
+        endTimeOffsetMs = safeEnd,
+        final = type == MediaSegmentType.OUTRO,
+    )
+}
+
+object OfflineSidecarCodec {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        encodeDefaults = true
+    }
+
+    fun decode(rawJson: String?): List<OfflineSubtitleSidecar> {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "[]") return emptyList()
+        val decoded = runCatching {
+            json.decodeFromString<List<OfflineSubtitleSidecar>>(trimmed)
+        }.getOrNull() ?: return emptyList()
+        return decoded.map { sub ->
+            val cleanUrl = sub.url.trim()
+            val isRemote = cleanUrl.startsWith("http://", ignoreCase = true) ||
+                cleanUrl.startsWith("https://", ignoreCase = true)
+            val normalizedState = when {
+                sub.acquisitionState.isBlank() -> if (!isRemote && cleanUrl.isNotEmpty()) {
+                    OfflineSubtitleSidecar.STATE_ACQUIRED
+                } else {
+                    OfflineSubtitleSidecar.STATE_PENDING
+                }
+                // Legacy Plex records had no acquisitionState field (defaulted to PENDING) even after local rewrite.
+                sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING && !isRemote && cleanUrl.isNotEmpty() ->
+                    OfflineSubtitleSidecar.STATE_ACQUIRED
+                else -> sub.acquisitionState
+            }
+            val normalizedLocalName = sub.localFileName.ifBlank {
+                if (!isRemote && cleanUrl.isNotEmpty()) {
+                    cleanUrl.substringAfterLast('/').substringAfterLast('\\')
+                } else {
+                    ""
+                }
+            }
+            val normalizedRole = sub.role.ifBlank {
+                when {
+                    sub.isForced -> OfflineSubtitleSidecar.ROLE_FORCED
+                    sub.isHearingImpaired -> OfflineSubtitleSidecar.ROLE_SDH
+                    sub.isDefault -> OfflineSubtitleSidecar.ROLE_DEFAULT
+                    else -> OfflineSubtitleSidecar.ROLE_REGULAR
+                }
+            }
+            sub.copy(
+                role = normalizedRole,
+                acquisitionState = normalizedState,
+                localFileName = normalizedLocalName,
+            )
+        }
+    }
+
+    fun encode(sidecars: List<OfflineSubtitleSidecar>): String =
+        if (sidecars.isEmpty()) "[]" else runCatching { json.encodeToString(sidecars) }.getOrDefault("[]")
+
+    fun encodeJellyfinSubtitles(
+        subtitles: List<JellyfinExternalSubtitle>,
+        mandatoryStreamIndices: Set<Int> = emptySet(),
+    ): String = encode(
+        subtitles.map { sub ->
+            sub.toOfflineSidecar(isMandatory = sub.isForced || sub.index in mandatoryStreamIndices)
+        },
+    )
+
+    fun encodeJellyfinMarkers(segments: List<JellyfinMediaSegment>): String =
+        if (segments.isEmpty()) "[]" else runCatching {
+            json.encodeToString(segments.map { it.toOfflineMarker() })
+        }.getOrDefault("[]")
+
+    fun acquiredSidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
+        decode(rawJson).filter { sub ->
+            val u = sub.url.trim()
+            sub.isAcquired && u.isNotEmpty() &&
+                !u.startsWith("http://", ignoreCase = true) &&
+                !u.startsWith("https://", ignoreCase = true)
+        }
+
+    fun failedSidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
+        decode(rawJson).filter { it.isFailed }
+
+    fun failedMandatorySidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
+        decode(rawJson).filter { it.isMandatory && it.isFailed }
+
+    fun hasFailedMandatorySidecars(rawJson: String?): Boolean =
+        failedMandatorySidecars(rawJson).isNotEmpty()
 }
 
 object OfflineDownloadMetadataCodec {
@@ -57,6 +296,9 @@ object OfflineDownloadMetadataCodec {
         userIdentity: String = "",
         isAdult: Boolean = false,
         plexVersionKey: String = "",
+        jellyfinServerId: String = "",
+        hasFailedMandatorySidecars: Boolean = false,
+        failedSidecarCount: Int = 0,
     ): String = encodeWithSerializer(
         markersJsonOrEmpty = markersJsonOrEmpty,
         markers = markers,
@@ -66,6 +308,9 @@ object OfflineDownloadMetadataCodec {
         userIdentity = userIdentity,
         isAdult = isAdult,
         plexVersionKey = plexVersionKey,
+        jellyfinServerId = jellyfinServerId,
+        hasFailedMandatorySidecars = hasFailedMandatorySidecars,
+        failedSidecarCount = failedSidecarCount,
         serializer = { json.encodeToString(it) },
     )
 
@@ -78,6 +323,9 @@ object OfflineDownloadMetadataCodec {
         userIdentity: String = "",
         isAdult: Boolean = false,
         plexVersionKey: String = "",
+        jellyfinServerId: String = "",
+        hasFailedMandatorySidecars: Boolean = false,
+        failedSidecarCount: Int = 0,
         serializer: (OfflineDownloadMetadataEnvelope) -> String = { json.encodeToString(it) },
     ): String {
         val resolvedMarkers = if (markers.isNotEmpty()) {
@@ -94,6 +342,9 @@ object OfflineDownloadMetadataCodec {
             userIdentity = userIdentity.trim(),
             isAdult = isAdult,
             plexVersionKey = plexVersionKey,
+            jellyfinServerId = jellyfinServerId.trim(),
+            hasFailedMandatorySidecars = hasFailedMandatorySidecars,
+            failedSidecarCount = failedSidecarCount.coerceAtLeast(0),
         )
         // Fail closed on serialization failure rather than silently wiping ratings/identity to "[]".
         return serializer(envelope)
@@ -137,6 +388,29 @@ object OfflineDownloadMetadataCodec {
             userIdentity = it.userIdentity,
             isAdult = true,
             plexVersionKey = it.plexVersionKey,
+            jellyfinServerId = it.jellyfinServerId,
+            hasFailedMandatorySidecars = it.hasFailedMandatorySidecars,
+            failedSidecarCount = it.failedSidecarCount,
+        )
+    }
+
+    /** [rawJson] with offline subtitle sidecar failure telemetry updated and all other fields preserved. */
+    fun withSidecarStatus(
+        rawJson: String?,
+        hasFailedMandatorySidecars: Boolean,
+        failedSidecarCount: Int,
+    ): String = decode(rawJson).let {
+        encode(
+            markers = it.markers,
+            contentRating = it.contentRating,
+            ratingKnown = it.ratingKnown,
+            serverIdentity = it.serverIdentity,
+            userIdentity = it.userIdentity,
+            isAdult = it.isAdult,
+            plexVersionKey = it.plexVersionKey,
+            jellyfinServerId = it.jellyfinServerId,
+            hasFailedMandatorySidecars = hasFailedMandatorySidecars,
+            failedSidecarCount = failedSidecarCount.coerceAtLeast(0),
         )
     }
 

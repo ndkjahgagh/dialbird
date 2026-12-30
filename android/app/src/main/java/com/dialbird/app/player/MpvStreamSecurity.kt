@@ -2,6 +2,9 @@ package com.dialbird.app.player
 
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.core.net.toUri
 import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -186,9 +189,158 @@ internal object MpvStreamSecurity {
         )
     }
 
+    internal data class PersistedUriGrant(
+        val uriString: String,
+        val isReadPermission: Boolean,
+    )
+
+    private data class ParsedContentUriStructure(
+        val authority: String,
+        val segments: List<String>,
+        val rawQuery: String?,
+        val rawFragment: String?,
+    )
+
+    private fun parseContentUriStructure(rawUrl: String): ParsedContentUriStructure? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || SharedMpvStreamSecurity.hasControlChars(trimmed)) return null
+        if (!trimmed.startsWith("content://", ignoreCase = true)) return null
+        val afterScheme = trimmed.substring("content://".length)
+        val fragIdx = afterScheme.indexOf('#')
+        val beforeFrag = if (fragIdx >= 0) afterScheme.substring(0, fragIdx) else afterScheme
+        val rawFragment = if (fragIdx >= 0) afterScheme.substring(fragIdx + 1) else null
+        val queryIdx = beforeFrag.indexOf('?')
+        val authorityAndPath = if (queryIdx >= 0) beforeFrag.substring(0, queryIdx) else beforeFrag
+        val rawQuery = if (queryIdx >= 0) beforeFrag.substring(queryIdx + 1) else null
+        val slashIdx = authorityAndPath.indexOf('/')
+        if (slashIdx <= 0) return null
+        val authority = authorityAndPath.substring(0, slashIdx).trim()
+        if (authority.isEmpty() || '@' in authority || SharedMpvStreamSecurity.hasControlChars(authority)) return null
+        val rawPath = authorityAndPath.substring(slashIdx + 1)
+        if (rawPath.isEmpty()) return null
+        val rawSegments = rawPath.split('/')
+        val decodedSegments = ArrayList<String>(rawSegments.size)
+        for (rawSeg in rawSegments) {
+            if (rawSeg.isEmpty()) return null
+            val decoded = decodePercentEncodedUtf8(rawSeg) ?: return null
+            if (decoded.isEmpty() || SharedMpvStreamSecurity.hasControlChars(decoded)) return null
+            if (decoded.split('/', '\\').any { part -> part == ".." }) return null
+            decodedSegments.add(decoded)
+        }
+        return ParsedContentUriStructure(
+            authority = authority,
+            segments = decodedSegments,
+            rawQuery = rawQuery,
+            rawFragment = rawFragment,
+        )
+    }
+
     /**
-     * Returns `true` only when [rawUrl] points to an app-owned recording/download file or an
-     * app-scoped `content://` authority, preventing arbitrary local-file disclosure via sidecars.
+     * Validates a SAF `content://` URI strictly against persisted read-permission grants (G01):
+     * - A single-document grant matches ONLY that exact URI (never sibling files or directories).
+     * - A document-tree grant (`/tree/<treeId>`) matches ONLY `/tree/<treeId>/document/<childDocId>`
+     *   on the same authority without query/fragment smuggling or `..` traversal, enforcing volume &
+     *   relative-path prefix containment for hierarchical `<volume>:<path>` document IDs.
+     */
+    internal fun isContentUriCoveredByPersistedGrants(
+        rawUrl: String,
+        grants: Collection<PersistedUriGrant>,
+    ): Boolean {
+        if (grants.isEmpty()) return false
+        val target = parseContentUriStructure(rawUrl) ?: return false
+        for (grant in grants) {
+            if (!grant.isReadPermission) continue
+            val granted = parseContentUriStructure(grant.uriString) ?: continue
+            if (!granted.authority.equals(target.authority, ignoreCase = true)) continue
+            val isTreeGrant = granted.segments.size == 2 &&
+                granted.segments[0] == "tree" &&
+                granted.rawQuery == null &&
+                granted.rawFragment == null
+            if (isTreeGrant) {
+                val treeDocId = granted.segments[1]
+                val matchesTreeChild = target.segments.size == 4 &&
+                    target.segments[0] == "tree" &&
+                    target.segments[1] == treeDocId &&
+                    target.segments[2] == "document" &&
+                    target.rawQuery == null &&
+                    target.rawFragment == null
+                if (!matchesTreeChild) continue
+                val childDocId = target.segments[3]
+                if (':' in treeDocId && ':' in childDocId) {
+                    val treeVol = treeDocId.substringBefore(':')
+                    val childVol = childDocId.substringBefore(':')
+                    if (treeVol != childVol) continue
+                    val treeRel = treeDocId.substringAfter(':').trim('/', '\\')
+                    val childRel = childDocId.substringAfter(':').trim('/', '\\')
+                    if (treeRel.isNotEmpty() && childRel != treeRel && !childRel.startsWith("$treeRel/")) {
+                        continue
+                    }
+                }
+                return true
+            } else {
+                // Single-document grant: exact match only — never confers sibling access.
+                if (granted.segments == target.segments &&
+                    granted.rawQuery == target.rawQuery &&
+                    granted.rawFragment == target.rawFragment
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun isAppOwnedContentUri(context: Context, rawUrl: String): Boolean {
+        val parsed = parseLocalUriParts(rawUrl.trim()) ?: return false
+        if (parsed.scheme != "content") return false
+        val authority = parsed.authority?.trim().orEmpty()
+        val pkg = context.packageName
+        return pkg.isNotBlank() && (authority == pkg || authority.startsWith("$pkg."))
+    }
+
+    fun isGrantedSafReadUri(context: Context, rawUrl: String): Boolean {
+        val persisted = runCatching { context.contentResolver?.persistedUriPermissions }.getOrNull().orEmpty()
+        if (persisted.isEmpty()) return false
+        val grants = persisted.mapNotNull { perm ->
+            val uriStr = runCatching { perm.uri?.toString() }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            PersistedUriGrant(uriString = uriStr, isReadPermission = perm.isReadPermission)
+        }
+        return isContentUriCoveredByPersistedGrants(rawUrl, grants)
+    }
+
+    /** Persists a strictly read-only SAF permission (never requests write access, separate from DVR SAF). */
+    fun takeReadOnlySafPermission(context: Context, uri: Uri): Boolean {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return false
+        return runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun takeReadOnlySafPermission(context: Context, rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("content://", ignoreCase = true)) return false
+        val uri = runCatching { trimmed.toUri() }.getOrNull() ?: return false
+        return takeReadOnlySafPermission(context, uri)
+    }
+
+    /**
+     * Opens a strictly read-only [ParcelFileDescriptor] for a verified `content://` URI (app-owned or
+     * covered by a persisted SAF read grant) suitable for handing off to Android `libmpv` via `fdclose://`.
+     */
+    fun openValidatedSafReadOnlyFd(context: Context, rawUrl: String): ParcelFileDescriptor? {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("content://", ignoreCase = true)) return null
+        if (!isVerifiedLocalFileUrl(context, trimmed)) return null
+        val uri = runCatching { trimmed.toUri() }.getOrNull() ?: return null
+        return runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+    }
+
+    /**
+     * Returns `true` only when [rawUrl] points to an app-owned recording/download file, an
+     * app-scoped `content://` authority, or a SAF `content://` URI covered by a persisted read grant,
+     * preventing arbitrary local-file disclosure via playlists, servers, or sidecars.
      */
     fun resolveVerifiedLocalFile(context: Context, rawUrl: String): File? {
         val trimmed = rawUrl.trim()
@@ -210,11 +362,7 @@ internal object MpvStreamSecurity {
         val parsed = parseLocalUriParts(trimmed) ?: return false
         return when (parsed.scheme) {
             "file" -> resolveVerifiedLocalFile(context, trimmed) != null
-            "content" -> {
-                val authority = parsed.authority?.trim().orEmpty()
-                val pkg = context.packageName
-                authority == pkg || authority.startsWith("$pkg.")
-            }
+            "content" -> isAppOwnedContentUri(context, trimmed) || isGrantedSafReadUri(context, trimmed)
             else -> false
         }
     }

@@ -56,6 +56,7 @@ import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.VodTrackPreferenceStore
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingReconcileWorker
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSizeResult
@@ -331,8 +332,20 @@ class AndroidStorePlatformHost(
     }
 
     override suspend fun reconcileAlarmsAndRecordings() {
-        RecordingScheduler.reconcile(app)
-        reconcileReminderAlarms()
+        runIsolatedReconciliation(
+            reconcileRecordings = { RecordingScheduler.reconcile(app) },
+            onRecordingsFailure = { err ->
+                runCatching {
+                    android.util.Log.w(
+                        "AndroidStorePlatformHost",
+                        "Recording reconciliation failed; enqueuing RecordingReconcileWorker",
+                        err,
+                    )
+                }
+                RecordingReconcileWorker.enqueue(app, systemAction = null)
+            },
+            reconcileReminders = { reconcileReminderAlarms() },
+        )
     }
 
     override suspend fun reconcileReminderAlarms() {
@@ -452,6 +465,25 @@ class AndroidStorePlatformHost(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 private val tvHomePublishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+/**
+ * D05: Ensures reminder alarm reconciliation always runs even if recording reconciliation throws
+ * an unexpected Room/IO error, while preserving coroutine cancellation semantics.
+ */
+internal suspend fun runIsolatedReconciliation(
+    reconcileRecordings: suspend () -> Unit,
+    onRecordingsFailure: (Throwable) -> Unit,
+    reconcileReminders: suspend () -> Unit,
+) {
+    try {
+        reconcileRecordings()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (err: Throwable) {
+        onRecordingsFailure(err)
+    }
+    reconcileReminders()
+}
 
 internal fun isWifiOrUnmeteredNetwork(context: Context): Boolean {
     val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

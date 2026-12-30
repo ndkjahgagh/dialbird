@@ -11,9 +11,9 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ContentDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.SimpleCache
@@ -337,6 +337,69 @@ internal object DialbirdMediaSourceFactory {
         return requested
     }
 
+    private class ConfinedContentDataSource(
+        private val context: Context,
+        private val expectedUriString: String?,
+    ) : DataSource {
+        private val delegate = ContentDataSource(context)
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            delegate.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            verifyConfinedContentUriTarget(
+                context = context,
+                expectedUriString = expectedUriString,
+                requestedUrl = dataSpec.uri.toString(),
+            )
+            return delegate.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            delegate.read(buffer, offset, length)
+
+        override fun getUri(): Uri? = delegate.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+
+        override fun close() = delegate.close()
+    }
+
+    internal fun verifyConfinedContentUriTarget(
+        context: Context,
+        expectedUriString: String?,
+        requestedUrl: String,
+    ): String {
+        val expected = expectedUriString?.trim()?.takeIf { it.startsWith("content://", ignoreCase = true) }
+            ?: throw IOException("Blocked unverified content URI")
+        val requested = requestedUrl.trim()
+        if (requested != expected || !MpvStreamSecurity.isVerifiedLocalFileUrl(context, requested)) {
+            throw IOException("Blocked unauthorized content URI read")
+        }
+        return requested
+    }
+
+    fun createContentUriDataSourceFactory(
+        context: Context,
+        rawUrl: String,
+        transferListener: TransferListener? = null,
+    ): DataSource.Factory {
+        val verifiedUri = rawUrl.trim().takeIf {
+            it.startsWith("content://", ignoreCase = true) && MpvStreamSecurity.isVerifiedLocalFileUrl(context, it)
+        }
+        return DataSource.Factory {
+            ConfinedContentDataSource(
+                context = context,
+                expectedUriString = verifiedUri,
+            ).apply {
+                if (transferListener != null) {
+                    addTransferListener(transferListener)
+                }
+            }
+        }
+    }
+
     fun createLocalFileDataSourceFactory(
         context: Context,
         rawUrl: String,
@@ -563,6 +626,8 @@ internal object DialbirdMediaSourceFactory {
         val isAnySmb = PlexSmbUri.isAnySmbUri(request.url)
         val isFileUri = request.url.trim().startsWith("file://", ignoreCase = true) ||
             runCatching { request.url.trim().toUri().scheme.equals("file", ignoreCase = true) }.getOrDefault(false)
+        val isContentUri = request.url.trim().startsWith("content://", ignoreCase = true) ||
+            runCatching { request.url.trim().toUri().scheme.equals("content", ignoreCase = true) }.getOrDefault(false)
         val parsedSmbTarget = if (isAnySmb) PlexSmbUri.parseAnySmbUri(request.url) else null
         val outboundHeaders = if (IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER in request.headers) {
             request.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER
@@ -588,7 +653,7 @@ internal object DialbirdMediaSourceFactory {
         }).setUserAgent(ua).setTransferListener(slotTransferListener)
 
         val drmConfig = request.drmConfig?.takeIf { it.scheme != DrmScheme.NONE }
-        val useVodDiskCache = !isAnySmb && !isFileUri && drmConfig == null && !isLive && isVodReplay && !bypassVodDiskCache && !slot.isMultiViewMode &&
+        val useVodDiskCache = !isAnySmb && !isFileUri && !isContentUri && drmConfig == null && !isLive && isVodReplay && !bypassVodDiskCache && !slot.isMultiViewMode &&
             vodCache != null &&
             (effectiveFormat == StreamFormat.PROGRESSIVE_GENERIC || effectiveFormat == StreamFormat.PROGRESSIVE_TS) &&
             inferredFormat != StreamFormat.HLS &&
@@ -606,6 +671,11 @@ internal object DialbirdMediaSourceFactory {
                 sessionPool = smbSessionPool,
             )
             isFileUri -> createLocalFileDataSourceFactory(
+                context = context,
+                rawUrl = request.url,
+                transferListener = slotTransferListener,
+            )
+            isContentUri -> createContentUriDataSourceFactory(
                 context = context,
                 rawUrl = request.url,
                 transferListener = slotTransferListener,
@@ -833,11 +903,6 @@ internal object DialbirdMediaSourceFactory {
                     .build()
                 sharedOkHttpClient.newCall(tagged)
             }).setUserAgent(ua)
-            val subtitleDataSourceFactory = DefaultDataSource.Factory(context, subtitleHttpFactory)
-            @Suppress("DEPRECATION")
-            val subFactory = SingleSampleMediaSource.Factory(subtitleDataSourceFactory)
-                .setLoadErrorHandlingPolicy(failFastHlsPolicy)
-                .setTreatLoadErrorsAsEndOfStream(true)
             val mainIsVerifiedLocal = MpvStreamSecurity.isVerifiedLocalFileUrl(context, request.url)
             val validSubConfigs = subtitleConfigurations.filter { subCfg ->
                 val subUrl = subCfg.uri.toString()
@@ -854,7 +919,18 @@ internal object DialbirdMediaSourceFactory {
                 val allSources = ArrayList<MediaSource>(1 + validSubConfigs.size)
                 allSources.add(CallbackIdentityMediaSource(baseMediaSource))
                 for (subCfg in validSubConfigs) {
-                    allSources.add(subFactory.createMediaSource(subCfg, C.TIME_UNSET))
+                    val subUrl = subCfg.uri.toString()
+                    val subFactoryForItem = when (subCfg.uri.scheme?.lowercase(Locale.US).orEmpty()) {
+                        "file" -> createLocalFileDataSourceFactory(context, subUrl)
+                        "content" -> createContentUriDataSourceFactory(context, subUrl)
+                        else -> subtitleHttpFactory
+                    }
+                    @Suppress("DEPRECATION")
+                    val subSource = SingleSampleMediaSource.Factory(subFactoryForItem)
+                        .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .setTreatLoadErrorsAsEndOfStream(true)
+                        .createMediaSource(subCfg, C.TIME_UNSET)
+                    allSources.add(subSource)
                 }
                 MergingMediaSource(*allSources.toTypedArray())
             }

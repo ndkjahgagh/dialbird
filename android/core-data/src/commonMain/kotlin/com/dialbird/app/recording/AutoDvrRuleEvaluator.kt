@@ -54,6 +54,25 @@ object AutoDvrRuleTypes {
     }
 }
 
+enum class AutoDvrSkipReason {
+    DISMISSED_BY_USER,
+    ALREADY_BOOKED,
+    CAPACITY_CONFLICT,
+    PARENTAL_BLOCKED,
+    T01_GUIDE_HELD,
+    DUPLICATE_GAME_OR_SHOW,
+}
+
+data class SkippedAutoDvrCandidate(
+    val ruleId: String,
+    val channelId: String,
+    val title: String,
+    val startMs: Long,
+    val endMs: Long,
+    val reason: AutoDvrSkipReason,
+    val detail: String = "",
+)
+
 data class AutoDvrProgramCandidate(
     val rule: AutoDvrRuleEntity,
     val channel: ChannelEntity,
@@ -63,7 +82,30 @@ data class AutoDvrProgramCandidate(
     val prePaddingMinutes: Int,
     val postPaddingMinutes: Int,
     val requiredTrims: List<ScheduledWindowTrim> = emptyList(),
+    val programUid: String = "",
 )
+
+typealias AutoDvrCandidate = AutoDvrProgramCandidate
+
+sealed class AutoDvrReconcileDecision {
+    data class Create(val candidate: AutoDvrProgramCandidate) : AutoDvrReconcileDecision()
+    data class Unchanged(val recordingId: String, val ruleId: String) : AutoDvrReconcileDecision()
+    data class Retime(
+        val recordingId: String,
+        val ruleId: String,
+        val oldStartMs: Long,
+        val oldEndMs: Long,
+        val newStartMs: Long,
+        val newEndMs: Long,
+        val newTitle: String,
+        val programUid: String,
+        val prePaddingMinutes: Int = 0,
+        val postPaddingMinutes: Int = 0,
+    ) : AutoDvrReconcileDecision()
+    data class Conflict(val ruleId: String, val title: String, val reason: String) : AutoDvrReconcileDecision()
+    data class Skip(val skipped: SkippedAutoDvrCandidate) : AutoDvrReconcileDecision()
+    data class Remove(val recordingId: String, val ruleId: String, val reason: String) : AutoDvrReconcileDecision()
+}
 
 data class ScheduledWindowTrim(
     val recordingId: String,
@@ -78,7 +120,12 @@ data class ScheduledWindowTrim(
 data class AutoDvrSchedulePlan(
     val candidates: List<AutoDvrProgramCandidate>,
     val trims: List<ScheduledWindowTrim> = emptyList(),
+    val skippedCandidates: List<SkippedAutoDvrCandidate> = emptyList(),
+    val retimeDecisions: List<AutoDvrReconcileDecision.Retime> = emptyList(),
+    val decisions: List<AutoDvrReconcileDecision> = emptyList(),
 )
+
+typealias AutoDvrPlanResult = AutoDvrSchedulePlan
 
 data class AutoDvrEvaluationResult(
     val candidatesMatched: Int,
@@ -86,6 +133,8 @@ data class AutoDvrEvaluationResult(
     val skippedCount: Int,
     /** Subset of skipped submissions that failed outside booking validation or a changed rule. */
     val failedCount: Int = 0,
+    /** Number of existing rule-owned scheduled recordings retimed from authoritative guide updates (D07). */
+    val retimedCount: Int = 0,
 )
 
 object AutoDvrRuleEvaluator {
@@ -107,6 +156,8 @@ object AutoDvrRuleEvaluator {
     /** Guide times can still move, so a guide listing is booked automatically only this long before it starts. */
     const val MAX_BOOKING_LEAD_SEC = 62L * 3600L
     private const val DEDUP_START_TOLERANCE_MS = 15L * 60_000L
+    private const val RETIME_SHIFT_WINDOW_MS = 3L * 3600L * 1000L
+    private const val RETIME_UID_SHIFT_WINDOW_MS = 24L * 3600L * 1000L
     private const val DEFAULT_GAME_DURATION_SEC = 3L * 3600L
     private const val LONG_GAME_DURATION_SEC = 3L * 3600L + 1800L
     private const val SQLITE_IN_CHUNK_SIZE = 500
@@ -130,12 +181,42 @@ object AutoDvrRuleEvaluator {
         val paddedStartMs: Long,
         val paddedEndMs: Long,
         val normalizedTitle: String = "",
+        val programUid: String = "",
+        val autoRuleId: String? = null,
         val selectedIndex: Int = -1,
         val existingRecordingId: String? = null,
         val existingStatus: String? = null,
+        val existingDetailCode: String? = null,
         val existingPrePad: Int = 0,
         val existingPostPad: Int = 0,
+        val isLiveSlot: Boolean = selectedIndex >= 0 ||
+            existingStatus == Recording.SCHEDULED ||
+            existingStatus == Recording.ACTIVE,
     )
+
+    private data class AcceptedWindow(
+        val startMs: Long,
+        val endMs: Long,
+        val normalizedTitle: String,
+        val skipReason: AutoDvrSkipReason = AutoDvrSkipReason.DUPLICATE_GAME_OR_SHOW,
+    )
+
+    private data class RetimePair(
+        val rec: Recording,
+        val candIdx: Int,
+        val priorityTier: Int,
+        val startDeltaMs: Long,
+        val endDeltaMs: Long,
+    )
+
+    fun computeProgramUid(prog: EpgProgramEntity): String = prog.catchupId.trim()
+
+    fun computeGameProgramUid(game: GameEventItem): String {
+        val cleanId = game.gameId.trim()
+        if (cleanId.isEmpty()) return ""
+        val league = game.league.trim().lowercase()
+        return if (league.isNotEmpty()) "game:$league:$cleanId" else "game:$cleanId"
+    }
 
     private val AMBIGUOUS_LOCATION_TERMS = setOf(
         "arizona", "atlanta", "austin", "baltimore", "bay area", "boston", "brooklyn", "buffalo",
@@ -356,35 +437,101 @@ object AutoDvrRuleEvaluator {
         else -> DEFAULT_GAME_DURATION_SEC
     }
 
-    fun blocksFollowRecording(rec: Recording, title: String, startMs: Long, endMs: Long): Boolean {
+    private fun isDismissedSlot(slot: OccupiedSlot): Boolean =
+        slot.existingStatus == Recording.DISMISSED ||
+            (slot.existingStatus == Recording.FAILED && slot.existingDetailCode == RecordingDetailCodes.STOPPED_BY_USER)
+
+    private fun matchesSlotIdentity(
+        slot: OccupiedSlot,
+        candNormTitle: String,
+        candProgramUid: String,
+    ): Boolean {
+        if (candProgramUid.isNotBlank() && slot.programUid.isNotBlank() && slot.programUid == candProgramUid) {
+            return true
+        }
+        return candNormTitle.isNotEmpty() && slot.normalizedTitle == candNormTitle
+    }
+
+    fun blocksFollowRecording(
+        rec: Recording,
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        programUid: String = "",
+    ): Boolean {
         if (rec.status !in DEDUP_STATUSES &&
             !(rec.status == Recording.FAILED && rec.detailCode == RecordingDetailCodes.STOPPED_BY_USER)
         ) return false
-        val start = rec.startMs + rec.prePaddingMinutes * 60_000L
-        val end = rec.endMs - rec.postPaddingMinutes * 60_000L
+        val start = (rec.startMs + rec.prePaddingMinutes * 60_000L).coerceAtMost(rec.endMs)
+        val end = (rec.endMs - rec.postPaddingMinutes * 60_000L).coerceAtLeast(start)
         // Two adjacent episodes can share a title and have starts only minutes apart.
-        return start < endMs && startMs < end
+        if (!(start < endMs && startMs < end)) return false
+        val isLiveSlot = rec.status == Recording.SCHEDULED || rec.status == Recording.ACTIVE
+        if (isLiveSlot) return true
+        // Non-live/dismissed rows consume zero channel capacity: suppress only when identity matches.
+        val candNormTitle = SmartChannelMapper.normalizeSearchBlob(title)
+        val recNormTitle = SmartChannelMapper.normalizeSearchBlob(rec.title)
+        val sameIdentity = (programUid.isNotBlank() && rec.programUid.isNotBlank() && rec.programUid == programUid) ||
+            (candNormTitle.isNotEmpty() && recNormTitle == candNormTitle)
+        if (!sameIdentity) return false
+        return overlapsMajority(start, end, startMs, endMs) || abs(start - startMs) <= DEDUP_START_TOLERANCE_MS
     }
 
-    private fun isDuplicateWindow(
+    /**
+     * Classifies whether a same-channel [occupied] slot suppresses a candidate and returns the
+     * structured [AutoDvrSkipReason] (D02).
+     *
+     * Live slots (`isLiveSlot == true`) enforce channel occupancy (`>= 60_000L` overlap) while
+     * distinguishing `ALREADY_BOOKED` from `CAPACITY_CONFLICT`. Non-live/dismissed slots consume
+     * zero capacity and suppress ONLY on matching identity (title / programUid / same rule with
+     * majority overlap).
+     */
+    private fun findSameChannelSkipReason(
         channelId: String,
+        ruleId: String,
         title: String,
+        programUid: String,
         startEpochSec: Long,
         endEpochSec: Long,
         occupied: List<OccupiedSlot>,
-    ): Boolean {
+    ): Pair<AutoDvrSkipReason, String>? {
         val candStartMs = startEpochSec * 1000L
         val candEndMs = endEpochSec * 1000L
-        val candNormTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(title)
-        return occupied.any { slot ->
-            slot.channelId == channelId && (
-                (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) >= 60_000L ||
-                    (slot.rawStartMs < candEndMs && candStartMs < slot.rawEndMs &&
-                    abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS &&
-                        candNormTitle.isNotEmpty() &&
-                        slot.normalizedTitle == candNormTitle)
-                )
+        val candNormTitle = SmartChannelMapper.normalizeSearchBlob(title)
+
+        // Pass 1: Identity matches (dismissed / already booked) take precedence over capacity conflict.
+        for (slot in occupied) {
+            if (slot.channelId != channelId) continue
+            val sameIdentity = matchesSlotIdentity(slot, candNormTitle, programUid)
+            val sameRuleMajority = !sameIdentity &&
+                slot.autoRuleId != null &&
+                slot.autoRuleId == ruleId &&
+                overlapsMajority(slot.rawStartMs, slot.rawEndMs, candStartMs, candEndMs)
+            if (!sameIdentity && !sameRuleMajority) continue
+
+            val overlaps = slot.rawStartMs < candEndMs && candStartMs < slot.rawEndMs
+            val majority = overlapsMajority(slot.rawStartMs, slot.rawEndMs, candStartMs, candEndMs)
+            val withinTolerance = overlaps && abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS
+            if (majority || withinTolerance) {
+                return if (isDismissedSlot(slot)) {
+                    AutoDvrSkipReason.DISMISSED_BY_USER to "Dismissed by user"
+                } else {
+                    AutoDvrSkipReason.ALREADY_BOOKED to "Programme already scheduled or recorded"
+                }
+            }
         }
+
+        // Pass 2: Live channel occupancy (SCHEDULED / ACTIVE / newly selected) >= 60s overlap.
+        // Non-live/dismissed rows consume ZERO tuner/channel capacity and never trigger CAPACITY_CONFLICT.
+        for (slot in occupied) {
+            if (slot.channelId != channelId || !slot.isLiveSlot) continue
+            val overlapMs = minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)
+            if (overlapMs >= 60_000L) {
+                return AutoDvrSkipReason.CAPACITY_CONFLICT to "Channel occupied by another live or scheduled recording"
+            }
+        }
+
+        return null
     }
 
     private fun overlapsMajority(startA: Long, endA: Long, startB: Long, endB: Long): Boolean {
@@ -392,7 +539,7 @@ object AutoDvrRuleEvaluator {
         if (overlap <= 0L) return false
         // Simulcasts cover most of both broadcasts. A brief update wholly within a
         // game cannot stand in for the game, even if the update is in higher quality.
-        return overlap > maxOf(endA - startA, endB - startB) / 2L
+        return overlap * 2L > maxOf(endA - startA, endB - startB)
     }
 
     /**
@@ -423,6 +570,182 @@ object AutoDvrRuleEvaluator {
         }
     }
 
+    /**
+     * Reconciles rule-owned scheduled recordings against authoritative upcoming guide listings,
+     * returning explicit [AutoDvrReconcileDecision] items (`Create`, `Unchanged`, `Retime`,
+     * `Conflict`, `Skip`, `Remove`) for D02 & D07.
+     */
+    fun reconcileRuleRecordings(
+        rules: List<AutoDvrRuleEntity>,
+        upcomingPrograms: List<EpgProgramEntity>,
+        channels: List<ChannelEntity>,
+        existingRecordings: List<Recording>,
+        nowSec: Long,
+        maxPerRule: Int = 5,
+        matchedGames: List<GameEventItem> = emptyList(),
+        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+        parentAllows: (ChannelEntity) -> Boolean = { true },
+        teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
+        winningSourceByChannelId: Map<String, String> = emptyMap(),
+        parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
+        effectiveGuideIds: Map<String, String> = emptyMap(),
+        heldSourceIds: Set<String> = emptySet(),
+        parentAllowsRating: (String?) -> Boolean = { true },
+    ): List<AutoDvrReconcileDecision> = planNewProgramsToSchedule(
+        rules = rules,
+        upcomingPrograms = upcomingPrograms,
+        channels = channels,
+        existingRecordings = existingRecordings,
+        nowSec = nowSec,
+        maxPerRule = maxPerRule,
+        matchedGames = matchedGames,
+        channelPrefs = channelPrefs,
+        parentAllows = parentAllows,
+        teamAliasesByQuery = teamAliasesByQuery,
+        winningSourceByChannelId = winningSourceByChannelId,
+        parentAllowsProgram = parentAllowsProgram,
+        effectiveGuideIds = effectiveGuideIds,
+        heldSourceIds = heldSourceIds,
+        parentAllowsRating = parentAllowsRating,
+    ).decisions
+
+    /**
+     * Unconditionally computes rating backfills (`recordingId to strictestRating`) for all
+     * scheduled recordings with blank `contentRating`, independent of whether Auto-DVR rules
+     * exist or parental controls are currently locked (D07).
+     */
+    fun backfillScheduledRatings(
+        scheduledRecordings: List<Recording>,
+        upcomingPrograms: List<EpgProgramEntity>,
+        channels: List<ChannelEntity>,
+        winningSourceByChannel: Map<String, String> = emptyMap(),
+        nowSec: Long = 0L,
+        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+        sourcesById: Map<String, com.dialbird.app.data.db.PlaylistSourceEntity> = emptyMap(),
+        effectiveGuideIds: Map<String, String> = emptyMap(),
+    ): List<Pair<String, String>> {
+        val booked = scheduledRecordings.filter {
+            it.status == Recording.SCHEDULED &&
+                it.contentRating.isBlank() &&
+                (nowSec <= 0L || it.endMs > nowSec * 1000L)
+        }
+        if (booked.isEmpty() || upcomingPrograms.isEmpty() || channels.isEmpty()) return emptyList()
+        val channelById = channels.associateBy { it.channelId }
+        val programsByTvg = upcomingPrograms.groupBy { it.tvgIdLower.trim().lowercase() }
+        val effectiveWinners = if (winningSourceByChannel.isNotEmpty() || sourcesById.isEmpty()) {
+            winningSourceByChannel
+        } else {
+            val availablePairs = upcomingPrograms
+                .map { com.dialbird.app.data.db.TvgSourcePair(it.tvgIdLower.trim().lowercase(), it.sourceId) }
+                .distinct()
+            com.dialbird.app.sports.GuideSummaryCache.resolveWinningSourceByChannel(
+                channels = channels,
+                availableTvgSources = availablePairs,
+                channelPrefs = channelPrefs,
+                sourcesById = sourcesById,
+                effectiveGuideIds = effectiveGuideIds,
+            )
+        }
+        val out = ArrayList<Pair<String, String>>()
+        for (rec in booked) {
+            val channel = channelById[rec.channelId] ?: continue
+            val pref = channelPrefs[channel.channelId]
+            val tvg = pref?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { effectiveGuideIds[channel.channelId]?.trim()?.lowercase().orEmpty() }
+                .ifEmpty { channel.tvgIdLower.trim().lowercase() }
+            if (tvg.isEmpty()) continue
+            val rawStart = rec.startMs / 1000L + rec.prePaddingMinutes * 60L
+            val rawEnd = rec.endMs / 1000L - rec.postPaddingMinutes * 60L
+            val winStart = if (rawEnd > rawStart) rawStart else rec.startMs / 1000L
+            val winEnd = if (rawEnd > rawStart) rawEnd else rec.endMs / 1000L
+            if (winEnd <= winStart) continue
+            val chOffset = ((pref?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes) * 60L
+            val overlapping = programsByTvg[tvg].orEmpty().filter { prog ->
+                val shift = chOffset + (sourcesById[prog.sourceId]?.epgOffsetMinutes ?: 0) * 60L
+                prog.startEpochSec + shift < winEnd && prog.endEpochSec + shift > winStart
+            }
+            if (overlapping.isEmpty()) continue
+            val winner = effectiveWinners[channel.channelId] ?: channel.sourceId
+            val selected = overlapping.filter { it.sourceId == winner }.ifEmpty { overlapping }
+            val rating = ParentalGate.strictestRating(selected.map { it.contentRating })
+            if (rating.isNotBlank()) {
+                out.add(rec.id to rating)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Unconditional DB rating backfill helper for scheduled recordings (D07). Safe to call even
+     * when `rules.isEmpty()` or parental controls are locked.
+     */
+    suspend fun backfillScheduledRatingsInDb(
+        db: com.dialbird.app.data.db.DialbirdDatabase,
+        channels: List<ChannelEntity>,
+        nowSec: Long,
+        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+        sourcesById: Map<String, com.dialbird.app.data.db.PlaylistSourceEntity> = emptyMap(),
+        effectiveGuideIds: Map<String, String> = emptyMap(),
+        winningSourceByChannel: Map<String, String> = emptyMap(),
+        existingRecordings: List<Recording>? = null,
+    ): Int {
+        val scheduled = (existingRecordings ?: db.recordingDao().pending()).filter {
+            it.status == Recording.SCHEDULED && it.contentRating.isBlank() && it.endMs > nowSec * 1000L
+        }
+        if (scheduled.isEmpty() || channels.isEmpty()) return 0
+        val allSources = sourcesById.ifEmpty {
+            db.playlistSourceDao().getAll().associateBy { it.id }
+        }
+        val enabledSources = allSources.filterValues { it.enabled }
+        val margin = enabledSources.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()) * 60L } ?: 0L
+        val channelById = channels.associateBy { it.channelId }
+        val epgDao = db.epgProgramDao()
+        val winners = HashMap(winningSourceByChannel)
+        var filled = 0
+        for (rec in scheduled) {
+            val channel = channelById[rec.channelId] ?: continue
+            val pref = channelPrefs[channel.channelId]
+            val tvg = pref?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { effectiveGuideIds[channel.channelId]?.trim()?.lowercase().orEmpty() }
+                .ifEmpty { channel.tvgIdLower.trim().lowercase() }
+            if (tvg.isEmpty()) continue
+            val rawStart = rec.startMs / 1000L + rec.prePaddingMinutes * 60L
+            val rawEnd = rec.endMs / 1000L - rec.postPaddingMinutes * 60L
+            val winStart = if (rawEnd > rawStart) rawStart else rec.startMs / 1000L
+            val winEnd = if (rawEnd > rawStart) rawEnd else rec.endMs / 1000L
+            if (winEnd <= winStart) continue
+            val offset = ((pref?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes) * 60L
+            val rows = epgDao.getProgramsForTvgsInWindow(
+                listOf(tvg),
+                winStart - offset - margin,
+                winEnd - offset + margin,
+            )
+            if (rows.isEmpty()) continue
+            val winner = winners.getOrPut(channel.channelId) {
+                val pairs = rows.map { com.dialbird.app.data.db.TvgSourcePair(tvg, it.sourceId) }.distinct()
+                com.dialbird.app.sports.GuideSummaryCache.resolveWinningSourceByChannel(
+                    channels = listOf(channel),
+                    availableTvgSources = pairs,
+                    channelPrefs = channelPrefs,
+                    sourcesById = allSources,
+                    effectiveGuideIds = effectiveGuideIds,
+                )[channel.channelId] ?: channel.sourceId
+            }
+            val overlapping = rows.filter {
+                val shift = offset + (enabledSources[it.sourceId]?.epgOffsetMinutes ?: 0) * 60L
+                it.startEpochSec + shift < winEnd && it.endEpochSec + shift > winStart
+            }
+            val selected = overlapping.filter { it.sourceId == winner }.ifEmpty { overlapping }
+            val rating = ParentalGate.strictestRating(selected.map { it.contentRating })
+            if (rating.isNotBlank() &&
+                db.recordingDao().fillScheduledRating(rec.id, rec.startMs, rec.endMs, rating) > 0
+            ) {
+                filled++
+            }
+        }
+        return filled
+    }
+
     fun planNewProgramsToSchedule(
         rules: List<AutoDvrRuleEntity>,
         upcomingPrograms: List<EpgProgramEntity>,
@@ -437,6 +760,8 @@ object AutoDvrRuleEvaluator {
         winningSourceByChannelId: Map<String, String> = emptyMap(),
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
         effectiveGuideIds: Map<String, String> = emptyMap(),
+        heldSourceIds: Set<String> = emptySet(),
+        parentAllowsRating: (String?) -> Boolean = { true },
     ): AutoDvrSchedulePlan {
         val safeMaxPerRule = maxPerRule.coerceAtLeast(1)
         // A recurring rule follows the clock and needs no search term.
@@ -478,6 +803,7 @@ object AutoDvrRuleEvaluator {
         val validPrograms = upcomingPrograms
             .filter { it.endEpochSec + maxPositiveChOffSec > nowSec + MIN_FUTURE_END_LEAD_SEC && it.endEpochSec > it.startEpochSec }
             .sortedBy { it.startEpochSec }
+        val validProgramsByTvg = validPrograms.groupBy { it.tvgIdLower.trim().lowercase() }
 
         val validGames = matchedGames
             .filter { game ->
@@ -503,18 +829,77 @@ object AutoDvrRuleEvaluator {
                     rawEndMs = rawEnd,
                     paddedStartMs = rec.startMs,
                     paddedEndMs = rec.endMs,
-                    normalizedTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(rec.title),
+                    normalizedTitle = SmartChannelMapper.normalizeSearchBlob(rec.title),
+                    programUid = rec.programUid.trim(),
+                    autoRuleId = rec.autoRuleId,
                     existingRecordingId = rec.id,
                     existingStatus = rec.status,
+                    existingDetailCode = rec.detailCode,
                     existingPrePad = rec.prePaddingMinutes,
                     existingPostPad = rec.postPaddingMinutes,
+                    isLiveSlot = rec.status == Recording.SCHEDULED || rec.status == Recording.ACTIVE,
                 )
             }
             .toMutableList()
 
         val selected = mutableListOf<AutoDvrProgramCandidate>()
         val trimsByRecordingId = LinkedHashMap<String, ScheduledWindowTrim>()
+        val skippedCandidates = mutableListOf<SkippedAutoDvrCandidate>()
+        val retimeDecisions = mutableListOf<AutoDvrReconcileDecision.Retime>()
+        val decisions = mutableListOf<AutoDvrReconcileDecision>()
         val channelPrefOrder = sortedAllowed.withIndex().associate { it.value.channelId to it.index }
+        val nowMs = nowSec * 1000L
+
+        fun recordSkip(
+            ruleId: String,
+            channelId: String,
+            title: String,
+            startMs: Long,
+            endMs: Long,
+            reason: AutoDvrSkipReason,
+            detail: String = "",
+        ) {
+            val skip = SkippedAutoDvrCandidate(
+                ruleId = ruleId,
+                channelId = channelId,
+                title = title,
+                startMs = startMs,
+                endMs = endMs,
+                reason = reason,
+                detail = detail,
+            )
+            skippedCandidates.add(skip)
+            decisions.add(AutoDvrReconcileDecision.Skip(skip))
+        }
+
+        fun isChannelGuideHeld(channel: ChannelEntity): Boolean =
+            heldSourceIds.isNotEmpty() &&
+                (channel.sourceId in heldSourceIds || winningSourceByChannelId[channel.channelId] in heldSourceIds)
+
+        fun isRecordingGuideHeld(rec: Recording): Boolean =
+            heldSourceIds.isNotEmpty() &&
+                (rec.sourceId in heldSourceIds || winningSourceByChannelId[rec.channelId] in heldSourceIds)
+
+        fun windowAllowedByParental(
+            channel: ChannelEntity,
+            startSec: Long,
+            endSec: Long,
+        ): Boolean {
+            val tvg = effectiveTvgByChannelId[channel.channelId]
+            val offsetSec = ((channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes) * 60L
+            val overlapping = if (tvg != null) {
+                val allForTvg = validProgramsByTvg[tvg].orEmpty().map { prog ->
+                    if (offsetSec != 0L) prog.withAdditionalDisplayOffset((offsetSec / 60L).toInt()) else prog
+                }.filter { it.startEpochSec < endSec && it.endEpochSec > startSec }
+                val winner = winningSourceByChannelId[channel.channelId] ?: channel.sourceId
+                allForTvg.filter { it.sourceId == winner }.ifEmpty { allForTvg }
+            } else {
+                emptyList()
+            }
+            if (overlapping.any { !parentAllowsProgram(channel, it) }) return false
+            val strictest = ParentalGate.strictestRating(overlapping.map { it.contentRating })
+            return parentAllowsRating(strictest)
+        }
 
         for (rule in activeRules) {
             val query = rule.matchQuery.trim()
@@ -522,6 +907,39 @@ object AutoDvrRuleEvaluator {
             val prePad = DvrPaddingPolicy.clampPre(rule.prePaddingMinutes)
             val postPad = DvrPaddingPolicy.clampPost(rule.postPaddingMinutes)
             val ruleCandidates = mutableListOf<AutoDvrProgramCandidate>()
+            val trackedProgramUids = existingRecordings.mapNotNullTo(HashSet()) { rec ->
+                rec.programUid.trim().takeIf {
+                    it.isNotEmpty() &&
+                        rec.autoRuleId == rule.id &&
+                        rec.status == Recording.SCHEDULED &&
+                        !rec.userOverridden &&
+                        rec.endMs > nowMs
+                }
+            }
+
+            // Protect rule-owned bookings belonging to a T01-held guide source before matching/retiming.
+            val t01ProtectedRecIds = HashSet<String>()
+            if (heldSourceIds.isNotEmpty()) {
+                for (rec in existingRecordings) {
+                    if (rec.autoRuleId == rule.id &&
+                        rec.status == Recording.SCHEDULED &&
+                        rec.endMs > nowMs &&
+                        isRecordingGuideHeld(rec)
+                    ) {
+                        t01ProtectedRecIds.add(rec.id)
+                        decisions.add(AutoDvrReconcileDecision.Unchanged(rec.id, rule.id))
+                        recordSkip(
+                            ruleId = rule.id,
+                            channelId = rec.channelId,
+                            title = rec.title,
+                            startMs = rec.startMs,
+                            endMs = rec.endMs,
+                            reason = AutoDvrSkipReason.T01_GUIDE_HELD,
+                            detail = "Guide source is held under T01 protection",
+                        )
+                    }
+                }
+            }
 
             when (ruleType) {
                 AutoDvrRuleTypes.TEAM -> {
@@ -537,20 +955,32 @@ object AutoDvrRuleEvaluator {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
                         }
-                        if (cleanTerms.none { UnicodeTextUtils.containsWordMatch(haystack, it) }) continue
+                        val trackedUidMatch = trackedProgramUids.isNotEmpty() &&
+                            prog.catchupId.isNotBlank() &&
+                            prog.catchupId.trim() in trackedProgramUids
+                        if (!trackedUidMatch && cleanTerms.none { UnicodeTextUtils.containsWordMatch(haystack, it) }) continue
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
                         val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
-                        if (!parentAllowsProgram(ch, effProg)) continue
+                        val candTitle = effProg.title.ifBlank { ch.title }
+                        if (prog.sourceId in heldSourceIds || isChannelGuideHeld(ch)) {
+                            recordSkip(rule.id, ch.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.T01_GUIDE_HELD, "Guide source is held under T01 protection")
+                            continue
+                        }
+                        if (!parentAllowsProgram(ch, effProg) || !parentAllowsRating(effProg.contentRating)) {
+                            recordSkip(rule.id, ch.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.PARENTAL_BLOCKED, "Blocked by parental controls")
+                            continue
+                        }
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
                                 channel = ch,
-                                title = effProg.title.ifBlank { ch.title },
+                                title = candTitle,
                                 startEpochSec = effProg.startEpochSec,
                                 endEpochSec = effProg.endEpochSec,
                                 prePaddingMinutes = prePad,
                                 postPaddingMinutes = postPad,
+                                programUid = computeProgramUid(effProg),
                             )
                         )
                     }
@@ -576,17 +1006,26 @@ object AutoDvrRuleEvaluator {
                         // A channel confirmed by the guide waits as long as the listing itself.
                         if (feed.carriageConfidence == "confirmed_xmltv" && game.startTs >= nowSec + MAX_BOOKING_LEAD_SEC) continue
                         val matchedCh = channelById.getValue(feed.channelId)
-
                         val estEndSec = game.startTs + defaultGameDurationSec(game.league)
+                        val gameTitle = game.title.ifBlank { game.shortTitle.ifBlank { matchedCh.title } }
+                        if (isChannelGuideHeld(matchedCh)) {
+                            recordSkip(rule.id, matchedCh.channelId, gameTitle, game.startTs * 1000L, estEndSec * 1000L, AutoDvrSkipReason.T01_GUIDE_HELD, "Guide source is held under T01 protection")
+                            continue
+                        }
+                        if (!windowAllowedByParental(matchedCh, game.startTs, estEndSec)) {
+                            recordSkip(rule.id, matchedCh.channelId, gameTitle, game.startTs * 1000L, estEndSec * 1000L, AutoDvrSkipReason.PARENTAL_BLOCKED, "Blocked by parental controls")
+                            continue
+                        }
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
                                 channel = matchedCh,
-                                title = game.title.ifBlank { game.shortTitle.ifBlank { matchedCh.title } },
+                                title = gameTitle,
                                 startEpochSec = game.startTs,
                                 endEpochSec = estEndSec,
                                 prePaddingMinutes = prePad,
                                 postPaddingMinutes = postPad,
+                                programUid = computeGameProgramUid(game),
                             )
                         )
                     }
@@ -596,7 +1035,10 @@ object AutoDvrRuleEvaluator {
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
                         if (SmartChannelMapper.isGuideFiller(prog.title, prog.subtitle)) continue
-                        val matches = if (rule.isFollow()) {
+                        val trackedUidMatch = trackedProgramUids.isNotEmpty() &&
+                            prog.catchupId.isNotBlank() &&
+                            prog.catchupId.trim() in trackedProgramUids
+                        val matches = trackedUidMatch || if (rule.isFollow()) {
                             UxPreferencesStore.matchesFollowedTitle(query, prog.title)
                         } else {
                             prog.title.contains(query, ignoreCase = true) ||
@@ -607,16 +1049,25 @@ object AutoDvrRuleEvaluator {
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
                         val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
-                        if (!parentAllowsProgram(ch, effProg)) continue
+                        val candTitle = effProg.title.ifBlank { ch.title }
+                        if (prog.sourceId in heldSourceIds || isChannelGuideHeld(ch)) {
+                            recordSkip(rule.id, ch.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.T01_GUIDE_HELD, "Guide source is held under T01 protection")
+                            continue
+                        }
+                        if (!parentAllowsProgram(ch, effProg) || !parentAllowsRating(effProg.contentRating)) {
+                            recordSkip(rule.id, ch.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.PARENTAL_BLOCKED, "Blocked by parental controls")
+                            continue
+                        }
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
                                 channel = ch,
-                                title = effProg.title.ifBlank { ch.title },
+                                title = candTitle,
                                 startEpochSec = effProg.startEpochSec,
                                 endEpochSec = effProg.endEpochSec,
                                 prePaddingMinutes = prePad,
                                 postPaddingMinutes = postPad,
+                                programUid = computeProgramUid(effProg),
                             )
                         )
                     }
@@ -633,7 +1084,11 @@ object AutoDvrRuleEvaluator {
                         !(rule.newOnly && prog.isPreviouslyShown) &&
                             prog.tvgIdLower.equals(targetTvg, ignoreCase = true) &&
                             (winningSource == null || prog.sourceId == winningSource) &&
-                            (prog.title.contains(query, ignoreCase = true) || prog.subtitle.contains(query, ignoreCase = true))
+                            (prog.title.contains(query, ignoreCase = true) ||
+                                prog.subtitle.contains(query, ignoreCase = true) ||
+                                (trackedProgramUids.isNotEmpty() &&
+                                    prog.catchupId.isNotBlank() &&
+                                    prog.catchupId.trim() in trackedProgramUids))
                     }
                     val sourcePreferred = if (winningSource != null) {
                         matchingProgs
@@ -643,16 +1098,25 @@ object AutoDvrRuleEvaluator {
 
                     for (prog in sourcePreferred) {
                         val effProg = applyChannelEpgOffset(prog, targetCh, channelPrefs, nowSec) ?: continue
-                        if (!parentAllowsProgram(targetCh, effProg)) continue
+                        val candTitle = effProg.title.ifBlank { targetCh.title }
+                        if (prog.sourceId in heldSourceIds || isChannelGuideHeld(targetCh)) {
+                            recordSkip(rule.id, targetCh.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.T01_GUIDE_HELD, "Guide source is held under T01 protection")
+                            continue
+                        }
+                        if (!parentAllowsProgram(targetCh, effProg) || !parentAllowsRating(effProg.contentRating)) {
+                            recordSkip(rule.id, targetCh.channelId, candTitle, effProg.startEpochSec * 1000L, effProg.endEpochSec * 1000L, AutoDvrSkipReason.PARENTAL_BLOCKED, "Blocked by parental controls")
+                            continue
+                        }
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
                                 channel = targetCh,
-                                title = effProg.title.ifBlank { targetCh.title },
+                                title = candTitle,
                                 startEpochSec = effProg.startEpochSec,
                                 endEpochSec = effProg.endEpochSec,
                                 prePaddingMinutes = prePad,
                                 postPaddingMinutes = postPad,
+                                programUid = computeProgramUid(effProg),
                             )
                         )
                     }
@@ -671,12 +1135,17 @@ object AutoDvrRuleEvaluator {
                                 horizonDays = 7,
                                 maxOccurrences = maxPerRule.coerceIn(1, 7),
                             )
+                            val occTitle = rule.label.ifBlank { rule.matchQuery.ifBlank { targetCh.title } }
                             for ((occStart, occEnd) in occurrences) {
+                                if (!windowAllowedByParental(targetCh, occStart, occEnd)) {
+                                    recordSkip(rule.id, targetCh.channelId, occTitle, occStart * 1000L, occEnd * 1000L, AutoDvrSkipReason.PARENTAL_BLOCKED, "Blocked by parental controls")
+                                    continue
+                                }
                                 ruleCandidates.add(
                                     AutoDvrProgramCandidate(
                                         rule = rule,
                                         channel = targetCh,
-                                        title = rule.label.ifBlank { rule.matchQuery.ifBlank { targetCh.title } },
+                                        title = occTitle,
                                         startEpochSec = occStart,
                                         endEpochSec = occEnd,
                                         prePaddingMinutes = prePad,
@@ -689,53 +1158,251 @@ object AutoDvrRuleEvaluator {
                 }
             }
 
-            val ruleAcceptedWindows = ArrayList<Triple<Long, Long, String>>()
+            val ruleAcceptedWindows = ArrayList<AcceptedWindow>()
+            val pairedCandidateIndices = HashSet<Int>()
+
+            // D07: Reconcile rule-owned future recordings against authoritative guide changes (retime / title update / unchanged).
+            if (ruleType != AutoDvrRuleTypes.RECURRING) {
+                val ruleOwnedLive = existingRecordings.filter { rec ->
+                    rec.autoRuleId == rule.id &&
+                        rec.endMs > nowMs &&
+                        (rec.status == Recording.SCHEDULED || rec.status == Recording.ACTIVE) &&
+                        rec.id !in t01ProtectedRecIds
+                }
+                if (ruleOwnedLive.isNotEmpty()) {
+                    val matchedRecIds = HashSet<String>()
+                    val pairCandidates = ArrayList<RetimePair>()
+                    for (rec in ruleOwnedLive) {
+                        val recRawStartMs = (rec.startMs + rec.prePaddingMinutes * 60_000L).coerceAtMost(rec.endMs)
+                        val recRawEndMs = (rec.endMs - rec.postPaddingMinutes * 60_000L).coerceAtLeast(recRawStartMs)
+                        val recNormTitle = SmartChannelMapper.normalizeSearchBlob(rec.title)
+                        val recUid = rec.programUid.trim()
+                        for (candIdx in ruleCandidates.indices) {
+                            val cand = ruleCandidates[candIdx]
+                            if (cand.channel.channelId != rec.channelId) continue
+                            val candStartMs = cand.startEpochSec * 1000L
+                            val candEndMs = cand.endEpochSec * 1000L
+                            val candNormTitle = SmartChannelMapper.normalizeSearchBlob(cand.title)
+                            val candUid = cand.programUid.trim()
+                            val startDelta = abs(candStartMs - recRawStartMs)
+                            val endDelta = abs(candEndMs - recRawEndMs)
+                            val exactWindow = candStartMs == recRawStartMs && candEndMs == recRawEndMs
+                            val uidMatch = recUid.isNotEmpty() && candUid.isNotEmpty() && recUid == candUid
+                            val titleMatch = recNormTitle.isNotEmpty() && candNormTitle == recNormTitle
+                            val majority = overlapsMajority(recRawStartMs, recRawEndMs, candStartMs, candEndMs)
+
+                            val tier = when {
+                                exactWindow && (titleMatch || uidMatch) -> 0
+                                exactWindow -> 1
+                                uidMatch && startDelta <= RETIME_UID_SHIFT_WINDOW_MS -> 2
+                                titleMatch && startDelta <= RETIME_SHIFT_WINDOW_MS -> 3
+                                majority -> 4
+                                else -> -1
+                            }
+                            if (tier >= 0) {
+                                pairCandidates.add(RetimePair(rec, candIdx, tier, startDelta, endDelta))
+                            }
+                        }
+                    }
+                    pairCandidates.sortWith(
+                        compareBy<RetimePair> { it.priorityTier }
+                            .thenBy { it.startDeltaMs }
+                            .thenBy { it.endDeltaMs }
+                    )
+                    for (pair in pairCandidates) {
+                        if (pair.rec.id in matchedRecIds || pair.candIdx in pairedCandidateIndices) continue
+                        matchedRecIds.add(pair.rec.id)
+                        pairedCandidateIndices.add(pair.candIdx)
+                        val rec = pair.rec
+                        val cand = ruleCandidates[pair.candIdx]
+                        val candStartMs = cand.startEpochSec * 1000L
+                        val candEndMs = cand.endEpochSec * 1000L
+                        val candNormTitle = SmartChannelMapper.normalizeSearchBlob(cand.title)
+                        ruleAcceptedWindows.add(AcceptedWindow(candStartMs, candEndMs, candNormTitle, AutoDvrSkipReason.ALREADY_BOOKED))
+
+                        if (rec.status == Recording.ACTIVE || rec.userOverridden) {
+                            decisions.add(AutoDvrReconcileDecision.Unchanged(rec.id, rule.id))
+                            continue
+                        }
+                        val effPre = rec.prePaddingMinutes.coerceAtLeast(0)
+                        val effPost = rec.postPaddingMinutes.coerceAtLeast(0)
+                        val newStartMs = if (effPre > 0 && candStartMs > nowMs) {
+                            maxOf(nowMs, candStartMs - effPre * 60_000L)
+                        } else {
+                            candStartMs - effPre * 60_000L
+                        }
+                        val newEndMs = candEndMs + effPost * 60_000L
+                        val newTitle = cand.title.ifBlank { rec.title }
+                        val newUid = cand.programUid.ifBlank { rec.programUid }
+                        val changed = newStartMs != rec.startMs ||
+                            newEndMs != rec.endMs ||
+                            newTitle != rec.title ||
+                            (newUid.isNotBlank() && newUid != rec.programUid)
+                        if (!changed) {
+                            decisions.add(AutoDvrReconcileDecision.Unchanged(rec.id, rule.id))
+                            continue
+                        }
+                        val windowMoved = newStartMs != rec.startMs || newEndMs != rec.endMs
+                        val conflictSlot = if (windowMoved) {
+                            occupied.firstOrNull { slot ->
+                                slot.isLiveSlot &&
+                                    slot.channelId == rec.channelId &&
+                                    slot.existingRecordingId != rec.id &&
+                                    slot.paddedStartMs < newEndMs && newStartMs < slot.paddedEndMs
+                            }
+                        } else {
+                            null
+                        }
+                        if (conflictSlot != null) {
+                            decisions.add(
+                                AutoDvrReconcileDecision.Conflict(
+                                    ruleId = rule.id,
+                                    title = newTitle,
+                                    reason = "Retimed window conflicts with existing recording ${conflictSlot.existingRecordingId ?: "scheduled"}",
+                                )
+                            )
+                            continue
+                        }
+                        val retime = AutoDvrReconcileDecision.Retime(
+                            recordingId = rec.id,
+                            ruleId = rule.id,
+                            oldStartMs = rec.startMs,
+                            oldEndMs = rec.endMs,
+                            newStartMs = newStartMs,
+                            newEndMs = newEndMs,
+                            newTitle = newTitle,
+                            programUid = newUid,
+                            prePaddingMinutes = effPre,
+                            postPaddingMinutes = effPost,
+                        )
+                        retimeDecisions.add(retime)
+                        decisions.add(retime)
+                        val slotIdx = occupied.indexOfFirst { it.existingRecordingId == rec.id }
+                        if (slotIdx >= 0) {
+                            occupied[slotIdx] = occupied[slotIdx].copy(
+                                rawStartMs = candStartMs,
+                                rawEndMs = candEndMs,
+                                paddedStartMs = newStartMs,
+                                paddedEndMs = newEndMs,
+                                normalizedTitle = SmartChannelMapper.normalizeSearchBlob(newTitle),
+                                programUid = newUid.trim(),
+                            )
+                        }
+                    }
+                    // Unpaired rule-owned future recordings stay Unchanged (never auto-removed on transient empty guides).
+                    for (rec in ruleOwnedLive) {
+                        if (rec.id !in matchedRecIds) {
+                            decisions.add(AutoDvrReconcileDecision.Unchanged(rec.id, rule.id))
+                        }
+                    }
+                }
+            }
+
             val ruleUnpinned = rule.channelId.isNullOrBlank()
             if (ruleUnpinned && ruleType == AutoDvrRuleTypes.TEAM) {
                 // A game that is already booked (or dismissed) on one channel must not be booked again on
                 // another channel that lists it under a different title. This runs before the main loop
                 // because the other channel's airing can sort first. The booking must cover most of the
                 // airing itself: a short show next to or inside the game is not a booking of the game.
+                // Non-live/dismissed rows must also match identity (or same rule) so unrelated dismissals never suppress.
                 for (cand in ruleCandidates) {
                     val candStartMs = cand.startEpochSec * 1000L
                     val candEndMs = cand.endEpochSec * 1000L
-                    val alreadyBooked = occupied.any { slot ->
+                    val candNormTitle = SmartChannelMapper.normalizeSearchBlob(cand.title)
+                    val matchedSlot = occupied.firstOrNull { slot ->
                         slot.channelId == cand.channel.channelId &&
-                            (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) * 2L > candEndMs - candStartMs
+                            (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) * 2L > candEndMs - candStartMs &&
+                            (slot.isLiveSlot ||
+                                matchesSlotIdentity(slot, candNormTitle, cand.programUid) ||
+                                (slot.autoRuleId != null && slot.autoRuleId == rule.id))
                     }
-                    if (alreadyBooked) ruleAcceptedWindows.add(Triple(candStartMs, candEndMs, ""))
+                    if (matchedSlot != null) {
+                        val reason = if (isDismissedSlot(matchedSlot)) {
+                            AutoDvrSkipReason.DISMISSED_BY_USER
+                        } else {
+                            AutoDvrSkipReason.DUPLICATE_GAME_OR_SHOW
+                        }
+                        ruleAcceptedWindows.add(AcceptedWindow(candStartMs, candEndMs, "", reason))
+                    }
                 }
             }
             var addedForRule = 0
-            for (cand in ruleCandidates.sortedWith(compareBy<AutoDvrProgramCandidate> { it.startEpochSec }.thenBy { channelPrefOrder[it.channel.channelId] ?: Int.MAX_VALUE })) {
+            val indexedCandidates = ruleCandidates.withIndex()
+                .filter { it.index !in pairedCandidateIndices }
+                .sortedWith(
+                    compareBy<IndexedValue<AutoDvrProgramCandidate>> { it.value.startEpochSec }
+                        .thenBy { channelPrefOrder[it.value.channel.channelId] ?: Int.MAX_VALUE }
+                )
+            for ((_, cand) in indexedCandidates) {
                 if (addedForRule >= safeMaxPerRule) break
-                if (isDuplicateWindow(cand.channel.channelId, cand.title, cand.startEpochSec, cand.endEpochSec, occupied)) {
-                    continue
-                }
                 val rawStartMs = cand.startEpochSec * 1000L
                 val rawEndMs = cand.endEpochSec * 1000L
-                val candNormTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(cand.title)
+                val sameChSkip = findSameChannelSkipReason(
+                    channelId = cand.channel.channelId,
+                    ruleId = rule.id,
+                    title = cand.title,
+                    programUid = cand.programUid,
+                    startEpochSec = cand.startEpochSec,
+                    endEpochSec = cand.endEpochSec,
+                    occupied = occupied,
+                )
+                if (sameChSkip != null) {
+                    recordSkip(rule.id, cand.channel.channelId, cand.title, rawStartMs, rawEndMs, sameChSkip.first, sameChSkip.second)
+                    continue
+                }
+                val candNormTitle = SmartChannelMapper.normalizeSearchBlob(cand.title)
                 if (ruleUnpinned) {
                     // M93: Cross-channel dedup within the same unpinned rule.
-                    val dupCrossChannel = when (ruleType) {
-                        AutoDvrRuleTypes.TEAM -> ruleAcceptedWindows.any { (s, e, _) ->
-                            overlapsMajority(s, e, rawStartMs, rawEndMs)
-                        } || occupied.any { slot ->
+                    val acceptedMatch = when (ruleType) {
+                        AutoDvrRuleTypes.TEAM -> ruleAcceptedWindows.firstOrNull { w ->
+                            overlapsMajority(w.startMs, w.endMs, rawStartMs, rawEndMs)
+                        }
+                        else -> if (candNormTitle.isNotEmpty()) {
+                            ruleAcceptedWindows.firstOrNull { w ->
+                                w.normalizedTitle == candNormTitle && overlapsMajority(w.startMs, w.endMs, rawStartMs, rawEndMs)
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    val crossSlotMatch = if (acceptedMatch == null) {
+                        occupied.firstOrNull { slot ->
                             slot.channelId != cand.channel.channelId &&
                                 overlapsMajority(slot.rawStartMs, slot.rawEndMs, rawStartMs, rawEndMs) &&
-                                candNormTitle.isNotEmpty() && slot.normalizedTitle == candNormTitle
+                                matchesSlotIdentity(slot, candNormTitle, cand.programUid)
                         }
-                        else -> candNormTitle.isNotEmpty() && (
-                            ruleAcceptedWindows.any { (s, e, t) ->
-                                t == candNormTitle && overlapsMajority(s, e, rawStartMs, rawEndMs)
-                            } || occupied.any { slot ->
-                                slot.channelId != cand.channel.channelId &&
-                                    slot.normalizedTitle == candNormTitle &&
-                                    overlapsMajority(slot.rawStartMs, slot.rawEndMs, rawStartMs, rawEndMs)
-                            }
-                            )
+                    } else {
+                        null
                     }
-                    if (dupCrossChannel) continue
+                    if (acceptedMatch != null) {
+                        recordSkip(
+                            rule.id,
+                            cand.channel.channelId,
+                            cand.title,
+                            rawStartMs,
+                            rawEndMs,
+                            acceptedMatch.skipReason,
+                            "Same programme already handled on another channel",
+                        )
+                        continue
+                    }
+                    if (crossSlotMatch != null) {
+                        val reason = if (isDismissedSlot(crossSlotMatch)) {
+                            AutoDvrSkipReason.DISMISSED_BY_USER
+                        } else {
+                            AutoDvrSkipReason.DUPLICATE_GAME_OR_SHOW
+                        }
+                        recordSkip(
+                            rule.id,
+                            cand.channel.channelId,
+                            cand.title,
+                            rawStartMs,
+                            rawEndMs,
+                            reason,
+                            "Matching programme already exists on another channel",
+                        )
+                        continue
+                    }
                 }
                 var effectiveStartSec = cand.startEpochSec
                 var effectiveEndSec = cand.endEpochSec
@@ -753,11 +1420,8 @@ object AutoDvrRuleEvaluator {
                 for (slotIdx in occupied.indices) {
                     var slot = tentativeSlots[slotIdx] ?: occupied[slotIdx]
                     if (slot.channelId != cand.channel.channelId) continue
-                    // Completed/partial historical rows only participate in duplicate-window dedup, not live overlap clamping.
-                    if (slot.selectedIndex < 0 &&
-                        slot.existingStatus != Recording.SCHEDULED &&
-                        slot.existingStatus != Recording.ACTIVE
-                    ) {
+                    // Completed/partial/dismissed historical rows never participate in live overlap clamping.
+                    if (!slot.isLiveSlot) {
                         continue
                     }
                     // Preceding program on the same channel (including < 60s sub-minute boundary/padding overlap)
@@ -871,6 +1535,15 @@ object AutoDvrRuleEvaluator {
                 if (effectiveEndSec - effectiveStartSec < MIN_FUTURE_END_LEAD_SEC ||
                     effectiveEndSec <= nowSec + MIN_FUTURE_END_LEAD_SEC
                 ) {
+                    recordSkip(
+                        rule.id,
+                        cand.channel.channelId,
+                        cand.title,
+                        rawStartMs,
+                        rawEndMs,
+                        AutoDvrSkipReason.CAPACITY_CONFLICT,
+                        "Window trimmed below minimum duration by adjacent recording",
+                    )
                     continue
                 }
 
@@ -887,6 +1560,7 @@ object AutoDvrRuleEvaluator {
                 )
                 val newIdx = selected.size
                 selected.add(adjusted)
+                decisions.add(AutoDvrReconcileDecision.Create(adjusted))
                 val adjStartMs = effectiveStartSec * 1000L
                 val adjEndMs = effectiveEndSec * 1000L
                 val paddedStartMs = adjStartMs - effectivePre * 60_000L
@@ -899,17 +1573,38 @@ object AutoDvrRuleEvaluator {
                         paddedStartMs = paddedStartMs,
                         paddedEndMs = paddedEndMs,
                         normalizedTitle = candNormTitle,
+                        programUid = cand.programUid.trim(),
+                        autoRuleId = rule.id,
                         selectedIndex = newIdx,
+                        isLiveSlot = true,
                     )
                 )
-                ruleAcceptedWindows.add(Triple(adjStartMs, adjEndMs, candNormTitle))
+                ruleAcceptedWindows.add(AcceptedWindow(adjStartMs, adjEndMs, candNormTitle, AutoDvrSkipReason.DUPLICATE_GAME_OR_SHOW))
                 addedForRule++
+            }
+        }
+
+        // Refresh Create decisions with any subsequent padding trims applied to earlier selected candidates.
+        val finalDecisions = decisions.map { dec ->
+            if (dec is AutoDvrReconcileDecision.Create) {
+                val updatedCand = selected.firstOrNull {
+                    it.rule.id == dec.candidate.rule.id &&
+                        it.channel.channelId == dec.candidate.channel.channelId &&
+                        it.title == dec.candidate.title &&
+                        it.startEpochSec == dec.candidate.startEpochSec
+                } ?: dec.candidate
+                AutoDvrReconcileDecision.Create(updatedCand)
+            } else {
+                dec
             }
         }
 
         return AutoDvrSchedulePlan(
             candidates = selected,
             trims = trimsByRecordingId.values.toList(),
+            skippedCandidates = skippedCandidates,
+            retimeDecisions = retimeDecisions,
+            decisions = finalDecisions,
         )
     }
 
@@ -958,6 +1653,9 @@ object AutoDvrRuleEvaluator {
         guideDb: com.dialbird.app.data.db.DialbirdDatabase? = null,
         // Followed programmes are preference-backed and do not have a rule table row.
         persistedRules: Set<AutoDvrRuleEntity> = emptySet(),
+        heldSourceIds: Set<String> = emptySet(),
+        parentAllowsRating: (String?) -> Boolean = { true },
+        retimeFn: (suspend (AutoDvrReconcileDecision.Retime) -> Unit)? = null,
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -973,6 +1671,8 @@ object AutoDvrRuleEvaluator {
             teamAliasesByQuery = teamAliasesByQuery,
             winningSourceByChannelId = winningSourceByChannelId,
             effectiveGuideIds = effectiveGuideIds,
+            heldSourceIds = heldSourceIds,
+            parentAllowsRating = parentAllowsRating,
         )
         val candidates = plan.candidates
         val currentWindowByRecId = HashMap<String, ScheduledWindowTrim>(existingRecordings.size)
@@ -1072,7 +1772,8 @@ object AutoDvrRuleEvaluator {
         // The planner only reads a bounded set of title hits. Look up the actual
         // booked interval, including sports and later occurrences of repeating rules.
         val programsByTvg = if (guideDb == null) upcomingPrograms.groupBy { it.tvgIdLower.trim().lowercase() } else emptyMap()
-        val sources = guideDb?.playlistSourceDao()?.getAll().orEmpty().filter { it.enabled }.associateBy { it.id }
+        val allSourcesById = guideDb?.playlistSourceDao()?.getAll().orEmpty().associateBy { it.id }
+        val sources = allSourcesById.filterValues { it.enabled }
         val margin = sources.values.maxOfOrNull { kotlin.math.abs(it.epgOffsetMinutes.toLong()) * 60L } ?: 0L
         suspend fun windowRating(channel: ChannelEntity, start: Long, end: Long): String {
             val pref = channelPrefs[channel.channelId]
@@ -1093,24 +1794,61 @@ object AutoDvrRuleEvaluator {
             return ParentalGate.strictestRating(selected.map { it.contentRating })
         }
         if (guideDb != null) {
-            val booked = existingRecordings.filter {
-                it.status == Recording.SCHEDULED && it.contentRating.isBlank() && it.endMs > nowSec * 1000L
-            }
-            if (booked.isNotEmpty()) {
-                val byId = channels.associateBy { it.channelId }
-                for (rec in booked) {
-                    val channel = byId[rec.channelId] ?: continue
-                    val rating = windowRating(channel, rec.startMs / 1000 + rec.prePaddingMinutes * 60L,
-                        rec.endMs / 1000 - rec.postPaddingMinutes * 60L)
-                    if (rating.isNotBlank()) guideDb.recordingDao().fillScheduledRating(rec.id, rec.startMs, rec.endMs, rating)
+            backfillScheduledRatingsInDb(
+                db = guideDb,
+                channels = channels,
+                nowSec = nowSec,
+                channelPrefs = channelPrefs,
+                sourcesById = allSourcesById,
+                effectiveGuideIds = effectiveGuideIds,
+                winningSourceByChannel = winningSourceByChannelId,
+                existingRecordings = existingRecordings,
+            )
+        }
+
+        var retimed = 0
+        var scheduled = 0
+        var skipped = 0
+        var failed = 0
+
+        if (retimeFn != null && plan.retimeDecisions.isNotEmpty()) {
+            val persistedById = persistedRules.associateBy { it.id }
+            for (retime in plan.retimeDecisions) {
+                try {
+                    val persistedRule = persistedById[retime.ruleId]
+                    if (persistedRule != null && guideDb != null) {
+                        kotlinx.coroutines.withContext(EvaluatedRule(persistedRule)) {
+                            requireCurrentAutoDvrRule(guideDb)
+                            retimeFn(retime)
+                        }
+                    } else {
+                        retimeFn(retime)
+                    }
+                    currentWindowByRecId[retime.recordingId] = ScheduledWindowTrim(
+                        recordingId = retime.recordingId,
+                        startMs = retime.newStartMs,
+                        endMs = retime.newEndMs,
+                        prePaddingMinutes = retime.prePaddingMinutes,
+                        postPaddingMinutes = retime.postPaddingMinutes,
+                        trimStart = false,
+                        trimEnd = false,
+                    )
+                    retimed++
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (error: Exception) {
+                    skipped++
+                    if (error !is ChangedAutoDvrRule && error !is IllegalArgumentException) failed++
                 }
             }
         }
 
-        var scheduled = 0
-        var skipped = 0
-        var failed = 0
         for (cand in candidates) {
+            val resolvedRating = windowRating(cand.channel, cand.startEpochSec, cand.endEpochSec)
+            if (!parentAllowsRating(resolvedRating)) {
+                skipped++
+                continue
+            }
             val effectiveGroup = channelPrefs[cand.channel.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() }
                 ?: cand.channel.bucket
             val recording = Recording(
@@ -1122,8 +1860,9 @@ object AutoDvrRuleEvaluator {
                 title = cand.title,
                 startMs = cand.startEpochSec * 1000L,
                 endMs = cand.endEpochSec * 1000L,
-                contentRating = windowRating(cand.channel, cand.startEpochSec, cand.endEpochSec),
+                contentRating = resolvedRating,
                 autoRuleId = cand.rule.id.takeIf { it.isNotBlank() },
+                programUid = cand.programUid,
             )
             val effectiveTrims = revalidateTrims(cand.requiredTrims)
             try {
@@ -1155,6 +1894,7 @@ object AutoDvrRuleEvaluator {
             scheduledCount = scheduled,
             skippedCount = skipped,
             failedCount = failed,
+            retimedCount = retimed,
         )
     }
 

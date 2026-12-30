@@ -2,6 +2,7 @@ package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.annotation.OptIn
@@ -59,6 +60,7 @@ internal class AndroidMpvLifecycleDelegate(
     private val sessionAdapter: MpvSessionAdapter,
     private val audioDelegate: AndroidMpvAudioDelegate,
     private val subtitleDelegate: AndroidMpvSubtitleDelegate,
+    private val seekAndRangeTracker: AndroidMpvPlaybackEngine.AndroidMpvSeekAndRangeTracker,
     private val nextPrepGen: AtomicLong,
     private val isBackgroundAudioOnly: () -> Boolean,
     private val globalCaptionOffsetMsProvider: () -> Long,
@@ -181,6 +183,7 @@ internal class AndroidMpvLifecycleDelegate(
     fun disposeHolder(holder: AndroidMpvSlotHolder) {
         if (holder.released) return
         holder.released = true
+        seekAndRangeTracker.remove(holder)
         holder.stoppingIntentionally = true
         holder.openJob?.cancel()
         holder.openJob = null
@@ -231,6 +234,7 @@ internal class AndroidMpvLifecycleDelegate(
     fun retireHolderForReuse(holder: AndroidMpvSlotHolder) {
         if (holder.released) return
         holder.released = true
+        seekAndRangeTracker.remove(holder)
         holder.stoppingIntentionally = true
         holder.openJob?.cancel()
         holder.openJob = null
@@ -358,6 +362,7 @@ internal class AndroidMpvLifecycleDelegate(
                 slotHolders[slotId]
             } ?: return@runOnMain
             if (holder.isDisposedOrDestroying()) return@runOnMain
+            seekAndRangeTracker.clearPendingAndRange(holder)
             holder.stoppingIntentionally = true
             holder.desiredPlayWhenReady = false
             holder.openJob?.cancel()
@@ -833,6 +838,28 @@ internal class AndroidMpvLifecycleDelegate(
         var logicalStreamUrl = resolved.url
         var playbackRequestForLoad = resolved
         var skipExternalRedirectValidation = false
+        val safPfdRef = AtomicReference<ParcelFileDescriptor?>(null)
+
+        try {
+        val isVerifiedSafContentUri = resolvedIsVerifiedLocal &&
+            resolved.url.trim().startsWith("content://", ignoreCase = true)
+        if (isVerifiedSafContentUri) {
+            val openedPfd = withContext(Dispatchers.IO) {
+                MpvStreamSecurity.openValidatedSafReadOnlyFd(appContext, resolved.url)
+            }
+            if (!isOpenHolderStillActive(slotId, holder, openToken)) {
+                runCatching { openedPfd?.close() }
+                return
+            }
+            if (openedPfd == null) {
+                val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, false)
+                return
+            }
+            safPfdRef.set(openedPfd)
+            skipExternalRedirectValidation = true
+            playbackRequestForLoad = resolved.copy(headers = emptyMap())
+        }
 
         if (PlexSmbUri.isAnySmbUri(resolved.url)) {
             val proxyUrl = withContext(Dispatchers.IO) {
@@ -1018,7 +1045,20 @@ internal class AndroidMpvLifecycleDelegate(
             holder.pendingSeekMs > 0L &&
             holder.pendingSeekMs != C.TIME_UNSET &&
             holder.pendingSeekMs != PlaybackConstants.TIME_UNSET
-        holder.nativeExecutor.submit {
+        val handedSafPfdRef = AtomicReference<ParcelFileDescriptor?>(safPfdRef.getAndSet(null))
+        val submitted = holder.nativeExecutor.submit {
+            val ownedPfd = handedSafPfdRef.getAndSet(null)
+            if (holder.isDisposedOrDestroying() || holder.stoppingIntentionally) {
+                runCatching { ownedPfd?.close() }
+                return@submit
+            }
+            val effectiveLoadTarget = if (ownedPfd != null) {
+                formatSafFdCloseUrl(ownedPfd.detachFd()) ?: run {
+                    return@submit
+                }
+            } else {
+                rewrittenUrl
+            }
             for (key in MpvOptionsBuilder.RUNTIME_NETWORK_OPTION_KEYS) {
                 runCatching { holder.mpv.setOptionString(key, resolvedOpts[key] ?: "") }
             }
@@ -1030,7 +1070,10 @@ internal class AndroidMpvLifecycleDelegate(
                 runCatching { holder.mpv.setPropertyString("sid", sid) }
             }
             holder.loadfileSubmitted = true
-            runCatching { holder.mpv.command(arrayOf("loadfile", rewrittenUrl, "replace")) }
+            runCatching { holder.mpv.command(arrayOf("loadfile", effectiveLoadTarget, "replace")) }
+        }
+        if (!submitted) {
+            runCatching { handedSafPfdRef.getAndSet(null)?.close() }
         }
         holder.loadfileElapsedMs = SystemClock.elapsedRealtime() - openStartMs
         publishSlotState(holder)
@@ -1044,7 +1087,7 @@ internal class AndroidMpvLifecycleDelegate(
                 val tracks = runSuspendCatching {
                     withContext(Dispatchers.IO) {
                         val validated = subtitleDelegate.validateSidecar(
-                            sub, subtitleMainRequest, !skipExternalRedirectValidation && resolvedIsVerifiedLocal,
+                            sub, subtitleMainRequest, resolvedIsVerifiedLocal,
                         )
                         if (validated.isEmpty()) return@withContext validated
                         val sidecar = dohRouter.register(
@@ -1068,6 +1111,9 @@ internal class AndroidMpvLifecycleDelegate(
                     }
                 }
             }
+        }
+        } finally {
+            runCatching { safPfdRef.getAndSet(null)?.close() }
         }
     }
 
@@ -1129,5 +1175,10 @@ internal class AndroidMpvLifecycleDelegate(
         openToken: SlotLifecycleCoordinator.OpenToken,
     ): Boolean = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
         slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+    }
+
+    companion object {
+        internal fun formatSafFdCloseUrl(detachedFd: Int): String? =
+            if (detachedFd > 0) "fdclose://$detachedFd" else null
     }
 }

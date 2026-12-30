@@ -111,9 +111,60 @@ object RecordingScheduler {
     const val AFTER_BOOT = RecordingDetailCodes.AFTER_BOOT_LEGACY_MESSAGE
     internal const val RESUME_HINT = 2802
     internal const val RESUME_CHANNEL = "dialbird_recording_resume"
+    internal const val PREF_NEEDS_RECORDING_RECONCILE = "needs_recording_reconcile"
+    internal const val PREF_NEEDS_RECORDING_RECONCILE_ACTION = "needs_recording_reconcile_action"
     private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
     private val moduleJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     private val inFlightDeletions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>>()
+
+    internal val RECOVERY_SYSTEM_ACTIONS: Set<String> = setOf(
+        Intent.ACTION_BOOT_COMPLETED,
+        Intent.ACTION_MY_PACKAGE_REPLACED,
+        Intent.ACTION_TIME_CHANGED,
+        Intent.ACTION_TIMEZONE_CHANGED,
+        AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
+    )
+
+    internal fun isAllowlistedRecoverySystemAction(action: String?): Boolean =
+        action != null && action in RECOVERY_SYSTEM_ACTIONS
+
+    internal fun isBootSystemAction(systemAction: String?): Boolean =
+        systemAction == Intent.ACTION_BOOT_COMPLETED
+
+    internal fun markNeedsRecordingReconcile(context: Context, systemAction: String? = null) {
+        runCatching {
+            val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            prefs.edit(commit = true) {
+                putBoolean(PREF_NEEDS_RECORDING_RECONCILE, true)
+                if (!systemAction.isNullOrBlank()) {
+                    putString(PREF_NEEDS_RECORDING_RECONCILE_ACTION, systemAction)
+                }
+            }
+        }
+    }
+
+    internal fun needsRecordingReconcile(context: Context): Boolean = runCatching {
+        context.applicationContext
+            .getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_NEEDS_RECORDING_RECONCILE, false)
+    }.getOrDefault(false)
+
+    internal fun readPendingReconcileAction(context: Context): String? = runCatching {
+        context.applicationContext
+            .getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            .getString(PREF_NEEDS_RECORDING_RECONCILE_ACTION, null)
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    internal fun clearNeedsRecordingReconcile(context: Context) {
+        runCatching {
+            val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            prefs.edit(commit = true) {
+                putBoolean(PREF_NEEDS_RECORDING_RECONCILE, false)
+                remove(PREF_NEEDS_RECORDING_RECONCILE_ACTION)
+            }
+        }
+    }
 
     fun isDeleting(id: String): Boolean = inFlightDeletions.containsKey(id)
 
@@ -478,11 +529,14 @@ object RecordingScheduler {
         endMs: Long,
         nowMs: Long,
         afterBoot: Boolean,
-    ): BootOrAlarmRecoveryAction = when {
-        endMs <= nowMs -> BootOrAlarmRecoveryAction.EXPIRE
-        startMs > nowMs -> BootOrAlarmRecoveryAction.REARM_FUTURE
-        systemAction != null && afterBoot -> BootOrAlarmRecoveryAction.WAIT_FOR_FOREGROUND
-        else -> BootOrAlarmRecoveryAction.START_SPECIAL_USE
+    ): BootOrAlarmRecoveryAction {
+        val isBootAction = isBootSystemAction(systemAction)
+        return when {
+            endMs <= nowMs -> BootOrAlarmRecoveryAction.EXPIRE
+            startMs > nowMs -> BootOrAlarmRecoveryAction.REARM_FUTURE
+            isBootAction && afterBoot -> BootOrAlarmRecoveryAction.WAIT_FOR_FOREGROUND
+            else -> BootOrAlarmRecoveryAction.START_SPECIAL_USE
+        }
     }
 
     internal const val EXTRA_START_BRIDGE = "dialbird.extra.START_BRIDGE"
@@ -980,13 +1034,26 @@ object RecordingScheduler {
 
     /** Restore future alarms and continue interrupted windows without replacing any saved media. */
     suspend fun reconcile(context: Context, systemAction: String? = null) = withContext(Dispatchers.IO) {
-        if (!isDvrModuleEnabled(context)) return@withContext
+        if (!isDvrModuleEnabled(context)) {
+            clearNeedsRecordingReconcile(context)
+            return@withContext
+        }
+        val isBootAction = isBootSystemAction(systemAction)
+        val exactAccessNow = hasExactAccess(context)
+        val exactPermissionRestored = systemAction == AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED &&
+            exactAccessNow
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
         val now = System.currentTimeMillis()
         // Re-arm future alarms and handle pending items FIRST so boot/system BroadcastReceiver
         // goAsync() budgets are never exhausted by slow storage/SMB recovery probes.
         val pendingItems = dao.pending().filter {
             it.sourceId != Recording.NAS_SHARED_SOURCE_ID && !RecordingService.isRunning(it.id)
+        }
+        if (exactPermissionRestored) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            for (item in pendingItems) {
+                runCatching { nm?.cancel(item.id, RESUME_HINT) }
+            }
         }
         val deferredItems = ArrayList<Pair<Recording, BootOrAlarmRecoveryAction>>()
         for (item in pendingItems) {
@@ -998,7 +1065,7 @@ object RecordingScheduler {
                 deferredItems.add(item to action)
             }
         }
-        if (!hasExactAccess(context)) {
+        if (!exactAccessNow) {
             val firstScheduled = pendingItems.firstOrNull { it.status == Recording.SCHEDULED && it.endMs > now }
             if (firstScheduled != null) {
                 runCatching {
@@ -1029,9 +1096,14 @@ object RecordingScheduler {
                 }
                 BootOrAlarmRecoveryAction.START_SPECIAL_USE -> {
                     if (systemAction == null && isAfterBoot(item)) {
-                        context.getSystemService(NotificationManager::class.java).cancel(item.id, RESUME_HINT)
+                        context.getSystemService(NotificationManager::class.java)?.cancel(item.id, RESUME_HINT)
                     }
-                    startDue(context, item.id, fromBootRecovery = systemAction != null)
+                    startDue(
+                        context = context,
+                        id = item.id,
+                        fromBootRecovery = isBootAction,
+                        fromNonBootSystemAction = systemAction != null && !isBootAction,
+                    )
                 }
                 BootOrAlarmRecoveryAction.REARM_FUTURE -> Unit
             }
@@ -1071,6 +1143,8 @@ object RecordingScheduler {
                 }
             }
         }
+        // D05: Clear durable reconcile marker ONLY after all pending recordings completed without exception.
+        clearNeedsRecordingReconcile(context)
     }
 
     @Volatile
@@ -1149,7 +1223,12 @@ object RecordingScheduler {
         }
     }
 
-    suspend fun startDue(context: Context, id: String, fromBootRecovery: Boolean = false) {
+    suspend fun startDue(
+        context: Context,
+        id: String,
+        fromBootRecovery: Boolean = false,
+        fromNonBootSystemAction: Boolean = false,
+    ) {
         if (!isDvrModuleEnabled(context)) {
             cancelAlarmForRecording(context, id)
             return
@@ -1164,23 +1243,43 @@ object RecordingScheduler {
         } catch (_: RuntimeException) {
             releaseStartBridgeWakeLock()
             val hasExact = hasExactAccess(context)
-            if (shouldKeepScheduledOnStartDenied(fromBootRecovery, hasExact)) {
-                if (fromBootRecovery) {
-                    markAfterBootAndWaitForForeground(context, id)
-                } else {
-                    // M129: Inexact alarm fired in background without exact-alarm FGS exemption;
-                    // leave the row SCHEDULED and prompt the user to open Dialbird instead of marking FAILED.
-                    val item = runSuspendCatching {
-                        withContext(Dispatchers.IO) { DialbirdDatabase.getInstance(context).recordingDao().find(id) }
-                    }.getOrNull()
-                    if (item != null && item.endMs > System.currentTimeMillis()) {
+            if (fromBootRecovery) {
+                markAfterBootAndWaitForForeground(context, id)
+            } else if (fromNonBootSystemAction) {
+                // D05: TIME_SET / TIMEZONE_CHANGED / SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
+                // must never stamp AFTER_BOOT on an active/scheduled recording or kill it with ANDROID_LIMIT.
+                val item = runSuspendCatching {
+                    withContext(Dispatchers.IO) { DialbirdDatabase.getInstance(context).recordingDao().find(id) }
+                }.getOrNull()
+                if (item != null && item.endMs > System.currentTimeMillis()) {
+                    val handedToAlarm = hasExact && armImmediateAlarm(context, item)
+                    if (!handedToAlarm) {
                         runCatching {
                             waitForForeground(
                                 context = context,
                                 item = item,
-                                messageOverride = AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms),
+                                messageOverride = if (hasExact) {
+                                    androidLimitMessage(context)
+                                } else {
+                                    AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms)
+                                },
                             )
                         }
+                    }
+                }
+            } else if (shouldKeepScheduledOnStartDenied(fromBootRecovery = false, hasExactAlarmAccess = hasExact)) {
+                // M129: Inexact alarm fired in background without exact-alarm FGS exemption;
+                // leave the row SCHEDULED and prompt the user to open Dialbird instead of marking FAILED.
+                val item = runSuspendCatching {
+                    withContext(Dispatchers.IO) { DialbirdDatabase.getInstance(context).recordingDao().find(id) }
+                }.getOrNull()
+                if (item != null && item.endMs > System.currentTimeMillis()) {
+                    runCatching {
+                        waitForForeground(
+                            context = context,
+                            item = item,
+                            messageOverride = AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms),
+                        )
                     }
                 }
             } else {
@@ -1207,12 +1306,27 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
             }
             return
         }
+        val isStartAction = intent.action == RecordingScheduler.START
+        if (!isStartAction && !RecordingScheduler.isAllowlistedRecoverySystemAction(intent.action)) {
+            return
+        }
+        if (!isStartAction) {
+            // D05: Persist durable reconcile marker BEFORE entering goAsync() budget so a timeout,
+            // exception, or process kill leaves follow-up work discoverable.
+            RecordingScheduler.markNeedsRecordingReconcile(appContext, intent.action)
+        }
         val pending = goAsync()
         launchBoundedBroadcast(
             onFinish = { pending.finish() },
-            onFailure = { RecordingScheduler.retryFailedAlarm(appContext, intent) },
+            onFailure = {
+                if (isStartAction) {
+                    RecordingScheduler.retryFailedAlarm(appContext, intent)
+                } else {
+                    RecordingReconcileWorker.enqueue(appContext, intent.action)
+                }
+            },
         ) {
-            if (intent.action == RecordingScheduler.START) {
+            if (isStartAction) {
                 val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
                     ?: intent.data?.encodedSchemeSpecificPart?.let(Uri::decode)
                     ?: intent.data?.schemeSpecificPart

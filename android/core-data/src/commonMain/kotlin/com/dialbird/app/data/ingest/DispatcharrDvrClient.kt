@@ -245,30 +245,100 @@ private class ImmutableServerChannelList(
     override fun get(index: Int): DispatcharrServerChannel = items[index]
 }
 
+/** Thrown when Dispatcharr timeout reconciliation finds multiple plausible matching recordings (D01). */
+class DispatcharrBookingAmbiguousException(
+    val candidates: List<DispatcharrServerRecording>,
+    message: String = "Multiple active Dispatcharr recordings matched pending booking",
+) : IOException(message)
+
 /**
  * Reconciles ambiguous schedule failures/timeouts against GET `/api/channels/recordings/` before retrying,
  * preventing duplicate remote DVR jobs on transient socket failures.
  */
 object DispatcharrDvrReconciler {
+    const val MAX_BACKWARD_START_DRIFT_SEC: Long = 15L
+    const val MAX_FORWARD_START_CLAMP_SEC: Long = 30L
+
+    sealed class ReconcileResult {
+        data class Matched(val recording: DispatcharrServerRecording, val tier: Int) : ReconcileResult()
+        data class Ambiguous(val candidates: List<DispatcharrServerRecording>) : ReconcileResult()
+        data object NotFound : ReconcileResult()
+    }
+
+    /**
+     * 3-tier strict reconciliation for active (`SCHEDULED`/`RECORDING`) bookings on [channelId]:
+     * - Tier 1: Exact non-blank [clientRequestId] correlation (`custom_properties.dialbird_request_id`).
+     * - Tier 2: Exact `(startEpochSec, endEpochSec)` window match (preserving renamed-title matching).
+     * - Tier 3: Bounded server start-time clamp/drift (`rec.endEpochSec == endEpochSec` strictly,
+     *   `rec.startEpochSec in (startEpochSec - 15)..(startEpochSec + 30)` and `< rec.endEpochSec`,
+     *   case-insensitive non-blank title match).
+     */
+    fun reconcileActiveRecording(
+        recordings: List<DispatcharrServerRecording>,
+        channelId: Int,
+        startEpochSec: Long,
+        endEpochSec: Long,
+        title: String = "",
+        clientRequestId: String = "",
+    ): ReconcileResult {
+        if (endEpochSec <= startEpochSec) return ReconcileResult.NotFound
+        val activeOnChannel = recordings.filter { rec ->
+            rec.channelId == channelId &&
+                (rec.status == DispatcharrRecordingStatus.SCHEDULED ||
+                    rec.status == DispatcharrRecordingStatus.RECORDING)
+        }
+        if (activeOnChannel.isEmpty()) return ReconcileResult.NotFound
+
+        val cleanReqId = clientRequestId.trim()
+        if (cleanReqId.isNotEmpty()) {
+            val reqMatches = activeOnChannel.filter { rec ->
+                rec.clientRequestId.trim() == cleanReqId
+            }
+            if (reqMatches.size == 1) return ReconcileResult.Matched(reqMatches.single(), tier = 1)
+            if (reqMatches.size > 1) return ReconcileResult.Ambiguous(reqMatches)
+        }
+
+        // Requests and responses use whole seconds. The endpoints already include padding,
+        // so even consecutive episodes with the same title can overlap substantially.
+        val exactMatches = activeOnChannel.filter { rec ->
+            rec.startEpochSec == startEpochSec && rec.endEpochSec == endEpochSec
+        }
+        if (exactMatches.size == 1) return ReconcileResult.Matched(exactMatches.single(), tier = 2)
+        if (exactMatches.size > 1) return ReconcileResult.Ambiguous(exactMatches)
+
+        val cleanTitle = title.trim()
+        if (cleanTitle.isNotEmpty()) {
+            val minStart = startEpochSec - MAX_BACKWARD_START_DRIFT_SEC
+            val maxStart = startEpochSec + MAX_FORWARD_START_CLAMP_SEC
+            val clampedMatches = activeOnChannel.filter { rec ->
+                rec.endEpochSec == endEpochSec &&
+                    rec.startEpochSec < rec.endEpochSec &&
+                    rec.startEpochSec in minStart..maxStart &&
+                    rec.title.trim().equals(cleanTitle, ignoreCase = true)
+            }
+            if (clampedMatches.size == 1) return ReconcileResult.Matched(clampedMatches.single(), tier = 3)
+            if (clampedMatches.size > 1) return ReconcileResult.Ambiguous(clampedMatches)
+        }
+
+        return ReconcileResult.NotFound
+    }
+
     fun findMatchingActiveRecording(
         existing: List<DispatcharrServerRecording>,
         channelId: Int,
         startEpochSec: Long,
         endEpochSec: Long,
-        title: String,
-    ): DispatcharrServerRecording? {
-        if (endEpochSec <= startEpochSec) return null
-        // Requests and responses use whole seconds. The endpoints already include padding,
-        // so even consecutive episodes with the same title can overlap substantially.
-        val matching = existing.filter { rec ->
-            rec.channelId == channelId &&
-                (rec.status == DispatcharrRecordingStatus.SCHEDULED ||
-                    rec.status == DispatcharrRecordingStatus.RECORDING) &&
-                rec.startEpochSec == startEpochSec && rec.endEpochSec == endEpochSec
-        }
-        return matching.firstOrNull { it.title.trim().equals(title.trim(), ignoreCase = true) }
-            ?: matching.firstOrNull()
-    }
+        title: String = "",
+        clientRequestId: String = "",
+    ): DispatcharrServerRecording? =
+        (reconcileActiveRecording(
+            recordings = existing,
+            channelId = channelId,
+            startEpochSec = startEpochSec,
+            endEpochSec = endEpochSec,
+            title = title,
+            clientRequestId = clientRequestId,
+        ) as? ReconcileResult.Matched)?.recording
 }
 
 class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) {
@@ -631,27 +701,34 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         sourceName: String = "",
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         onTokenRefreshed: suspend (String) -> Unit = {},
+        clientRequestId: String = "",
     ): DispatcharrServerRecording {
         val safeEnd = maxOf(endEpochSec, startEpochSec + 60L)
+        val cleanReqId = clientRequestId.trim().take(128)
         val tokenSession = TokenSession(secrets.dispatcharrApiToken)
-        suspend fun findExisting(): DispatcharrServerRecording? {
+        suspend fun reconcileExisting(): DispatcharrDvrReconciler.ReconcileResult {
             val current = listRecordingsWithSession(cfg, secrets, tokenSession, sourceId, sourceName, userAgent, onTokenRefreshed)
-            return DispatcharrDvrReconciler.findMatchingActiveRecording(
-                existing = current,
+            return DispatcharrDvrReconciler.reconcileActiveRecording(
+                recordings = current,
                 channelId = channelId,
                 startEpochSec = startEpochSec,
                 endEpochSec = safeEnd,
                 title = title,
+                clientRequestId = cleanReqId,
             )
         }
-        suspend fun findExistingSafe(): DispatcharrServerRecording? = try {
-            findExisting()
+        suspend fun reconcileExistingSafe(): DispatcharrDvrReconciler.ReconcileResult? = try {
+            reconcileExisting()
         } catch (c: CancellationException) {
             throw c
         } catch (_: Exception) {
             null
         }
-        findExisting()?.let { return it }
+        when (val pre = reconcileExisting()) {
+            is DispatcharrDvrReconciler.ReconcileResult.Matched -> return pre.recording
+            is DispatcharrDvrReconciler.ReconcileResult.Ambiguous -> throw DispatcharrBookingAmbiguousException(pre.candidates)
+            DispatcharrDvrReconciler.ReconcileResult.NotFound -> Unit
+        }
 
         val payload = buildJsonObject {
             put("channel", channelId)
@@ -660,8 +737,13 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             val cleanTitle = title.trim().take(160)
             if (cleanTitle.isNotEmpty()) {
                 put("title", cleanTitle)
+            }
+            if (cleanTitle.isNotEmpty() || cleanReqId.isNotEmpty()) {
                 // 0.34 stores manual metadata here. A program object would apply server padding again.
-                put("custom_properties", buildJsonObject { put("title", cleanTitle) })
+                put("custom_properties", buildJsonObject {
+                    if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+                    if (cleanReqId.isNotEmpty()) put("dialbird_request_id", cleanReqId)
+                })
             }
         }.toString()
 
@@ -679,15 +761,25 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             val obj = runCatching { json.parseToJsonElement(respBody) as? JsonObject }.getOrNull()
             val created = obj?.let { parseRecordingObject(cfg, it, sourceId = sourceId, sourceName = sourceName) }
             if (created != null) return created
-            return findExisting() ?: throw IOException("Scheduled recording could not be confirmed")
+            return when (val postCheck = reconcileExisting()) {
+                is DispatcharrDvrReconciler.ReconcileResult.Matched -> postCheck.recording
+                is DispatcharrDvrReconciler.ReconcileResult.Ambiguous -> throw DispatcharrBookingAmbiguousException(postCheck.candidates)
+                DispatcharrDvrReconciler.ReconcileResult.NotFound ->
+                    throw IOException("Scheduled recording could not be confirmed")
+            }
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: DispatcharrBookingAmbiguousException) {
             throw e
         } catch (e: Exception) {
             if (e is DispatcharrHttpException && e.code in setOf(400, 401, 403, 404)) {
                 throw e
             }
-            findExistingSafe()?.let { return it }
-            throw e
+            when (val reconciled = reconcileExistingSafe()) {
+                is DispatcharrDvrReconciler.ReconcileResult.Matched -> return reconciled.recording
+                is DispatcharrDvrReconciler.ReconcileResult.Ambiguous -> throw DispatcharrBookingAmbiguousException(reconciled.candidates)
+                else -> throw e
+            }
         }
     }
 
@@ -1020,6 +1112,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             }
             else -> fileEndpoint
         }
+        val clientRequestId = customProps?.stringOrNull("dialbird_request_id").orEmpty()
         return DispatcharrServerRecording(
             id = id,
             channelId = channelId,
@@ -1032,6 +1125,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             fileUrl = resolvedFileUrl,
             sourceId = sourceId,
             sourceName = sourceName,
+            clientRequestId = clientRequestId,
         )
     }
 

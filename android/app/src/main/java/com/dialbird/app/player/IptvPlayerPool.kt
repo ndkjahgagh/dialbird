@@ -17,6 +17,8 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
@@ -40,6 +42,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.recording.PlexSmbProbeResult
 import com.dialbird.app.recording.PlexSmbProber
 import com.dialbird.app.recording.SmbLoopbackHttpProxy
@@ -339,6 +342,15 @@ class IptvPlayerPool(
         internal var lastAudioSinkRef: AudioSink? = null
         internal val zapDecoders = ZapDecoderRetention { player.setForegroundMode(it) }
         internal var activeSpatializerSkipDownmix: Boolean = false
+        // P06: Confirmed media clock vs in-flight seek tracking per open generation.
+        @Volatile internal var confirmedPositionMs: Long = 0L
+        @Volatile internal var confirmedPositionGen: Long = -1L
+        @Volatile internal var pendingSeekPositionMs: Long? = null
+        @Volatile internal var pendingSeekGen: Long = -1L
+        @Volatile internal var pendingSeekSeq: Long = 0L
+        @Volatile internal var dispatchedSeekSeq: Long = 0L
+        @Volatile internal var pendingSeekRequestedAtMs: Long = 0L
+        @Volatile internal var nextSeekSeq: Long = 0L
     }
 
     internal val slots = ConcurrentHashMap<Int, ManagedSlot>()
@@ -365,6 +377,7 @@ class IptvPlayerPool(
     @Volatile var onPlayWhenReadyChanged: ((Int, Boolean) -> Unit)? = null
     @Volatile var onPlaybackStateChanged: ((Int, Int) -> Unit)? = null
     @Volatile var onSeekableChanged: ((Int, Boolean) -> Unit)? = null
+    @Volatile var onSeekCompleted: ((Int, Long) -> Unit)? = null
     @Volatile var onCuesChanged: ((Int, List<Cue>) -> Unit)? = null
     @Volatile var onTracksChanged: ((Int) -> Unit)? = null
     @Volatile var onExternalPlaybackCommand: ((Int, Boolean) -> Unit)? = null
@@ -573,8 +586,67 @@ class IptvPlayerPool(
         channelId = channelId,
     )
 
-    internal fun attachSlotListeners(slotIndex: Int, managed: ManagedSlot, player: ExoPlayer) =
+    internal fun attachSlotListeners(slotIndex: Int, managed: ManagedSlot, player: ExoPlayer) {
         ext_attachSlotListeners(slotIndex, managed, player)
+        player.addListener(
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    if (slots[slotIndex] !== managed || managed.released) return
+                    if (reason == Player.DISCONTINUITY_REASON_SEEK &&
+                        managed.pendingSeekPositionMs != null &&
+                        managed.pendingSeekGen == managed.prepGen &&
+                        managed.dispatchedSeekSeq > 0L &&
+                        managed.dispatchedSeekSeq == managed.pendingSeekSeq &&
+                        player.playbackState == Player.STATE_READY
+                    ) {
+                        val confirmedPos = newPosition.positionMs.coerceAtLeast(0L)
+                        managed.confirmedPositionMs = confirmedPos
+                        managed.confirmedPositionGen = managed.prepGen
+                        managed.pendingSeekPositionMs = null
+                        managed.dispatchedSeekSeq = 0L
+                        onSeekCompleted?.invoke(slotIndex, confirmedPos)
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (slots[slotIndex] !== managed || managed.released) return
+                    when (playbackState) {
+                        Player.STATE_READY -> {
+                            val confirmedPos = player.currentPosition.coerceAtLeast(0L)
+                            if (managed.pendingSeekPositionMs != null &&
+                                managed.pendingSeekGen == managed.prepGen &&
+                                managed.dispatchedSeekSeq > 0L &&
+                                managed.dispatchedSeekSeq == managed.pendingSeekSeq
+                            ) {
+                                managed.confirmedPositionMs = confirmedPos
+                                managed.confirmedPositionGen = managed.prepGen
+                                managed.pendingSeekPositionMs = null
+                                managed.dispatchedSeekSeq = 0L
+                                onSeekCompleted?.invoke(slotIndex, confirmedPos)
+                            } else if (managed.pendingSeekPositionMs == null) {
+                                managed.confirmedPositionMs = confirmedPos
+                                managed.confirmedPositionGen = managed.prepGen
+                            }
+                        }
+                        Player.STATE_ENDED, Player.STATE_IDLE -> {
+                            managed.pendingSeekPositionMs = null
+                            managed.dispatchedSeekSeq = 0L
+                        }
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (slots[slotIndex] !== managed || managed.released) return
+                    managed.pendingSeekPositionMs = null
+                    managed.dispatchedSeekSeq = 0L
+                }
+            },
+        )
+    }
 
     fun resetSlotRetryFlags(slotIndex: Int) = ext_resetSlotRetryFlags(slotIndex)
     fun hasActivePlayback(): Boolean = ext_hasActivePlayback()
@@ -602,6 +674,7 @@ class IptvPlayerPool(
 
     fun setPlaybackSpeed(slotIndex: Int, speed: Float) = ext_setPlaybackSpeed(slotIndex, speed)
     fun liveBehindOffsetMs(slotIndex: Int): Long = ext_liveBehindOffsetMs(slotIndex)
+    fun resolveSeekableRangeMs(slotIndex: Int): SeekableRangeMs? = ext_resolveSeekableRangeMs(slotIndex)
     /**
      * Jumps a live slot back to the live edge. Returns `true` if handled in-place, or `false`
      * when a progressive live stream is unseekable/stalled behind live and must be re-prepared.
@@ -650,6 +723,52 @@ class IptvPlayerPool(
         internal val DEFAULT_TS_PAYLOAD_FLAGS: Int = DialbirdMediaSourceFactory.DEFAULT_TS_PAYLOAD_FLAGS
         internal const val THERMAL_STATUS_CACHE_TTL_MS: Long = 5_000L
         internal const val PRIMARY_DISPLAY_CACHE_TTL_MS: Long = 3_000L
+        internal const val PENDING_SEEK_TIMEOUT_MS: Long = 10_000L
+
+        internal fun isSeekAllowedForMedia3State(playbackState: Int, mediaItemCount: Int): Boolean =
+            mediaItemCount > 0 && playbackState != Player.STATE_ENDED && playbackState != Player.STATE_IDLE
+
+        /**
+         * Pure Media3 seekable-range resolver (T04):
+         * - Dynamic live windows (HLS/DASH): `[0, windowDurationMs]` (or live edge when duration is unset).
+         * - Progressive live streams with RAM back-buffer: `[max(0, pos - backBufferMs), max(pos, buffered)]`.
+         * - Non-live VOD/recordings: `[0, durationMs]`.
+         * Returns `null` when the stream is unseekable or bounds are unknown/empty.
+         */
+        internal fun computeMedia3SeekableRangeMs(
+            isSeekable: Boolean,
+            isLiveStream: Boolean,
+            isDynamicWindow: Boolean,
+            windowDurationMs: Long,
+            playerDurationMs: Long,
+            currentPositionMs: Long,
+            bufferedPositionMs: Long,
+            currentLiveOffsetMs: Long,
+            configuredBackBufferMs: Long,
+        ): SeekableRangeMs? {
+            if (!isSeekable) return null
+            val pos = currentPositionMs.coerceAtLeast(0L)
+            val buf = bufferedPositionMs.coerceAtLeast(0L)
+            if (isDynamicWindow) {
+                val endMs = when {
+                    windowDurationMs != C.TIME_UNSET && windowDurationMs > 0L -> windowDurationMs
+                    currentLiveOffsetMs != C.TIME_UNSET && currentLiveOffsetMs >= 0L -> pos + currentLiveOffsetMs
+                    buf > 0L -> buf
+                    else -> 0L
+                }
+                return SeekableRangeMs(0L, endMs).takeIf { it.isValid }
+            }
+            if (isLiveStream) {
+                val liveEdgeMs = maxOf(pos, buf)
+                if (configuredBackBufferMs <= 0L || liveEdgeMs <= 0L) return null
+                val startMs = (pos - configuredBackBufferMs).coerceAtLeast(0L)
+                return SeekableRangeMs(startMs, liveEdgeMs).takeIf { it.isValid }
+            }
+            val durMs = windowDurationMs.takeIf { it != C.TIME_UNSET && it > 0L }
+                ?: playerDurationMs.takeIf { it != C.TIME_UNSET && it > 0L }
+                ?: return null
+            return SeekableRangeMs(0L, durMs).takeIf { it.isValid }
+        }
 
         internal var monotonicClockMsProvider: () -> Long
             get() = IptvPlayerPoolRuntimeState.monotonicClockMsProvider
@@ -764,6 +883,10 @@ class IptvPlayerPool(
             DialbirdMediaSourceFactory.verifyConfinedLocalFileTarget(context, expectedFile, requestedUrl)
         fun createLocalFileDataSourceFactory(context: Context, rawUrl: String, transferListener: TransferListener? = null): DataSource.Factory =
             DialbirdMediaSourceFactory.createLocalFileDataSourceFactory(context, rawUrl, transferListener)
+        internal fun verifyConfinedContentUriTarget(context: Context, expectedUriString: String?, requestedUrl: String): String =
+            DialbirdMediaSourceFactory.verifyConfinedContentUriTarget(context, expectedUriString, requestedUrl)
+        fun createContentUriDataSourceFactory(context: Context, rawUrl: String, transferListener: TransferListener? = null): DataSource.Factory =
+            DialbirdMediaSourceFactory.createContentUriDataSourceFactory(context, rawUrl, transferListener)
         fun buildClearKeyLicenseJsonBytes(clearKeyPairs: Map<String, String>): ByteArray =
             DialbirdMediaSourceFactory.buildClearKeyLicenseJsonBytes(clearKeyPairs)
         internal fun withOriginHeaders(request: Request, origin: HttpUrl?, headers: Map<String, String>): Request =

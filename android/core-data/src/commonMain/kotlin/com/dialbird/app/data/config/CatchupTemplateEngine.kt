@@ -312,8 +312,23 @@ object CatchupTemplateEngine {
             ?: channel.catchupCorrectionMinutes.takeIf { it != 0 }?.coerceIn(-1440, 1440)
             ?: getChannelCatchupCorrectionMinutes(channel.channelId)
 
+    enum class ChannelArchiveCapability {
+        EXPLICITLY_DISABLED,
+        DECLARED_SUPPORTED,
+        UNSPECIFIED,
+    }
+
+    fun classifyArchiveCapability(channel: ChannelEntity): ChannelArchiveCapability = when {
+        channel.catchupDisabled -> ChannelArchiveCapability.EXPLICITLY_DISABLED
+        channel.hasCatchup -> ChannelArchiveCapability.DECLARED_SUPPORTED
+        else -> ChannelArchiveCapability.UNSPECIFIED
+    }
+
+    fun canUseSourceCatchupFallback(channel: ChannelEntity): Boolean =
+        classifyArchiveCapability(channel) == ChannelArchiveCapability.UNSPECIFIED
+
     fun isCatchupAvailable(channel: ChannelEntity, program: EpgProgramEntity, nowSec: Long): Boolean =
-        channel.hasCatchup && program.providerStartEpochSec() > 0 && program.endEpochSec > program.startEpochSec &&
+        !channel.catchupDisabled && channel.hasCatchup && program.providerStartEpochSec() > 0 && program.endEpochSec > program.startEpochSec &&
             program.startEpochSec < nowSec && program.providerStartEpochSec() < nowSec &&
             (channel.catchupDays <= 0 || nowSec - program.providerEndEpochSec() <= channel.catchupDays * 86_400L)
 

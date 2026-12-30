@@ -16,6 +16,7 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -258,6 +259,10 @@ class AndroidMedia3PlaybackEngine(
             refreshSlotState(slotIdx)
             listeners.forEach { it.onSeekableChanged(slotIdx, isSeekable) }
         }
+        pool.onSeekCompleted = { slotIdx, confirmedPositionMs ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onSeekCompleted(slotIdx, confirmedPositionMs) }
+        }
         pool.onExternalPlaybackCommand = { slotIdx, wantPlay ->
             listeners.forEach { it.onExternalPlaybackCommand(slotIdx, wantPlay) }
         }
@@ -322,6 +327,7 @@ class AndroidMedia3PlaybackEngine(
         pool.onTracksChanged = null
         pool.onCuesChanged = null
         pool.onSeekableChanged = null
+        pool.onSeekCompleted = null
         pool.onExternalPlaybackCommand = null
         pool.onExternalStopCommand = null
         pool.onStreamEnded = null
@@ -753,7 +759,11 @@ class AndroidMedia3PlaybackEngine(
                 if (clearItems) {
                     synchronized(stateLock) { tracksDirty.add(slotId) }
                 }
-                pool.getSlot(slotId)?.let { pool.stopStream(it, clearItems = clearItems) }
+                pool.getSlot(slotId)?.let {
+                    it.pendingSeekPositionMs = null
+                    it.dispatchedSeekSeq = 0L
+                    pool.stopStream(it, clearItems = clearItems)
+                }
                 refreshSlotState(slotId)
             }
         }
@@ -921,8 +931,41 @@ class AndroidMedia3PlaybackEngine(
             }
         }
 
-        override fun currentPositionMs(): Long? =
-            pool.getSlot(slotId)?.player?.currentPosition?.takeIf { it >= 0L }
+        private fun activePendingSeekMs(slot: IptvPlayerPool.ManagedSlot): Long? {
+            val target = slot.pendingSeekPositionMs ?: return null
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (slot.pendingSeekGen != slot.prepGen ||
+                nowMs - slot.pendingSeekRequestedAtMs >= IptvPlayerPool.PENDING_SEEK_TIMEOUT_MS
+            ) {
+                slot.pendingSeekPositionMs = null
+                slot.dispatchedSeekSeq = 0L
+                return null
+            }
+            return target
+        }
+
+        override fun currentPositionMs(): Long? {
+            val slot = pool.getSlot(slotId) ?: return null
+            activePendingSeekMs(slot)?.let { return it }
+            return slot.player.currentPosition.takeIf { it >= 0L }
+        }
+
+        override fun confirmedPositionMs(): Long? {
+            val slot = pool.getSlot(slotId) ?: return null
+            if (activePendingSeekMs(slot) != null) {
+                return slot.confirmedPositionMs.takeIf { slot.confirmedPositionGen == slot.prepGen && it >= 0L }
+            }
+            return slot.player.currentPosition.takeIf { it >= 0L }?.also { pos ->
+                slot.confirmedPositionMs = pos
+                slot.confirmedPositionGen = slot.prepGen
+            }
+        }
+
+        override fun pendingSeekPositionMs(): Long? =
+            pool.getSlot(slotId)?.let(::activePendingSeekMs)
+
+        override fun seekableRangeMs(): SeekableRangeMs? =
+            pool.resolveSeekableRangeMs(slotId)
 
         override fun durationMs(): Long? =
             pool.getSlot(slotId)?.player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L }

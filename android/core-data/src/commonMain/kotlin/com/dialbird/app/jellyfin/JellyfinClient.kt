@@ -547,6 +547,10 @@ class JellyfinClient(
          * reported here before the reply is judged, because a reply that cannot be played has opened one too.
          */
         onLiveStreamOpened: ((String) -> Unit)? = null,
+        mediaSourceId: String? = null,
+        requireVideoTranscode: Boolean = forceTranscode,
+        allowVideoStreamCopy: Boolean? = null,
+        allowAudioStreamCopy: Boolean? = null,
     ): JellyfinPlaybackPlan {
         val base = normalizeServerUrl(config.serverUrl)
         val parsedBase = base.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
@@ -571,6 +575,9 @@ class JellyfinClient(
             token = config.accessToken,
         )
         suspend fun requestPlan(capBps: Int, forceTx: Boolean): JellyfinPlaybackPlan {
+            val effectiveRequireVideoTx = forceTx || requireVideoTranscode
+            val effectiveAllowVideoCopy = allowVideoStreamCopy ?: (!forceTx && !requireVideoTranscode)
+            val effectiveAllowAudioCopy = allowAudioStreamCopy ?: !forceTx
             val payload = buildPlaybackInfoPayload(
                 userId = config.userId,
                 maxStreamingBitrateBps = capBps,
@@ -580,6 +587,9 @@ class JellyfinClient(
                 audioStreamIndex = audioStreamIndex,
                 subtitleStreamIndex = subtitleStreamIndex,
                 openLiveStream = onLiveStreamOpened != null,
+                mediaSourceId = mediaSourceId,
+                allowVideoStreamCopy = effectiveAllowVideoCopy,
+                allowAudioStreamCopy = effectiveAllowAudioCopy,
             )
             val raw = executeJsonAsync(
                 method = "POST",
@@ -602,12 +612,14 @@ class JellyfinClient(
                 requestedAudioStreamIndex = audioStreamIndex,
                 requestedSubtitleStreamIndex = subtitleStreamIndex,
                 deviceCapabilities = deviceCapabilities,
+                preferredMediaSourceId = mediaSourceId,
+                requireVideoTranscode = effectiveRequireVideoTx,
             )
         }
         return try {
             requestPlan(effectiveCapBps, transcodeOnly)
         } catch (err: MissingTranscodeUrlForCapException) {
-            if (transcodeOnly || onLiveStreamOpened != null) throw err
+            if (transcodeOnly || onLiveStreamOpened != null || !err.retryableWithForceTranscode) throw err
             if (err.playSessionId.isNotBlank()) {
                 stopActiveTranscodeAsync(config, err.playSessionId, deviceName)
             }
@@ -999,7 +1011,54 @@ class JellyfinClient(
         private class MissingTranscodeUrlForCapException(
             val playSessionId: String,
             message: String,
+            val retryableWithForceTranscode: Boolean = true,
         ) : IOException(message)
+
+        /**
+         * Returns true when a Jellyfin `TranscodingUrl` instructs the server to stream-copy the
+         * video track (`VideoCodec=copy` or `CopyVideoStream=true`) rather than transcoding video.
+         */
+        fun isVideoStreamCopyTranscodeUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return false
+            val parsed = trimmed.toParsedHttpUrlOrNull()
+            if (parsed != null) {
+                for (i in 0 until parsed.querySize) {
+                    val name = parsed.queryParameterName(i)
+                    val value = parsed.queryParameterValue(i).orEmpty().trim()
+                    if (name.equals("VideoCodec", ignoreCase = true) &&
+                        value.split(',').any { it.trim().equals("copy", ignoreCase = true) }
+                    ) {
+                        return true
+                    }
+                    if (name.equals("CopyVideoStream", ignoreCase = true) &&
+                        (value.equals("true", ignoreCase = true) || value == "1")
+                    ) {
+                        return true
+                    }
+                }
+                return false
+            }
+            val query = trimmed.substringAfter('?', "").substringBefore('#')
+            if (query.isEmpty()) return false
+            for (pair in query.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val name = pair.substring(0, eq).trim()
+                val value = pair.substring(eq + 1).trim()
+                if (name.equals("VideoCodec", ignoreCase = true) &&
+                    value.split(',').any { it.trim().equals("copy", ignoreCase = true) }
+                ) {
+                    return true
+                }
+                if (name.equals("CopyVideoStream", ignoreCase = true) &&
+                    (value.equals("true", ignoreCase = true) || value == "1")
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
 
         private fun isConnectOrTimeoutFailure(err: Throwable): Boolean {
             var cur: Throwable? = err
@@ -1370,6 +1429,9 @@ class JellyfinClient(
             audioStreamIndex: Int? = null,
             subtitleStreamIndex: Int? = null,
             openLiveStream: Boolean = false,
+            mediaSourceId: String? = null,
+            allowVideoStreamCopy: Boolean = enableDirectPlay,
+            allowAudioStreamCopy: Boolean = enableDirectPlay,
         ): String {
             val videoCodecCsv = MediaCodecProfilePolicy
                 .jellyfinDirectPlayVideoCodecs(deviceCapabilities)
@@ -1420,10 +1482,13 @@ class JellyfinClient(
                 put("UserId", userId)
                 put("MaxStreamingBitrate", effectiveMaxBitrate)
                 put("EnableDirectPlay", enableDirectPlay)
-                put("EnableDirectStream", true)
+                put("EnableDirectStream", enableDirectPlay)
                 put("EnableTranscoding", true)
-                put("AllowVideoStreamCopy", true)
-                put("AllowAudioStreamCopy", true)
+                put("AllowVideoStreamCopy", allowVideoStreamCopy)
+                put("AllowAudioStreamCopy", allowAudioStreamCopy)
+                if (!mediaSourceId.isNullOrBlank()) {
+                    put("MediaSourceId", mediaSourceId.trim())
+                }
                 if (openLiveStream) put("AutoOpenLiveStream", true)
                 if (audioStreamIndex != null && audioStreamIndex >= 0) {
                     put("AudioStreamIndex", audioStreamIndex)
@@ -1516,6 +1581,8 @@ class JellyfinClient(
             requestedSubtitleStreamIndex: Int? = null,
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             onLiveStreamOpened: ((String) -> Unit)? = null,
+            preferredMediaSourceId: String? = null,
+            requireVideoTranscode: Boolean = forceTranscode,
         ): JellyfinPlaybackPlan {
             val cleanBase = serverUrl.trim().trimEnd('/')
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
@@ -1539,17 +1606,31 @@ class JellyfinClient(
                 }
                 return caps.supportsVideoFormat(codec, video.int("Width"), video.int("Height"), video.int("BitDepth"))
             }
-            // Respect the server order, but do not reject the entire title when
-            // only its first version is incompatible with this device or cap.
-            val source = sources.firstOrNull { candidate ->
-                val withinCap = maxBitrateBps <= 0 || candidate.int("Bitrate") in 1..maxBitrateBps
-                val directStream = candidate.str("DirectStreamUrl")
-                val direct = candidate.bool("SupportsDirectPlay") != false ||
-                    (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
-                        resolveSafeSameOriginPath(cleanBase, directStream) != null))
-                (!forceTranscode && withinCap && direct && decodable(candidate)) ||
-                    resolveSafeSameOriginPath(cleanBase, candidate.str("TranscodingUrl")) != null
-            } ?: sources.firstOrNull() ?: throw IOException("Jellyfin returned no playable media sources")
+            fun safeTranscodeUrlFor(candidate: JsonObject): String? {
+                val raw = candidate.str("TranscodingUrl")
+                return if (raw.isNotBlank()) resolveSafeSameOriginPath(cleanBase, raw, stripApiKey = true) else null
+            }
+            val wantedSourceId = preferredMediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+            val source = if (wantedSourceId != null) {
+                // P02: Pin strictly to the requested media source ID and fail closed if the server no longer offers it.
+                sources.firstOrNull { it.str("Id") == wantedSourceId }
+                    ?: throw IOException("Requested media source '$wantedSourceId' is no longer offered by server")
+            } else {
+                // Respect the server order, but do not reject the entire title when
+                // only its first version is incompatible with this device or cap.
+                sources.firstOrNull { candidate ->
+                    val withinCap = maxBitrateBps <= 0 || candidate.int("Bitrate") in 1..maxBitrateBps
+                    val directStream = candidate.str("DirectStreamUrl")
+                    val direct = candidate.bool("SupportsDirectPlay") != false ||
+                        (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
+                            resolveSafeSameOriginPath(cleanBase, directStream) != null))
+                    val usableTranscode = safeTranscodeUrlFor(candidate)?.takeUnless {
+                        requireVideoTranscode && isVideoStreamCopyTranscodeUrl(it)
+                    }
+                    (!forceTranscode && !requireVideoTranscode && withinCap && direct && decodable(candidate)) ||
+                        usableTranscode != null
+                } ?: sources.firstOrNull() ?: throw IOException("Jellyfin returned no playable media sources")
+            }
             val mediaSourceId = source.str("Id").ifBlank { itemId }
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
@@ -1559,7 +1640,7 @@ class JellyfinClient(
             val bitrateCapActive = maxBitrateBps > 0
             val withinBitrateCap = !bitrateCapActive || (bitrate in 1..maxBitrateBps)
             val bitrateCapExceeded = bitrateCapActive && !withinBitrateCap
-            val supportsDirect = !forceTranscode && supportsDirectPlayFlag && withinBitrateCap
+            val supportsDirect = !forceTranscode && !requireVideoTranscode && supportsDirectPlayFlag && withinBitrateCap
             val encItem = urlEncodePathSegmentUtf8(itemId)
             val encMs = urlEncodeFormUtf8(mediaSourceId)
             val liveQs = source.str("LiveStreamId").takeIf { it.isNotEmpty() }
@@ -1575,27 +1656,36 @@ class JellyfinClient(
             } else {
                 null
             }
-            val rawTranscode = source.str("TranscodingUrl")
-            val safeTranscodeUrl = if (rawTranscode.isNotBlank()) {
-                resolveSafeSameOriginPath(cleanBase, rawTranscode, stripApiKey = true)
-            } else {
-                null
-            }
+            val rawSafeTranscodeUrl = safeTranscodeUrlFor(source)
+            val transcodeCopiesVideo = rawSafeTranscodeUrl != null && isVideoStreamCopyTranscodeUrl(rawSafeTranscodeUrl)
+            val safeTranscodeUrl = if (requireVideoTranscode && transcodeCopiesVideo) null else rawSafeTranscodeUrl
             val playMethod = when {
-                forceTranscode || bitrateCapExceeded || !playableVideo -> when {
+                forceTranscode || requireVideoTranscode || bitrateCapExceeded || !playableVideo -> when {
                     safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
+                    transcodeCopiesVideo -> throw MissingTranscodeUrlForCapException(
+                        playSessionId = playSessionId,
+                        message = "Jellyfin playback requires video transcoding, but server TranscodingUrl attempted video stream copy",
+                        retryableWithForceTranscode = !forceTranscode,
+                    )
                     else -> throw MissingTranscodeUrlForCapException(
                         playSessionId = playSessionId,
                         message = "Jellyfin playback requires transcoding, but server provided no safe TranscodingUrl",
+                        retryableWithForceTranscode = !forceTranscode,
                     )
                 }
                 supportsDirect -> JellyfinPlayMethod.DIRECT_PLAY
                 supportsDirectStreamFlag && safeDirectStreamUrl != null -> JellyfinPlayMethod.DIRECT_STREAM
-                safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
+                rawSafeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
                 else -> throw IOException(
                     "Jellyfin media source disallowed DirectPlay and provided no safe DirectStream or Transcode URL",
                 )
             }
+            val videoCodecCopied = when (playMethod) {
+                JellyfinPlayMethod.DIRECT_STREAM -> true
+                JellyfinPlayMethod.TRANSCODE -> transcodeCopiesVideo
+                JellyfinPlayMethod.DIRECT_PLAY -> false
+            }
+            val confirmedVideoTranscode = playMethod == JellyfinPlayMethod.TRANSCODE && !transcodeCopiesVideo
             val externalSubs = ArrayList<JellyfinExternalSubtitle>()
             val mediaStreams = ArrayList<JellyfinMediaStream>()
             val streams = (source["MediaStreams"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
@@ -1664,6 +1754,8 @@ class JellyfinClient(
                 selectedAudioStreamIndex = selectedAudio,
                 selectedSubtitleStreamIndex = selectedSub,
                 mediaStreams = mediaStreams,
+                videoCodecCopied = videoCodecCopied,
+                confirmedVideoTranscode = confirmedVideoTranscode,
             )
         }
 
@@ -1958,6 +2050,12 @@ class JellyfinClient(
                 parentBackdropTag.isNotBlank() -> parentBackdropTargetId
                 else -> ""
             }
+            val primaryMediaSourceId = (obj["MediaSources"] as? JsonArray)
+                ?.asSequence()
+                ?.filterIsInstance<JsonObject>()
+                ?.map { it.str("Id") }
+                ?.firstOrNull { it.isNotBlank() }
+                .orEmpty()
             return JellyfinItem(
                 id = id,
                 name = name,
@@ -1991,6 +2089,7 @@ class JellyfinClient(
                     .takeIf(String::isNotBlank)
                     ?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
+                primaryMediaSourceId = primaryMediaSourceId,
             )
         }
 

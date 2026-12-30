@@ -2,6 +2,7 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.AutoDvrRuleEntity
@@ -11,6 +12,7 @@ import com.dialbird.app.data.mapping.EffectiveGuideIdResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.AutoDvrEvaluationResult
+import com.dialbird.app.recording.AutoDvrReconcileDecision
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
@@ -72,16 +74,15 @@ class DaemonAutoDvrEvaluator(
     private val parentalProvider: () -> ParentalControls = {
         ParentalControls((prefs as? WindowsPreferencesStore)?.openParentalStore(paths) ?: prefs)
     },
+    private val retimeFn: (suspend (AutoDvrReconcileDecision.Retime) -> Unit)? = null,
+    private val heldSourceIdsProvider: () -> Set<String> = { emptySet() },
+    private val scheduler: DesktopDvrScheduler? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     /** Runs one evaluation; null when DVR is disabled or there is nothing to evaluate. */
     suspend fun evaluateOnce(): AutoDvrEvaluationResult? {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return null
-        val recordingRules = loadDaemonRecordingRules(prefs, db)
-        val owner = recordingRules.owner ?: return null
-        val rules = recordingRules.rules
-        if (rules.isEmpty()) return null
         val channels = db.channelDao().getAllEnabledChannels()
         if (channels.isEmpty()) return null
 
@@ -90,35 +91,14 @@ class DaemonAutoDvrEvaluator(
         val allSourcesById = allSources.associateBy { it.id }
         val enabledSourcesById = allSources.filter { it.enabled }.associateBy { it.id }
         val channelPrefs = db.channelPrefDao().getAll().associateBy { it.channelId }
-        val maxSrcOff = enabledSourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L
-        val maxChOff = (channelPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L) +
-            (channels.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
-        val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
-        val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
 
-        val teamAliases = HashMap<String, List<String>>()
-        for (team in db.myTeamDao().getAll()) {
-            val aliases = runCatching { json.decodeFromString<List<String>>(team.aliasesJson) }.getOrDefault(emptyList())
-            val allNames = (listOf(team.displayName, team.shortName) + aliases)
-                .map { it.trim() }
-                .filter { it.length >= 2 }
-                .distinct()
-            if (allNames.isEmpty()) continue
-            for (key in listOf(team.displayName, team.shortName, team.teamKey)) {
-                val k = key.trim().lowercase(Locale.US)
-                if (k.isNotEmpty()) teamAliases[k] = allNames
-            }
-        }
-
-        val policy = ExternalProfilePolicy.load(
-            db,
-            owner.id,
-            parentalProvider(),
-        )
+        val recordingRules = loadDaemonRecordingRules(prefs, db)
+        val owner = recordingRules.owner
+        val policy = owner?.let { ExternalProfilePolicy.load(db, it.id, parentalProvider()) }
         val availableTvgIds = runCatching {
             db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L).toHashSet()
         }.getOrDefault(emptySet())
-        val blockedGuideIds: Set<String> = if (!policy.rules.restricted) {
+        val blockedGuideIds: Set<String> = if (policy == null || !policy.rules.restricted) {
             emptySet()
         } else {
             val allowedIds = HashSet<String>()
@@ -139,9 +119,44 @@ class DaemonAutoDvrEvaluator(
             channelPrefs = channelPrefs,
             availableTvgIds = availableTvgIds,
             sourceTypeById = enabledSourcesById.mapValues { it.value.sourceType },
-            parentRules = policy.rules,
+            parentRules = policy?.rules ?: com.dialbird.app.data.config.ParentRules(),
             blockedGuideIds = blockedGuideIds,
         )
+
+        // D07: Backfill scheduled recording ratings unconditionally, even when rules are empty or parental controls are locked.
+        AutoDvrRuleEvaluator.backfillScheduledRatingsInDb(
+            db = db,
+            channels = channels,
+            nowSec = nowSec,
+            channelPrefs = channelPrefs,
+            sourcesById = allSourcesById,
+            effectiveGuideIds = effectiveGuideIds,
+        )
+
+        if (owner == null || policy == null) return null
+        val rules = recordingRules.rules
+        if (rules.isEmpty()) return null
+
+        val maxSrcOff = enabledSourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L
+        val maxChOff = (channelPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L) +
+            (channels.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
+        val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
+        val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
+
+        val teamAliases = HashMap<String, List<String>>()
+        for (team in db.myTeamDao().getAll()) {
+            val aliases = runCatching { json.decodeFromString<List<String>>(team.aliasesJson) }.getOrDefault(emptyList())
+            val allNames = (listOf(team.displayName, team.shortName) + aliases)
+                .map { it.trim() }
+                .filter { it.length >= 2 }
+                .distinct()
+            if (allNames.isEmpty()) continue
+            for (key in listOf(team.displayName, team.shortName, team.teamKey)) {
+                val k = key.trim().lowercase(Locale.US)
+                if (k.isNotEmpty()) teamAliases[k] = allNames
+            }
+        }
+
         val (programs, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
             db = db,
             rules = rules,
@@ -155,6 +170,29 @@ class DaemonAutoDvrEvaluator(
             effectiveGuideIds = effectiveGuideIds,
         )
         runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
+
+        val effectiveRetimeFn: suspend (AutoDvrReconcileDecision.Retime) -> Unit = retimeFn ?: { retime ->
+            val updatedRows = db.recordingDao().updateScheduledWindow(
+                id = retime.recordingId,
+                startTimeMs = retime.newStartMs,
+                endTimeMs = retime.newEndMs,
+                title = retime.newTitle,
+                programUid = retime.programUid,
+            )
+            if (updatedRows == 1 && scheduler != null) {
+                val updatedRec = db.recordingDao().find(retime.recordingId)
+                if (updatedRec != null && updatedRec.status == Recording.SCHEDULED) {
+                    DvrSchedulePlanner.scheduleWindowTasks(
+                        scheduler = scheduler,
+                        recordings = listOf(updatedRec),
+                        allowLoopback = false,
+                        wakeToRun = true,
+                        deleteBeforeSchedule = true,
+                    )
+                }
+            }
+        }
+
         return AutoDvrRuleEvaluator.evaluateAndSchedule(
             guideDb = db,
             persistedRules = recordingRules.persistedRules,
@@ -169,12 +207,17 @@ class DaemonAutoDvrEvaluator(
                 policy.allowsChannelSnapshot(ch, channelPrefs[ch.channelId], allSourcesById[ch.sourceId]?.sourceType)
             },
             parentAllowsProgram = { _, prog ->
-                com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(prog.contentRating, policy.rules)
+                ParentalGate.allowsEpgProgramRating(prog.contentRating, policy.rules)
+            },
+            parentAllowsRating = { rating ->
+                ParentalGate.allowsEpgProgramRating(rating, policy.rules)
             },
             teamAliasesByQuery = teamAliases,
             winningSourceByChannelId = winningSourceByChannelId,
             scheduleWithTrimsFn = scheduleFn,
             effectiveGuideIds = effectiveGuideIds,
+            heldSourceIds = heldSourceIdsProvider(),
+            retimeFn = effectiveRetimeFn,
         )
     }
 

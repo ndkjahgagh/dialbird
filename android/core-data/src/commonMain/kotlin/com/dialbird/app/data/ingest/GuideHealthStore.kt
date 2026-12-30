@@ -23,6 +23,28 @@ enum class GuideHealthStatus {
 }
 
 @Serializable
+data class FeedGuideBaseline(
+    val acceptedDistinctStations: Int = 0,
+    val acceptedStationHours: Double = 0.0,
+    val acceptedProgramCount: Int = 0,
+    val acceptedFingerprint: String = "",
+    val lastAcceptedEpochMs: Long = 0L,
+    val mappingSignature: String = "",
+    val windowHours: Int = 0,
+    val heldCandidateStations: Int = 0,
+    val heldCandidateStationHours: Double = 0.0,
+    val heldCandidateProgramCount: Int = 0,
+    val heldCandidateFingerprint: String = "",
+    val heldCandidateValidator: String = "",
+    val heldCandidateBodyDigest: String = "",
+    val heldAtEpochMs: Long = 0L,
+    val heldFeedUrl: String = "",
+    val heldReason: String = "",
+) {
+    val isHeld: Boolean get() = heldAtEpochMs > 0L
+}
+
+@Serializable
 data class SourceGuideHealthEntry(
     val sourceId: String,
     val sourceName: String = "",
@@ -59,6 +81,14 @@ data class SourceGuideHealthEntry(
     val suggestedEpgOffsetMinutes: Int = 0,
     /** A9: Suggested EPG offset (minutes) dismissed by the user; suppressed until the suggestion changes. */
     val dismissedSuggestedEpgOffsetMinutes: Int = 0,
+    /** T01: Per-feed coverage baselines & held-contraction candidates keyed by `feedKey.toString()`. */
+    val feedBaselines: Map<String, FeedGuideBaseline> = emptyMap(),
+    /** T01: True when at least one XMLTV/inline feed for this source is currently held back due to severe contraction. */
+    val hasHeldGuideFeed: Boolean = false,
+    /** T01: Concise diagnostic summary of the held feed contraction for banner / settings presentation. */
+    val heldGuideSummary: String = "",
+    /** T01: One-shot user acceptance overrides (`feedKey.toString()` or `"*"` for all feeds on this source). */
+    val acceptedHeldFeedKeys: Set<String> = emptySet(),
 )
 
 data class GuideHealthSummary(
@@ -72,6 +102,8 @@ data class GuideHealthSummary(
     val hasPlaylistSyncError: Boolean = false,
     val shouldShowBanner: Boolean = false,
     val horizonFrozen: Boolean = false,
+    val hasHeldGuideFeed: Boolean = false,
+    val heldGuideSummary: String = "",
 )
 
 /**
@@ -199,14 +231,22 @@ object GuideHealthPolicy {
             val e = entriesBySourceId[src.id]
             val err = combinedSourceError(src)
             val lastOk = e?.lastGuideSuccessEpochSec?.takeIf { it > 0L } ?: src.lastSyncEpochSec.takeIf { src.lastSyncEpgCount > 0 && it > 0L } ?: 0L
-            err != null || (lastOk > 0L && nowEpochSec > lastOk && (nowEpochSec - lastOk) >= STALE_AGE_SEC)
+            err != null || e?.hasHeldGuideFeed == true || (lastOk > 0L && nowEpochSec > lastOk && (nowEpochSec - lastOk) >= STALE_AGE_SEC)
         }
 
-        if (failingOrStale.isNotEmpty() || (extraHasError.isNotEmpty() && totalMatchedKept == 0)) {
-            val names = (failingOrStale.map { it.name } + extraHasError.map { it.name }).distinct()
+        val heldEntries = relevantEntries.filter { it.hasHeldGuideFeed } +
+            extraEpgSources.mapNotNull { ex ->
+                if (!ex.enabled) null
+                else GuideHealthStore.extraEpgKey(ex.id)?.let { entriesBySourceId[it] }?.takeIf { it.hasHeldGuideFeed }
+            }
+        val anyHeldGuideFeed = heldEntries.isNotEmpty()
+        val heldGuideSummary = heldEntries.firstNotNullOfOrNull { it.heldGuideSummary.takeIf(String::isNotBlank) }.orEmpty()
+
+        if (failingOrStale.isNotEmpty() || anyHeldGuideFeed || (extraHasError.isNotEmpty() && totalMatchedKept == 0)) {
+            val names = (failingOrStale.map { it.name } + extraHasError.map { it.name } + heldEntries.mapNotNull { it.sourceName.takeIf(String::isNotBlank) }).distinct()
             val errorLines = buildList {
                 for (src in failingOrStale) {
-                    val err = combinedSourceError(src)
+                    val err = combinedSourceError(src) ?: entriesBySourceId[src.id]?.heldGuideSummary?.takeIf(String::isNotBlank)
                     if (err != null) add("${src.name}: $err")
                 }
                 for (extra in extraHasError) {
@@ -214,7 +254,8 @@ object GuideHealthPolicy {
                 }
             }
             val rawErrMsg = failingOrStale.firstNotNullOfOrNull(::combinedSourceError)
-                ?: extraHasError.firstOrNull()?.lastError.orEmpty()
+                ?: extraHasError.firstOrNull()?.lastError?.takeIf(String::isNotBlank)
+                ?: heldGuideSummary
             val formattedSummary = if (enabledSources.size == 1 && extraHasError.isEmpty()) {
                 rawErrMsg
             } else {
@@ -236,6 +277,8 @@ object GuideHealthPolicy {
                 sourceErrorLines = errorLines,
                 hasPlaylistSyncError = hasPlaylistErr,
                 shouldShowBanner = true,
+                hasHeldGuideFeed = anyHeldGuideFeed,
+                heldGuideSummary = heldGuideSummary,
             )
         }
 
@@ -561,6 +604,208 @@ class GuideHealthStore(
         }
     }
 
+    fun getFeedBaseline(sourceId: String, feedKey: String): FeedGuideBaseline? {
+        if (sourceId.isBlank() || feedKey.isBlank()) return null
+        return synchronized(lock) {
+            ensureLoadedLocked()
+            entries[sourceId]?.feedBaselines?.get(feedKey)
+        }
+    }
+
+    fun recordFeedBaselineAccepted(
+        sourceId: String,
+        sourceName: String = "",
+        feedKey: String,
+        distinctStations: Int,
+        stationHours: Double,
+        programCount: Int,
+        fingerprint: String,
+        mappingSignature: String = "",
+        windowHours: Int = 0,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank() || feedKey.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            val nextBaselines = LinkedHashMap<String, FeedGuideBaseline>(prev.feedBaselines)
+            nextBaselines[feedKey] = FeedGuideBaseline(
+                acceptedDistinctStations = distinctStations.coerceAtLeast(0),
+                acceptedStationHours = stationHours.coerceAtLeast(0.0),
+                acceptedProgramCount = programCount.coerceAtLeast(0),
+                acceptedFingerprint = fingerprint,
+                lastAcceptedEpochMs = nowMs,
+                mappingSignature = mappingSignature,
+                windowHours = windowHours.coerceAtLeast(0),
+            )
+            trimBaselinesLocked(nextBaselines)
+            val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
+            val nextAcceptedOverrides = prev.acceptedHeldFeedKeys - setOf(feedKey, "*")
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                feedBaselines = nextBaselines,
+                hasHeldGuideFeed = hasHeld,
+                heldGuideSummary = heldSummary,
+                acceptedHeldFeedKeys = nextAcceptedOverrides,
+                updatedAtMs = maxOf(prev.updatedAtMs, nowMs),
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    fun recordFeedHeld(
+        sourceId: String,
+        sourceName: String = "",
+        feedKey: String,
+        prevAcceptedStations: Int,
+        prevAcceptedStationHours: Double,
+        prevAcceptedProgramCount: Int,
+        prevMappingSignature: String = "",
+        prevWindowHours: Int = 0,
+        candidateStations: Int,
+        candidateStationHours: Double,
+        candidateProgramCount: Int,
+        candidateFingerprint: String,
+        candidateValidator: String,
+        candidateBodyDigest: String,
+        feedUrl: String,
+        reason: String,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank() || feedKey.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            val existing = prev.feedBaselines[feedKey]
+            val sameCandidate = existing != null &&
+                existing.isHeld &&
+                existing.heldCandidateFingerprint == candidateFingerprint &&
+                existing.heldCandidateValidator == candidateValidator &&
+                existing.heldCandidateBodyDigest == candidateBodyDigest
+            val effectiveHeldAt = if (sameCandidate) existing!!.heldAtEpochMs else nowMs
+            val acceptedStations = existing?.acceptedDistinctStations?.takeIf { it > 0 } ?: prevAcceptedStations.coerceAtLeast(0)
+            val acceptedHours = existing?.acceptedStationHours?.takeIf { it > 0.0 } ?: prevAcceptedStationHours.coerceAtLeast(0.0)
+            val acceptedPrograms = existing?.acceptedProgramCount?.takeIf { it > 0 } ?: prevAcceptedProgramCount.coerceAtLeast(0)
+            val acceptedSig = existing?.mappingSignature?.takeIf { it.isNotBlank() } ?: prevMappingSignature
+            val acceptedWinHours = existing?.windowHours?.takeIf { it > 0 } ?: prevWindowHours.coerceAtLeast(0)
+            val nextBaselines = LinkedHashMap<String, FeedGuideBaseline>(prev.feedBaselines)
+            nextBaselines[feedKey] = FeedGuideBaseline(
+                acceptedDistinctStations = acceptedStations,
+                acceptedStationHours = acceptedHours,
+                acceptedProgramCount = acceptedPrograms,
+                acceptedFingerprint = existing?.acceptedFingerprint.orEmpty(),
+                lastAcceptedEpochMs = existing?.lastAcceptedEpochMs ?: 0L,
+                mappingSignature = acceptedSig,
+                windowHours = acceptedWinHours,
+                heldCandidateStations = candidateStations.coerceAtLeast(0),
+                heldCandidateStationHours = candidateStationHours.coerceAtLeast(0.0),
+                heldCandidateProgramCount = candidateProgramCount.coerceAtLeast(0),
+                heldCandidateFingerprint = candidateFingerprint,
+                heldCandidateValidator = candidateValidator,
+                heldCandidateBodyDigest = candidateBodyDigest,
+                heldAtEpochMs = effectiveHeldAt,
+                heldFeedUrl = feedUrl,
+                heldReason = reason,
+            )
+            trimBaselinesLocked(nextBaselines)
+            val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                feedBaselines = nextBaselines,
+                hasHeldGuideFeed = hasHeld,
+                heldGuideSummary = heldSummary,
+                updatedAtMs = maxOf(prev.updatedAtMs, nowMs),
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    /** T01: Clear stored coverage baselines & held state when group filters, mapping, or EPG URLs change. */
+    fun resetBaselinesForSource(sourceId: String) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            var changed = false
+            val extraKey = if (!sourceId.startsWith(EXTRA_EPG_KEY_PREFIX)) extraEpgKey(sourceId) else null
+            val targetKeys = buildList {
+                if (sourceId in entries || extraKey == null || extraKey !in entries) {
+                    add(sourceId)
+                }
+                if (extraKey != null && extraKey in entries) {
+                    add(extraKey)
+                }
+            }
+            for (key in targetKeys) {
+                val prev = entries[key] ?: continue
+                if (prev.feedBaselines.isNotEmpty() || prev.hasHeldGuideFeed ||
+                    prev.heldGuideSummary.isNotEmpty() || prev.acceptedHeldFeedKeys.isNotEmpty()
+                ) {
+                    entries[key] = prev.copy(
+                        feedBaselines = emptyMap(),
+                        hasHeldGuideFeed = false,
+                        heldGuideSummary = "",
+                        acceptedHeldFeedKeys = emptySet(),
+                    )
+                    changed = true
+                }
+            }
+            if (changed) persistLocked()
+        }
+    }
+
+    /** T01: Record a one-shot explicit user confirmation to accept a held reduced guide feed on the next sync. */
+    fun markFeedAcceptedByUser(sourceId: String, feedKey: String = "*") {
+        if (sourceId.isBlank()) return
+        val normalizedFeedKey = feedKey.trim().ifBlank { "*" }
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val extraKey = if (!sourceId.startsWith(EXTRA_EPG_KEY_PREFIX)) extraEpgKey(sourceId) else null
+            val targetKeys = buildList {
+                if (sourceId in entries || extraKey == null || extraKey !in entries) {
+                    add(sourceId)
+                }
+                if (extraKey != null && extraKey in entries) {
+                    add(extraKey)
+                }
+            }
+            for (key in targetKeys) {
+                val prev = entries[key] ?: SourceGuideHealthEntry(sourceId = key)
+                entries[key] = prev.copy(acceptedHeldFeedKeys = prev.acceptedHeldFeedKeys + normalizedFeedKey)
+            }
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    fun isFeedAcceptedByUser(sourceId: String, feedKey: String): Boolean {
+        if (sourceId.isBlank()) return false
+        return synchronized(lock) {
+            ensureLoadedLocked()
+            val overrides = entries[sourceId]?.acceptedHeldFeedKeys ?: return@synchronized false
+            "*" in overrides || (feedKey.isNotBlank() && feedKey in overrides)
+        }
+    }
+
+    private fun summarizeHeldBaselines(baselines: Map<String, FeedGuideBaseline>): Pair<Boolean, String> {
+        val held = baselines.values.firstOrNull { it.isHeld } ?: return false to ""
+        val summary = held.heldReason.ifBlank {
+            "Held guide contraction (${held.heldCandidateStations}/${held.acceptedDistinctStations} stations)"
+        }
+        return true to summary
+    }
+
+    private fun trimBaselinesLocked(baselines: LinkedHashMap<String, FeedGuideBaseline>) {
+        while (baselines.size > MAX_FEED_BASELINES_PER_SOURCE) {
+            val oldestKey = baselines.entries
+                .minByOrNull { maxOf(it.value.lastAcceptedEpochMs, it.value.heldAtEpochMs) }
+                ?.key
+                ?: break
+            baselines.remove(oldestKey)
+        }
+    }
+
     fun removeSource(sourceId: String) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
@@ -623,7 +868,8 @@ class GuideHealthStore(
         const val FILE_NAME = "guide_health_v1.json"
         const val EXTRA_EPG_KEY_PREFIX = "extra:"
         private const val MAX_ENTRIES = 128
-        private const val MAX_DISK_BYTES = 128L * 1024L
+        private const val MAX_FEED_BASELINES_PER_SOURCE = 16
+        private const val MAX_DISK_BYTES = 256L * 1024L
 
         fun extraEpgKey(extraEpgId: String): String? =
             extraEpgId.trim().takeIf { it.isNotEmpty() }?.let { "$EXTRA_EPG_KEY_PREFIX$it" }

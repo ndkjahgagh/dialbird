@@ -45,6 +45,91 @@ internal data class PendingCastVolume(val target: Double, val sentAtMs: Long) {
 }
 
 /**
+ * U03: Session- and receiver-media-bound identity for pending relative Cast seeks.
+ * Any Cast session disconnect/change or receiver media/queue item change immediately invalidates
+ * an in-flight relative seek accumulator.
+ */
+internal data class CastMediaIdentity(
+    val sessionId: String,
+    val mediaItemId: Int,
+    val contentId: String,
+    val loadGeneration: Long,
+)
+
+internal data class PendingCastRelativeSeek(
+    val identity: CastMediaIdentity,
+    val targetPositionMs: Long,
+    val updatedAtMs: Long,
+)
+
+internal class CastRelativeSeekTracker(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+) {
+    @Volatile
+    private var pending: PendingCastRelativeSeek? = null
+
+    fun currentPending(): PendingCastRelativeSeek? = pending
+
+    fun clear() {
+        pending = null
+    }
+
+    fun onIdentityChanged(currentIdentity: CastMediaIdentity?) {
+        val cur = pending ?: return
+        if (currentIdentity == null || cur.identity != currentIdentity) {
+            pending = null
+        }
+    }
+
+    fun onReceiverProgress(
+        identity: CastMediaIdentity?,
+        reportedPositionMs: Long,
+        toleranceMs: Long = SETTLE_TOLERANCE_MS,
+    ) {
+        val cur = pending ?: return
+        if (identity == null || cur.identity != identity) {
+            pending = null
+            return
+        }
+        if (abs(cur.targetPositionMs - reportedPositionMs) <= toleranceMs) {
+            pending = null
+        }
+    }
+
+    fun computeNextTarget(
+        identity: CastMediaIdentity?,
+        isLive: Boolean,
+        allowsSeeking: Boolean,
+        receiverPositionMs: Long,
+        receiverDurationMs: Long,
+        deltaMs: Long,
+        nowMs: Long,
+    ): Long? {
+        if (identity == null || isLive || !allowsSeeking || receiverDurationMs <= 0L) {
+            pending = null
+            return null
+        }
+        val existing = pending?.takeIf {
+            it.identity == identity && (nowMs - it.updatedAtMs) in 0L until ttlMs
+        }
+        val basePosMs = (existing?.targetPositionMs ?: receiverPositionMs).coerceIn(0L, receiverDurationMs)
+        val safeDelta = deltaMs.coerceIn(-receiverDurationMs, receiverDurationMs)
+        val target = (basePosMs + safeDelta).coerceIn(0L, receiverDurationMs)
+        pending = PendingCastRelativeSeek(
+            identity = identity,
+            targetPositionMs = target,
+            updatedAtMs = nowMs,
+        )
+        return target
+    }
+
+    companion object {
+        internal const val DEFAULT_TTL_MS = 2_000L
+        internal const val SETTLE_TOLERANCE_MS = 1_500L
+    }
+}
+
+/**
  * Manages the Google Cast SDK lifecycle strictly on handheld phones/tablets with working GMS.
  * Never initializes [CastContext] or `MediaRouter` on Android TV / Google TV / Fire TV devices.
  */
@@ -75,6 +160,7 @@ class DialbirdCastController(
     private var activeSession: CastSession? = null
     private var observedClient: RemoteMediaClient? = null
     private var pendingVolume: PendingCastVolume? = null
+    private val relativeSeekTracker = CastRelativeSeekTracker()
     private var lastLoadedHadCustomHeaders: Boolean = false
     private var lastReportedPlayerState: Int = MediaStatus.PLAYER_STATE_UNKNOWN
     private var expectingLoadStart: Boolean = false
@@ -100,8 +186,10 @@ class DialbirdCastController(
 
         val progress = RemoteMediaClient.ProgressListener { progressMs, durationMs ->
             if (current && matchesCurrentLoad(observedClient?.mediaInfo)) {
+                val safePos = progressMs.coerceAtLeast(0L)
+                relativeSeekTracker.onReceiverProgress(currentMediaIdentity(), safePos)
                 _progress.value = CastPlaybackProgress(
-                    positionMs = progressMs.coerceAtLeast(0L),
+                    positionMs = safePos,
                     durationMs = durationMs.coerceAtLeast(0L),
                 )
             }
@@ -127,6 +215,7 @@ class DialbirdCastController(
         override fun onMediaError(error: MediaError) {
             if (!current || stoppedUntilNextLoad || errorReportedForCurrentLoad) return
             if (expectingLoadStart && !matchesCurrentLoad(observedClient?.mediaInfo)) return
+            relativeSeekTracker.clear()
             errorReportedForCurrentLoad = true
             expectingLoadStart = false
             val reason = classifyMediaError(error.detailedErrorCode)
@@ -188,6 +277,21 @@ class DialbirdCastController(
     fun currentDeviceId(): String? =
         runCatching { activeSession?.castDevice?.deviceId }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
+    private fun currentMediaIdentity(client: RemoteMediaClient? = observedClient): CastMediaIdentity? {
+        val sessionId = currentSessionId() ?: return null
+        val status = client?.mediaStatus ?: return null
+        val info = status.mediaInfo ?: return null
+        val contentId = info.contentUrl?.takeIf { it.isNotBlank() }
+            ?: info.contentId.takeIf { it.isNotBlank() }
+            ?: return null
+        return CastMediaIdentity(
+            sessionId = sessionId,
+            mediaItemId = status.currentItemId,
+            contentId = contentId,
+            loadGeneration = loadGeneration,
+        )
+    }
+
     private fun matchesCurrentLoad(info: MediaInfo?): Boolean {
         if (stoppedUntilNextLoad) return false
         val expected = expectedLoadRef ?: return true
@@ -241,6 +345,11 @@ class DialbirdCastController(
         if (!preservePendingStart) {
             _progress.value = selectStatusProgress(_progress.value, reportedProgress, wasActive && playerState == MediaStatus.PLAYER_STATE_IDLE)
         }
+        val activeIdentity = if (canSeekNow && !streamIsLive) currentMediaIdentity(client) else null
+        relativeSeekTracker.onIdentityChanged(activeIdentity)
+        if (activeIdentity != null) {
+            relativeSeekTracker.onReceiverProgress(activeIdentity, reportedProgress.positionMs)
+        }
         lastReportedPlayerState = playerState
 
         val isTransientStopBeforeLoad = expectingLoadStart &&
@@ -282,6 +391,7 @@ class DialbirdCastController(
         }
 
         if (playerState == MediaStatus.PLAYER_STATE_IDLE) {
+            relativeSeekTracker.clear()
             when (idleReason) {
                 MediaStatus.IDLE_REASON_FINISHED -> {
                     if (!expectingLoadStart) {
@@ -423,6 +533,7 @@ class DialbirdCastController(
 
         override fun onSessionSuspended(session: CastSession, reason: Int) {
             if (released || activeSession !== session) return
+            relativeSeekTracker.clear()
             _state.update { it.copy(connectionState = CastConnectionState.CONNECTING, canSeek = false) }
         }
     }
@@ -583,6 +694,7 @@ class DialbirdCastController(
 
     private fun detachObservedClient() {
         pendingVolume = null
+        relativeSeekTracker.clear()
         val previous = mediaObserver
         mediaObserver = MediaObserver()
         observedClient?.let { client ->
@@ -647,6 +759,7 @@ class DialbirdCastController(
             client.addProgressListener(mediaObserver.progress, 1_000L)
         }
         val gen = ++loadGeneration
+        relativeSeekTracker.clear()
         stoppedUntilNextLoad = false
         expectedLoadRef = payload.targetRef?.takeIf { it.loadNonce.isNotEmpty() && it.contentHash.isNotEmpty() }
         lastLoadedHadCustomHeaders = payload.hasCustomHeaders
@@ -759,25 +872,60 @@ class DialbirdCastController(
     }
 
     fun seekRelative(deltaMs: Long) {
-        if (observedClient == null) return
-        val cur = _progress.value
-        val dur = cur.durationMs
-        if (dur <= 0L || !_state.value.allowsCastSeeking) return
-        val safeDelta = deltaMs.coerceIn(-dur, dur)
-        val target = (cur.positionMs.coerceIn(0L, dur) + safeDelta).coerceIn(0L, dur)
-        seekTo(target)
+        val client = observedClient ?: run {
+            relativeSeekTracker.clear()
+            return
+        }
+        val uiState = _state.value
+        val status = client.mediaStatus
+        val info = status?.mediaInfo
+        val streamIsLive = info?.streamType == MediaInfo.STREAM_TYPE_LIVE || uiState.isLive
+        val receiverDurationMs = info?.streamDuration?.takeIf { it > 0L } ?: _progress.value.durationMs
+        val supportsSeek = status?.isMediaCommandSupported(MediaStatus.COMMAND_SEEK) == true
+        val allowsSeeking = uiState.allowsCastSeeking && supportsSeek && !streamIsLive && receiverDurationMs > 0L
+        val identity = currentMediaIdentity(client)
+        val receiverPosMs = runCatching { client.approximateStreamPosition }
+            .getOrDefault(_progress.value.positionMs)
+            .coerceAtLeast(0L)
+        val target = relativeSeekTracker.computeNextTarget(
+            identity = identity,
+            isLive = streamIsLive,
+            allowsSeeking = allowsSeeking,
+            receiverPositionMs = receiverPosMs,
+            receiverDurationMs = receiverDurationMs,
+            deltaMs = deltaMs,
+            nowMs = monotonicElapsedMs(),
+        ) ?: return
+        if (currentMediaIdentity(client) != identity) {
+            relativeSeekTracker.clear()
+            return
+        }
+        seekTo(target, clearPendingRelative = false)
     }
 
-    fun seekTo(positionMs: Long) {
-        val client = observedClient ?: return
-        val dur = _progress.value.durationMs
-        if (dur <= 0L || !_state.value.allowsCastSeeking) return
+    fun seekTo(positionMs: Long) = seekTo(positionMs, clearPendingRelative = true)
+
+    private fun seekTo(positionMs: Long, clearPendingRelative: Boolean) {
+        val client = observedClient ?: run {
+            relativeSeekTracker.clear()
+            return
+        }
+        if (clearPendingRelative) {
+            relativeSeekTracker.clear()
+        }
+        val info = client.mediaStatus?.mediaInfo
+        val streamIsLive = info?.streamType == MediaInfo.STREAM_TYPE_LIVE || _state.value.isLive
+        val dur = info?.streamDuration?.takeIf { it > 0L } ?: _progress.value.durationMs
+        if (streamIsLive || dur <= 0L || !_state.value.allowsCastSeeking) {
+            relativeSeekTracker.clear()
+            return
+        }
         val clamped = positionMs.coerceIn(0L, dur)
         val opts = MediaSeekOptions.Builder()
             .setPosition(clamped)
             .build()
         // Progress callbacks, including failed or clamped seeks, remain authoritative.
-        runCatching { client.seek(opts) }
+        runCatching { client.seek(opts) }.onFailure { relativeSeekTracker.clear() }
     }
 
     fun setVolume(volume: Double) {
@@ -807,6 +955,7 @@ class DialbirdCastController(
 
     fun stopRemoteMedia() {
         loadGeneration++
+        relativeSeekTracker.clear()
         stoppedUntilNextLoad = true
         runCatching { observedClient?.stop() }
         expectedLoadRef = null

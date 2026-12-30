@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
@@ -15,6 +16,7 @@ import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import kotlinx.coroutines.CancellationException
@@ -110,6 +112,16 @@ data class CompanionScheduleRequest(
 )
 
 @Serializable
+data class CompanionSegmentDto(
+    val segmentId: String,
+    val partIndex: Int,
+    val storage: String,
+    val availability: String,
+    val fileName: String = "",
+    val sizeBytes: Long = 0L,
+)
+
+@Serializable
 data class CompanionRecordingDto(
     val id: String,
     val channelId: String,
@@ -135,6 +147,10 @@ data class CompanionRecordingDto(
     val partCount: Int = 1,
     val adMarkersJson: String? = null,
     val contentRating: String = "",
+    /** D04: Immutable segment descriptors preserving segment IDs and indexes across NAS outages. */
+    val segments: List<CompanionSegmentDto> = emptyList(),
+    /** D04: Deterministic manifest revision covering segment order and availability state. */
+    val manifestRevision: String = "",
 )
 
 @Serializable
@@ -192,6 +208,10 @@ class LanDvrCompanionServer(
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
     private val dbOverride: DialbirdDatabase? = null,
+    private val smbSizeResultProbe: (SmbDvrConfig, String) -> SmbSizeResult = { cfg, rel ->
+        SmbRecordingStorage.recordingSizeResult(cfg, rel)
+    },
+    private val smbReadSessionOpener: ((SmbDvrConfig, String) -> CompanionSmbReadSession)? = null,
 ) : Closeable {
 
     private val desktopPaths = DesktopPlatformPaths.detect(paths.rootDir, osOverride = detectDesktopOs())
@@ -291,6 +311,9 @@ class LanDvrCompanionServer(
         serverFingerprintProvider = { fingerprint },
     )
 
+    /** D04: Unified leading-NAS probe cache shared between schedule/manifest and stream handlers. */
+    private val sharedNasLeadCache = java.util.concurrent.ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry>()
+
     private val streamHandler = CompanionStreamHandler(
         paths = paths,
         prefs = prefs,
@@ -299,6 +322,10 @@ class LanDvrCompanionServer(
         allowLoopback = allowLoopback,
         getDatabase = ::getDatabase,
         canAccessRecording = ::canAccessRecording,
+        nowMsProvider = nowMsProvider,
+        nasLeadCache = sharedNasLeadCache,
+        smbSizeResultProbe = smbSizeResultProbe,
+        smbReadSessionOpener = smbReadSessionOpener ?: CompanionStreamHandler.defaultSmbReadSessionOpener(),
     )
 
     private val scheduleHandler = CompanionScheduleHandler(
@@ -316,6 +343,8 @@ class LanDvrCompanionServer(
         canAccessRecording = ::canAccessRecording,
         outOfProcessRecordingLauncher = outOfProcessRecordingLauncher,
         dueStartGraceMs = dueStartGraceMs,
+        smbSizeResultProbe = smbSizeResultProbe,
+        sharedNasLeadCache = sharedNasLeadCache,
         onRecordingMutated = streamHandler::invalidateNasLeadCache,
     )
 

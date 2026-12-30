@@ -6,6 +6,7 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -530,7 +531,7 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             slotFallbackPrepGenOffset[slotId] = priorPrepGen + 1L
             activeSlotEngines[slotId] = DualEngineRoutingPolicy.EngineTarget.LIBMPV
             val pos = if (!cfg.isLive && media3.hasSlot(slotId)) {
-                media3.acquireSlot(slotId).currentPositionMs()?.takeIf { it > 0L }
+                media3.acquireSlot(slotId).confirmedPositionMs()?.takeIf { it > 0L }
             } else {
                 null
             }
@@ -674,6 +675,11 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         override fun onSeekableChanged(slotId: Int, isSeekable: Boolean) {
             if (!isOwnerForSlot(slotId)) return
             listeners.forEach { it.onSeekableChanged(slotId, isSeekable) }
+        }
+
+        override fun onSeekCompleted(slotId: Int, confirmedPositionMs: Long) {
+            if (!ownsOutput(slotId)) return
+            listeners.forEach { it.onSeekCompleted(slotId, confirmedPositionMs) }
         }
 
         override fun onExternalPlaybackCommand(slotId: Int, wantPlay: Boolean) {
@@ -845,6 +851,9 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = child().snapshotDiagnostics()
         override fun currentPositionMs(): Long? = child().currentPositionMs()
+        override fun confirmedPositionMs(): Long? = child().confirmedPositionMs()
+        override fun pendingSeekPositionMs(): Long? = child().pendingSeekPositionMs()
+        override fun seekableRangeMs(): SeekableRangeMs? = child().seekableRangeMs()
         override fun durationMs(): Long? = child().durationMs()
         override fun bufferedPositionMs(): Long = child().bufferedPositionMs()
         override fun currentLiveOffsetMs(): Long? = child().currentLiveOffsetMs()

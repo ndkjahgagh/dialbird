@@ -1,5 +1,6 @@
 package com.dialbird.app.vod
 
+import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.JellyfinSecretStore
 import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexSecretStore
@@ -28,6 +29,8 @@ import com.dialbird.app.plex.toOfflineSidecarSubtitles
 import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaVersion
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
@@ -88,6 +91,8 @@ class VodDownloadManager(
         usableSpaceBytesProvider = usableSpaceBytesProvider,
         freeSpaceReserveBytes = freeSpaceReserveBytes,
     )
+    private val pendingPosterHeadersLock = SynchronizedObject()
+    private val pendingPosterHeaders = BoundedLruCache<String, Map<String, String>>(16, 64)
 
     private fun transferKey(cleanId: String): String = "${downloadsDir.normalized()}|$cleanId"
 
@@ -192,21 +197,31 @@ class VodDownloadManager(
                 if (reusableExistingPath != null && reusableExistingPath != desiredTargetPath) {
                     runCatching { fileSystem.delete(partPathFor(reusableExistingPath), mustExist = false) }
                     runCatching { fileSystem.delete(checkpointPathFor(reusableExistingPath), mustExist = false) }
+                    if (existing != null) {
+                        OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(existing, normalizedDir, fileSystem)
+                    }
                 }
                 desiredTargetPath
             }
             val partPath = partPathFor(targetPath)
             val partSize = if (fileSystem.exists(partPath)) (fileSystem.metadata(partPath).size ?: 0L) else 0L
-            val safePoster = if (isPathInsideDir(posterUrl, normalizedDir)) {
-                posterUrl.trim()
-            } else {
-                StreamUrlResolver.sanitizePublicLogoUrl(stripAuthFromUrl(posterUrl))
-            }
             val trimmedStreamRef = streamRef.trim()
             val strippedStreamRef = if (StreamFieldCipher.isSealed(trimmedStreamRef)) {
                 trimmedStreamRef
             } else {
                 stripAuthFromUrl(trimmedStreamRef)
+            }
+            val strippedPoster = stripAuthFromUrl(posterUrl)
+            val safePoster = if (isPathInsideDir(posterUrl, normalizedDir)) {
+                posterUrl.trim()
+            } else if ((sourceId == "jellyfin" || sourceId == "plex") &&
+                strippedPoster.isNotEmpty() &&
+                StreamUrlResolver.isSafeHttpUrl(strippedPoster) &&
+                isStrictSameOrigin(strippedPoster, strippedStreamRef)
+            ) {
+                strippedPoster
+            } else {
+                StreamUrlResolver.sanitizePublicLogoUrl(strippedPoster)
             }
             val storageKey = secretProvider?.getSecrets(sourceId)?.streamStorageKey?.trim().orEmpty()
             val safeStreamRef = if (strippedStreamRef.isNotEmpty() &&
@@ -343,6 +358,10 @@ class VodDownloadManager(
         streamRefOverride: String = "",
         containerExt: String = "mp4",
         posterUrl: String = "",
+        subtitleSidecarsJson: String = "[]",
+        markersJson: String = "[]",
+        jellyfinServerId: String = "",
+        posterHeaders: Map<String, String> = emptyMap(),
     ): VodDownloadEntity {
         val isEpisode = item.seriesId.isNotBlank() || item.type.equals("Episode", ignoreCase = true)
         val itemKind = if (isEpisode) "jellyfin_episode" else "jellyfin_movie"
@@ -359,14 +378,16 @@ class VodDownloadManager(
         }
         val safeStreamRef = stripAuthFromUrl(rawRef)
         val safePoster = stripAuthFromUrl(posterUrl)
+        val safeSidecarsJson = sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
         val metadataEnvelope = OfflineDownloadMetadataCodec.encode(
-            markersJsonOrEmpty = "[]",
+            markersJsonOrEmpty = markersJson.ifBlank { "[]" },
             contentRating = item.officialRating,
             ratingKnown = true,
             serverIdentity = OfflineDownloadMetadataCodec.canonicalizeServerUrl(serverUrl),
             userIdentity = userId.trim(),
+            jellyfinServerId = jellyfinServerId.trim(),
         )
-        return enqueue(
+        val enqueued = enqueue(
             downloadId = downloadId,
             profileId = profileId,
             sourceId = "jellyfin",
@@ -380,8 +401,15 @@ class VodDownloadManager(
             posterUrl = safePoster,
             streamRef = safeStreamRef,
             containerExt = containerExt.ifBlank { "mp4" },
+            subtitleSidecarsJson = safeSidecarsJson,
             markersJson = metadataEnvelope,
         )
+        if (posterHeaders.isNotEmpty()) {
+            synchronized(pendingPosterHeadersLock) {
+                pendingPosterHeaders[enqueued.downloadId] = posterHeaders.toMap()
+            }
+        }
+        return enqueued
     }
 
     fun rebaseEntry(entry: VodDownloadEntity): Pair<VodDownloadEntity, Path?> =
@@ -434,8 +462,13 @@ class VodDownloadManager(
                     freshEntry
                 }
                 val secrets = secretProvider?.getSecrets(freshEntry.sourceId) ?: SourceSecrets()
-                val preExtraTokens = collectPreResolutionSensitiveTokens(freshEntry, request, posterHeaders)
-                transferEngine.executeClaimedDownload(
+                val effectivePosterHeaders = if (posterHeaders.isNotEmpty()) {
+                    posterHeaders
+                } else {
+                    synchronized(pendingPosterHeadersLock) { pendingPosterHeaders[cleanId] }.orEmpty()
+                }
+                val preExtraTokens = collectPreResolutionSensitiveTokens(freshEntry, request, effectivePosterHeaders)
+                val result = transferEngine.executeClaimedDownload(
                     cleanId = cleanId,
                     transferKey = key,
                     entry = transferEntry,
@@ -450,9 +483,15 @@ class VodDownloadManager(
                     wifiOnly = wifiOnly,
                     maxStorageBytes = maxStorageBytes,
                     posterDownloadUrl = posterDownloadUrl,
-                    posterHeaders = posterHeaders,
+                    posterHeaders = effectivePosterHeaders,
                     posterAllowPrivateLan = posterAllowPrivateLan,
                 )
+                if (result.status == VodDownloadEntity.STATUS_COMPLETED ||
+                    result.status == VodDownloadEntity.STATUS_CANCELLED
+                ) {
+                    synchronized(pendingPosterHeadersLock) { pendingPosterHeaders.remove(cleanId) }
+                }
+                result
             }
         }
     }
@@ -585,10 +624,11 @@ class VodDownloadManager(
             }
             val normalizedDir = downloadsDir.normalized()
             return ConcurrentDownloadCoordinator.withClaim(key) {
+                synchronized(pendingPosterHeadersLock) { pendingPosterHeaders.remove(cleanId) }
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
                     if (!deleteMediaFiles(entry, normalizedDir, fileSystem)) return@withClaim false
-                    deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
+                    OfflineSidecarFetcher.deleteLocalSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     if (deleteRecord) {
                         dao.deleteById(cleanId)
                     } else {

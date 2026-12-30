@@ -12,6 +12,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
@@ -49,6 +50,7 @@ import com.dialbird.app.player.IptvPlayerPool.Companion.queryPrimaryDisplayMaxSi
 import com.dialbird.app.player.IptvPlayerPool.Companion.resolvePrePlaybackSmbFallback
 import com.dialbird.app.player.IptvPlayerPool.Companion.snapStandardRefreshRate
 import com.dialbird.app.player.IptvPlayerPool.ManagedSlot
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.recording.PlexSmbMedia3DataSource
 import com.dialbird.app.recording.PlexSmbProbeResult
 import com.dialbird.app.recording.PlexSmbProber
@@ -144,16 +146,31 @@ internal fun IptvPlayerPool.ext_revokeSmbLoopbackUrl(proxyUrl: String?) {
 internal fun IptvPlayerPool.ext_seekCoalesced(slotIndex: Int, positionMs: Long) {
     val slot = slots[slotIndex] ?: return
     if (slot.released) return
+    if (!IptvPlayerPool.isSeekAllowedForMedia3State(slot.player.playbackState, slot.player.mediaItemCount)) {
+        return
+    }
     val safePos = positionMs.coerceAtLeast(0L)
+    val nowMs = SystemClock.elapsedRealtime()
+    val seekGen = slot.prepGen
+    if (slot.pendingSeekPositionMs == null || slot.pendingSeekGen != seekGen) {
+        slot.confirmedPositionMs = slot.player.currentPosition.coerceAtLeast(0L)
+        slot.confirmedPositionGen = seekGen
+    }
+    val seekSeq = ++slot.nextSeekSeq
+    slot.pendingSeekGen = seekGen
+    slot.pendingSeekSeq = seekSeq
+    slot.pendingSeekPositionMs = safePos
+    slot.pendingSeekRequestedAtMs = nowMs
     if (slot.isLiveStream) {
+        slot.dispatchedSeekSeq = seekSeq
         slot.player.seekTo(safePos)
         return
     }
-    val nowMs = SystemClock.elapsedRealtime()
     when (val plan = slot.seekCoalescer.enqueueSeek(safePos, nowMs)) {
         is SeekCoalescer.Plan.Immediate -> {
             slot.pendingSeekRunnable?.let { mainHandler.removeCallbacks(it) }
             slot.pendingSeekRunnable = null
+            slot.dispatchedSeekSeq = seekSeq
             slot.player.seekTo(plan.positionMs)
         }
         is SeekCoalescer.Plan.Deferred -> {
@@ -162,9 +179,15 @@ internal fun IptvPlayerPool.ext_seekCoalesced(slotIndex: Int, positionMs: Long) 
             slot.pendingSeekRunnable?.let { mainHandler.removeCallbacks(it) }
             val runSeek = Runnable {
                 slot.pendingSeekRunnable = null
-                if (slots[slotIndex] !== slot || slot.released) return@Runnable
+                if (slots[slotIndex] !== slot || slot.released || slot.prepGen != seekGen) return@Runnable
                 val finalPos = slot.seekCoalescer.consumePending(SystemClock.elapsedRealtime())
                 if (finalPos != null) {
+                    if (!IptvPlayerPool.isSeekAllowedForMedia3State(slot.player.playbackState, slot.player.mediaItemCount)) {
+                        slot.pendingSeekPositionMs = null
+                        return@Runnable
+                    }
+                    slot.pendingSeekPositionMs = finalPos
+                    slot.dispatchedSeekSeq = slot.pendingSeekSeq
                     slot.player.seekTo(finalPos)
                 }
                 val disableScrub = Runnable {
@@ -349,6 +372,13 @@ internal fun IptvPlayerPool.ext_playStream(
     slot.fallbackHttpUrl = effectiveFallbackHttpUrl
     slot.lastStartPositionMs = startPositionMs
     slot.lastPositionMs = startPositionMs
+    slot.confirmedPositionMs = 0L
+    slot.confirmedPositionGen = slot.prepGen
+    slot.pendingSeekPositionMs = null
+    slot.pendingSeekGen = -1L
+    slot.pendingSeekSeq = 0L
+    slot.dispatchedSeekSeq = 0L
+    slot.pendingSeekRequestedAtMs = 0L
     slot.lastPlaybackRequest = request
     slot.lastForcedFormat = forcedFormat
     slot.lastIsVodReplay = isVodReplay
@@ -626,6 +656,34 @@ internal fun IptvPlayerPool.ext_liveBehindOffsetMs(slotIndex: Int): Long {
         durationMs = player.duration,
         currentPositionMs = player.currentPosition,
         bufferedPositionMs = player.bufferedPosition,
+    )
+}
+
+internal fun IptvPlayerPool.ext_resolveSeekableRangeMs(slotIndex: Int): SeekableRangeMs? {
+    val slot = slots[slotIndex] ?: return null
+    if (slot.released) return null
+    val player = slot.player
+    val timeline = player.currentTimeline
+    if (timeline.isEmpty) return null
+    val idx = player.currentMediaItemIndex
+    if (idx !in 0 until timeline.windowCount) return null
+    val window = timeline.getWindow(idx, Timeline.Window())
+    val cfg = slot.lastEngineConfig
+    val effectiveTimeshiftSec = LiveTimeshiftPolicy.clamp(cfg.liveTimeshiftSec)
+    val configuredBackBufferMs = maxOf(
+        cfg.liveBackBufferMs.coerceIn(0, MAX_LIVE_BACK_BUFFER_MS),
+        if (effectiveTimeshiftSec > 0) minOf(effectiveTimeshiftSec * 1000, MAX_LIVE_BACK_BUFFER_MS) else 0,
+    ).toLong()
+    return IptvPlayerPool.computeMedia3SeekableRangeMs(
+        isSeekable = player.isCurrentMediaItemSeekable,
+        isLiveStream = slot.isLiveStream,
+        isDynamicWindow = window.isDynamic,
+        windowDurationMs = window.durationMs,
+        playerDurationMs = player.duration,
+        currentPositionMs = player.currentPosition,
+        bufferedPositionMs = player.bufferedPosition,
+        currentLiveOffsetMs = player.currentLiveOffset,
+        configuredBackBufferMs = configuredBackBufferMs,
     )
 }
 

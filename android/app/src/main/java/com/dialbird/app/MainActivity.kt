@@ -164,6 +164,9 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN, ReminderAlarmReceiver.EXTRA_REMINDER_ID,
                 ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID, ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID,
             )) incoming.getStringExtra(key)?.let { restart.putExtra(key, it) }
+            ReminderAlarmReceiver.extractReminderTriggerEpochSec(incoming)?.let {
+                restart.putExtra(ReminderAlarmReceiver.EXTRA_REMINDER_TRIGGER_EPOCH_SEC, it)
+            }
         }
         if (library) restart.putExtra("com.dialbird.app.SHOW_OFFLINE_LIBRARY", true)
         startActivity(restart)
@@ -250,6 +253,14 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     fun launchDvrFolderPicker(onResult: (String?) -> Unit = {}) =
         deepLinkRouter.launchDvrFolderPicker(onResult)
+
+    /** G01: Strictly read-only SAF tree picker for Local Media folders. */
+    fun launchLocalMediaFolderPicker(onResult: (String?) -> Unit = {}) =
+        deepLinkRouter.launchLocalMediaFolderPicker(onResult)
+
+    /** G01: Strictly read-only SAF single-file picker for Local Media files. */
+    fun launchLocalMediaFilePicker(onResult: (String?) -> Unit = {}) =
+        deepLinkRouter.launchLocalMediaFilePicker(onResult)
 
     fun enterPip() = pipController.enterPip()
 

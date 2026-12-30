@@ -270,6 +270,40 @@ object RecordingStorage {
             } ?: treeDocId
         }.getOrNull()?.takeIf { it.isNotBlank() }
     }
+
+    /**
+     * D04: Determines whether a recording's leading NAS part (slot 0) must be preserved in playback URIs.
+     * Transient NAS unavailability ([SmbSizeResult.Unreachable]) preserves slot 0 so local continuation
+     * files (`part1.ts`) never shift into slot 0 during a brief share outage.
+     */
+    internal fun shouldPreserveLeadingNasPart(
+        status: String,
+        sizeResult: SmbSizeResult,
+        internalBytes: Long,
+        activeBytes: Long,
+        minBytes: Long,
+        hasInternalParts: Boolean,
+    ): Boolean = when (sizeResult) {
+        is SmbSizeResult.Found -> {
+            if (status == Recording.ACTIVE) {
+                if (!hasInternalParts) {
+                    maxOf(sizeResult.bytes, activeBytes) >= minBytes
+                } else {
+                    sizeResult.bytes >= MIN_VALID_TS_BYTES &&
+                        maxOf(sizeResult.bytes + internalBytes, activeBytes) >= minBytes
+                }
+            } else {
+                sizeResult.bytes >= MIN_VALID_TS_BYTES
+            }
+        }
+        is SmbSizeResult.Unreachable -> {
+            hasInternalParts ||
+                status == Recording.COMPLETE ||
+                status == Recording.PARTIAL ||
+                (status == Recording.ACTIVE && activeBytes >= minBytes)
+        }
+        is SmbSizeResult.NotFound -> false
+    }
 }
 
 fun Recording.directory(context: Context): File {
@@ -299,9 +333,9 @@ fun Recording.bufferedBytes(context: Context): Long {
         if (smbRel != null) {
             if (status == Recording.ACTIVE && activeBytes > 0L) return activeBytes
             val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
-            val smbSize = smbCfg?.takeIf(::matchesSmbConfig)?.let { SmbRecordingStorage.recordingByteSize(it, smbRel) }
-            if (smbSize != null && smbSize >= 0L) {
-                return maxOf(smbSize, activeBytes)
+            val smbRes = smbCfg?.takeIf(::matchesSmbConfig)?.let { SmbRecordingStorage.recordingSizeResult(it, smbRel) }
+            if (smbRes is SmbSizeResult.Found && smbRes.bytes >= 0L) {
+                return maxOf(smbRes.bytes, activeBytes)
             }
         }
         val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
@@ -369,22 +403,20 @@ fun Recording.resolvePlaybackUris(context: Context): List<Uri> {
                 val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
                     ?.takeIf(::matchesSmbConfig)
                 if (smbCfg != null) {
-                    if (status == Recording.ACTIVE) {
-                        if (internalParts.isEmpty()) {
-                            val smbSize = if (activeBytes >= minBytes) activeBytes
-                            else SmbRecordingStorage.recordingByteSize(smbCfg, smbRel) ?: 0L
-                            if (smbSize >= minBytes) primaryExternalUri = smbUri
-                        } else {
-                            val smbSize = SmbRecordingStorage.recordingByteSize(smbCfg, smbRel) ?: 0L
-                            if (smbSize >= RecordingStorage.MIN_VALID_TS_BYTES &&
-                                maxOf(smbSize + internalMediaBytes(context), activeBytes) >= minBytes
-                            ) {
-                                primaryExternalUri = smbUri
-                            }
-                        }
+                    if (status == Recording.ACTIVE && internalParts.isEmpty() && activeBytes >= minBytes) {
+                        primaryExternalUri = smbUri
                     } else {
-                        val smbSize = SmbRecordingStorage.recordingByteSize(smbCfg, smbRel)
-                        if (smbSize != null && smbSize >= RecordingStorage.MIN_VALID_TS_BYTES) {
+                        val sizeResult = SmbRecordingStorage.recordingSizeResult(smbCfg, smbRel)
+                        val internalBytes = if (internalParts.isNotEmpty()) internalMediaBytes(context) else 0L
+                        if (RecordingStorage.shouldPreserveLeadingNasPart(
+                                status = status,
+                                sizeResult = sizeResult,
+                                internalBytes = internalBytes,
+                                activeBytes = activeBytes,
+                                minBytes = minBytes,
+                                hasInternalParts = internalParts.isNotEmpty(),
+                            )
+                        ) {
                             primaryExternalUri = smbUri
                         }
                     }

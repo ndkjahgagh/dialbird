@@ -36,6 +36,10 @@ data class SharedNasDvrIndex(
     val version: Int = 1,
     val updatedAtMs: Long = 0L,
     val entries: List<SharedNasRecordingEntry> = emptyList(),
+    /** False when capacity eviction occurred so peers know omission is not an explicit deletion (D03). */
+    val complete: Boolean = true,
+    /** Explicit peer deletions keyed by [SmbSharedDvrIndex.canonicalId] -> deletion epoch millis (D03). */
+    val deletedIds: Map<String, Long> = emptyMap(),
 )
 
 /**
@@ -47,7 +51,8 @@ data class SharedNasDvrIndex(
 object SmbSharedDvrIndex {
     const val INDEX_FILE_NAME = "dialbird-dvr-index.json"
     private const val LOCK_FILE_NAME = ".dialbird-dvr-index.lock"
-    private const val MAX_INDEX_ENTRIES = 500
+    const val MAX_INDEX_ENTRIES = 500
+    private const val MAX_DELETED_IDS = 1_000
     const val STALE_ACTIVE_GRACE_MS = 30L * 60_000L
     private val processLock = SynchronizedObject()
     private val shareLocks = HashMap<String, ShareLockEntry>()
@@ -108,6 +113,70 @@ object SmbSharedDvrIndex {
 
     fun localDeviceLabel(): String = platformDeviceLabel()
 
+    /**
+     * Canonicalizes a recording ID across every shared NAS index boundary (D03):
+     * canonical UUIDs (8-4-4-4-12 hex) are trimmed and lowercased; non-UUID IDs are trimmed.
+     */
+    fun canonicalId(raw: String): String {
+        val trimmed = raw.trim()
+        return if (CANONICAL_UUID_RE.matches(trimmed)) trimmed.lowercase() else trimmed
+    }
+
+    /** Returns the set of canonicalized recording IDs present in [index]. */
+    fun canonicalEntryIds(index: SharedNasDvrIndex): Set<String> =
+        index.entries.mapTo(HashSet(index.entries.size)) { canonicalId(it.id) }
+
+    /** Returns true if [recordingId] has an explicit peer deletion tombstone in [index]. */
+    fun isExplicitlyDeleted(index: SharedNasDvrIndex, recordingId: String): Boolean {
+        val target = canonicalId(recordingId)
+        if (target.isEmpty()) return false
+        return index.deletedIds.keys.any { canonicalId(it) == target }
+    }
+
+    private fun normalizeDeletedIds(raw: Map<String, Long>): Map<String, Long> {
+        if (raw.isEmpty()) return emptyMap()
+        val dedup = LinkedHashMap<String, Long>(raw.size)
+        for ((k, ts) in raw) {
+            val cid = canonicalId(k)
+            if (cid.isEmpty()) continue
+            val prev = dedup[cid]
+            if (prev == null || ts > prev) {
+                dedup[cid] = ts
+            }
+        }
+        if (dedup.size <= MAX_DELETED_IDS) return dedup
+        return dedup.entries
+            .sortedByDescending { it.value }
+            .take(MAX_DELETED_IDS)
+            .associateTo(LinkedHashMap(MAX_DELETED_IDS)) { it.key to it.value }
+    }
+
+    private fun normalizeEntries(entries: List<SharedNasRecordingEntry>): List<SharedNasRecordingEntry> {
+        if (entries.isEmpty()) return emptyList()
+        val bestById = LinkedHashMap<String, SharedNasRecordingEntry>(entries.size)
+        for (raw in entries) {
+            val cid = canonicalId(raw.id)
+            val normalized = if (cid == raw.id) raw else raw.copy(id = cid)
+            val prev = bestById[cid]
+            if (prev == null) {
+                bestById[cid] = normalized
+            } else {
+                val nextRank = maxOf(normalized.updatedAtMs, normalized.startMs)
+                val prevRank = maxOf(prev.updatedAtMs, prev.startMs)
+                if (nextRank > prevRank || (nextRank == prevRank && normalized.startMs > prev.startMs)) {
+                    bestById[cid] = normalized
+                }
+            }
+        }
+        return bestById.values.toList()
+    }
+
+    private fun normalizeIndex(index: SharedNasDvrIndex): SharedNasDvrIndex =
+        index.copy(
+            entries = normalizeEntries(index.entries),
+            deletedIds = normalizeDeletedIds(index.deletedIds),
+        )
+
     fun isSafeRecordingFileName(raw: String): Boolean {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || ".." in trimmed || '/' in trimmed || '\\' in trimmed) return false
@@ -133,20 +202,29 @@ object SmbSharedDvrIndex {
     fun decodeIndex(rawJson: String): SharedNasDvrIndex? {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return null
-        return runCatching { json.decodeFromString<SharedNasDvrIndex>(trimmed) }.getOrNull()
+        return runCatching {
+            normalizeIndex(json.decodeFromString<SharedNasDvrIndex>(trimmed))
+        }.getOrNull()
     }
 
     fun encodeIndex(index: SharedNasDvrIndex): String {
+        val normalized = normalizeIndex(index)
         val limit = 2 * 1024 * 1024
-        val full = json.encodeToString(index)
+        val full = json.encodeToString(normalized)
         if (full.length <= limit && full.encodeToByteArray().size <= limit) return full
         // Keep every recording and rating. Commercial markers are optional. Fit
         // complete marker sets, starting with the most recently updated entries.
-        val rows = index.entries.map { it.copy(adMarkersJson = null) }.toMutableList()
-        var remaining = limit - json.encodeToString(index.copy(entries = rows)).encodeToByteArray().size
+        val rows = normalized.entries.map { it.copy(adMarkersJson = null) }.toMutableList()
+        var working = normalized.copy(entries = rows)
+        var remaining = limit - json.encodeToString(working).encodeToByteArray().size
+        if (remaining < 0 && working.deletedIds.isNotEmpty()) {
+            // Trim oldest deletion tombstones only if still over the 2 MiB budget after stripping markers.
+            working = working.copy(deletedIds = emptyMap())
+            remaining = limit - json.encodeToString(working).encodeToByteArray().size
+        }
         require(remaining >= 0) { "Shared DVR metadata exceeds the NAS index limit" }
         for (i in rows.indices.sortedByDescending { rows[it].updatedAtMs }) {
-            val original = index.entries[i]
+            val original = normalized.entries[i]
             val markers = original.adMarkersJson ?: continue
             val cost = json.encodeToString(markers).encodeToByteArray().size - 4
             if (cost <= remaining) {
@@ -154,7 +232,7 @@ object SmbSharedDvrIndex {
                 remaining -= cost
             }
         }
-        return json.encodeToString(index.copy(entries = rows))
+        return json.encodeToString(working.copy(entries = rows))
     }
 
     fun readIndex(config: SmbDvrConfig): SharedNasDvrIndex? {
@@ -193,12 +271,10 @@ object SmbSharedDvrIndex {
                 }
             }
         }
-        val normalizedEntry = if (CANONICAL_UUID_RE.matches(entry.id)) {
-            entry.copy(id = entry.id.lowercase())
-        } else {
-            entry
-        }
-        val combined = (existing.entries.filterNot { it.id.equals(normalizedEntry.id, ignoreCase = true) } + normalizedEntry)
+        val normalizedId = canonicalId(entry.id)
+        val normalizedEntry = if (normalizedId == entry.id) entry else entry.copy(id = normalizedId)
+        val existingNormalized = normalizeEntries(existing.entries)
+        val combined = (existingNormalized.filterNot { canonicalId(it.id) == normalizedId } + normalizedEntry)
             .sortedWith(
                 compareByDescending<SharedNasRecordingEntry> { maxOf(it.updatedAtMs, it.startMs) }
                     .thenByDescending { it.startMs },
@@ -213,14 +289,61 @@ object SmbSharedDvrIndex {
                 it.status == Recording.ACTIVE &&
                     !(it.endMs > 0L && it.endMs + STALE_ACTIVE_GRACE_MS < nowMs)
             }
-            val activeIds = activeEntries.mapTo(HashSet(activeEntries.size)) { it.id.lowercase() }
-            val nonActive = combined.filter { it.id.lowercase() !in activeIds }
+            val activeIds = activeEntries.mapTo(HashSet(activeEntries.size)) { canonicalId(it.id) }
+            val nonActive = combined.filter { canonicalId(it.id) !in activeIds }
             val nonActiveBudget = (MAX_INDEX_ENTRIES - activeEntries.size).coerceAtLeast(0)
             val nonActiveKept = nonActive.take(nonActiveBudget)
             evicted = nonActive.drop(nonActiveBudget)
             merged = (activeEntries + nonActiveKept).sortedByDescending { it.startMs }
         }
-        return SharedNasDvrIndex(version = 1, updatedAtMs = nowMs, entries = merged) to evicted
+        val nextDeletedIds = normalizeDeletedIds(existing.deletedIds)
+            .filterKeys { it != normalizedId }
+        val nextComplete = existing.complete && evicted.isEmpty()
+        return SharedNasDvrIndex(
+            version = 1,
+            updatedAtMs = nowMs,
+            entries = merged,
+            complete = nextComplete,
+            deletedIds = nextDeletedIds,
+        ) to evicted
+    }
+
+    /**
+     * Pure helper recording an explicit peer deletion tombstone in [SharedNasDvrIndex.deletedIds]
+     * and removing any matching entry case-insensitively by [canonicalId] (D03).
+     * Aborts (`null`) on [SmbTextReadResult.ReadError] or corrupt JSON.
+     */
+    fun recordExplicitDeletion(
+        rawResult: SmbTextReadResult,
+        recordingId: String,
+        nowMs: Long,
+    ): SharedNasDvrIndex? {
+        val existing = when (rawResult) {
+            is SmbTextReadResult.ReadError -> return null
+            is SmbTextReadResult.NotFound -> SharedNasDvrIndex(updatedAtMs = nowMs)
+            is SmbTextReadResult.Found -> {
+                if (rawResult.text.isBlank()) {
+                    SharedNasDvrIndex(updatedAtMs = nowMs)
+                } else {
+                    decodeIndex(rawResult.text) ?: return null
+                }
+            }
+        }
+        val targetId = canonicalId(recordingId)
+        if (targetId.isEmpty()) return existing
+        val filtered = normalizeEntries(existing.entries).filterNot { canonicalId(it.id) == targetId }
+        val updatedDeleted = LinkedHashMap<String, Long>(existing.deletedIds.size + 1).apply {
+            putAll(normalizeDeletedIds(existing.deletedIds))
+            val prev = get(targetId)
+            put(targetId, if (prev == null) nowMs else maxOf(prev, nowMs))
+        }
+        return SharedNasDvrIndex(
+            version = 1,
+            updatedAtMs = nowMs,
+            entries = filtered,
+            complete = existing.complete,
+            deletedIds = normalizeDeletedIds(updatedDeleted),
+        )
     }
 
     fun publishRecording(
@@ -275,28 +398,19 @@ object SmbSharedDvrIndex {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
         val path = indexRelativePath(config, subdirOverride) ?: return false
         val lockPath = lockRelativePath(config, subdirOverride) ?: return false
+        val nowMs = Clock.System.now().toEpochMilliseconds()
         return withShareLock(config, lockPath) {
             SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
                 val readRes = session.readTextFileResult(path)
-                val existing = when (readRes) {
-                    is SmbTextReadResult.NotFound -> return@withExclusiveIndexLockSession true
-                    is SmbTextReadResult.ReadError -> return@withExclusiveIndexLockSession false
-                    is SmbTextReadResult.Found -> {
-                        if (readRes.text.isBlank()) return@withExclusiveIndexLockSession true
-                        decodeIndex(readRes.text) ?: return@withExclusiveIndexLockSession false
-                    }
+                if (readRes is SmbTextReadResult.NotFound) return@withExclusiveIndexLockSession true
+                if (readRes is SmbTextReadResult.Found && readRes.text.isBlank()) {
+                    return@withExclusiveIndexLockSession true
                 }
-                val filtered = existing.entries.filterNot { it.id.equals(recordingId, ignoreCase = true) }
-                if (filtered.size == existing.entries.size) return@withExclusiveIndexLockSession true
+                val updated = recordExplicitDeletion(readRes, recordingId, nowMs)
+                    ?: return@withExclusiveIndexLockSession false
                 session.writeTextFileAtomic(
                     cleanPath = path,
-                    content = encodeIndex(
-                        SharedNasDvrIndex(
-                            version = 1,
-                            updatedAtMs = Clock.System.now().toEpochMilliseconds(),
-                            entries = filtered,
-                        ),
-                    ),
+                    content = encodeIndex(updated),
                 )
             }
         }
@@ -324,17 +438,20 @@ object SmbSharedDvrIndex {
         isActivelyRecordingFn: (String) -> Boolean = isActivelyRecordingHook,
     ): List<Recording> {
         val cleanSubdir = SmbRecordingStorage.sanitizeSubdir(subdir) ?: return emptyList()
-        val localById = localRecordings.associateBy { it.id.lowercase() }
+        val normalizedIndex = normalizeIndex(index)
+        val localById = localRecordings.associateBy { canonicalId(it.id) }
         val localSmbPaths = localRecordings
             .filter { smbTargetId == null || it.smbTargetId == smbTargetId }
             .mapNotNull { it.smbRelativePath?.lowercase() }
             .toHashSet()
         val out = ArrayList<Recording>()
-        for (entry in index.entries) {
-            if (!CANONICAL_UUID_RE.matches(entry.id)) continue
+        for (entry in normalizedIndex.entries) {
+            val normalizedId = canonicalId(entry.id)
+            if (!CANONICAL_UUID_RE.matches(normalizedId)) continue
             if (!isSafeRecordingFileName(entry.fileName)) continue
             if (entry.status !in SYNCABLE_STATUSES) continue
-            val normalizedId = entry.id.lowercase()
+            val deletedAt = normalizedIndex.deletedIds[normalizedId]
+            if (deletedAt != null && deletedAt >= maxOf(entry.updatedAtMs, entry.startMs)) continue
             val effectiveStatus = if (entry.status == Recording.ACTIVE &&
                 entry.endMs > 0L &&
                 entry.endMs + STALE_ACTIVE_GRACE_MS < nowMs
