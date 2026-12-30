@@ -1272,6 +1272,10 @@ internal class SinglePlaybackCoordinator(
         }
     }
 
+    // Serialize the final handoff to slot zero with cancellation. Hydration and EPG checks
+    // stay outside the lock so a slow lookup cannot delay navigation.
+    private val guidePreviewLock = SynchronizedObject()
+
     fun previewChannelInGuide(channel: ChannelEntity) {
         if (!canRunGuidePreview(store.uiStateHolder.value)) return
         val rawChannel = store.resolveAuthoritativeChannel(channel)
@@ -1296,11 +1300,14 @@ internal class SinglePlaybackCoordinator(
                 val cur = store.uiStateHolder.value
                 if (!canRunGuidePreview(cur)) return@launchKeyed
                 if (!store.parentalSession.allowsChannelWithPrefs(hydrated, cur.parent, cur.channelPrefs, cur.activeProfile)) return@launchKeyed
-                startGuidePreviewPlayback(hydrated)
+                synchronized(guidePreviewLock) {
+                    ensureActive()
+                    startGuidePreviewPlayback(hydrated)
+                }
             }
             return
         }
-        startGuidePreviewPlayback(rawChannel)
+        synchronized(guidePreviewLock) { startGuidePreviewPlayback(rawChannel) }
     }
 
     internal var lastFailedGuidePreviewChannelId: String? = null
@@ -1312,7 +1319,7 @@ internal class SinglePlaybackCoordinator(
         stopGuidePreview()
     }
 
-    fun startGuidePreviewPlayback(channel: ChannelEntity) {
+    private fun startGuidePreviewPlayback(channel: ChannelEntity) {
         val stNow = store.uiStateHolder.value
         if (!canRunGuidePreview(stNow) ||
             !store.parentalSession.allowsChannelWithPrefs(channel, stNow.parent, stNow.channelPrefs, stNow.activeProfile)
@@ -1326,6 +1333,9 @@ internal class SinglePlaybackCoordinator(
         }
         lastFailedGuidePreviewChannelId = null
         store.uiStateHolder.update { it.copy(guidePreviewChannelId = channel.channelId) }
+        // A synchronous observer can navigate during publication, cancelling this preview.
+        val published = store.uiStateHolder.value
+        if (published.guidePreviewChannelId != channel.channelId || !canRunGuidePreview(published)) return
         val cfg = store.currentEngineConfig(channel.channelId).copy(
             liveBufferProfile = LiveBufferProfile.FAST_ZAP,
             afrMode = AfrMode.OFF,
@@ -1345,7 +1355,7 @@ internal class SinglePlaybackCoordinator(
         )
     }
 
-    fun stopGuidePreview(restoreDirectoryFocus: Boolean = false) {
+    fun stopGuidePreview(restoreDirectoryFocus: Boolean = false): Unit = synchronized(guidePreviewLock) {
         store.jobs.cancel(ParentalSessionCoordinator.JOB_GUIDE_PREVIEW)
         if (store.uiStateHolder.value.guidePreviewChannelId == null) return
         cancelPendingSlot0Open()
@@ -1385,8 +1395,10 @@ internal class SinglePlaybackCoordinator(
         store.deepLinks.cancelCatchupLookup()
         singlePlayerTargetSeq++
         pendingZapChannelId = null
-        store.jobs.cancel(ParentalSessionCoordinator.JOB_GUIDE_PREVIEW)
-        cancelPendingSlot0Open()
+        synchronized(guidePreviewLock) {
+            store.jobs.cancel(ParentalSessionCoordinator.JOB_GUIDE_PREVIEW)
+            cancelPendingSlot0Open()
+        }
         persistActiveNonLiveProgress(includeJellyfin = false)
         nonLiveFinished = false
         soughtAfterEndMs = null

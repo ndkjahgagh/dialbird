@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -1250,6 +1251,28 @@ class DialbirdStoreJvmTest {
                 store.uiState.first { it.guidePreviewChannelId == null && it.sources.none { s -> s.id == "src-2" } }
                 engine.slots.first { it[0] == null }
             }
+            assertNull(engine.slots.value[0])
+        }
+    }
+
+    @Test
+    fun navigatingAwayAsPreviewIsPublishedCannotReopenSlotZero() {
+        withStoreTestEnv(isTvDevice = true) { store, engine, _, _, scope ->
+            store.finishOnboarding()
+            store.onForegroundStart()
+            store.setPreviewInGuide(true)
+            store.selectSection(NavSection.TV_GUIDE)
+            // Run the observer inline to navigate between state publication and slot dispatch.
+            val navigate = scope.launch(Dispatchers.Unconfined) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-1" }
+                store.selectSection(NavSection.SETTINGS)
+            }
+            store.previewChannelInGuide(store.uiState.value.allEnabledChannels.first { it.channelId == "ch-1" })
+            withTimeout(5_000) { navigate.join() }
+            withContext(store.mainImmediate) { /* drain pending slot opens */ }
+            assertEquals(NavSection.SETTINGS, store.uiState.value.activeSection)
+            assertNull(store.uiState.value.guidePreviewChannelId)
+            assertTrue(engine.openedCalls.isEmpty())
             assertNull(engine.slots.value[0])
         }
     }
