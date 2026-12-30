@@ -705,7 +705,7 @@ class DialbirdCastController(
             .getOrElse {
                 expectingLoadStart = false
                 errorReportedForCurrentLoad = true
-                _state.update { cur -> cur.copy(isBuffering = false, errorReason = CastErrorReason.LOAD_FAILED) }
+                _state.update { cur -> cur.copy(hasActiveMedia = false, isBuffering = false, errorReason = CastErrorReason.LOAD_FAILED) }
                 onMediaError?.invoke(CastErrorReason.LOAD_FAILED)
                 return false
             }
@@ -739,7 +739,7 @@ class DialbirdCastController(
                         errorReportedForCurrentLoad = true
                         expectingLoadStart = false
                         val reason = classifyMediaError(result.mediaError?.detailedErrorCode)
-                        _state.update { cur -> cur.copy(isBuffering = false, errorReason = reason) }
+                        _state.update { cur -> cur.copy(hasActiveMedia = false, isBuffering = false, errorReason = reason) }
                         onMediaError?.invoke(reason)
                     }
                 }
