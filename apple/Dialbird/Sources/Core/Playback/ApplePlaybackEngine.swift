@@ -233,7 +233,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         handlesLock.unlock()
 
         for handle in remaining {
-            handle.teardown(syncMain: syncMain)
+            handle.teardown(syncMain: syncMain, releaseLease: clearKotlinState)
             handle.clearDisplayCriteriaAfrIfNeeded()
             if clearKotlinState {
                 removeSlotState(slotId: handle.cachedSlotId)
@@ -1053,7 +1053,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     deinit {
-        teardown(syncMain: false)
+        // Never invoke Kotlin methods on `self` (e.g. `releaseCapacityLease()`) during deinit:
+        // Kotlin/Native's `releaseAsAssociatedObject` clears the Kotlin backref before Swift
+        // deinit runs, so calling into Kotlin on `self` triggers SIGSEGV in Kotlin_Any_getTypeInfo.
+        teardown(syncMain: false, releaseLease: false)
     }
 
     override func beginResolving(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
@@ -1885,8 +1888,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         engine?.notifyPlaybackActivityChanged()
     }
 
-    func teardown(syncMain: Bool = false) {
-        releaseCapacityLease()
+    func teardown(syncMain: Bool = false, releaseLease: Bool = true) {
+        if releaseLease {
+            releaseCapacityLease()
+        }
         stateLock.lock()
         openGeneration &+= 1
         let closedAccount = openAccount
