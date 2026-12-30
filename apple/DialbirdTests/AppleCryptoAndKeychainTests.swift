@@ -170,8 +170,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             exportedAtEpochMs: 1_000,
             deviceId: "iphone-1",
             profiles: [
-                SyncedProfile(id: "default", name: "Default", avatarColor: "#38BDF8", isKidsProfile: false, pinHash: "", allowedGroupsJson: nil, countryFilterJson: nil, createdAtEpochMs: 0, updatedAtEpochMs: 100, deleted: false, plexHomeUserUuid: nil),
-                SyncedProfile(id: "kids", name: "Kids Old", avatarColor: "#F472B6", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 200, deleted: false, plexHomeUserUuid: nil),
+                SyncedProfile(id: "default", name: "Default", avatarColor: "#38BDF8", isKidsProfile: false, pinHash: "", allowedGroupsJson: nil, countryFilterJson: nil, createdAtEpochMs: 0, updatedAtEpochMs: 100, deleted: false, plexHomeUserUuid: nil, plexHomeBindingKnown: false),
+                SyncedProfile(id: "kids", name: "Kids Old", avatarColor: "#F472B6", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 200, deleted: false, plexHomeUserUuid: nil, plexHomeBindingKnown: false),
             ],
             favorites: [
                 SyncedFavorite(profileId: "default", channelId: "ch-1", addedEpochSec: 10, sortOrder: 0, updatedAtEpochMs: 500, deleted: false),
@@ -187,7 +187,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
             speedTestClearedAtEpochMs: 100,
-            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:]
+            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:],
+            profileDeletionPublishedAtEpochMs: [:]
         )
         let remotePayload = UserSyncPayload(
             app: "Dialbird",
@@ -195,7 +196,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             exportedAtEpochMs: 2_000,
             deviceId: "appletv-1",
             profiles: [
-                SyncedProfile(id: "kids", name: "Kids Updated", avatarColor: "#34D399", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 800, deleted: false, plexHomeUserUuid: nil),
+                SyncedProfile(id: "kids", name: "Kids Updated", avatarColor: "#34D399", isKidsProfile: true, pinHash: "", allowedGroupsJson: "[\"Kids\"]", countryFilterJson: nil, createdAtEpochMs: 100, updatedAtEpochMs: 800, deleted: false, plexHomeUserUuid: nil, plexHomeBindingKnown: false),
             ],
             favorites: [
                 SyncedFavorite(profileId: "default", channelId: "ch-deleted", addedEpochSec: 10, sortOrder: 1, updatedAtEpochMs: 400, deleted: false),
@@ -211,7 +212,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
             speedTestClearedAtEpochMs: 200,
-            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:]
+            sourceKeys: [:], channelKeys: [:], legacySourceKeys: [:],
+            profileDeletionPublishedAtEpochMs: [:]
         )
 
         let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(local: localPayload, remote: remotePayload)

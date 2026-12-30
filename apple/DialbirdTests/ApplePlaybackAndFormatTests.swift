@@ -537,6 +537,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             subtitleTracks: [],
             currentProgramTitle: "",
             currentProgramStartSec: 0,
+            currentProgramProviderStartSec: nil,
             currentProgramEndSec: 0,
             videoDecoderOverride: nil,
             isJellyfinPlayback: true,
