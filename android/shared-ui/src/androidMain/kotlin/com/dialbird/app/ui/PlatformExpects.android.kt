@@ -42,6 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.doOnPreDraw
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
@@ -152,8 +153,25 @@ actual fun PlatformDialogWindowEffect(
     // playback dialogs. Request only newly granted bars, once per transfer.
     // A user swipe or an unrelated IME change must not trigger another hide.
     if (immersiveBars && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val bars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
+        if (windowFocused) {
+            DisposableEffect(window, controller) {
+                // The first focused layout can restore visible bars without changing
+                // ownership. Reassert after that draw, once per focus transfer. Do
+                // not respond to subsequent visibility or keyboard changes.
+                val decor = window.decorView
+                val confirm = Runnable {
+                    if (decor.isAttachedToWindow && decor.hasWindowFocus()) controller.hide(bars)
+                }
+                val firstDraw = decor.doOnPreDraw { it.postOnAnimation(confirm) }
+                decor.postInvalidateOnAnimation()
+                onDispose {
+                    firstDraw.removeListener()
+                    decor.removeCallbacks(confirm)
+                }
+            }
+        }
         DisposableEffect(controller) {
-            val bars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
             var controlled = 0
             val listener = WindowInsetsControllerCompat.OnControllableInsetsChangedListener { owner, mask ->
                 val available = mask and bars

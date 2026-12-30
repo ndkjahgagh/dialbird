@@ -10,7 +10,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -18,6 +22,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -114,9 +119,25 @@ class AdaptiveDialogWindowTest {
         )
         compose.runOnIdle { assertTrue(saved.isEmpty() && !dismissed) }
         val url = "https://example.invalid/test.m3u"
-        field.assertIsDisplayed().performTextReplacement(url)
+        // performTextReplacement requests focus. A late keyboard resize can move
+        // Save after Android's touch injector has picked its coordinates.
+        if (useIme) {
+            field.performScrollTo().assertIsDisplayed().performTouchInput { click() }
+            compose.waitUntil(5_000) { keyboardVisible() }
+            field.performTextReplacement(url)
+            compose.runOnIdle {
+                checkNotNull(ViewCompat.getWindowInsetsController(afterWindow)).hide(WindowInsetsCompat.Type.ime())
+            }
+            compose.waitUntil(5_000) { !keyboardVisible() }
+        } else {
+            // Edit through the same SetText handler without summoning an IME.
+            field.assertIsDisplayed().performSemanticsAction(SemanticsActions.SetText) {
+                assertTrue(it(AnnotatedString(url)))
+            }
+            compose.onNode(hasSetTextAction() and hasText(url)).assertIsNotFocused()
+        }
         compose.onNodeWithText(error).assertDoesNotExist()
-        save.performScrollTo().assertIsDisplayed().performClick()
+        save.performScrollTo().assertIsEnabled().assertIsDisplayed().performTouchInput { click() }
         // The asynchronous validator calls onDismiss on the UI thread.
         compose.waitUntil(5_000) { compose.runOnIdle { dismissed } }
         compose.runOnIdle { assertEquals(listOf(url), saved) }
