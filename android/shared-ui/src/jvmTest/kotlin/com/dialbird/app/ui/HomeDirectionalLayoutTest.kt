@@ -135,9 +135,15 @@ class HomeDirectionalLayoutTest {
         runDesktopComposeUiTest(width = 360, height = 180) {
             val sections = listOf(NavSection.HOME, NavSection.TV_GUIDE, NavSection.SPORTS, NavSection.RECORDINGS)
             val layout = PhoneNavLayout(sections, setOf(NavSection.SETTINGS), showMoreButton = true)
-            val labels = runBlocking {
+            val accessibleLabels = runBlocking {
                 sections.map { getString(DialbirdNavPolicy.navLabelRes(it, modules, compact = true)) } +
                     getString(Res.string.common_more)
+            }
+            val labels = runBlocking {
+                accessibleLabels.toMutableList().apply {
+                    this[2] = getString(Res.string.nav_sports)
+                    this[3] = getString(Res.string.nav_recordings_compact)
+                }
             }
             var active by mutableStateOf(NavSection.TV_GUIDE)
             var openedMore = 0
@@ -150,7 +156,11 @@ class HomeDirectionalLayoutTest {
             }
             val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
             onAllNodes(tab).assertCountEquals(5)
-            val targets = labels.map { onNode(tab and hasText(it)).assertHasClickAction() }
+            val targets = labels.mapIndexed { index, label ->
+                onNode(tab and hasText(label)).assertHasClickAction().also { node ->
+                    if (label != accessibleLabels[index]) node.assert(hasContentDescription(accessibleLabels[index]))
+                }
+            }
             val bounds = targets.map { it.fetchSemanticsNode().boundsInWindow }
             assertTrue("$locale order $bounds", bounds.zipWithNext().all { (a, b) ->
                 if (locale.language == "ar") a.left >= b.right else a.right <= b.left

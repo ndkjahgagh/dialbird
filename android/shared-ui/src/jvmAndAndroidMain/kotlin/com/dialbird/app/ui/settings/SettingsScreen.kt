@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.animateScrollBy
 import com.dialbird.app.ui.guide.guideRowOverflow
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -506,20 +507,19 @@ fun SettingsScreen(
             LaunchedEffect(activeAnchorTarget, categoryAnchors, returnToFamily, familyLabel) {
                 val index = categoryAnchors.indexOfFirst { it.second == activeAnchorTarget }
                 if (index < 0) return@LaunchedEffect
-                val offset = if (returnToFamily != null && familyLabel != null) 2 else 1
+                val offset = if (returnToFamily != null && familyLabel != null) 1 else 0
                 val item = tabs.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index + offset }
                 if (item == null || item.offset < 0 || item.offset + item.size > tabs.layoutInfo.viewportEndOffset) {
-                    tabs.animateScrollToItem(if (index == 0) 0 else index + offset)
+                    if (item != null && item.offset >= 0) {
+                        val overflow = item.offset + item.size - tabs.layoutInfo.viewportEndOffset
+                        tabs.animateScrollBy((overflow + 18).toFloat())
+                    } else {
+                        tabs.animateScrollToItem(index + offset)
+                    }
                 }
             }
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LazyRow(
-                    state = tabs,
-                    modifier = Modifier.fillMaxWidth().focusGroup()
-                        .guideRowOverflow(tabs, com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item(key = "settings_search") {
+                val searchAction: @Composable () -> Unit = {
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_search_controls),
                             focusRequester = focusRestore.rememberRequester("settings_search"),
@@ -527,29 +527,46 @@ fun SettingsScreen(
                             markFocus("settings_search", SettingsCardId.MODULES)
                             activeModal = SettingsModal.Search
                         }
-                    }
-                    if (returnToFamily != null && familyLabel != null) {
-                        item(key = "settings_family_library") {
-                            DialbirdActionPill(label = familyLabel, onClick = returnToFamily)
+                }
+                val categories: @Composable (Modifier) -> Unit = { layout ->
+                    LazyRow(
+                        state = tabs,
+                        modifier = layout.focusGroup()
+                            .guideRowOverflow(tabs, com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (returnToFamily != null && familyLabel != null) {
+                            item(key = "settings_family_library") {
+                                DialbirdActionPill(label = familyLabel, onClick = returnToFamily)
+                            }
+                        }
+                        items(categoryAnchors, key = { "cat_${it.second.gridKey}_${it.first.key}" }, contentType = { "settings_cat" }) { (labelRes, cardId) ->
+                            val targetIndex = cardId.gridIndex
+                            DialbirdActionPill(
+                                label = stringResource(labelRes),
+                                selected = activeAnchorTarget == cardId,
+                                selectable = true,
+                                role = Role.Tab,
+                                accentTint = DialbirdGold,
+                                modifier = Modifier.focusProperties {
+                                    val targetVisible = gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+                                    if (targetVisible) {
+                                        down = cardAnchorRequesters[cardId] ?: FocusRequester.Default
+                                    }
+                                },
+                            ) {
+                                jumpToCategory(cardId)
+                            }
                         }
                     }
-                    items(categoryAnchors, key = { "cat_${it.second.gridKey}_${it.first.key}" }, contentType = { "settings_cat" }) { (labelRes, cardId) ->
-                        val targetIndex = cardId.gridIndex
-                        DialbirdActionPill(
-                            label = stringResource(labelRes),
-                            selected = activeAnchorTarget == cardId,
-                            selectable = true,
-                            role = Role.Tab,
-                            accentTint = DialbirdGold,
-                            modifier = Modifier.focusProperties {
-                                val targetVisible = gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
-                                if (targetVisible) {
-                                    down = cardAnchorRequesters[cardId] ?: FocusRequester.Default
-                                }
-                            },
-                        ) {
-                            jumpToCategory(cardId)
-                        }
+                }
+                if (isPhoneCompact) {
+                    searchAction()
+                    categories(Modifier.fillMaxWidth())
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        searchAction()
+                        categories(Modifier.weight(1f))
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))

@@ -802,7 +802,7 @@ fun OnDemandScreen(
         )
         val vodItemKind = if (detail.item.kind == VodKind.SERIES) "iptv_series" else "iptv_movie"
         val vodInWatchlist = remember(detail.item.id, vodItemKind, detail.item.sourceId, state.vodWatchlist) {
-            viewModel.isInVodWatchlist(detail.item.id, vodItemKind, detail.item.sourceId)
+            viewModel.isInVodWatchlist(detail.item.savedItemId, vodItemKind, detail.item.sourceId)
         }
         IptvVodDetailDialog(
             detail = detail,
@@ -823,7 +823,7 @@ fun OnDemandScreen(
             isInWatchlist = vodInWatchlist,
             onToggleWatchlist = {
                 viewModel.toggleVodWatchlist(
-                    itemId = detail.item.id,
+                    itemId = detail.item.savedItemId,
                     itemKind = vodItemKind,
                     sourceId = detail.item.sourceId,
                     title = detail.item.title,

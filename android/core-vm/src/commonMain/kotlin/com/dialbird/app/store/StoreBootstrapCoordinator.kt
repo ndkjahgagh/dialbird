@@ -23,7 +23,6 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.runSuspendCatching
@@ -489,7 +488,6 @@ internal class StoreBootstrapCoordinator(
             var smbCfg = SmbDvrConfig()
             var jfCfg = JellyfinConfig()
             var plexCfg = PlexConfig()
-            var tmdbCfg = TmdbConfig()
             var safLabel: String? = null
             configMutex.withLock {
                 startupCredGen = jellyfin.jellyfinCredentialGen.get()
@@ -500,7 +498,6 @@ internal class StoreBootstrapCoordinator(
                 smbCfg = runCatching { smbSecretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
                 jfCfg = runCatching { jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
                 plexCfg = runCatching { plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-                tmdbCfg = runCatching { tmdbSecretStore.getTmdbConfig() }.getOrDefault(TmdbConfig())
                 safLabel = resolvedDvrPlatform.describeConfiguredTree()
             }
 
@@ -594,6 +591,7 @@ internal class StoreBootstrapCoordinator(
                     }
                 }
             }
+            uxPersonalization.refreshTmdbConfiguration()
             hydrationCompleted = true
             withContext(mainImmediate) {
                 uiStateHolder.update { cur ->
@@ -610,7 +608,6 @@ internal class StoreBootstrapCoordinator(
                         } else {
                             cur.plex
                         },
-                        tmdbConfigured = tmdbCfg.isConfigured,
                         extraEpgDisplayHosts = if (cur.extraEpgDisplayHosts == initialUiExtra) extraHosts else cur.extraEpgDisplayHosts,
                         startupCredentialsHydrated = true,
                     )

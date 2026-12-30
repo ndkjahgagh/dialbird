@@ -276,7 +276,8 @@ internal fun LazyListScope.reimaginedHomeItems(
                         )
                         if (action != null) {
                             HomeButton(
-                                stringResource(action), false, focusFor("$key:open").widthIn(max = usable * .49f)
+                                stringResource(if (action == Res.string.nav_all_channels && usable < 360.dp * scale) Res.string.nav_channels_short else action),
+                                false, focusFor("$key:open").widthIn(max = usable * .49f)
                                     .then(if (firstAction != null) Modifier.focusRequester(firstAction) else Modifier)
                                     .focusProperties {
                                         if (firstRow && upTarget != null) up = upTarget

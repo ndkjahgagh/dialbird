@@ -86,6 +86,17 @@ internal class UxPreferencesDelegate(
         }
     }
 
+    // A startup or restore snapshot may predate a user edit. Re-read and publish
+    // under the same lock as the setter so no stale snapshot can overwrite it.
+    suspend fun refreshTmdbConfiguration() = withContext(ctx.ioDispatcher) {
+        tmdbConfigMutex.withLock {
+            val cfg = runSuspendCatching { ctx.tmdbSecretStore.getTmdbConfig() }.getOrNull() ?: return@withLock
+            withContext(ctx.mainImmediate) {
+                ctx.ui.update { it.copy(tmdbConfigured = cfg.isConfigured) }
+            }
+        }
+    }
+
     fun setTmdbReadToken(token: String) {
         if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
             ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))

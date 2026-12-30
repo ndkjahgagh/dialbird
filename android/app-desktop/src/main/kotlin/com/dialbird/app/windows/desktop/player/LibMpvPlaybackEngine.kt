@@ -1363,7 +1363,6 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != gen || currentRequest !== savedReq) {
                         false
                     } else {
-                        retireHdrRequest()
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ERROR,
@@ -1374,6 +1373,9 @@ class LibMpvPlaybackEngine(
                                 errorMessage = errMsg,
                             )
                         }
+                        // Publish the terminal state before retiring the request so
+                        // a concurrent video observation cannot turn HDR back on.
+                        retireHdrRequest()
                         true
                     }
                 }
@@ -1394,7 +1396,7 @@ class LibMpvPlaybackEngine(
                             httpCode == null && proxyFailure == null && !currentConfig.isLive,
                     )
                     dispatchListeners {
-                        if (openGeneration.get() != gen || currentRequest !== savedReq) return@dispatchListeners
+                        if (!ownsOutput(gen) || currentRequest !== savedReq) return@dispatchListeners
                         it.onSlotError(slotId, evt)
                         it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ERROR)
                     }
@@ -1404,7 +1406,6 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != eventGen || currentRequest !== savedReq) {
                         false
                     } else {
-                        retireHdrRequest()
                         updateSlotState(slotId) { st ->
                             st.copy(
                                 status = SlotPlaybackStatus.ENDED,
@@ -1412,12 +1413,13 @@ class LibMpvPlaybackEngine(
                                 isBuffering = false,
                             )
                         }
+                        retireHdrRequest()
                         true
                     }
                 }
                 if (committedEnd) {
                     dispatchListeners {
-                        if (openGeneration.get() != eventGen || currentRequest !== savedReq) return@dispatchListeners
+                        if (!ownsOutput(eventGen) || currentRequest !== savedReq) return@dispatchListeners
                         it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ENDED)
                         it.onStreamEnded(slotId)
                         it.onPlaybackActivityChanged()

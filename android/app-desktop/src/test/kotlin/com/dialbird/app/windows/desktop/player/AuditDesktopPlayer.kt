@@ -89,6 +89,7 @@ class AuditDesktopPlayer {
         slot.open(req, cfg.copy(externalSubtitles = listOf(ext)))
         loadEvents()
         untilDone { commands.any { it.first()=="sub-add" } }
+        assertEquals("select", commands.last { it.first() == "sub-add" }[2])
         slot.selectTrack(TrackType.TEXT, null)
         untilDone { mpv.strings["sid"] == "no" }
         commands.clear()
@@ -114,8 +115,26 @@ class AuditDesktopPlayer {
         val end = Memory(16).apply { clear() }
         mpv.deliver(LibMpvNative.MPV_EVENT_END_FILE, end)
         assertEquals(SlotPlaybackStatus.ENDED, engine.slots.value[0]?.status)
+        mpv.deliver(LibMpvNative.MPV_EVENT_VIDEO_RECONFIG)
         check(controller.awaitPendingAsyncForTest())
         assertFalse("HDR remained enabled at EOF", backend.hdr)
+    }
+
+    @Test fun restoreHdrOnErrorButIgnoreStaleEntry() = runBlocking {
+        startHdr()
+        val event = Memory(16).apply {
+            clear()
+            setInt(0, LibMpvNative.MPV_END_FILE_REASON_ERROR)
+            setLong(8, 99L)
+        }
+        mpv.deliver(LibMpvNative.MPV_EVENT_END_FILE, event)
+        check(controller.awaitPendingAsyncForTest())
+        assertTrue("A stale entry changed HDR", backend.hdr)
+        event.setLong(8, 0L)
+        mpv.deliver(LibMpvNative.MPV_EVENT_END_FILE, event)
+        assertEquals(SlotPlaybackStatus.ERROR, engine.slots.value[0]?.status)
+        check(controller.awaitPendingAsyncForTest())
+        assertFalse("HDR remained enabled on error", backend.hdr)
     }
     @Test fun restoreHdrOnAudioOnly() = runBlocking {
         startHdr()

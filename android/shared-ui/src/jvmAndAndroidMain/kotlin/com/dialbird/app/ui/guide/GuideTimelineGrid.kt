@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -369,7 +370,7 @@ internal fun VirtualizedTimelineEpgView(
 
     // Keep row hit targets fixed when the hovered show's subtitle or description changes.
     val preferredSpotlight = when {
-        !showPinnedSpotlight -> 64.dp
+        !showPinnedSpotlight -> 34.dp
         tightTvGrid -> 120.dp
         else -> 158.dp
     } * compactFontScale
@@ -409,7 +410,12 @@ internal fun VirtualizedTimelineEpgView(
         val spotlight: @Composable () -> Unit = {
             if (!shortWindow && (showPinnedSpotlight || (compactGuide && !isPhoneCompact))) {
                 // Keep the header and a channel row available even with long descriptions or large fonts.
-                Box(Modifier.height(preferredSpotlight.coerceAtMost(spotlightLimit)).verticalScroll(rememberScrollState())) {
+                Box(
+                    Modifier.then(
+                        if (showPinnedSpotlight) Modifier.height(preferredSpotlight.coerceAtMost(spotlightLimit))
+                        else Modifier.heightIn(max = spotlightLimit)
+                    ).verticalScroll(rememberScrollState())
+                ) {
                     GuideTimelineSpotlightSection(
                         state = state,
                         viewModel = viewModel,

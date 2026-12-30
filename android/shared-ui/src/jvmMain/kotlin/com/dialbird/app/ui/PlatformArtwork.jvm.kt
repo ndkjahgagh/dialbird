@@ -113,6 +113,15 @@ open class JvmPlatformArtworkHost internal constructor(
         runCatching { targetToDelete.deleteRecursively() }
     }
 
+    @OptIn(ExperimentalCoilApi::class)
+    private fun closeOwnedLoader(loader: ImageLoader) {
+        runCatching { loader.memoryCache?.clear() }
+        runCatching { loader.shutdown() }
+        // Coil allows shared disk caches and leaves them open. This host creates
+        // a private cache per loader. Close its journal before a Windows rename.
+        runCatching { loader.diskCache?.shutdown() }
+    }
+
     private fun sweepStalePurgeDirsAsync(base: File, keepDirName: String? = null) {
         cleanupScope.launch {
             runCatching {
@@ -180,8 +189,7 @@ open class JvmPlatformArtworkHost internal constructor(
             val defaultCacheDir = File(baseRoot, JELLYFIN_CACHE_DIR_NAME)
             val previousCacheDir = jellyfinCacheDirRef ?: defaultCacheDir
             val cacheDir = if (lockedCur != null) {
-                runCatching { lockedCur.memoryCache?.clear() }
-                runCatching { lockedCur.shutdown() }
+                closeOwnedLoader(lockedCur)
                 val previousMovedAway = purgeDirectoryAsync(previousCacheDir)
                 val defaultMovedAway = if (previousCacheDir != defaultCacheDir) {
                     purgeDirectoryAsync(defaultCacheDir)
@@ -286,10 +294,7 @@ open class JvmPlatformArtworkHost internal constructor(
             jellyfinLoaderRef = null
             jellyfinOriginRef = null
             jellyfinCacheDirRef = null
-            if (cur != null) {
-                runCatching { cur.memoryCache?.clear() }
-                runCatching { cur.shutdown() }
-            }
+            if (cur != null) closeOwnedLoader(cur)
             val baseRoot = baseCacheRoot()
             val defaultDir = File(baseRoot, JELLYFIN_CACHE_DIR_NAME)
             if (syncCleanup) {
@@ -319,10 +324,7 @@ open class JvmPlatformArtworkHost internal constructor(
             shutdownJellyfinImageLoader(syncCleanup = true)
             val cur = defaultLoaderRef
             defaultLoaderRef = null
-            if (cur != null) {
-                runCatching { cur.memoryCache?.clear() }
-                runCatching { cur.shutdown() }
-            }
+            if (cur != null) closeOwnedLoader(cur)
         }
     }
 }

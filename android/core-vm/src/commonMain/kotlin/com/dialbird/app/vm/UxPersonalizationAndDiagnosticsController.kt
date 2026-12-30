@@ -149,6 +149,8 @@ class UxPersonalizationAndDiagnosticsController(
 
     // ==================== OPT-IN TMDB ENRICHMENT & CAST FILTER ====================
 
+    internal suspend fun refreshTmdbConfiguration() = uxPrefs.refreshTmdbConfiguration()
+
     fun setTmdbReadToken(token: String) = uxPrefs.setTmdbReadToken(token)
 
     fun cancelTmdbEnrichment() = uxPrefs.cancelTmdbEnrichment()

@@ -783,7 +783,10 @@ internal fun TimelineChannelRowVirtualized(
                                 val fraction = ((cell.startSec - windowStartSec) / spanSec).coerceIn(0.0, 1.0)
                                 Modifier.visibleTimelineLabel(pan, gridWidth, fraction)
                             } else Modifier,
-                            wrapTitle = wrapProgramTitles && gridWidth.value * (cell.endSec - cell.startSec) / spanSec >= 126 * fontScale,
+                            wrapTitle = wrapProgramTitles && (
+                                gridWidth.value * (cell.endSec - cell.startSec) / spanSec >= 126 * fontScale ||
+                                    cell.title.split(' ').all { it.length <= 7 }
+                                ),
                             showTimeLeft = designedGrid && !compactGuide && rowHeight >= 52.dp,
                             inspectorFocus = inspectorFocus,
                             title = if (isContinuedFromEarlier) {

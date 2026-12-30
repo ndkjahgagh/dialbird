@@ -465,10 +465,10 @@ internal fun IptvVodLibraryBody(
                     retryGeneration = retryGeneration,
                     progressFraction = frac,
                     remainingMs = prog?.let { remainingPlaybackMs(it.durationMs, it.positionMs) },
-                    isInWatchlist = watchlistIndex.contains(item.id, itemKind, item.sourceId),
+                    isInWatchlist = watchlistIndex.contains(item.savedItemId, itemKind, item.sourceId),
                     onToggleWatchlist = {
                         viewModel.toggleVodWatchlist(
-                            itemId = item.id,
+                            itemId = item.savedItemId,
                             itemKind = itemKind,
                             sourceId = item.sourceId,
                             title = item.title,

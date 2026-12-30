@@ -34,7 +34,9 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.InMemorySecretStore
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.JvmVodDownloadPlatformHost
@@ -238,6 +240,7 @@ class Wave1BV33FeaturesTest {
 
     private fun createHarness(
         interceptor: Interceptor? = null,
+        dvrPlatform: DvrPlatform? = null,
         configureDb: suspend (DialbirdDatabase, InMemorySecretStore) -> Unit = { _, _ -> },
     ): TestHarness = runBlocking {
         val mainExecutor = Executors.newSingleThreadExecutor { r ->
@@ -314,6 +317,7 @@ class Wave1BV33FeaturesTest {
                 smbSecretStore = secretStore,
                 jellyfinSecretStore = secretStore,
                 tmdbSecretStore = secretStore,
+                dvrPlatform = dvrPlatform,
                 userSyncSecretStore = secretStore,
                 vodDownloadPlatform = JvmVodDownloadPlatformHost(downloadsDir.absolutePath),
                 dbProvider = { openedDb },
@@ -870,6 +874,33 @@ class Wave1BV33FeaturesTest {
     }
 
     @Test
+    fun tmdbSavedDuringStartupSurvivesCredentialHydration(): Unit = runBlocking {
+        val readingStartupConfig = CountDownLatch(1)
+        val continueStartup = CountDownLatch(1)
+        val platform = object : DvrPlatform by JvmDvrPlatform(InMemoryPreferencesStore()) {
+            override fun describeConfiguredTree(): String? {
+                // Pause after the other credentials were read, before the startup UI commit.
+                readingStartupConfig.countDown()
+                check(continueStartup.await(10, TimeUnit.SECONDS))
+                return null
+            }
+        }
+        val h = createHarness(dvrPlatform = platform)
+        try {
+            assertTrue(readingStartupConfig.await(5, TimeUnit.SECONDS))
+            h.store.setTmdbReadToken("saved-during-startup")
+            withTimeout(5_000L) { h.store.uiState.first { it.tmdbConfigured } }
+            continueStartup.countDown()
+            val hydrated = withTimeout(5_000L) { h.store.uiState.first { it.startupCredentialsHydrated } }
+            assertTrue(hydrated.tmdbConfigured)
+            assertTrue(h.secretStore.getTmdbConfig().isConfigured)
+        } finally {
+            continueStartup.countDown()
+            h.cleanup()
+        }
+    }
+
+    @Test
     fun tmdbOptInEnrichmentZeroCallsWhenBlankAndCastFilter(): Unit = runBlocking {
         val networkHits = AtomicInteger(0)
         val interceptor = Interceptor { chain ->
@@ -916,6 +947,7 @@ class Wave1BV33FeaturesTest {
         val h = createHarness(interceptor = interceptor)
         try {
             val store = h.store
+            withTimeout(5_000L) { store.uiState.first { it.startupCredentialsHydrated } }
             store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
             assertFalse(store.uiState.value.tmdbConfigured)
 

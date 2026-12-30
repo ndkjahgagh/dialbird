@@ -14,11 +14,15 @@ import org.junit.Assert.*
 class NasTargetAuditTest {
     @Test fun missingTarget() = verify(null)
     @Test fun differentTarget() = verify("different")
-    private fun verify(target: String?) = runBlocking {
+    @Test fun blankTarget() = verify(" ")
+    @Test fun confirmedTargetReachesTransport() = verify(null, confirmed = true)
+    @Test fun unconfiguredShareStaysNetworkStorage() = verify(null, configured = false)
+
+    private fun verify(target: String?, confirmed: Boolean = false, configured: Boolean = true) = runBlocking {
         val temp = Files.createTempDirectory("audit-smb-").toFile()
         val paths = WindowsPlatformPaths.detect(temp).ensureDirectories()
         val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
-        val active = SmbDvrConfig(enabled=true,host="mock.invalid",share="new")
+        val active = SmbDvrConfig(enabled=configured,host="mock.invalid",share="new")
         val called=mutableListOf<String>()
         val stub=Proxy.newProxyInstance(javaClass.classLoader,arrayOf(SmbPlatformTransport::class.java)) { _,method,args ->
             check(method.name=="deleteRecordingResult")
@@ -32,14 +36,20 @@ class NasTargetAuditTest {
         try {
             val rec=Recording(id="old_rec",channelId="ch",sourceId="src",channelTitle="Channel",groupKey="group",
                 feedKey="feed",title="Test",startMs=1000L,endMs=20000L,status=Recording.COMPLETE,
-                smbRelativePath="Dialbird/News.ts",smbTargetId=target)
+                smbRelativePath="Dialbird/News.ts",smbTargetId=if (confirmed) SmbRecordingStorage.computeTargetId(active) else target)
             db.recordingDao().upsert(rec)
-            assertFalse(rec.matchesSmbConfig(active))
+            assertEquals(confirmed, rec.matchesSmbConfig(active))
             WindowsRecordingScheduler(paths,WindowsPreferencesStore(paths),
                 InMemorySecretStore().apply { setSmbDvrConfig(active) },{ db },registerWindowsTasks=false).use {
                 val outcome=it.removeRecording(rec,false)
-                assertTrue("Unexpected delete call $called, outcome $outcome",called.isEmpty())
-                assertEquals(RecordingRemoveResult.NasTargetMismatch,outcome)
+                if (!confirmed && configured) {
+                    assertEquals(RecordingRemoveResult.NasTargetMismatch, outcome)
+                } else {
+                    assertTrue(outcome is RecordingRemoveResult.StorageDeleteFailed)
+                    assertEquals("NAS", (outcome as RecordingRemoveResult.StorageDeleteFailed).storage)
+                }
+                assertEquals(if (confirmed) 1 else 0, called.size)
+                assertEquals(Recording.COMPLETE, db.recordingDao().find(rec.id)?.status)
             }
         } finally {
             field.set(storage,previous)

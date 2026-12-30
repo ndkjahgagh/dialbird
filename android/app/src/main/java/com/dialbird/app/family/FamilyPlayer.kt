@@ -72,6 +72,21 @@ internal fun FamilyPlayer(clip: FamilyClip, onClose: () -> Unit) {
             controlsVisible = false
         }
     }
+    // The controls use the family canvas. Hidden controls leave black video
+    // behind both transparent bars, even on a phone using the light theme.
+    val view = androidx.compose.ui.platform.LocalView.current
+    val window = (view.context as? android.app.Activity)?.window
+    val bars = remember(window, view) { window?.let { androidx.core.view.WindowCompat.getInsetsController(it, view) } }
+    LaunchedEffect(bars, controlsVisible, palette.isDark) {
+        bars?.isAppearanceLightStatusBars = controlsVisible && !palette.isDark
+        bars?.isAppearanceLightNavigationBars = controlsVisible && !palette.isDark
+    }
+    DisposableEffect(bars, palette.isDark) {
+        onDispose {
+            bars?.isAppearanceLightStatusBars = !palette.isDark
+            bars?.isAppearanceLightNavigationBars = !palette.isDark
+        }
+    }
     DisposableEffect(player, lifecycle) {
         player.view.holder.addCallback(player)
         lifecycle.addObserver(player)

@@ -476,7 +476,7 @@ fun CastMiniControllerBar(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = castState.activeTitle.ifBlank { stringResource(R.string.cast_ready_to_cast) },
+                        text = castState.activeTitle.takeIf { castState.hasActiveMedia }.orEmpty().ifBlank { stringResource(R.string.cast_ready_to_cast) },
                         color = DialbirdWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
@@ -632,8 +632,9 @@ fun CastRemotePlayerOverlay(
     val seekMinus15Label = stringResource(R.string.player_seek_minus_15s)
     val seekPlus15Label = stringResource(R.string.player_seek_plus_15s)
     val safeVolume = DialbirdCastController.sanitizeVolume(castState.volume, fallback = 1.0)
-    val effectiveTitle = channelTitle.takeIf { castState.hasActiveMedia }.orEmpty().ifBlank { castState.activeTitle }.ifBlank { stringResource(R.string.cast_ready_to_cast) }
-    val effectiveSubtitle = channelSubtitle.takeIf { castState.hasActiveMedia }.orEmpty().ifBlank { castState.activeSubtitle }
+    val effectiveTitle = channelTitle.ifBlank { castState.activeTitle }.takeIf { castState.hasActiveMedia }.orEmpty()
+        .ifBlank { stringResource(R.string.cast_ready_to_cast) }
+    val effectiveSubtitle = channelSubtitle.ifBlank { castState.activeSubtitle }.takeIf { castState.hasActiveMedia }.orEmpty()
 
     val isLive = castState.hasActiveMedia && castState.isLive
     val canSeek = castState.allowsCastSeeking
@@ -774,7 +775,7 @@ fun CastRemotePlayerOverlay(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     CastHeroArtwork(
-                        logoUrl = logoUrl,
+                        logoUrl = logoUrl.takeIf { castState.hasActiveMedia }.orEmpty(),
                         imageLoader = artworkLoader,
                         code = extractBadgeCode(effectiveTitle, maxGraphemes = 4, fallback = "TV"),
                         size = 76.dp,

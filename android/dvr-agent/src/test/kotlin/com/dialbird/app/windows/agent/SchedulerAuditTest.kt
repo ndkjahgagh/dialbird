@@ -22,6 +22,30 @@ class SchedulerAuditTest {
             assertNotEquals(a.recordingTaskName("id1"),b.recordingTaskName("id1"))
         } finally { temp.deleteRecursively() }
     }
+    @Test fun legacyLinuxCleanupRequiresAnExactDataDirectory() {
+        val temp = Files.createTempDirectory("dial-migrate").toFile()
+        try {
+            val root = temp.resolve("Family")
+            val paths = WindowsPlatformPaths.detect(root).ensureDirectories()
+            val units = temp.resolve("units").apply { mkdirs() }
+            val scheduler = LinuxSystemdScheduler(paths, unitDirOverride = units,
+                commandRunner = { Result.success("inactive") })
+            val prefix = "dialbird-dvr-" + schedulerRootDigest(paths, legacy = true) + "-DVR_"
+            fun seed(id: String, directory: String) = units.resolve("$prefix$id.service").apply {
+                writeText(scheduler.buildServiceUnit("recording", listOf("agent", "--data-dir", directory, "--record", id)))
+            }
+            val own = seed("one", root.absolutePath)
+            val foreign = seed("two", temp.resolve("family").absolutePath)
+            val active = seed("three", root.absolutePath)
+            scheduler.retireLegacyRegistrations(setOf("three"))
+            assertFalse(own.exists())
+            assertTrue(foreign.exists())
+            assertTrue(active.exists())
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
     @Test fun disabledWindowsJob() {
         val temp = Files.createTempDirectory("dial-task").toFile()
         try {

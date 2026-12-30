@@ -500,7 +500,7 @@ internal fun IptvVodDetailDialog(
             val prog = findIptvVodProgress(progressByKey, item.id)
             VodMovieActionFooter(
                 hasResume = prog != null && canResumeDetail(prog.positionMs, prog.durationMs, watchedThresholdPercent),
-                existingDownload = downloadsByItem[item.id],
+                existingDownload = downloadsByItem[item.savedItemId],
                 canDownload = canDownload,
                 isInWatchlist = isInWatchlist,
                 primaryActionFocus = primaryActionFocus,
@@ -634,7 +634,7 @@ internal fun IptvVodDetailDialog(
                             watched = watched,
                             hasResume = hasResume,
                             progressFraction = epFrac,
-                            existingDownload = downloadsByItem[ep.id],
+                            existingDownload = downloadsByItem[ep.savedItemId],
                             canDownload = canDownload,
                             onPlay = { startOver -> onPlayEpisode(ep, nextEp, allFlat, startOver) },
                             onDownload = { onDownloadEpisode(ep) },

@@ -1436,6 +1436,7 @@ internal class BackupRestoreService(
         // UI/player/module/locale reconciliation runs — preventing deadlock/re-entrancy lock inversion.
         val rc = postCommit
         if (rc != null) {
+            if (rc.nextTmdb != null) store.uxPersonalization.refreshTmdbConfiguration()
             if (rc.shouldClearBiometricKey) {
                 withContext(store.ioDispatcher) {
                     runCatching { store.storePlatform.deleteBiometricKey() }
@@ -1590,7 +1591,6 @@ internal class BackupRestoreService(
                         } else {
                             it.plex
                         },
-                        tmdbConfigured = rc.nextTmdb?.isConfigured ?: it.tmdbConfigured,
                         sourceCatchupOffsets = rc.restoredOffsets,
                         audioGainPercent = rc.safeAudioGain,
                         playbackEnginePreference = rc.safeEnginePref,

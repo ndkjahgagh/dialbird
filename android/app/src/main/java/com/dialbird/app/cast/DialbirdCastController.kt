@@ -130,7 +130,7 @@ class DialbirdCastController(
             errorReportedForCurrentLoad = true
             expectingLoadStart = false
             val reason = classifyMediaError(error.detailedErrorCode)
-            _state.update { it.copy(isBuffering = false, errorReason = reason) }
+            _state.update { it.copy(hasActiveMedia = false, isBuffering = false, errorReason = reason) }
             onMediaError?.invoke(reason)
         }
     }
@@ -284,11 +284,11 @@ class DialbirdCastController(
         if (playerState == MediaStatus.PLAYER_STATE_IDLE) {
             when (idleReason) {
                 MediaStatus.IDLE_REASON_FINISHED -> {
-                    if (wasActive && !expectingLoadStart) {
+                    if (!expectingLoadStart) {
                         // Save progress before retiring this load. A multi-part callback can
                         // synchronously start a new load on the same receiver.
                         val finishedGeneration = loadGeneration
-                        onMediaEnded?.invoke()
+                        if (wasActive) onMediaEnded?.invoke()
                         if (finishedGeneration == loadGeneration) {
                             loadGeneration++
                             stoppedUntilNextLoad = true
@@ -307,7 +307,7 @@ class DialbirdCastController(
                         } else {
                             CastErrorReason.LOAD_FAILED
                         }
-                        _state.update { it.copy(isBuffering = false, errorReason = reason) }
+                        _state.update { it.copy(hasActiveMedia = false, isBuffering = false, errorReason = reason) }
                         onMediaError?.invoke(reason)
                     }
                 }
@@ -749,6 +749,7 @@ class DialbirdCastController(
     }
 
     fun togglePlayPause() {
+        if (!_state.value.hasActiveMedia) return
         val client = observedClient ?: return
         if (_state.value.isPaused) {
             runCatching { client.play() }
