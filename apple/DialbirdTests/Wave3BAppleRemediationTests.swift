@@ -613,8 +613,11 @@ final class Wave3BAppleRemediationTests: XCTestCase {
     func testG01LocalMediaSecurityConfinementAndSignedOutNavigation() throws {
         defer { AppleStreamSecurity.clearGrantedLocalMediaForTesting() }
 
-        let tempBase = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dialbird_g01_\(UUID().uuidString)", isDirectory: true)
+        // Use a writable sandbox location outside Dialbird's default local roots (tmp/ and Caches/Dialbird/)
+        // so both iOS/iPadOS and tvOS Simulators exercise user-granted security-scoped confinement.
+        let cachesDir = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        let tempBase = cachesDir
+            .appendingPathComponent("dialbird_g01_outside_\(UUID().uuidString)", isDirectory: true)
         let grantedDir = tempBase.appendingPathComponent("Movies", isDirectory: true)
         let siblingDir = tempBase.appendingPathComponent("MoviesSecret", isDirectory: true)
         let insideMovie = grantedDir.appendingPathComponent("Film.mkv")

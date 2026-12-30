@@ -215,11 +215,20 @@ class AdaptiveUiTest {
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
         ).performScrollToIndex(1)
         compose.onNodeWithText("Paste or import M3U").performScrollTo().performClick()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun settleIme() {
+            instrumentation.uiAutomation.waitForIdle(250, 3_000)
+            compose.waitForIdle()
+        }
         val field = compose.onNode(hasSetTextAction() and hasText("Source Display Name"))
         field.performScrollTo().performTextReplacement("My stadium playlist")
+        settleIme()
         fun chooseType(name: String) {
             val option = compose.onNode(hasText(name) and hasClickAction() and hasAnyAncestor(isDialog()))
-            option.performScrollTo().performClick()
+            settleIme()
+            option.performScrollTo()
+            settleIme()
+            option.performClick()
             option.assertIsSelected()
         }
         chooseType("Xtream Codes")

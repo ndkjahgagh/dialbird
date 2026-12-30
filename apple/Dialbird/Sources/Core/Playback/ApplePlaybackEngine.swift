@@ -1667,11 +1667,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let activeBackend = backend
         let generation = openGeneration
         let lifecycle = mpvLifecycle
-        let isEndedOrUnloaded = (activeBackend == .none)
-            || (mpvEndedGeneration == generation && generation != 0)
+        let isEnded = (mpvEndedGeneration == generation && generation != 0)
             || (slotState?.status == .ended)
-            || (slotState?.hasMediaItem == false)
-        if isEndedOrUnloaded {
+        if isEnded {
             stateLock.unlock()
             return
         }
@@ -1826,7 +1824,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let lifecycle = mpvLifecycle
         let isLive = currentConfig?.isLive ?? false
         let isEnded = (slotStatus == .ended) || (mpvEndedGeneration == generation && generation != 0)
-        if activeBackend == .none || isEnded {
+        if isEnded {
             stateLock.unlock()
             return
         }
@@ -1837,8 +1835,15 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             stateLock.unlock()
             return
         }
+        if activeBackend == .none {
+            stateLock.unlock()
+            return
+        }
         if activeBackend == .mpv {
             // P06: Record pending seek target without mutating confirmedPositionMs; wait for PLAYBACK_RESTART.
+            if seekTracker.generation != generation {
+                seekTracker.reset(generation: generation)
+            }
             _ = seekTracker.beginSeek(generation: generation, targetMs: clampedMs)
         }
         stateLock.unlock()
@@ -2455,8 +2460,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         guard openGeneration == generation else { return }
         if property == "time-pos" {
             // P06: Ignore pre-seek time-pos samples while a seek awaits PLAYBACK_RESTART or after EOF.
-            guard mpvEndedGeneration != generation, seekTracker.pendingSeekPositionMs(for: generation) == nil else {
+            let isMpvEnded = (mpvEndedGeneration == generation && generation != 0)
+            guard !isMpvEnded, seekTracker.pendingSeekPositionMs(for: generation) == nil else {
                 return
+            }
+            if seekTracker.generation != generation {
+                seekTracker.reset(generation: generation)
             }
             seekTracker.observeConfirmedTime(milliseconds, generation: generation)
         }
