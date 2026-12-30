@@ -230,17 +230,6 @@ internal fun TvGuideFilterBar(
                     )
                 }
             }
-            if (foldFilters) {
-                item(key = "act_filters", contentType = "action") {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_filters_count, filterCount),
-                        selected = expanded.value,
-                        selectable = true,
-                        onClick = { expanded.value = !expanded.value },
-                    )
-                }
-                if (!expanded.value) return@LazyRow
-            }
             if (canChooseDensity) {
                 item(key = "act_guide_density", contentType = "action") {
                     DialbirdActionPill(
@@ -270,6 +259,19 @@ internal fun TvGuideFilterBar(
                     maxLines = 1,
                     onClick = onOpenSearch,
                 )
+            }
+            // Keep the preview, view and search buttons mounted when filters collapse.
+            // Switching density must leave the remote on the same toggle.
+            if (foldFilters) {
+                item(key = "act_filters", contentType = "action") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_filters_count, filterCount),
+                        selected = expanded.value,
+                        selectable = true,
+                        onClick = { expanded.value = !expanded.value },
+                    )
+                }
+                if (!expanded.value) return@LazyRow
             }
             item(key = "div_guide_actions", contentType = "divider") {
                 Spacer(Modifier.width(1.dp).height(22.dp).background(DialbirdCardDivider))

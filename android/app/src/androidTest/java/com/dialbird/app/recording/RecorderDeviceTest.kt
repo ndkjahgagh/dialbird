@@ -203,6 +203,9 @@ class RecorderDeviceTest {
                 assertTrue("No request for the booked feed", feed.replacementRequests.get() > 0)
                 assertEquals("Tuned a recycled channel ID", 0, feed.recycledRequests.get())
             }
+            // A stale Cancel action must leave the completed recording intact.
+            assertEquals(RecordingRemoveResult.BlockedActive, RecordingScheduler.remove(context, live))
+            assertEquals(Recording.COMPLETE, db.recordingDao().find(live.id)?.status)
             // The provider is offline. Verify that the actual saved playlist decodes a frame.
             scenario.moveToState(Lifecycle.State.RESUMED)
             val frame = CountDownLatch(1)
@@ -258,7 +261,10 @@ class RecorderDeviceTest {
                         }
                     }
                     cleanup {
-                        RecordingScheduler.remove(context, item)
+                        // Delete the current row. The original SCHEDULED snapshot only authorizes cancellation.
+                        db.recordingDao().find(item.id)?.let { current ->
+                            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, current))
+                        }
                         assertFalse(item.directory(context).exists())
                     }
                 }

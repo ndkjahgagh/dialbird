@@ -345,15 +345,19 @@ class CompactGuideDeviceTest {
         }
     }
 
-    private fun openGuideSearch() {
-        val search = hasText("Search") and hasClickAction()
-        if (compose.onAllNodes(search).fetchSemanticsNodes().isEmpty()) {
+    private fun revealGuideAction(label: SemanticsMatcher): SemanticsNodeInteraction {
+        val action = label and hasClickAction()
+        if (compose.onAllNodes(action).fetchSemanticsNodes().isEmpty()) {
             // The Now chip can leave composition while the lazy strip scrolls.
             compose.onNode(
                 hasScrollToIndexAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup),
-            ).performScrollToNode(search)
+            ).performScrollToNode(action)
         }
-        compose.onNode(search).performScrollTo().performClick()
+        return compose.onNode(action).performScrollTo().assertIsDisplayed()
+    }
+
+    private fun openGuideSearch() {
+        revealGuideAction(hasText("Search")).performClick()
     }
 
     @Test
@@ -362,7 +366,10 @@ class CompactGuideDeviceTest {
             size.value = DpSize(640.dp, 320.dp)
             font.value = 1.5f
         }
-        openGuideSearch()
+        // Search remains a primary action even when the short-window filters are folded.
+        revealGuideAction(hasText("Filters (", substring = true)).assertIsNotSelected()
+        revealGuideAction(hasText("Search")).performTouchInput { click() }
+        compose.onNode(isDialog()).assertIsDisplayed()
         val field = compose.onNode(hasSetTextAction())
         field.performScrollTo().assertIsDisplayed().performTouchInput { click() }
         val verifyIme = InstrumentationRegistry.getArguments().getString("guideRealIme") == "true"

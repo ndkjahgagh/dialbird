@@ -61,6 +61,7 @@ class CastControlsDeviceTest {
 
     private val receiver = CastSessionUiState(
         connectionState = CastConnectionState.CONNECTED,
+        hasActiveMedia = true,
         activeTitle = "Sample",
         isLive = false,
         canSeek = true,
@@ -217,6 +218,21 @@ class CastControlsDeviceTest {
         compose.runOnIdle { state.value = state.value.copy(deviceId = "receiver-b", volume = 1.0) }
         volume(100).assertIsEnabled()
         compose.runOnIdle { assertEquals(listOf(0.75, 0.25), sent) }
+    }
+
+    @Test
+    fun aConnectedReceiverLosesTransportWhenTheFilmEnds() {
+        val state = mutableStateOf(receiver)
+        showOverlay(state)
+        val timeline = compose.onNodeWithContentDescription(
+            compose.activity.getString(R.string.a11y_playback_timeline_slider),
+        )
+        timeline.assertIsEnabled()
+        // The receiver remains connected and may still report metadata from the last load.
+        compose.runOnIdle { state.value = receiver.copy(hasActiveMedia = false) }
+        timeline.assertDoesNotExist()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.common_pause)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.common_play)).assertDoesNotExist()
     }
 
     @Test

@@ -258,6 +258,7 @@ class AdaptiveUiTest {
             CastSessionUiState(
                 isSupported = true,
                 connectionState = CastConnectionState.CONNECTED,
+                hasActiveMedia = true,
                 deviceName = "Living Room TV",
                 activeTitle = "Night Game",
             ),
@@ -411,7 +412,9 @@ class AdaptiveUiTest {
             compose.waitUntil(timeoutMillis = 5_000) { !activeStore.uiState.value.cast.isConnected }
             compose.runOnIdle { activeStore.openChannelInSinglePlayer(liveChannel) }
             compose.waitUntil(timeoutMillis = 5_000) { activeStore.uiState.value.singlePlayer.isSinglePlayerOpen }
-            // On a compact phone the tools follow the transport controls in a scrollable row.
+            // A compact phone exposes secondary controls through the transport's More action.
+            compose.onNodeWithText("Lock controls").assertDoesNotExist()
+            compose.onNodeWithText("More").performScrollTo().assertIsDisplayed().performClick()
             compose.onNodeWithText("Lock controls").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("PiP").performScrollTo().assertIsDisplayed()
 

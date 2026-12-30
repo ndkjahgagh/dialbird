@@ -111,7 +111,10 @@ class LateRecordingCommitTest {
                             }
                             withTimeout(15_000) { while (RecordingService.isRunning(item.id)) delay(100) }
                         }
-                        RecordingScheduler.remove(context, item)
+                        db.recordingDao().find(item.id)?.let { current ->
+                            assertEquals(RecordingRemoveResult.Removed, RecordingScheduler.remove(context, current))
+                        }
+                        assertFalse(item.directory(context).exists())
                     }
                 } finally {
                     db.channelDao().deleteBySource(source)

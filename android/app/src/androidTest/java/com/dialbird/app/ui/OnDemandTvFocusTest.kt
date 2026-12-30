@@ -928,6 +928,10 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
+        // The 960 × 540 TV fixture starts compact. Opt in through the real
+        // control so the grid's dwell policy is eligible before the D-pad burst.
+        compose.onNodeWithText("Show preview").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Hide preview").assertIsDisplayed()
         onRailNode("Live TV").requestFocus()
         compose.waitForIdle()
 

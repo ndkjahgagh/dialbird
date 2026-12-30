@@ -229,6 +229,13 @@ class ReimaginedTvTest {
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         tab("Live TV").assertIsSelected()
         assertEquals(NavSection.TV_GUIDE, store.uiState.value.activeSection)
+        // The 960 × 540 TV fixture opens the compact grid. Preview remains a
+        // direct action even while the channel filters are collapsed.
+        compose.onNodeWithText("Watch live").assertDoesNotExist()
+        compose.onNodeWithText("Search").assertIsDisplayed()
+        compose.onNodeWithText("Show preview").assertIsDisplayed().requestFocus()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.onNodeWithText("Hide preview").assertIsFocused()
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodes(hasText("Watch live")).fetchSemanticsNodes().isNotEmpty()
         }
