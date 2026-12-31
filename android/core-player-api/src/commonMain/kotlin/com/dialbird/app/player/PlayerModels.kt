@@ -461,6 +461,45 @@ enum class PlaybackRecoveryAction {
 }
 
 /**
+ * Separates requested, server-declared, and decoder-observed video conversion facts (G03).
+ */
+@Serializable
+enum class ConversionEvidence {
+    /** Opaque or unverified route: no explicit server codec declaration or decoder observation yet. */
+    UNKNOWN,
+    /** Server explicitly declared direct play / video stream copy (video unchanged). */
+    SERVER_DECLARED_COPY,
+    /** Server explicitly declared video transcoding (e.g., non-copy target VideoCodec). */
+    SERVER_DECLARED_TRANSCODE,
+    /** Local decoder positively observed a converted video stream. */
+    DECODER_OBSERVED_TRANSCODE,
+}
+
+/**
+ * Privacy-safe per-stage channel/stream tune latency timestamps in epoch milliseconds (Live Dispatcharr).
+ */
+@Serializable
+data class TuneTimingBreakdown(
+    val requestStartMs: Long = 0L,
+    val responseHeadersMs: Long? = null,
+    val firstPacketMs: Long? = null,
+    val firstKeyframeMs: Long? = null,
+    val firstDecodedFrameMs: Long? = null,
+    val firstRenderedFrameMs: Long? = null,
+) {
+    val headersLatencyMs: Long?
+        get() = responseHeadersMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+    val firstPacketLatencyMs: Long?
+        get() = firstPacketMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+    val firstKeyframeLatencyMs: Long?
+        get() = firstKeyframeMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+    val firstDecodedLatencyMs: Long?
+        get() = firstDecodedFrameMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+    val firstRenderedLatencyMs: Long?
+        get() = firstRenderedFrameMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+}
+
+/**
  * Immutable, privacy-safe summary of the active playback route and confirmed-vs-requested state (G03).
  * Never store URLs, credentials, file paths, media titles, or household identifiers in these fields.
  */
@@ -482,6 +521,10 @@ data class PlaybackRouteSummary(
     val pendingOutboxState: String = "",
     val tunerWaitActive: Boolean = false,
     val unavailableSubtitleNote: String = "",
+    val serverDeclaredMethod: String = "",
+    val observedVideoCodec: String = "",
+    val conversionEvidence: ConversionEvidence? = null,
+    val tuneTiming: TuneTimingBreakdown? = null,
 )
 
 /**

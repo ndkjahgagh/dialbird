@@ -62,7 +62,7 @@ expect open class DialbirdDatabaseCompanionBase()
         LocalMediaProgressEntity::class,
         WorkCopyGroupingOverrideEntity::class,
     ],
-    version = 23,
+    version = 24,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -650,6 +650,24 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(connection: SQLiteConnection) {
+                // Live Dispatcharr Ch 181: distinguish inferred 1h stop from explicit XMLTV stop.
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `isEndTimeInferred` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `isEndTimeInferred` INTEGER NOT NULL DEFAULT 0")
+                // S03 / S04: Separate attempt timestamp & monotonic queue revision from user-event updatedAtEpochMs.
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `lastAttemptEpochMs` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `plex_offline_progress_outbox` ADD COLUMN `queueRevision` INTEGER NOT NULL DEFAULT 0")
+                // D01: Bind pending Dispatcharr bookings to destination server+account identity.
+                connection.execSQL("ALTER TABLE `dispatcharr_pending_bookings` ADD COLUMN `destinationBindingKey` TEXT NOT NULL DEFAULT ''")
+                // D07 / D05: Track scheduled window revision vs applied OS alarm revision for durable retime reconciliation.
+                connection.execSQL("ALTER TABLE `recordings` ADD COLUMN `alarmRevision` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `recordings` ADD COLUMN `appliedAlarmRevision` INTEGER NOT NULL DEFAULT 0")
+                // G02: Persist parsed external IDs (IMDb/TMDB/TVDB) on local media editions for cross-source copy grouping.
+                connection.execSQL("ALTER TABLE `local_media_editions` ADD COLUMN `externalIdsJson` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -673,6 +691,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_20_21,
             MIGRATION_21_22,
             MIGRATION_22_23,
+            MIGRATION_23_24,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(
@@ -937,7 +956,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
 
 private const val PROGRAM_COLUMNS =
     "id, sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, category, isLive, isNew, iconUrl, " +
-        "normBlob, isSpecificMatchup, feedKey, catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate"
+        "normBlob, isSpecificMatchup, feedKey, catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate, isEndTimeInferred"
 
 /** Reads [PROGRAM_COLUMNS] by position. Room's own mapping of a raw query looks each column up again for every row. */
 private fun SQLiteStatement.readProgram() = EpgProgramEntity(
@@ -961,6 +980,7 @@ private fun SQLiteStatement.readProgram() = EpgProgramEntity(
     isPreviouslyShown = getLong(17) != 0L,
     isPremiere = getLong(18) != 0L,
     originalAirDate = getText(19),
+    isEndTimeInferred = getLong(20) != 0L,
 )
 
 /**

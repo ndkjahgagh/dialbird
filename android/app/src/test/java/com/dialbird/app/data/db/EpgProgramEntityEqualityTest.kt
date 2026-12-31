@@ -56,6 +56,7 @@ class EpgProgramEntityEqualityTest {
             isPreviouslyShown = false,
             isPremiere = false,
             originalAirDate = "20261218",
+            isEndTimeInferred = false,
         )
         val base = rawBase.withDisplayOffsetSeconds(120L)
 
@@ -80,6 +81,7 @@ class EpgProgramEntityEqualityTest {
             "isPreviouslyShown" to rawBase.copy(isPreviouslyShown = true).withDisplayOffsetSeconds(120L),
             "isPremiere" to rawBase.copy(isPremiere = true).withDisplayOffsetSeconds(120L),
             "originalAirDate" to rawBase.copy(originalAirDate = "20250101").withDisplayOffsetSeconds(120L),
+            "isEndTimeInferred" to rawBase.copy(isEndTimeInferred = true).withDisplayOffsetSeconds(120L),
             "displayOffsetSeconds" to base.withDisplayOffsetSeconds(180L),
         )
         for ((fieldName, mutated) in variants) {

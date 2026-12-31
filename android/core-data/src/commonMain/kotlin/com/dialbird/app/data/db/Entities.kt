@@ -277,6 +277,8 @@ data class EpgProgramEntity(
     @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
     /** Sanitized XMLTV `<date>` original air date/year (e.g. `2026` or `20261218`). */
     @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
+    /** True when the stop time was inferred (e.g. equal start/stop or missing stop in XMLTV) rather than authoritative (Room v24). */
+    @ColumnInfo(defaultValue = "0") val isEndTimeInferred: Boolean = false,
 ) {
     @field:Ignore
     private var displayOffsetSeconds = 0L
@@ -304,6 +306,7 @@ data class EpgProgramEntity(
             isPreviouslyShown == other.isPreviouslyShown &&
             isPremiere == other.isPremiere &&
             originalAirDate == other.originalAirDate &&
+            isEndTimeInferred == other.isEndTimeInferred &&
             sourceId == other.sourceId &&
             tvgIdLower == other.tvgIdLower &&
             title == other.title &&
@@ -393,6 +396,7 @@ data class EpgProgramStagingEntity(
     @ColumnInfo(defaultValue = "0") val isPreviouslyShown: Boolean = false,
     @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
     @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
+    @ColumnInfo(defaultValue = "0") val isEndTimeInferred: Boolean = false,
 )
 
 fun EpgProgramEntity.toStaging(
@@ -418,6 +422,7 @@ fun EpgProgramEntity.toStaging(
     isPreviouslyShown = isPreviouslyShown,
     isPremiere = isPremiere,
     originalAirDate = originalAirDate,
+    isEndTimeInferred = isEndTimeInferred,
 )
 
 @Entity(
@@ -755,6 +760,10 @@ data class PlexOfflineProgressOutboxEntity(
     @ColumnInfo(defaultValue = "0") val conflictRemoteLastPlayedMs: Long = 0L,
     @ColumnInfo(defaultValue = "''") val mediaSourceId: String = "",
     @ColumnInfo(defaultValue = "''") val providerServerId: String = "",
+    /** Wall-clock time of the most recent retry/attempt without mutating user-event [updatedAtEpochMs] (S03, Room v24). */
+    @ColumnInfo(defaultValue = "0") val lastAttemptEpochMs: Long = 0L,
+    /** Monotonic row revision incremented on every local queue/retry/resolution mutation (S04, Room v24). */
+    @ColumnInfo(defaultValue = "0") val queueRevision: Long = 0L,
 ) {
     companion object {
         const val SYNC_STATE_PENDING = "PENDING"
@@ -808,6 +817,8 @@ data class DispatcharrPendingBookingEntity(
     val status: String,
     val matchedRecordingId: Int? = null,
     @ColumnInfo(defaultValue = "''") val lastError: String = "",
+    /** Verified normalized server+account binding key preventing cross-server replay after source edits (D01, Room v24). */
+    @ColumnInfo(defaultValue = "''") val destinationBindingKey: String = "",
 ) {
     companion object {
         const val STATUS_SUBMITTING = "SUBMITTING"
@@ -815,6 +826,7 @@ data class DispatcharrPendingBookingEntity(
         const val STATUS_AMBIGUOUS = "AMBIGUOUS"
         const val STATUS_MATCHED = "MATCHED"
         const val STATUS_REFUSED = "REFUSED"
+        const val STATUS_QUARANTINED = "QUARANTINED"
     }
 }
 
@@ -894,6 +906,8 @@ data class LocalMediaEditionEntity(
     @ColumnInfo(defaultValue = "'EXACT'") val matchConfidence: String = CONFIDENCE_EXACT,
     @ColumnInfo(defaultValue = "'AVAILABLE'") val availabilityStatus: String = LocalMediaAssetEntity.AVAILABILITY_AVAILABLE,
     @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+    /** JSON-encoded external IDs (e.g. `{"imdb":"tt...","tmdb":"...","tvdb":"..."}`) parsed from filename/folder markers (G02, Room v24). */
+    @ColumnInfo(defaultValue = "''") val externalIdsJson: String = "",
 ) {
     companion object {
         const val CONFIDENCE_EXACT = "EXACT"

@@ -62,21 +62,37 @@
     },
     "environments": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 7,
       "maxItems": 7,
       "items": {
         "$ref": "#/$defs/environmentReport"
       },
-      "description": "Per-environment verification entries covering the 7 Section 11 hardware/server target environments."
+      "allOf": [
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "android_tv" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "android_mobile" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "apple_ios_ipados" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "apple_tvos" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "windows_dvr_nas" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "macos_linux_desktop" } } } },
+        { "contains": { "type": "object", "required": ["environmentId"], "properties": { "environmentId": { "const": "controlled_plex_jellyfin" } } } }
+      ],
+      "description": "Per-environment verification entries covering every one of the 7 Section 11 hardware/server target environments exactly once."
     },
     "releaseDemonstrations": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 5,
       "maxItems": 5,
       "items": {
         "$ref": "#/$defs/releaseDemonstration"
       },
-      "description": "Execution records for the 5 Section 10 end-to-end release demonstrations."
+      "allOf": [
+        { "contains": { "type": "object", "required": ["demonstrationId"], "properties": { "demonstrationId": { "const": "household_recovery" } } } },
+        { "contains": { "type": "object", "required": ["demonstrationId"], "properties": { "demonstrationId": { "const": "movie_with_three_copies" } } } },
+        { "contains": { "type": "object", "required": ["demonstrationId"], "properties": { "demonstrationId": { "const": "busy_evening_live_tv" } } } },
+        { "contains": { "type": "object", "required": ["demonstrationId"], "properties": { "demonstrationId": { "const": "unattended_sport_recording" } } } },
+        { "contains": { "type": "object", "required": ["demonstrationId"], "properties": { "demonstrationId": { "const": "tv_and_mobile_controls" } } } }
+      ],
+      "description": "Execution records covering every one of the 5 Section 10 end-to-end release demonstrations exactly once."
     },
     "automatedSuites": {
       "type": "object",
@@ -285,6 +301,21 @@
         "metrics": {
           "$ref": "#/$defs/performanceMetrics"
         }
+      },
+      "if": {
+        "properties": {
+          "evidenceLevel": {
+            "const": "unavailable_env"
+          }
+        },
+        "required": ["evidenceLevel"]
+      },
+      "then": {
+        "properties": {
+          "passed": {
+            "const": false
+          }
+        }
       }
     },
     "environmentReport": {
@@ -345,6 +376,22 @@
         "limitations": {
           "type": "string"
         }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "unavailable_env"
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "limitations": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
       }
     },
     "releaseDemonstration": {
@@ -383,6 +430,21 @@
         },
         "notes": {
           "type": "string"
+        }
+      },
+      "if": {
+        "properties": {
+          "evidenceLevel": {
+            "const": "unavailable_env"
+          }
+        },
+        "required": ["evidenceLevel"]
+      },
+      "then": {
+        "properties": {
+          "passed": {
+            "const": false
+          }
         }
       }
     },

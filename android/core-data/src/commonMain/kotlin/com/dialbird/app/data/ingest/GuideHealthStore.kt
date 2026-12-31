@@ -22,6 +22,28 @@ enum class GuideHealthStatus {
     HEALTHY,
 }
 
+/** Schedule depth & single-block quality metrics separated from raw import counts (Live Dispatcharr). */
+@Serializable
+data class GuideDepthMetrics(
+    val onNowCount: Int = 0,
+    val hasImmediateNextCount: Int = 0,
+    val continuous24hCount: Int = 0,
+    val singleBlockStationCount: Int = 0,
+    val inferredEndCount: Int = 0,
+) {
+    val hasAnyMetrics: Boolean
+        get() = onNowCount > 0 || hasImmediateNextCount > 0 || continuous24hCount > 0 ||
+            singleBlockStationCount > 0 || inferredEndCount > 0
+}
+
+/** Separates missing upstream artwork URLs from artwork HTTP fetch failures (Live Dispatcharr). */
+@Serializable
+data class LogoDiagnosticsSummary(
+    val totalVisibleChannels: Int = 0,
+    val missingLogoUrlCount: Int = 0,
+    val logoLoadFailureCount: Int = 0,
+)
+
 @Serializable
 data class FeedGuideBaseline(
     val acceptedDistinctStations: Int = 0,
@@ -40,6 +62,10 @@ data class FeedGuideBaseline(
     val heldAtEpochMs: Long = 0L,
     val heldFeedUrl: String = "",
     val heldReason: String = "",
+    /** T01: Sorted digest & bounded station-ID set of the held candidate to stop disjoint broken feeds confirming each other. */
+    val acceptedStationDigest: String = "",
+    val heldCandidateStationDigest: String = "",
+    val heldCandidateStationIds: List<String> = emptyList(),
 ) {
     val isHeld: Boolean get() = heldAtEpochMs > 0L
 }
@@ -89,6 +115,10 @@ data class SourceGuideHealthEntry(
     val heldGuideSummary: String = "",
     /** T01: One-shot user acceptance overrides (`feedKey.toString()` or `"*"` for all feeds on this source). */
     val acceptedHeldFeedKeys: Set<String> = emptySet(),
+    /** Live Dispatcharr: Per-source schedule depth, single-block & inferred-end metrics. */
+    val depthMetrics: GuideDepthMetrics = GuideDepthMetrics(),
+    /** Live Dispatcharr: Visible-channel missing logo URL vs runtime artwork load failures. */
+    val logoDiagnostics: LogoDiagnosticsSummary = LogoDiagnosticsSummary(),
 )
 
 data class GuideHealthSummary(
@@ -104,6 +134,8 @@ data class GuideHealthSummary(
     val horizonFrozen: Boolean = false,
     val hasHeldGuideFeed: Boolean = false,
     val heldGuideSummary: String = "",
+    val depthMetrics: GuideDepthMetrics = GuideDepthMetrics(),
+    val logoDiagnostics: LogoDiagnosticsSummary = LogoDiagnosticsSummary(),
 )
 
 /**
@@ -179,6 +211,18 @@ object GuideHealthPolicy {
         }
 
         val relevantEntries = enabledSources.mapNotNull { src -> entriesBySourceId[src.id] }
+        val aggregatedDepth = GuideDepthMetrics(
+            onNowCount = relevantEntries.sumOf { it.depthMetrics.onNowCount.coerceAtLeast(0) },
+            hasImmediateNextCount = relevantEntries.sumOf { it.depthMetrics.hasImmediateNextCount.coerceAtLeast(0) },
+            continuous24hCount = relevantEntries.sumOf { it.depthMetrics.continuous24hCount.coerceAtLeast(0) },
+            singleBlockStationCount = relevantEntries.sumOf { it.depthMetrics.singleBlockStationCount.coerceAtLeast(0) },
+            inferredEndCount = relevantEntries.sumOf { it.depthMetrics.inferredEndCount.coerceAtLeast(0) },
+        )
+        val aggregatedLogos = LogoDiagnosticsSummary(
+            totalVisibleChannels = relevantEntries.sumOf { it.logoDiagnostics.totalVisibleChannels.coerceAtLeast(0) },
+            missingLogoUrlCount = relevantEntries.sumOf { it.logoDiagnostics.missingLogoUrlCount.coerceAtLeast(0) },
+            logoLoadFailureCount = relevantEntries.sumOf { it.logoDiagnostics.logoLoadFailureCount.coerceAtLeast(0) },
+        )
         val latestPlaylistSec = maxOf(
             relevantEntries.maxOfOrNull { it.lastPlaylistSyncEpochSec } ?: 0L,
             enabledSources.maxOfOrNull { it.lastSyncEpochSec } ?: 0L,
@@ -279,6 +323,8 @@ object GuideHealthPolicy {
                 shouldShowBanner = true,
                 hasHeldGuideFeed = anyHeldGuideFeed,
                 heldGuideSummary = heldGuideSummary,
+                depthMetrics = aggregatedDepth,
+                logoDiagnostics = aggregatedLogos,
             )
         }
 
@@ -342,6 +388,8 @@ object GuideHealthPolicy {
                 affectedSourceNames = frozenNames,
                 shouldShowBanner = true,
                 horizonFrozen = true,
+                depthMetrics = aggregatedDepth,
+                logoDiagnostics = aggregatedLogos,
             )
         }
 
@@ -351,6 +399,8 @@ object GuideHealthPolicy {
             latestGuideSyncEpochSec = latestGuideSuccessSec.takeIf { it > 0L } ?: latestGuideAttemptSec,
             totalGuideProgramsKept = totalMatchedKept,
             shouldShowBanner = false,
+            depthMetrics = aggregatedDepth,
+            logoDiagnostics = aggregatedLogos,
         )
     }
 }
@@ -612,6 +662,46 @@ class GuideHealthStore(
         }
     }
 
+    fun recordGuideDepthMetrics(
+        sourceId: String,
+        sourceName: String = "",
+        metrics: GuideDepthMetrics,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                depthMetrics = metrics,
+                updatedAtMs = maxOf(prev.updatedAtMs, nowMs),
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    fun recordLogoDiagnostics(
+        sourceId: String,
+        sourceName: String = "",
+        diagnostics: LogoDiagnosticsSummary,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                logoDiagnostics = diagnostics,
+                updatedAtMs = maxOf(prev.updatedAtMs, nowMs),
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
     fun recordFeedBaselineAccepted(
         sourceId: String,
         sourceName: String = "",
@@ -622,6 +712,7 @@ class GuideHealthStore(
         fingerprint: String,
         mappingSignature: String = "",
         windowHours: Int = 0,
+        stationDigest: String = "",
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ) {
         if (sourceId.isBlank() || feedKey.isBlank()) return
@@ -637,6 +728,7 @@ class GuideHealthStore(
                 lastAcceptedEpochMs = nowMs,
                 mappingSignature = mappingSignature,
                 windowHours = windowHours.coerceAtLeast(0),
+                acceptedStationDigest = stationDigest,
             )
             trimBaselinesLocked(nextBaselines)
             val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
@@ -671,6 +763,8 @@ class GuideHealthStore(
         candidateBodyDigest: String,
         feedUrl: String,
         reason: String,
+        candidateStationDigest: String = "",
+        candidateStationIds: List<String> = emptyList(),
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ) {
         if (sourceId.isBlank() || feedKey.isBlank()) return
@@ -682,7 +776,8 @@ class GuideHealthStore(
                 existing.isHeld &&
                 existing.heldCandidateFingerprint == candidateFingerprint &&
                 existing.heldCandidateValidator == candidateValidator &&
-                existing.heldCandidateBodyDigest == candidateBodyDigest
+                existing.heldCandidateBodyDigest == candidateBodyDigest &&
+                existing.heldCandidateStationDigest == candidateStationDigest
             val effectiveHeldAt = if (sameCandidate) existing!!.heldAtEpochMs else nowMs
             val acceptedStations = existing?.acceptedDistinctStations?.takeIf { it > 0 } ?: prevAcceptedStations.coerceAtLeast(0)
             val acceptedHours = existing?.acceptedStationHours?.takeIf { it > 0.0 } ?: prevAcceptedStationHours.coerceAtLeast(0.0)
@@ -707,6 +802,9 @@ class GuideHealthStore(
                 heldAtEpochMs = effectiveHeldAt,
                 heldFeedUrl = feedUrl,
                 heldReason = reason,
+                acceptedStationDigest = existing?.acceptedStationDigest.orEmpty(),
+                heldCandidateStationDigest = candidateStationDigest,
+                heldCandidateStationIds = candidateStationIds.distinct().sorted().take(MAX_TRACKED_STATION_IDS),
             )
             trimBaselinesLocked(nextBaselines)
             val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
@@ -869,6 +967,7 @@ class GuideHealthStore(
         const val EXTRA_EPG_KEY_PREFIX = "extra:"
         private const val MAX_ENTRIES = 128
         private const val MAX_FEED_BASELINES_PER_SOURCE = 16
+        private const val MAX_TRACKED_STATION_IDS = 256
         private const val MAX_DISK_BYTES = 256L * 1024L
 
         fun extraEpgKey(extraEpgId: String): String? =

@@ -78,6 +78,10 @@ data class Recording(
     @ColumnInfo(defaultValue = "0") val userOverridden: Boolean = false,
     /** Stable guide/programme identifier used by Auto-DVR retiming reconciliation (D07). */
     @ColumnInfo(defaultValue = "''") val programUid: String = "",
+    /** Monotonic revision of this scheduled window; incremented whenever start/end/padding changes (D07/D05, Room v24). */
+    @ColumnInfo(defaultValue = "0") val alarmRevision: Long = 0L,
+    /** Highest [alarmRevision] successfully armed with the platform alarm/scheduler (D07/D05, Room v24). */
+    @ColumnInfo(defaultValue = "0") val appliedAlarmRevision: Long = 0L,
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"
@@ -191,12 +195,16 @@ interface RecordingDao {
     @Upsert
     suspend fun upsert(record: Recording)
 
-    @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
+    @Query(
+        "UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad, " +
+            "alarmRevision = alarmRevision + 1 WHERE id=:id AND status='Scheduled'"
+    )
     suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
 
     /** Auto-DVR guide-shift retiming update: only updates rule-owned scheduled recordings without user override (D07). */
     @Query(
-        "UPDATE recordings SET startMs=:startTimeMs, endMs=:endTimeMs, title=:title, programUid=:programUid " +
+        "UPDATE recordings SET startMs=:startTimeMs, endMs=:endTimeMs, title=:title, programUid=:programUid, " +
+            "alarmRevision = alarmRevision + 1 " +
             "WHERE id=:id AND status='Scheduled' AND userOverridden=0"
     )
     suspend fun updateScheduledWindow(
@@ -206,6 +214,20 @@ interface RecordingDao {
         title: String,
         programUid: String,
     ): Int
+
+    /** Marks the platform OS alarm/scheduler as applied for [revision] when it still matches the current row revision (D07/D05). */
+    @Query(
+        "UPDATE recordings SET appliedAlarmRevision=:revision " +
+            "WHERE id=:id AND alarmRevision=:revision AND appliedAlarmRevision < :revision"
+    )
+    suspend fun markAlarmRevisionApplied(id: String, revision: Long): Int
+
+    /** Lists scheduled local recordings whose latest window revision has not yet been applied to the platform scheduler (D07/D05). */
+    @Query(
+        "SELECT * FROM recordings WHERE status = 'Scheduled' AND sourceId != 'nas_shared' " +
+            "AND appliedAlarmRevision < alarmRevision ORDER BY startMs ASC"
+    )
+    suspend fun pendingUnappliedAlarms(): List<Recording>
 
     @Query("UPDATE recordings SET userOverridden=:overridden WHERE id=:id")
     suspend fun markUserOverridden(id: String, overridden: Boolean = true): Int

@@ -529,6 +529,20 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
         print(f"Unawaited scope.cancel() before Room close() outside TestDbShutdown.kt: {db_close_hits[:20]}")
         return 1
 
+    # G04: Enforce repo-relative links in release verification matrix and strict 7-env/5-demo schema completeness.
+    matrix_doc = root / "docs/RELEASE_VERIFICATION_MATRIX.md"
+    if matrix_doc.is_file():
+        matrix_text = matrix_doc.read_text(encoding="utf-8")
+        if "file:///" in matrix_text:
+            print(f"{matrix_doc}: contains machine-local file:/// link; use repository-relative paths")
+            return 1
+    scorecard_script = root / "android/scripts/verify_release_scorecard.py"
+    if scorecard_script.is_file():
+        rc = subprocess.run([sys.executable, str(scorecard_script), "--self-test"], check=False).returncode
+        if rc != 0:
+            print("Release verification scorecard schema self-test failed.")
+            return 1
+
     print("Static LGPL compliance & 7-locale parity guard passed.")
     return 0
 

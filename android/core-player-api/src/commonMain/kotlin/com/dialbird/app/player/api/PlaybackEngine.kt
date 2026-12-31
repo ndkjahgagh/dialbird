@@ -13,6 +13,7 @@ import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
 import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.TuneTimingBreakdown
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +83,13 @@ enum class SlotPlaybackStatus {
     READY,
     ENDED,
     ERROR,
+}
+
+/** Tri-state provider capacity lease status separating unmetered playback from a lost quota lease (T05). */
+enum class SlotLeaseState {
+    UNMETERED,
+    HELD,
+    LOST,
 }
 
 data class SlotErrorEvent(
@@ -277,6 +285,11 @@ interface PlayerSlotHandle {
     fun markCodecRetryAttempted() {}
     fun markJellyfinTranscodeFallbackAttempted() {}
     fun ownsCapacityLease(): Boolean = false
+    /** Tri-state capacity lease status; defaults to HELD/LOST from [ownsCapacityLease] until overridden (T05). */
+    fun capacityLeaseState(): SlotLeaseState =
+        if (ownsCapacityLease()) SlotLeaseState.HELD else SlotLeaseState.LOST
+    /** Optional per-stage tune latency breakdown for the current open attempt (Live Dispatcharr). */
+    fun tuneTimingBreakdown(): TuneTimingBreakdown? = null
 }
 
 /**

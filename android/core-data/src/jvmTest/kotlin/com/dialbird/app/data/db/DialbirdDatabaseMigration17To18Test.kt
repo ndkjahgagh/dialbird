@@ -47,7 +47,7 @@ class DialbirdDatabaseMigration17To18Test {
         db.useReaderConnection { connection ->
             connection.usePrepared("PRAGMA user_version") { if (it.step()) version = it.getInt(0) }
         }
-        assertEquals(23, version)
+        assertEquals(24, version)
         val dao = db.playbackProgressDao()
         assertEquals(3, dao.getAllAcrossProfiles().size)
         val recording = assertNotNull(dao.getByKey("recording:r1"))

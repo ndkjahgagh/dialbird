@@ -154,19 +154,34 @@ class Wave0RoomV23ContractsTest {
             assertEquals(1, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, true, 120_000L, 1_999L, "diverged"))
             assertEquals(1, outbox.listConflicts().size)
             assertEquals(0, outbox.listPendingForServer(row2.serverMachineId).size)
-            assertEquals(1, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 3_000L))
+            // Stale revision must be rejected (S04).
+            assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 1_999L, 0L, 3_000L))
+            assertEquals(1, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, 3_000L))
             val resolvedLocal = assertNotNull(outbox.getByKey("default", "u1", row2.serverMachineId, "item-2"))
             assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING, resolvedLocal.syncState)
+            assertEquals(1L, resolvedLocal.queueRevision)
             assertTrue(resolvedLocal.baselineKnown)
             assertTrue(resolvedLocal.baselineWatched)
             assertEquals(120_000L, resolvedLocal.baselinePositionMs)
 
-            // Scope migration collision safety (P03)
+            // Scope migration collision safety (P03): unpinned rows are held when allowUnpinnedLegacy=false,
+            // and migrated only when explicitly authorized or pinned to the matching providerServerId.
+            assertEquals(
+                0,
+                outbox.migrateServerScope(
+                    oldServerMachineId = row1.serverMachineId,
+                    newServerMachineId = "jellyfin:id:abc123",
+                    providerServerId = "abc123",
+                    homeUserId = "u1",
+                    allowUnpinnedLegacy = false,
+                ),
+            )
             val migratedCount = outbox.migrateServerScope(
                 oldServerMachineId = row1.serverMachineId,
                 newServerMachineId = "jellyfin:id:abc123",
                 providerServerId = "abc123",
                 homeUserId = "u1",
+                allowUnpinnedLegacy = true,
             )
             assertEquals(2, migratedCount)
             assertEquals(0, outbox.listActionableForServer(row1.serverMachineId).size)

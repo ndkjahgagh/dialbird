@@ -2,7 +2,7 @@
 
 This document defines the release verification contract for Dialbird across all four media sources (IPTV Live/Catch-up/DVR, Plex, Jellyfin, and User-Owned Local Media), all seven target device and server environments, and the five end-to-end release demonstrations.
 
-A green automated build or emulator pass is **necessary but never sufficient** to declare hardware playback, audio passthrough, refresh-rate switching, wakeup alarms, or NAS failure recovery verified. Every release MUST record a machine-checkable scorecard conforming to [release-verification-schema.json](file:///c:/AntigravityWorkspace/Computers,%20Home%20Networking,%20Plex,%20NAS/dialbird/docs/verification/release-verification-schema.json).
+A green automated build or emulator pass is **necessary but never sufficient** to declare hardware playback, audio passthrough, refresh-rate switching, wakeup alarms, or NAS failure recovery verified. Every release MUST record a machine-checkable scorecard conforming to [release-verification-schema.json](verification/release-verification-schema.json) and passing `python android/scripts/verify_release_scorecard.py --scorecard <path>`.
 
 ---
 
@@ -163,7 +163,7 @@ Verified automatically in `android/core-vm/src/jvmTest/kotlin/com/dialbird/app/E
 
 ### 5.3 Per-Release Scorecard Recording Template
 
-Copy the template below into `docs/verification/scorecards/<appVersion>-build<versionCode>.json`, fill in observed hardware/CI measurements, and validate against [release-verification-schema.json](file:///c:/AntigravityWorkspace/Computers,%20Home%20Networking,%20Plex,%20NAS/dialbird/docs/verification/release-verification-schema.json):
+Copy the structure below into `docs/verification/scorecards/<appVersion>-build<versionCode>.json`, populate **all 7 distinct environments** and **all 5 distinct release demonstrations** with observed hardware/CI measurements (marking unavailable physical hardware honestly as `unavailable_env` with `passed: false` and explicit `limitations`), and validate against [release-verification-schema.json](verification/release-verification-schema.json) using `python android/scripts/verify_release_scorecard.py --scorecard <path>`:
 
 ```json
 {

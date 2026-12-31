@@ -196,22 +196,43 @@ object PlaybackDiagnosticsClipboardFormatter {
         val confirmedMethod = sanitizeLineToken(routeSummary.confirmedMethod)
         val requestedMethod = sanitizeLineToken(routeSummary.requestedMethod)
         val confirmedVideo = sanitizeLineToken(routeSummary.confirmedVideoCodec)
+        val observedVideo = sanitizeLineToken(routeSummary.observedVideoCodec)
         val confirmedAudio = sanitizeLineToken(routeSummary.confirmedAudioCodec)
         val reason = sanitizeLineToken(routeSummary.conversionReason)
+        val evidence = routeSummary.conversionEvidence
 
-        when {
-            confirmedMethod.equals("DIRECT_PLAY", ignoreCase = true) ||
-                confirmedMethod.equals("COPY", ignoreCase = true) ||
-                confirmedMethod.equals("DIRECT_STREAM", ignoreCase = true) -> {
+        when (evidence) {
+            ConversionEvidence.SERVER_DECLARED_COPY -> {
                 parts += "Video unchanged."
             }
-            confirmedMethod.isNotBlank() && isConversionRequested(confirmedMethod) -> {
-                val codecNote = if (confirmedVideo.isNotBlank()) " ($confirmedVideo)" else ""
+            ConversionEvidence.SERVER_DECLARED_TRANSCODE,
+            ConversionEvidence.DECODER_OBSERVED_TRANSCODE,
+            -> {
+                val effectiveCodec = observedVideo.ifBlank { confirmedVideo }
+                val codecNote = if (effectiveCodec.isNotBlank()) " ($effectiveCodec)" else ""
                 val reasonNote = if (reason.isNotBlank()) " ($reason)" else ""
                 parts += "Video converted$codecNote$reasonNote."
             }
-            confirmedMethod.isBlank() && isConversionRequested(requestedMethod) -> {
-                parts += "Conversion requested."
+            ConversionEvidence.UNKNOWN -> {
+                if (isConversionRequested(requestedMethod) || isConversionRequested(confirmedMethod)) {
+                    parts += "Conversion requested."
+                }
+            }
+            null -> when {
+                confirmedMethod.equals("DIRECT_PLAY", ignoreCase = true) ||
+                    confirmedMethod.equals("COPY", ignoreCase = true) ||
+                    confirmedMethod.equals("DIRECT_STREAM", ignoreCase = true) -> {
+                    parts += "Video unchanged."
+                }
+                confirmedMethod.isNotBlank() && isConversionRequested(confirmedMethod) -> {
+                    val effectiveCodec = observedVideo.ifBlank { confirmedVideo }
+                    val codecNote = if (effectiveCodec.isNotBlank()) " ($effectiveCodec)" else ""
+                    val reasonNote = if (reason.isNotBlank()) " ($reason)" else ""
+                    parts += "Video converted$codecNote$reasonNote."
+                }
+                confirmedMethod.isBlank() && isConversionRequested(requestedMethod) -> {
+                    parts += "Conversion requested."
+                }
             }
         }
 
@@ -309,19 +330,45 @@ object PlaybackDiagnosticsClipboardFormatter {
                 val sid = sanitizeLineToken(routeSummary.sessionId).ifBlank { "-" }
                 val provider = sanitizeLineToken(routeSummary.providerKind).ifBlank { "unknown" }
                 val reqMethod = sanitizeLineToken(routeSummary.requestedMethod).ifBlank { "unspecified" }
+                val serverDeclared = sanitizeLineToken(routeSummary.serverDeclaredMethod)
                 val confMethod = sanitizeLineToken(routeSummary.confirmedMethod)
                 val effectiveConfMethod = when {
+                    routeSummary.conversionEvidence == ConversionEvidence.UNKNOWN &&
+                        (isConversionRequested(reqMethod) || isConversionRequested(confMethod)) ->
+                        "conversion requested (unconfirmed)"
                     confMethod.isNotBlank() -> confMethod
                     isConversionRequested(reqMethod) -> "conversion requested (unconfirmed)"
                     else -> "unconfirmed"
                 }
                 val reqVideo = sanitizeLineToken(routeSummary.requestedVideoCodec).ifBlank { "-" }
                 val confVideo = sanitizeLineToken(routeSummary.confirmedVideoCodec).ifBlank { "unknown" }
+                val obsVideo = sanitizeLineToken(routeSummary.observedVideoCodec)
                 val confAudio = sanitizeLineToken(routeSummary.confirmedAudioCodec).ifBlank { "unknown" }
                 appendLine("Session: $sid (rev=${routeSummary.selectionRevision})")
                 appendLine("Provider: $provider | Route: ${routeSummary.routeTier.name}")
                 appendLine("PlanRequested: $reqMethod (video=$reqVideo)")
+                if (serverDeclared.isNotBlank()) {
+                    appendLine("ServerDeclared: $serverDeclared")
+                }
+                if (routeSummary.conversionEvidence != null) {
+                    appendLine("ConversionEvidence: ${routeSummary.conversionEvidence.name}")
+                }
                 appendLine("PlanConfirmed: $effectiveConfMethod (video=$confVideo, audio=$confAudio)")
+                if (obsVideo.isNotBlank()) {
+                    appendLine("ObservedVideoCodec: $obsVideo")
+                }
+                routeSummary.tuneTiming?.let { timing ->
+                    val stages = buildList {
+                        timing.headersLatencyMs?.let { add("headers=${it}ms") }
+                        timing.firstPacketLatencyMs?.let { add("firstPacket=${it}ms") }
+                        timing.firstKeyframeLatencyMs?.let { add("firstKeyframe=${it}ms") }
+                        timing.firstDecodedLatencyMs?.let { add("firstDecoded=${it}ms") }
+                        timing.firstRenderedLatencyMs?.let { add("firstRendered=${it}ms") }
+                    }
+                    if (stages.isNotEmpty()) {
+                        appendLine("TuneTiming: ${stages.joinToString(", ")}")
+                    }
+                }
                 val trackSummary = sanitizeLineToken(routeSummary.activeTrackSummary)
                 if (trackSummary.isNotBlank()) appendLine("ActiveTracks: $trackSummary")
                 val convReason = sanitizeLineToken(routeSummary.conversionReason)

@@ -321,6 +321,8 @@ object PlexOfflineOutboxSyncer {
         plexUserUuid = entry.plexUserUuid,
         serverMachineId = entry.serverMachineId,
         ratingKey = entry.ratingKey,
+        expectedUpdatedAtEpochMs = entry.updatedAtEpochMs,
+        expectedQueueRevision = entry.queueRevision,
         nowMs = maxOf(nowMs, entry.updatedAtEpochMs + 1L),
     ) > 0
 
@@ -333,6 +335,8 @@ object PlexOfflineOutboxSyncer {
         plexUserUuid = entry.plexUserUuid,
         serverMachineId = entry.serverMachineId,
         ratingKey = entry.ratingKey,
+        expectedUpdatedAtEpochMs = entry.updatedAtEpochMs,
+        expectedQueueRevision = entry.queueRevision,
         syncedAtMs = nowMs,
     ) > 0
 
@@ -345,7 +349,9 @@ object PlexOfflineOutboxSyncer {
         plexUserUuid = entry.plexUserUuid,
         serverMachineId = entry.serverMachineId,
         ratingKey = entry.ratingKey,
-        nowMs = maxOf(nowMs, entry.updatedAtEpochMs + 1L),
+        expectedUpdatedAtEpochMs = entry.updatedAtEpochMs,
+        expectedQueueRevision = entry.queueRevision,
+        nowMs = nowMs,
     ) > 0
 
     private fun plexToken(config: PlexConfig, userUuid: String): String = when {

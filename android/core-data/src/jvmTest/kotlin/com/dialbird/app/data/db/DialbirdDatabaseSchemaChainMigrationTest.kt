@@ -11,15 +11,15 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * Full Room migration-chain verification (`TC-09`): seeds every exported schema (`1.json`..`22.json`)
+ * Full Room migration-chain verification (`TC-09`): seeds every exported schema (`1.json`..`23.json`)
  * and opens it through [DialbirdDatabase.buildJvmDatabase] so Room executes the complete migration
- * chain to v23 alongside full schema & identity-hash validation.
+ * chain to v24 alongside full schema & identity-hash validation.
  */
 class DialbirdDatabaseSchemaChainMigrationTest {
 
     @Test
-    fun allExportedSchemasFromV1ToV22MigrateCleanlyToCurrentVersion() = runBlocking {
-        for (startVersion in 1..22) {
+    fun allExportedSchemasFromV1ToV23MigrateCleanlyToCurrentVersion() = runBlocking {
+        for (startVersion in 1..23) {
             val dir = Files.createTempDirectory("dialbird-mig-chain-v$startVersion-").toFile()
             val dbFile = dir.resolve("dialbird.db")
             try {
@@ -32,10 +32,10 @@ class DialbirdDatabaseSchemaChainMigrationTest {
                             if (stmt.step()) userVersion = stmt.getInt(0)
                         }
                     }
-                    assertEquals(23, userVersion, "Schema v$startVersion must migrate to v23")
+                    assertEquals(24, userVersion, "Schema v$startVersion must migrate to v24")
                     assertTrue(
                         DialbirdDatabase.runIntegrityQuickCheck(db).ok,
-                        "Integrity check failed after migrating v$startVersion -> v23",
+                        "Integrity check failed after migrating v$startVersion -> v24",
                     )
                 } finally {
                     db.close()
@@ -117,6 +117,61 @@ class DialbirdDatabaseSchemaChainMigrationTest {
                 assertFalse("index_channels_sourceId" in v22Indexes, "MIGRATION_21_22 must drop redundant index_channels_sourceId")
                 assertTrue("index_channels_sourceId_channelId" in v22Indexes)
                 assertTrue("index_channels_sourceId_visibility_bucket" in v22Indexes)
+            } finally {
+                db.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migration23To24AddsInferredEndAttemptClockRevisionDestinationBindingAndExternalIds() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-mig-23-24-").toFile()
+        val dbFile = dir.resolve("dialbird.db")
+        try {
+            createSchemaDatabase(dbFile, 23) { conn ->
+                conn.execSQL(
+                    "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                        "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId, contentRating, " +
+                        "isPreviouslyShown, isPremiere, originalAirDate) " +
+                        "VALUES ('src23', 'ch181', 1000, 4600, 'Late Show', '', '', '', 0, 0, '', '', 0, 1, '', '', 0, 0, '')",
+                )
+                conn.execSQL(
+                    "INSERT INTO plex_offline_progress_outbox (profileId, plexUserUuid, serverMachineId, ratingKey, positionMs, durationMs, " +
+                        "markedWatched, updatedAtEpochMs, syncedAtEpochMs, retryCount, lastError) " +
+                        "VALUES ('default', 'u1', 'srv1', 'item1', 60000, 3600000, 0, 10000, NULL, 1, 'err')",
+                )
+                conn.execSQL(
+                    "INSERT INTO dispatcharr_pending_bookings (requestId, sourceId, channelId, programTitle, rawStartEpochSec, " +
+                        "rawEndEpochSec, paddedStartEpochSec, paddedEndEpochSec, submittedAtEpochMs, status, matchedRecordingId, lastError) " +
+                        "VALUES ('req-1', 'disp-1', 42, 'Match', 1000, 4600, 900, 5200, 5000, 'CHECKING', NULL, '')",
+                )
+                conn.execSQL(
+                    "INSERT INTO recordings (id, channelId, sourceId, channelTitle, groupKey, feedKey, title, startMs, endMs, status, detail) " +
+                        "VALUES ('rec-23', 'ch1', 'src23', 'Ch 1', 'Sports', 'f1', 'Game', 10000, 20000, 'Scheduled', '')",
+                )
+                conn.execSQL(
+                    "INSERT INTO local_media_editions (editionId, rootId, workGroupKey, title, cutLabel, year, durationMs, " +
+                        "orderedPartAssetIdsJson, matchConfidence, availabilityStatus, updatedAtEpochMs) " +
+                        "VALUES ('ed-23', 'root-1', 'wg1', 'Film', '', 2024, 5400000, '[]', 'EXACT', 'AVAILABLE', 1000)",
+                )
+            }
+            val db = DialbirdDatabase.buildJvmDatabase(dbFile)
+            try {
+                assertTrue(DialbirdDatabase.runIntegrityQuickCheck(db).ok)
+                val prog = db.epgProgramDao().getOverlappingForChannel("src23", "ch181", 0L, 10_000L).single()
+                assertFalse(prog.isEndTimeInferred)
+                val outbox = assertNotNull(db.plexOfflineProgressOutboxDao().getByKey("default", "u1", "srv1", "item1"))
+                assertEquals(0L, outbox.lastAttemptEpochMs)
+                assertEquals(0L, outbox.queueRevision)
+                val pending = assertNotNull(db.dispatcharrPendingBookingDao().getByRequestId("req-1"))
+                assertEquals("", pending.destinationBindingKey)
+                val rec = assertNotNull(db.recordingDao().find("rec-23"))
+                assertEquals(0L, rec.alarmRevision)
+                assertEquals(0L, rec.appliedAlarmRevision)
+                val edition = assertNotNull(db.localMediaDao().getEditionById("ed-23"))
+                assertEquals("", edition.externalIdsJson)
             } finally {
                 db.close()
             }

@@ -1366,4 +1366,46 @@ class DialbirdMigrationTest {
             }
         }
     }
+
+    @Test
+    fun migrate23To24_addsInferredEndOutboxRevisionDestinationBindingAndExternalIds() {
+        val dbName = "migration-test-23-24"
+        withMigratedDb(dbName) {
+            helper.createDatabase(dbName, 23).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO epg_programs (
+                        sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description,
+                        category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey,
+                        catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate
+                    ) VALUES ('s23', 'ch181', 1000, 4600, 'Zero Dur', '', '', '', 0, 0, '', '', 0, 1, '', '', 0, 0, '')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO recordings (
+                        id, channelId, sourceId, channelTitle, groupKey, feedKey, title, startMs, endMs, status, detail
+                    ) VALUES ('r23', 'ch1', 's23', 'Ch1', 'News', 'f1', 'News', 1000, 2000, 'Scheduled', '')
+                    """.trimIndent(),
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                24,
+                true,
+                DialbirdDatabase.MIGRATION_23_24,
+            ).use { dbV24 ->
+                dbV24.query("SELECT isEndTimeInferred FROM epg_programs WHERE tvgIdLower = 'ch181'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(0, c.getInt(0))
+                }
+                dbV24.query("SELECT alarmRevision, appliedAlarmRevision FROM recordings WHERE id = 'r23'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(0L, c.getLong(0))
+                    assertEquals(0L, c.getLong(1))
+                }
+            }
+        }
+    }
 }
