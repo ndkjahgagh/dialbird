@@ -1370,7 +1370,7 @@ class DialbirdMigrationTest {
     @Test
     fun migrate23To24_addsInferredEndOutboxRevisionDestinationBindingAndExternalIds() {
         val dbName = "migration-test-23-24"
-        withMigratedDb(dbName) {
+        withTestDb(dbName) {
             helper.createDatabase(dbName, 23).use { db ->
                 db.execSQL(
                     """
